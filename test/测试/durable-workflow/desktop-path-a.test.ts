@@ -4966,7 +4966,7 @@ decisionFields:
       }
       assert.equal(await exists(path.join(f.root, ".git")), false);
       for (const { path, content } of Object.values(roleFiles)) await writeAs(turn, path, content);
-      const decision = (await readTaskState(f.root)).events.find(event => event.kind === "request.resolved" && event.cardKind === "proposal"
+      const decision = (await readTaskState(f.root)).events.findLast(event => event.kind === "request.resolved" && event.cardKind === "proposal"
         && event.workflowId === instanceId);
       assert.ok(decision?.kind === "request.resolved" && decision.decisionId, "Expected bound A6 customer decision for activation");
       const activation = { flowId, workflowId: instanceId, proposalDecisionId: decision.decisionId,
