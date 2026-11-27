@@ -8,7 +8,7 @@ import { stringify } from "yaml";
 import { createCustomerInputChannel, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS,
   type DurableCustomerAnswer, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../app/desktop/durable-document-revision.ts";
-import { closeBlockedScopeCard, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, presentBlockedScopeCard,
+import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, presentBlockedScopeCard,
   verificationStandardPrompt } from "../../app/desktop/durable-blocked-routing.ts";
 import { durableHash, durableTaskId, type DesktopDurableWorkflow } from "../../app/desktop/durable-workflow.ts";
 import { evidenceRouteDelivery, nextOperationsDelivery, pendingDeliveryBlocksQueue, prepareDesktopGraphCard, requestOperationsChild,
@@ -23,9 +23,11 @@ import { createDesktopTaskGitShellPort, createDurableGraphBaselineGitPort, durab
 import { readRoleLog } from "../../src/common/编排/role-log.ts";
 import { appendTaskEvent, readTaskState, taskEvent } from "../../src/common/编排/task-state.ts";
 import { appendWorkflowEvent } from "../../src/common/编排/workflow-service.ts";
+import { verifyImplementationRetestInputs } from "../../src/pipeline/orchestration/durable-workflow.ts";
 import type { TaskHandback } from "../../src/common/编排/handback.ts";
 import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, type DurableCapabilityEvent, type DurableEffectRecord,
-  type DurableAssessmentDisposition, type DurableEvidenceRef, type DurablePendingTask, type DurableProjection, type DurableResult, type DurableTaskBinding } from "../../src/model/durable-workflow.ts";
+  type DurableAssessmentDisposition, type DurableEvidenceRef, type DurableEvidenceWorkOrder, type DurablePendingTask, type DurableProjection,
+  type DurableResult, type DurableTaskBinding } from "../../src/model/durable-workflow.ts";
 import type { RuntimeReportSnapshotV1, WorkflowEvent } from "../../src/model/runtime.ts";
 
 function unwrap<T>(result: DurableResult<T>): T {
@@ -1047,6 +1049,77 @@ test("A12b routes an exact blocked report before any close and gives the chief o
   assert.match(operations?.text ?? "", /仅补取 A12b[\s\S]*AC-4[\s\S]*dw-terminal/);
   assert.ok(operations?.text.includes(candidateOid));
   assert.doesNotMatch(operations?.text ?? "", /每次使用 dispatch_task 派一项/);
+});
+
+test("v10 same-candidate evidence retries retain the original approved production test scope", async t => {
+  const temporary = await fs.realpath(os.tmpdir());
+  const root = await fs.mkdtemp(path.join(temporary, "ans-evidence-retest-"));
+  t.after(() => {
+    assert.equal(path.dirname(root), temporary);
+    return fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  const approvedTest = "src/engine.test.mjs";
+  const collectorTest = "docs/verification/dungeon/supplement.test.mjs";
+  const reviewerTest = "docs/quality/reviewer.test.mjs";
+  for (const file of [approvedTest, collectorTest, reviewerTest]) {
+    const full = path.join(root, file);
+    await fs.mkdir(path.dirname(full), { recursive: true });
+    await fs.writeFile(full, "import 'node:test';\n");
+  }
+  git(root, "init", "-b", "main");
+  git(root, "add", approvedTest, collectorTest, reviewerTest);
+  git(root, "-c", "user.name=ANS Test", "-c", "user.email=ans-test@example.invalid", "commit", "-m", "Evidence retry fixture");
+  const candidateOid = git(root, "rev-parse", "HEAD");
+  const ref = { projectId: "project", instanceId: "dw-evidence-retest", definitionId: "path-a", definitionVersion: 10,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const parent: DurableTaskBinding = { taskId: "dw-operations", roleId: "convener", parentTaskId: ref.instanceId,
+    stage: "A11", stageAttempt: 2, executionAttempt: 1 };
+  const worker = { ...parent, taskId: "dw-engine", parentTaskId: "dw-original-operations", roleId: "game-engine", stageAttempt: 1 };
+  const collector = { ...parent, taskId: "dw-proof", roleId: "acceptance-evidence-collector", parentTaskId: parent.taskId };
+  const standard = { path: "docs/quality/dungeon-criteria-v1.md", sha256: "b".repeat(64) };
+  const basis = { candidateOid, standard, generation: 3, branch: "main", approvalDigest: "c".repeat(64) };
+  const order: DurableEvidenceWorkOrder = { basis, task: collector, parentTask: parent, requirementIds: ["AC-1"],
+    writePaths: ["docs/verification/dungeon/"] };
+  const dispatch = { actor: "application" as const, flowId: "dungeon", text: "Collect evidence" };
+  const accepted: DurablePendingTask = { task: worker, taskId: worker.taskId, roleId: worker.roleId, stepId: "implement",
+    attempt: 1, flowId: dispatch.flowId, capability: "operations-implementation", state: "accepted", dispatch,
+    workItemId: worker.roleId, workOrder: { task: worker, workItemId: worker.roleId, paths: ["src/"], standard,
+      schema: "implementation-work-order/v1", digest: "d".repeat(64), capabilitiesDigest: "e".repeat(64), requirements: [], deferredChecks: [] } };
+  const collecting: DurablePendingTask = { task: collector, taskId: collector.taskId, roleId: collector.roleId, stepId: "implement", attempt: 2,
+    flowId: dispatch.flowId, capability: "operations-implementation", state: "pending", dispatch, evidenceWorkOrder: order };
+  const command = ["node", "--test", approvedTest];
+  let view: DurableProjection = { ref, schema: 2, projectRoot: root, definitionName: "Path A", stepId: "implement", stepName: "A11", attempt: 2,
+    action: "operations-implementation", status: "waiting", engine: "healthy", pendingFacts: 0, metadata: { runtime: "claude" },
+    flowId: dispatch.flowId, assessmentDispositionEnabled: true, implementationItems: [], pendingTasks: [accepted, collecting],
+    writeSets: [{ roleId: worker.roleId, paths: ["src/"] }, { roleId: collector.roleId, paths: order.writePaths },
+      { roleId: "independent-reviewer", paths: ["docs/quality/"] }],
+    evidenceAudit: { basis, collector, state: "collecting", records: [], missing: [], writePaths: order.writePaths,
+      requirements: [{ id: "AC-1", stage: "A12b", capability: "module-shell", source: "task-command", evidence: ["command-receipt"],
+        command, paths: [collectorTest, reviewerTest] }] } };
+  const turnId = "evidence-turn";
+  const intent = { key: `model:${collector.taskId}`, kind: "model-send", stepId: "implement", attempt: 2, task: collector };
+  const lifetime = new AbortController();
+  const session = { projectRoot: root, roleId: collector.roleId, runtime: "claude", busy: true, assignedTaskId: collector.taskId,
+    origins: { running: { turnId, taskId: collector.taskId, clientMessageId: "proof-message" } },
+    interactionState: { turn: { signal: lifetime.signal }, lifetime } } as unknown as LiveSession;
+  const store = { lookup: () => view, evidenceAuditAccess: () => "collect",
+    listEffects: () => [{ intent, state: "succeeded", result: { result: { turnId } } }] };
+  const durable = { delivery: () => ({ ref, intent, roleId: collector.roleId, runtime: "claude", selectionId: "selection" }),
+    lookup: async () => view, store: async () => store } as unknown as DesktopDurableWorkflow;
+  const guard = desktopEvidenceCollectionCommandGuard(durable, () => session, () => "selection");
+  const invocation = { turnId, toolCallId: "actual-test" };
+  for (const implementationItems of [[], [{ id: worker.roleId, roleId: worker.roleId, paths: ["src/repair.mjs"] }]]) {
+    view = { ...view, implementationItems };
+    const permit = await guard(invocation);
+    if (permit.mode !== "retest") assert.fail("Expected current collector strict retest");
+    assert.deepEqual(permit.approvedCommands, [command]);
+    assert.deepEqual(permit.modulePaths, ["src/"]);
+    assert.equal((await verifyImplementationRetestInputs(root, candidateOid, permit.modulePaths, command)).ok, true);
+    assert.equal((await verifyImplementationRetestInputs(root, candidateOid, permit.modulePaths, ["node", "--test", collectorTest])).ok, false);
+    assert.equal((await verifyImplementationRetestInputs(root, candidateOid, permit.modulePaths, ["node", "--test", reviewerTest])).ok, false);
+  }
+  view = { ...view, evidenceAudit: { ...view.evidenceAudit!, basis: { ...basis, generation: basis.generation + 1 } } };
+  assert.deepEqual(await guard(invocation), { mode: "denied" });
 });
 
 test("A11 keeps one write lane and resumes the same operations parent from child facts", async () => {

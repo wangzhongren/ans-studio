@@ -370,12 +370,19 @@ export function desktopEvidenceCollectionCommandGuard(durable: DesktopDurableWor
     const requirements = audit.requirements.filter(row => order.requirementIds.includes(row.id) && row.capability === "module-shell" && row.source === "task-command" && row.command);
     const approvedCommands = requirements.flatMap(row => row.command ? [row.command] : []);
     if (!approvedCommands.length) return { mode: "denied" };
-    const approvedProduction = live.view.implementationItems?.flatMap(item => item.paths) ?? live.view.scope?.writeSets.flatMap(set => set.paths) ?? [];
-    const modulePaths = [...new Set([...approvedProduction, ...requirements.flatMap(row => row.paths ?? [])])];
+    const view = live.view;
+    const modulePaths = view.assessmentDispositionEnabled
+      ? (view.writeSets ?? []).filter(set => set.roleId !== order.task.roleId && view.pendingTasks?.some(task =>
+        task.capability === "operations-implementation" && task.task.stage === "A11" && task.flowId === view.flowId
+        && task.roleId === set.roleId && task.workItemId && task.state === "accepted" && task.workOrder))
+        .flatMap(set => set.paths)
+      : [...view.implementationItems?.flatMap(item => item.paths) ?? view.scope?.writeSets.flatMap(set => set.paths) ?? [],
+        ...requirements.flatMap(row => row.paths ?? [])];
     const workOrderDigest = durableHash(JSON.stringify(order));
     return { mode: "retest", key: `evidence-command:${order.task.taskId}:${order.basis.generation}`,
       workOrderDigest, candidateOid: order.basis.candidateOid, branch: order.basis.branch, standard: order.basis.standard,
-      modulePaths, approvedCommands, isCurrent: current, observeGit: () => observeEvidenceCollectionGit(live.view, order.writePaths, store) };
+      modulePaths: [...new Set(modulePaths)], approvedCommands, isCurrent: current,
+      observeGit: () => observeEvidenceCollectionGit(view, order.writePaths, store) };
   };
 }
 
