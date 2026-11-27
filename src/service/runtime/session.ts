@@ -37,7 +37,8 @@ import { buildChiefDecisionTools, buildGovernedTools, createDemoRuntimeAdapter, 
 import type { FileGateStage, FileGateFacts, WriteGateOperation } from "../../model/runtime.ts";
 import { buildShellJudgeTools } from "../../common/runtime-core/shell-judge/tools.ts";
 import { buildGovernanceJudgeTools } from "../../common/runtime-core/governance-judge/tools.ts";
-import { createRuntimeSessionStore, readRuntimeSessionHistory as readStoredRuntimeSessionHistory } from "../../provider/runtime/session-store.ts";
+import { createRuntimeSessionStore, readRuntimeSessionHistory as readStoredRuntimeSessionHistory,
+  verifyClaudeNativeSessionIsolation as verifyStoredClaudeNativeSessionIsolation } from "../../provider/runtime/session-store.ts";
 import { createToolDisplayContext, jsonBytes } from "../../common/runtime-core/tool-display.ts";
 import { listInstalledMcpServers } from "../../common/runtime-core/mcp-declarations.ts";
 import { REPORT_LIMITS, makeReportSnapshot, canonicalJson, reportIdFor, validateProvenance, validateLivePresentation, projectLiveReport, projectHandbackInput, validAttemptId } from "../../common/runtime-core/report-provenance.ts";
@@ -124,6 +125,11 @@ function routeRuntimeDisplayEvent(event:SessionEvent,display:ReturnType<typeof c
   const turnId=event.turnId??(typeof detail.turnId==='string'?detail.turnId:undefined);
   const safeDetail={...(turnId!==undefined?{turnId}:{}),...(['completed','failed','aborted','timed_out'].includes(String(detail.outcome))?{outcome:detail.outcome}:{})};
   return {kind:event.kind,summary:display.protectText(event.summary,16384).text,...(event.runtime!==undefined?{runtime:event.runtime}:{}),...(event.roleId!==undefined?{roleId:event.roleId}:{}),...(turnId!==undefined?{turnId}:{}),...(Object.keys(safeDetail).length?{detail:safeDetail}:{})};
+}
+
+/** Pipeline-facing read-only proof for the host-owned Claude session location. */
+export async function verifyClaudeNativeSessionIsolation(projectRoot: string, roleId: string, skillRoot?: string): Promise<string> {
+  return verifyStoredClaudeNativeSessionIsolation(projectRoot, roleId, skillRoot);
 }
 
 /** Pipeline-facing history operation. ANS replay never establishes native model restoration. */

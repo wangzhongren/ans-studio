@@ -429,7 +429,7 @@ function activeBlockedScope(ledger: DurableLedger, value: StoredInstance): Durab
     const scope = a11Scope(value, a11);
     const current = rows.find(row => row.kind === 'blocked-scope-decided' && row.decision.requestId === scope.binding.requestId);
     if (current?.kind === 'blocked-scope-decided') return { ...scope, decision: current.decision };
-    if (a11.confirmation) return scope;
+    if (a11.confirmation || a11.resumeExhausted) return scope;
 
     const belongsToCurrentDisposition = (disposition: DurableA11Disposition) => disposition.key === a11.key && disposition.entry === a11.entry;
     const lastResume = rows.findLastIndex(row => row.kind === 'a11-disposition-resumed' && belongsToCurrentDisposition(row.disposition));
@@ -514,6 +514,7 @@ function blockedScopeReplyAddress(value: StoredInstance, scope: DurableBlockedRo
 export function blockedRoutingProjection(ledger: DurableLedger, value: StoredInstance): DurableBlockedRoutingProjection | undefined {
   const scope = activeBlockedScope(ledger, value);
   if (!scope) return;
+  if (scope.a11DispositionKey && a11DispositionProjection(ledger, value)?.resumeExhausted) return scope;
   const current = blockedScopeReplyRecord(ledger, value, scope.binding.requestId);
   if (current) return { ...scope, reply: current.reply };
   const target = blockedScopeReplyTarget(ledger, value, scope);
@@ -715,17 +716,40 @@ export function a11RecoveryClaimMatches(disposition: DurableA11Disposition, inte
     && typeof expected.lockFileId === 'string' && validKey(expected.lockFileId);
 }
 
+export function a11IsolatedRetestBudgetAvailable(ledger: DurableLedger, value: StoredInstance, disposition: DurableA11Disposition): boolean {
+  return !disposition.isolatedRecovery && !ledger.facts(value.ref.instanceId).some(row => row.receipt.state !== 'ignored'
+    && row.fact.kind === 'capability-event' && row.fact.event.input.kind === 'a11-disposition-resumed'
+    && !!row.fact.event.input.disposition.isolatedRecovery
+    && row.fact.event.input.disposition.workOrderDigest === disposition.workOrderDigest
+    && row.fact.event.input.disposition.candidateOid === disposition.candidateOid);
+}
+
+export function a11IsolatedRetestAvailable(ledger: DurableLedger, value: StoredInstance, disposition: DurableA11Disposition): boolean {
+  return disposition.state === 'parked' && !!disposition.resumeExhausted && !!disposition.retest && !disposition.confirmation
+    && !disposition.retest.pendingReportReview && !disposition.retest.failure?.assertionFailure
+    && disposition.standardState === 'verified' && cleanRetestObservation(disposition, disposition.observation)
+    && value.metadata.runtime === 'claude' && a11IsolatedRetestBudgetAvailable(ledger, value, disposition)
+    && !ledger.effects(value.ref.instanceId).some(effect => effect.intent.stepId === value.stepId
+      && effect.intent.attempt === value.attempt && liveEffect(effect.state));
+}
+
 function a11Scope(value: StoredInstance, disposition: DurableA11Disposition): DurableBlockedRoutingProjection {
   const state = {
     verified: '签发标准字节已核对。', missing: '原签发标准文件缺失。', drifted: '原签发标准文件摘要已变化。', unreadable: '原签发标准文件当前不可读取。',
   }[disposition.standardState];
   const scope = newBlockedScope(value, disposition.childTask, disposition.standard,
     [disposition.observation.reason, disposition.observation.lock, state, disposition.retest?.blocker,
+      disposition.resumeExhausted && (disposition.isolatedRecovery ? '同一候选的一次隔离重测机会已使用。'
+        : disposition.isolatedRetestUnavailable ?? (!disposition.isolatedRetest ? '当前没有经核对可执行的隔离补测。' : undefined)),
       disposition.retest && implementationTestRulesText(disposition.retest.missingRequirements)].filter(Boolean).join(' '),
     disposition.candidateOid, undefined, false);
-  const options = disposition.confirmation ? scope.options.map(option => option.id === 'wait'
-    ? { ...option, label: '取消停止，继续等待' } : option) : scope.options;
-  const sha = digest(stableJson([value.ref, disposition, options]));
+  const options: DurableBlockedRoutingProjection['options'] = disposition.resumeExhausted
+    ? [...(!disposition.confirmation && disposition.isolatedRetest && !disposition.isolatedRecovery ? [{ id: 'isolated-retest' as const,
+        label: '在隔离会话中重测一次', impact: '由原属主只读补测同一候选，仍须实际命令审批、写审计和正式回交。' }] : []),
+      ...scope.options.filter(option => option.id === 'stop')]
+    : disposition.confirmation ? scope.options.map(option => option.id === 'wait'
+      ? { ...option, label: '取消停止，继续等待' } : option) : scope.options;
+  const sha = digest(stableJson([value.ref, disposition, options, ...(disposition.resumeExhausted ? ['a11-isolated-retest-v1'] : [])]));
   return { ...scope, options, a11DispositionKey: disposition.key,
     binding: { requestId: 'workflow-blocked-scope:' + sha, digest: sha, generation: disposition.generation } };
 }

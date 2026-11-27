@@ -6,9 +6,9 @@ import type { WorkflowStage } from "../../../../src/model/runtime.ts";
 import type { RuntimeKind } from "../../../../src/common/shared/runtime-shared.ts";
 import type { DurableAssessmentDisposition, DurableDispatchDetails, DurableEvidenceRef, DurablePendingTask, DurableProjection, DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice, workspacePreparationSummary } from "../../durable-workflow.ts";
-import { closeDesktopGraphCard, closeWorkflowTask, evidenceOperatorInstructions, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty } from "../../durable-workflow-a.ts";
+import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, evidenceOperatorInstructions, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../durable-document-revision.ts";
-import { BLOCKED_SCOPE_REPLY_COMMAND, desktopVerificationPreflight, holdDesktopUnavailableAssessment, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
+import { BLOCKED_SCOPE_REPLY_COMMAND, desktopVerificationPreflight, holdDesktopUnavailableAssessment, preflightDesktopA11IsolatedRecovery, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
 import { acceptanceEnvironmentTask, confirmAcceptanceEnvironmentAssessment, recoveryWakeKey } from "../../durable-acceptance-environment.ts";
 import { closeDesktopAcceptanceWorkspace, verifyDesktopAcceptanceWorkspaceEvidence } from "../../durable-acceptance-workspace.ts";
 import type { SessionManagerDeps } from "../contracts/deps.ts";
@@ -264,6 +264,7 @@ export class FixedWorkflowStageDispatch {
     if (!scope.decision) {
       if (scope.reply || !scope.options.length && !scope.replyRequest) return true;
       if (this.deps.customerInput) await presentBlockedScopeCard({ durable, view, chief, customer: this.deps.customerInput, isRegistered,
+        preflightIsolatedRetest: (projection, disposition, observation) => preflightDesktopA11IsolatedRecovery(projection, disposition, this.deps, observation),
         executeDecision: this.port.durableDecisionExecutor(projectRoot, view.metadata.runtime) });
       else await this.noteWorkflowException(view, chief, "workflow-blocked-scope-card-unavailable", mainT("main.durableWorkflow.dispatch.scopeCardUnavailable"), scope.origin.task.taskId);
       return true;
@@ -433,13 +434,37 @@ export class FixedWorkflowStageDispatch {
         await this.noteWorkflowException(view, chief, "workflow-implementation-order-missing", mainT("main.durableWorkflow.dispatch.a11WorkOrderMissing"), incomplete.taskId);
         return;
       }
-      const next = nextOperationsDelivery(await this.deps.durableWorkflow!.store(), view, this.sessions.get(this.sessionKey(view.projectRoot, convener, runtime))?.busy ?? false);
+      const durable = this.deps.durableWorkflow!;
+      const store = await durable.store();
+      const next = nextOperationsDelivery(store, view, this.sessions.get(this.sessionKey(view.projectRoot, convener, runtime))?.busy ?? false);
       if (!next) return;
       const { task, text, wake } = next;
       if (scopeRevision && task.taskId === view.documentRevision?.origin.taskId && !wake) return;
       if (view.blockedRoutingEnabled && task.workOrder) {
+        const registration = this.deps.getRegisteredProjectLifecycle?.(view.projectRoot);
         const owner = await preflightDesktopImplementationOwner(view.projectRoot, task.roleId, task.workOrder.paths, this.deps);
         if (!owner.ok) {
+          const recovery = view.a11Disposition;
+          if (recovery?.isolatedRecovery && recovery.state === "resumed" && wake?.key === a11ResumeKey(recovery.key)
+            && workflowTaskBindingMatches(task.task, recovery.childTask)
+            && (owner.code === "workflow-implementation-owner-unavailable" || owner.code === "workflow-implementation-owner-denied")) {
+            const current = () => {
+              const live = store.lookup(view.ref);
+              const session = this.sessions.get(this.sessionKey(view.projectRoot, task.roleId, runtime));
+              return !!registration && this.deps.getRegisteredProjectLifecycle?.(view.projectRoot)?.selectionId === registration.selectionId
+                && !session?.busy && !session?.origins.running && live?.status === "waiting" && live.engine === "healthy"
+                && live.stepId === view.stepId && live.attempt === view.attempt && live.a11Disposition?.key === recovery.key
+                && live.a11Disposition.generation === recovery.generation && live.a11Disposition.state === "resumed"
+                && live.pendingTasks?.some(item => item.state === "pending" && !item.report
+                  && workflowTaskBindingMatches(item.task, recovery.childTask)) === true
+                && !store.listEffects(view.ref, "model-send").some(effect => effect.intent.key === `model:${wake.key}`
+                  && effect.state !== "not-started");
+            };
+            if (current() && (await store.failA11Retest(view.ref, recovery.key, owner.message, current)).ok) {
+              durable.activate();
+              return;
+            }
+          }
           await this.noteWorkflowException(view, chief, owner.code, owner.message, task.taskId);
           return;
         }

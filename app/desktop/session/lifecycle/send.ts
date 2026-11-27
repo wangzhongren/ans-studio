@@ -14,7 +14,7 @@ import { createDiagnosticLogger, getDiagnosticsStatus } from "../../../../src/co
 import { mainT } from "../../i18n.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableHash, recordWorkflowNotice } from "../../durable-workflow.ts";
 import { a11ResumeKey, a11RetestReviewWakeKey, blockedScopeReplyDeliveryCurrent } from "../../durable-workflow-a.ts";
-import { preflightDesktopA11RetestDelivery } from "../../durable-blocked-routing.ts";
+import { preflightDesktopA11RetestDelivery, verifyDesktopA11Isolation } from "../../durable-blocked-routing.ts";
 import { desktopQueuedAcceptanceIsCurrent } from "../../durable-acceptance-workspace.ts";
 import { DURABLE_EVIDENCE_AUDIT_EXECUTOR, DURABLE_GRAPH_EXECUTOR } from "../../../../src/model/durable-workflow.ts";
 import type { WriteGate, RuntimeAdapter, ShellGate, OperatorChannelFn, CustomerInputFn, CustomerInputRequest, CustomerInputMetadata, CustomerInputOutcome, PromptTurnStartedMetadata, ShellJudgeFn, GovernanceJudgeFn, ViewImageFn, ContractCheckFn, ContractCheckInput, EvidenceCheckFn, EvidenceCheckInput, CriteriaRef, GovernanceCardKind, ShellEscalationPresentFn, ShellEscalationCardRequest, ProjectStateFn, ProjectNoteFn, RequestVersionDecisionFn, VersionDecisionEvent, SubmitVersionChangeFn, SubmitVersionChangeInput, SubmitVersionChangeResult, SubmitRefactorFn, SubmitRefactorInput, SubmitRefactorResult, RequestStableWriteFn, RequestStableWriteInput, RequestStableWriteResult, WorkflowDocumentRef, WorkflowStage } from "../../../../src/model/runtime.ts";
@@ -363,8 +363,16 @@ export class LifecycleSend {
           && selected();
       };
       if (retest && !retestCurrent() || !reviewCurrent()) throw new Error("workflow-a11-retest-delivery-retired: 原 A11 补测投递已失效。");
+      const isolatedRecovery = retest?.isolatedRecovery;
       if (retest && view) {
-        const blocker = await preflightDesktopA11RetestDelivery(store, view, retest);
+        let blocker = await preflightDesktopA11RetestDelivery(store, view, retest);
+        if (!blocker && isolatedRecovery) {
+          const isolated = await verifyDesktopA11Isolation(view, retest, this.deps);
+          if (!isolated.ok) blocker = isolated.message;
+          else if (entry.runtime !== "claude") {
+            blocker = "原属主的 Claude 会话隔离在授权后发生变化。";
+          }
+        }
         if (!current() || !retestCurrent()) throw new Error("workflow-a11-retest-delivery-retired: 原 A11 补测投递已失效。");
         if (blocker) {
           const failed = await store.failA11Retest(sent.ref, retest.key, blocker, retestCurrent);
@@ -372,8 +380,16 @@ export class LifecycleSend {
           throw new Error(`workflow-a11-retest-delivery-unavailable: ${blocker}`);
         }
       }
-      const claim = await store.claimEffect(sent.ref, sent.intent);
+      const claim = isolatedRecovery && view && retest
+        ? await store.claimA11IsolatedRetestDelivery(sent.ref, {
+          ...sent.intent, expected: { ...sent.intent.expected, isolationDigest: isolatedRecovery.isolationDigest },
+        }, () => current() && retestCurrent(), () => verifyDesktopA11Isolation(view, retest, this.deps))
+        : await store.claimEffect(sent.ref, sent.intent);
       if (!claim.ok) {
+        if (isolatedRecovery && retest && current() && retestCurrent()) {
+          const failed = await store.failA11Retest(sent.ref, retest.key, claim.message, retestCurrent);
+          if (failed.ok) durable.activate();
+        }
         if ((sent.ref.executor === DURABLE_GRAPH_EXECUTOR || sent.ref.executor === DURABLE_EVIDENCE_AUDIT_EXECUTOR) && (claim.code === "effect-attempt-retired"
           || sent.intent.task?.stage === "A12b" && ["acceptance-preparation-dispatch-held", "acceptance-preparation-generation-stale", "evidence-audit-dispatch-held", "evidence-audit-generation-stale", "evidence-audit-execution-retired", "evidence-audit-legacy-blocked"].includes(claim.code))) {
           origin.assignmentRejectionCode = "effect-attempt-retired";
@@ -460,6 +476,10 @@ export class LifecycleSend {
         evidence: turnId ? "runtime acknowledged the model turn and send returned" : "missing runtime turn receipt",
         ...(turnId ? { result: { turnId } } : {}),
       });
+      if (isolatedRecovery && retest && receipt.ok && !turnId && retestCurrent()) {
+        const failed = await store.failA11Retest(sent.ref, retest.key, "原隔离补测送达未获得可核对的实际回合回执。", retestCurrent);
+        if (failed.ok) durable.activate();
+      }
       if (!receipt.ok || !turnId) throw new Error("workflow-send-uncertain: The model send receipt could not establish delivery.");
     } else {
       await entry.handle.send(text, promptOptions);

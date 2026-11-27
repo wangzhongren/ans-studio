@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readdir, readFile, writeFile, symlink, mkdir } from "node:fs/promises";
+import { link, mkdtemp, rm, readdir, readFile, realpath, writeFile, symlink, mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createRuntimeSessionStore, readRuntimeSessionHistory } from "../../src/provider/runtime/session-store.ts";
+import { createRuntimeSessionStore, readRuntimeSessionHistory,
+  verifyClaudeNativeSessionIsolation } from "../../src/provider/runtime/session-store.ts";
 import type { RuntimeKind, RuntimeSessionRecord } from "../../src/model/runtime.ts";
 const record = (roleId: string, runtime: RuntimeKind, contextSource: RuntimeSessionRecord["contextSource"] = "fresh"): RuntimeSessionRecord => ({ version: 1, id: "ans-id", roleId, runtime, contextSource, nativeSessionId: "native-id", createdAt: "2026-10-14T00:00:00.000Z", updatedAt: "2026-10-14T00:00:00.000Z" });
 const temp = () => mkdtemp(path.join(os.tmpdir(), "ans-store-"));
@@ -79,4 +80,115 @@ test("store: native validation stays lazy and native symlink is rejected before 
     await rm(store.nativeDirectory); await store.prepareNativeDirectory?.();
     assert.deepEqual(await readdir(store.nativeDirectory), []);
   } finally { await rm(root, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); }
+});
+
+test("store: Claude cache is stable outside the audited project and separate for each project and role", async t => {
+  const host = await temp();
+  t.after(() => rm(host, { recursive: true, force: true }));
+  const root = path.join(host, "project");
+  const otherRoot = path.join(host, "other-project");
+  const claudeNativeRoot = path.join(host, "app-data");
+  await mkdir(root);
+  await mkdir(otherRoot);
+  const options = { projectRoot: root, roleId: "core", runtime: "claude" as const, claudeNativeRoot };
+  const store = createRuntimeSessionStore(options);
+  await store.validateNativeDirectory?.();
+  assert.equal(await store.readLatest(), undefined);
+  assert.deepEqual((await readdir(host)).sort(), ["other-project", "project"]);
+  assert.equal(path.dirname(store.nativeDirectory), claudeNativeRoot);
+  assert.equal(createRuntimeSessionStore({ ...options, projectRoot: path.join(root, ".") }).nativeDirectory, store.nativeDirectory);
+  assert.notEqual(createRuntimeSessionStore({ ...options, projectRoot: otherRoot }).nativeDirectory, store.nativeDirectory);
+  assert.notEqual(createRuntimeSessionStore({ ...options, roleId: "other" }).nativeDirectory, store.nativeDirectory);
+  assert.equal(createRuntimeSessionStore({ ...options, runtime: "pi" }).nativeDirectory,
+    path.join(root, ".ans", "sessions", "core", "pi", "native"));
+  assert.throws(() => createRuntimeSessionStore({ ...options, claudeNativeRoot: path.join(root, ".ans", "cache") }), /项目外/);
+  await store.prepareNativeDirectory?.();
+  await mkdir(path.join(store.nativeDirectory, "plugins"));
+  await writeFile(path.join(store.nativeDirectory, "plugins", "plugin-directory-cache-v2.json"), "{}");
+  assert.deepEqual(await readdir(root), []);
+  await store.saveSession(record("core", "claude"));
+  assert.deepEqual(await readdir(store.directory), ["ans"]);
+  assert.equal((await createRuntimeSessionStore(options).readLatest())?.nativeSessionId, "native-id");
+});
+
+test("store: Claude migrates only the indexed transcript and keeps the latest copy through reopen", async t => {
+  const host = await temp();
+  t.after(() => rm(host, { recursive: true, force: true }));
+  const projectRoot = path.join(host, "project");
+  await mkdir(projectRoot);
+  const options = { projectRoot, runtime: "claude" as const, roleId: "core", claudeNativeRoot: path.join(host, "app-data") };
+  const store = createRuntimeSessionStore(options);
+  const id = "01234567-89ab-4cde-8fed-0123456789ab";
+  const other = "12345678-9abc-4def-8123-123456789abc";
+  const legacy = path.join(store.directory, "native");
+  const legacyProject = path.join(legacy, "projects", "the-project");
+  await mkdir(legacyProject, { recursive: true });
+  await mkdir(path.join(legacy, "plugins"));
+  await writeFile(path.join(legacy, "plugins", "plugin-directory-cache-v2.json"), "old cache");
+  await writeFile(path.join(legacy, ".claude.json"), "old settings");
+  await writeFile(path.join(legacyProject, `${id}.jsonl`), "old transcript\n");
+  await writeFile(path.join(legacyProject, `${other}.jsonl`), "not selected\n");
+  await store.saveSession({ ...record("core", "claude"), nativeSessionId: id });
+  await store.prepareNativeDirectory?.();
+  const project = path.join(store.nativeDirectory, "projects", "the-project");
+  const target = path.join(project, `${id}.jsonl`);
+  assert.deepEqual(await readdir(store.nativeDirectory), ["projects"]);
+  assert.deepEqual(await readdir(project), [`${id}.jsonl`]);
+  assert.equal(await readFile(target, "utf8"), "old transcript\n");
+  assert.equal(await readFile(path.join(legacyProject, `${id}.jsonl`), "utf8"), "old transcript\n");
+  await writeFile(target, "newer SDK transcript\n");
+  // Recover a restart between publishing the complete transcript and removing its staging name.
+  const temporary = path.join(project, `.ans-migrate-${id}-${other}`);
+  await link(target, temporary);
+  const reopened = createRuntimeSessionStore(options);
+  await reopened.prepareNativeDirectory?.();
+  assert.deepEqual(await readdir(project), [`${id}.jsonl`]);
+  assert.equal(await readFile(target, "utf8"), "newer SDK transcript\n");
+  assert.equal((await reopened.readLatest())?.nativeSessionId, id);
+});
+
+test("store: Claude rejects a linked app-data root before creating any SDK state", async t => {
+  const host = await temp();
+  t.after(() => rm(host, { recursive: true, force: true }));
+  const projectRoot = path.join(host, "project");
+  const claudeNativeRoot = path.join(host, "host-alias");
+  await mkdir(projectRoot);
+  await directoryLink(projectRoot, claudeNativeRoot);
+  const store = createRuntimeSessionStore({ projectRoot, roleId: "core", runtime: "claude", claudeNativeRoot });
+  await assert.rejects(store.prepareNativeDirectory!(), /不是普通目录/);
+  assert.deepEqual(await readdir(projectRoot), []);
+});
+
+test("store: Claude isolation proof is read-only, stable, and bound to the project and role", async t => {
+  const root = await temp();
+  const other = await temp();
+  t.after(() => Promise.all([root, other].map(dir => rm(dir, { recursive: true, force: true }))));
+  const proof = await verifyClaudeNativeSessionIsolation(root, "core");
+  assert.match(proof, /^[a-f0-9]{64}$/);
+  assert.equal(await verifyClaudeNativeSessionIsolation(path.join(root, "."), "core"), proof);
+  assert.equal(await verifyClaudeNativeSessionIsolation(root, "core", other), proof);
+  assert.notEqual(await verifyClaudeNativeSessionIsolation(root, "other"), proof);
+  assert.notEqual(await verifyClaudeNativeSessionIsolation(other, "core"), proof);
+  const store = createRuntimeSessionStore({ projectRoot: root, roleId: "core", runtime: "claude" });
+  for (const skillRoot of [path.dirname(store.nativeDirectory), store.nativeDirectory, path.join(store.nativeDirectory, "skills")]) {
+    await assert.rejects(verifyClaudeNativeSessionIsolation(root, "core", skillRoot), /技能目录重叠/);
+  }
+  assert.deepEqual(await readdir(root), []);
+  assert.deepEqual(await readdir(other), []);
+});
+
+test("store: Claude isolation proof resolves parent junctions of an audited skill root", async t => {
+  const root = await temp();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projectRoot = path.join(root, "project");
+  const alias = path.join(root, "home-alias");
+  const home = await realpath(os.homedir());
+  await mkdir(projectRoot);
+  await directoryLink(home, alias);
+  const store = createRuntimeSessionStore({ projectRoot, roleId: "core", runtime: "claude" });
+  const aliasedNativeDirectory = path.join(alias, path.relative(home, store.nativeDirectory));
+  for (const skillRoot of [path.dirname(aliasedNativeDirectory), path.join(aliasedNativeDirectory, "skills")]) {
+    await assert.rejects(verifyClaudeNativeSessionIsolation(projectRoot, "core", skillRoot), /技能目录重叠/);
+  }
+  assert.deepEqual(await readdir(projectRoot), []);
 });

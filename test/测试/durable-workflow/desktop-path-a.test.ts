@@ -1116,6 +1116,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   "workflow-owned-v10-assessment-evidence", "workflow-owned-v11-a6-groups", "workflow-owned-v11-a6-revise-invalid",
   "workflow-owned-v11-a12a-standard-rework", "workflow-owned-v11-a12a-standard-rework-exhausted",
   "workflow-owned-v11-commandless-evidence",
+  "workflow-owned-v11-a11-isolated-retest",
   "workflow-owned-r20-legacy-v8-publish",
   "workflow-owned-r21-roster-author", "workflow-owned-r21-roster-mapped", "workflow-owned-r21-roster-external", "workflow-owned-r21-roster-unconfigured",
   "workflow-owned-delegated-first", "workflow-owned-delegated-restart", "workflow-owned-delegated-intent-drift",
@@ -1141,10 +1142,12 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
 }, async t => {
   const r16 = checkpoint === "workflow-owned-r16-a11-seed";
   const freeReply = checkpoint === "workflow-owned-r17-a11-free-reply";
-  const commandlessEvidence = checkpoint === "workflow-owned-v11-commandless-evidence";
+  const isolatedRetest = checkpoint === "workflow-owned-v11-a11-isolated-retest";
+  const modelRuntime = isolatedRetest ? "claude" : "pi";
+  const commandlessEvidence = checkpoint === "workflow-owned-v11-commandless-evidence" || isolatedRetest;
   const issueCommandless = commandlessEvidence || freeReply;
   const r17 = checkpoint === "workflow-owned-r17-a11-receipts" || issueCommandless;
-  const r17Mode = freeReply ? "approval-denied" : commandlessEvidence ? "recover" : configuredR17Mode;
+  const r17Mode = freeReply || isolatedRetest ? "approval-denied" : commandlessEvidence ? "recover" : configuredR17Mode;
   const legacyFrozenA = checkpoint === "workflow-owned-r20-legacy-v8-publish";
   const rosterContext = checkpoint.startsWith("workflow-owned-r21-roster-");
   const rosterMapped = checkpoint === "workflow-owned-r21-roster-mapped";
@@ -1318,7 +1321,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       const { cwd, argv, acceptanceEnvironmentScope: scope } = display;
       assert.deepEqual(argv, prompt.argv);
       assert.deepEqual(scope, prompt.acceptanceEnvironmentScope);
-      assert.equal(metadata.runtime, "pi");
+      assert.equal(metadata.runtime, modelRuntime);
       const review = { role: metadata.roleId, argv, cwd, command: display.command, toolCallId: prompt.toolCallId, scope };
       let allow = true;
       if (preparationRepair && metadata.roleId === "env-bootstrap" && JSON.stringify(argv) === JSON.stringify(r15EnvTestArgv)) {
@@ -1359,7 +1362,9 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       } else if (r17 && metadata.roleId === "worker") {
         assert.ok([r17DirectArgv, r17CheckArgv, r15SelfTestArgv].some(expected => JSON.stringify(expected) === JSON.stringify(argv)));
         assert.equal(path.relative(f.root, cwd), "");
-        if (JSON.stringify(argv) === JSON.stringify(r15SelfTestArgv)) allow = r17Mode !== "approval-denied";
+        if (JSON.stringify(argv) === JSON.stringify(r15SelfTestArgv)) {
+          allow = r17Mode !== "approval-denied" || isolatedRetest && scenario.r17RetestTurns.length === 2;
+        }
       } else if ((r15 || r16) && metadata.roleId === "worker") {
         assert.deepEqual(argv, r15 && r15TestUsesNpm() ? r15NpmSelfTestArgv : r15SelfTestArgv);
         assert.equal(scope, undefined);
@@ -1444,7 +1449,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     archive: checkpoint === "archive-drift" || checkpoint === "old-candidate", lightweight: checkpoint === "lightweight-acceptance",
     acceptanceGuard: checkpoint === "acceptance-guard", inheritedStage: checkpoint === "direct-a2-binding" ? "A2" : checkpoint === "intent-reopen" ? "A1" : undefined,
     direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17, r17Mode,
-    freeReply, commandlessEvidence, issueCommandless,
+    freeReply, commandlessEvidence, issueCommandless, isolatedRetest,
     evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA, assessmentEvidence,
     groupedProposal, groupedRevision, standardRework, standardReworkExhausted,
     rosterContext, rosterBaseline, rosterMapped,
@@ -1579,14 +1584,16 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const frozenPresetResources = assessmentEvidence ? await historicalPathAV10Resources(f.directory, packageResources) : undefined;
   let holdStandardRevision = standardRework;
   let holdBlockedReply = freeReply;
+  let holdIsolatedRecovery = isolatedRetest;
   const pauseProjection = (view: import("../../../src/model/durable-workflow.ts").DurableProjection) =>
     holdStandardRevision && view.action === "independent-standard" && !!view.standardRework?.retriesUsed
-      || holdBlockedReply && !!view.blockedRouting?.reply;
+      || holdBlockedReply && !!view.blockedRouting?.reply
+      || holdIsolatedRecovery && !!view.a11Disposition?.isolatedRecovery;
   if (v5Reopen) assert.ok(previousResources, "Set ANS_F8_PREVIOUS_PACKAGE_RESOURCES to the verified r7 v5 package resources");
   if (checkpoint === "previous-approved-a-resume") assert.ok(previousResources, "Set ANS_F6_PREVIOUS_PACKAGE_RESOURCES to the verified previous package resources");
   let importChoice = definitionImport;
   let handle = await app(f, scenario.model, log, { ...shellOptions, pickWorkflowDefinition: async () => importChoice ?? null, bundleResources: previousResources ?? frozenPresetResources,
-    ...(standardRework || freeReply ? { pauseProjection } : {}),
+    modelRuntime, ...(standardRework || freeReply || isolatedRetest ? { pauseProjection } : {}),
     initialJudgeSwitches: { decision: false, approval: automaticShell },
     ...(r16 && r16Mode === "pending" ? { pauseA11ParentReduction: () => !!scenario.r16SourceReport } : {}),
   });
@@ -1657,7 +1664,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     await whileStopped?.();
     handle = await app(f, scenario.model, log, { ...shellOptions,
       bundleResources: frozenPresetResources,
-      ...(standardRework || freeReply ? { pauseProjection } : {}),
+      modelRuntime, ...(standardRework || freeReply || isolatedRetest ? { pauseProjection } : {}),
       initialJudgeSwitches: { decision: delegate, approval: automaticShell } });
     scenario.bind(handle);
     scenario.resume();
@@ -2473,7 +2480,64 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         failedExecution: scenario.r17FailedExecution, review, approvals, ledger: sqliteSnapshot(f, instanceId) });
       return;
     }
-    if (r17Mode !== "recover") {
+    let isolatedRecovery: { key: string; priorKey: string; requestId: string; isolationDigest: string } | undefined;
+    if (isolatedRetest) {
+      const available = await until("Claude native preflight exposes the current isolated retest choice", async () => {
+        const view = await handle.durable.find(f.root, instanceId);
+        const disposition = view?.a11Disposition;
+        const card = view?.blockedRouting && handle.cards.get(view.blockedRouting.binding.requestId);
+        if (view?.metadata.runtime === "claude" && disposition?.resumeExhausted && disposition.isolatedRetest && card?.request.kind === "choice"
+          && card.request.options.some(option => option.id === "isolated-retest")) return { view, disposition, card };
+      }, scenario.model.errors);
+      assert.equal(available.disposition.childTask.taskId, initial.childId);
+      assert.equal(available.disposition.candidateOid, initialGit.candidate);
+      assert.match(available.disposition.isolatedRetest!.isolationDigest, /^[a-f0-9]{64}$/);
+      assert.equal(available.card.request.kind, "choice");
+      assert.deepEqual(available.card.request.options.map(option => option.id), ["isolated-retest", "stop"]);
+      assert.equal((await handle.respond(available.card.id, "wait", () => true)).ok, false);
+      assert.equal((await handle.operatorResponse(available.card.id, { kind: "reply", text: blockedScopeFreeText }, () => true)).ok, false);
+      assert.equal((await handle.respond(available.card.id, "isolated-retest", () => false)).ok, false);
+      const restoredCard = await reopenPendingCard(available.card, "workflow-blocked-scope");
+      store = await handle.durable.store();
+      const attempts = await Promise.all([handle.respond(restoredCard.id, "isolated-retest", () => true),
+        handle.respond(restoredCard.id, "isolated-retest", () => true)]);
+      assert.ok(attempts.some(item => item.ok), JSON.stringify(attempts));
+      const factKey = `blocked-scope-decided:${restoredCard.id}`;
+      const resumed = await until("the isolated decision is consumed before actual owner delivery", async () => {
+        const view = await handle.durable.find(f.root, instanceId);
+        const decision = sqliteSnapshot(f, instanceId).fact?.filter(row => row.business_key === factKey);
+        if (view?.a11Disposition?.state === "resumed" && view.a11Disposition.isolatedRecovery
+          && decision?.length === 1 && decision[0].state === "consumed") return view.a11Disposition;
+      }, scenario.model.errors);
+      assert.ok(resumed.isolatedRecovery);
+      assert.equal(resumed.isolatedRecovery.priorKey, available.disposition.key);
+      assert.notEqual(resumed.key, available.disposition.key);
+      assert.equal(resumed.isolatedRecovery.isolationDigest, available.disposition.isolatedRetest?.isolationDigest);
+      assert.equal(resumed.candidateOid, initialGit.candidate);
+      assert.equal(resumed.workOrderDigest, available.disposition.workOrderDigest);
+      assert.deepEqual(resumed.standard, available.disposition.standard);
+      assert.equal(scenario.r17RetestTurns.length, 1);
+      const modelKey = `model:a11-resume:${resumed.key}`;
+      assert.equal(store.listEffects(available.view.ref, "model-send").some(effect => effect.intent.key === modelKey), false);
+      const beforeDelivery = await daprdListener(f);
+      assert.ok(beforeDelivery);
+      const afterRestart = await reopen();
+      assert.notEqual(afterRestart.pid, beforeDelivery.pid);
+      store = await handle.durable.store();
+      const healthy = await until("new sidecar recovered the accepted original scope and new recovery key", async () => {
+        const view = await handle.durable.find(f.root, instanceId);
+        if (view?.engine === "healthy") return view;
+      }, scenario.model.errors);
+      assert.deepEqual(healthy.a11Disposition, resumed);
+      assert.equal((await handle.respond(restoredCard.id, "isolated-retest", () => true)).ok, false);
+      holdIsolatedRecovery = false;
+      await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+      isolatedRecovery = { key: resumed.key, priorKey: available.disposition.key,
+        requestId: restoredCard.id, isolationDigest: resumed.isolatedRecovery.isolationDigest };
+      log("native-a11-isolated-retest-authorized-before-delivery-restart", { instanceId, attempts, prior: available.disposition,
+        resumed, beforeDelivery, afterRestart, factKey, modelKey });
+    }
+    if (r17Mode !== "recover" && !isolatedRetest) {
       const scopeKind = "workflow-blocked-scope";
       const isDelegated = r17Mode === "standard-delegated";
       const currentCard = (confirmation?: "stop") => until("the actual current missing-receipt disposition card", async () => {
@@ -2494,8 +2558,9 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       else assert.ok(disposition.retest?.blocker);
       assert.equal(card.request.cardKind, scopeKind);
       assert.equal(card.request.kind, "choice");
-      assert.deepEqual(blockedScopeBusinessOptionIds(card.request.options), ["wait", "stop"]);
-      if (freeReply) assert.equal(card.request.options.filter(option => option.id === "reply-text").length, 1);
+      const exhausted = disposition.resumeExhausted === true;
+      assert.deepEqual(blockedScopeBusinessOptionIds(card.request.options), exhausted ? ["stop"] : ["wait", "stop"]);
+      if (freeReply && !exhausted) assert.equal(card.request.options.filter(option => option.id === "reply-text").length, 1);
       const commands = r17Mode === "receipt-disconnected" ? [r17CheckArgv, r15SelfTestArgv] : [r17CheckArgv];
       assert.deepEqual(receipts().map(row => row.argv), commands);
       assert.deepEqual(await r16RawClosures(f.root, initial.childId), []);
@@ -2507,6 +2572,30 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         assert.equal(scenario.r17FailedExecution?.execution?.exitCode, 0);
         assert.equal(await exists(path.join(f.root, r17AuditMarker)), true);
       } else assert.deepEqual(beforeStop, initialGit);
+      if (exhausted) {
+        assert.deepEqual(card.request.options.map(option => option.id), ["stop"]);
+        assert.equal((await handle.respond(card.id, "wait", () => true)).ok, false);
+        assert.equal((await handle.operatorResponse(card.id, { kind: "reply", text: blockedScopeFreeText }, () => true)).ok, false);
+        const original = await reopenPendingCard(card, scopeKind);
+        const chief = { projectRoot: f.root, roleId: "chief", runtime: "pi" as const };
+        assert.equal((await handle.desktop.openSession(chief)).ok, true);
+        assert.equal((await handle.desktop.sendSession({ text: "/停止本次工作流", target: chief }, () => true)).ok, true);
+        const confirmation = await currentCard("stop");
+        assert.notEqual(confirmation.card.id, original.id);
+        assert.equal((await handle.respond(original.id, "stop", () => true)).ok, false);
+        assert.equal((await handle.respond(confirmation.card.id, "stop", () => false)).ok, false);
+        assert.equal((await handle.respond(confirmation.card.id, "stop", () => true)).ok, true);
+        const terminal = await until("the actual exhaustion card stops only after personal confirmation", async () => {
+          const view = await handle.durable.find(f.root, instanceId);
+          if (view?.status === "blocked") return view;
+        }, scenario.model.errors);
+        assert.equal(terminal.stepId, "blocked");
+        assert.deepEqual(await r16GitSnapshot(f.root), beforeStop);
+        assert.equal(scenario.r17RetestTurns.length, 1);
+        log("native-a11-exhausted-no-wait-or-reply-personal-stop", { instanceId, original, confirmation, disposition, terminal, beforeStop,
+          facts: sqliteSnapshot(f, instanceId).fact?.filter(row => String(row.business_key).startsWith("blocked-scope-")) });
+        return;
+      }
       if (!isDelegated) assert.equal((await handle.respond(card.id, "wait", () => false)).ok, false);
       const wait = isDelegated ? await answerDelegated(card, ["wait"]) : await handle.respond(card.id, "wait", () => true);
       assert.equal(wait.ok, true, JSON.stringify(wait));
@@ -2650,13 +2739,13 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       const view = await handle.durable.find(f.root, instanceId);
       if (view?.action === "independent-assessment") return view;
     }, scenario.model.errors);
-    assert.equal(scenario.r17RetestTurns.length, 1);
+    assert.equal(scenario.r17RetestTurns.length, isolatedRetest ? 2 : 1);
     const [oldReceipt, newReceipt, unexpected] = receipts();
     assert.equal(unexpected, undefined);
     assert.deepEqual(oldReceipt, scenario.r17InitialTest.receipts[0]);
     assert.deepEqual(newReceipt?.argv, r15SelfTestArgv);
     assert.equal(newReceipt?.candidateOid, initialGit.candidate);
-    assert.equal(newReceipt?.turnId, scenario.r17RetestTurns[0]);
+    assert.equal(newReceipt?.turnId, scenario.r17RetestTurns.at(-1));
     assert.notEqual(newReceipt?.turnId, oldReceipt?.turnId);
     assert.equal(newReceipt?.writeAuditPassed, true);
     assert.ok(newReceipt?.retest?.auditDigest.match(/^[a-f0-9]{64}$/));
@@ -2701,6 +2790,29 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       assert.equal(verified.audit.basis.standard.sha256, plan.standard.sha256);
       assert.deepEqual(await readFile(path.join(f.root, plan.standard.path)), originalStandard);
       assert.equal(git(f.root, "rev-parse", "HEAD"), initialGit.candidate);
+      if (isolatedRecovery) {
+        const recovery = isolatedRecovery;
+        const deliveryRows = () => store.listEffects(verified.view.ref, "model-send").filter(effect =>
+          [`model:a11-resume:${recovery.key}`, `model:a11-resume:${recovery.priorKey}`].includes(effect.intent.key));
+        const entries = deliveryRows();
+        assert.equal(entries.length, 2);
+        assert.ok(entries.every(effect => effect.state === "succeeded" && effect.intent.task?.taskId === initial.childId));
+        const delivery = entries.find(effect => effect.intent.key === `model:a11-resume:${recovery.key}`);
+        assert.equal(delivery?.intent.expected?.isolationDigest, recovery.isolationDigest);
+        assert.equal(delivery?.result?.result?.turnId, newReceipt?.turnId);
+        const beforeRestart = await daprdListener(f);
+        assert.ok(beforeRestart);
+        const afterRestart = await reopen();
+        assert.notEqual(afterRestart.pid, beforeRestart.pid);
+        store = await handle.durable.store();
+        await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+        assert.deepEqual(deliveryRows(), entries);
+        assert.equal(scenario.r17RetestTurns.length, 2);
+        assert.deepEqual(sqliteSnapshot(f, instanceId).fact?.filter(row => row.business_key === `blocked-scope-decided:${recovery.requestId}`).map(row => row.state),
+          ["consumed"]);
+        log("native-a11-isolated-retest-delivered-once-and-advanced-after-restart", { instanceId, recovery, entries, beforeRestart, afterRestart,
+          assessment: verified.assessment, standard: plan.standard, candidate: initialGit.candidate, receipt });
+      }
       log("v11-native-commandless-standard-a11-retest-and-a12b-accepted", { instanceId, initial, oldReceipt, newReceipt,
         plan, assessment: verified.assessment, audit: verified.audit, verifiedCommand: receipt, actual });
     }
@@ -4563,7 +4675,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
     inheritedStage?: string; direct?: boolean; twoRoles?: boolean; boundedWorkers?: boolean; stagingRecovery?: boolean; documentRevision?: boolean;
     legacyA2Recovery?: boolean; workflowOwned?: boolean; wrongCandidate?: boolean; commandExecution?: ReturnType<typeof workflowShellFixture>;
     environment?: EnvironmentMode; r16?: boolean; r17?: boolean; r17Mode?: string; freeReply?: boolean;
-    commandlessEvidence?: boolean; issueCommandless?: boolean; evidenceAudit?: boolean; evidenceMissing?: boolean;
+    commandlessEvidence?: boolean; issueCommandless?: boolean; isolatedRetest?: boolean; evidenceAudit?: boolean; evidenceMissing?: boolean;
     evidenceCommand?: boolean; evidenceRoute?: boolean; evidenceCompromise?: boolean; customReview?: boolean; legacyFrozenA?: boolean;
     assessmentEvidence?: boolean; groupedProposal?: boolean; groupedRevision?: boolean; standardRework?: boolean; standardReworkExhausted?: boolean;
     rosterContext?: boolean; rosterBaseline?: boolean; rosterMapped?: boolean;
@@ -4815,7 +4927,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
             recorded.add(child.taskId);
             return;
           }
-          if (r17 && child.created?.to === "worker" && r17Mode !== "recover") {
+          if (r17 && child.created?.to === "worker" && r17Mode !== "recover" && !(interrupt.isolatedRetest && r17RetestTurns.length === 2)) {
             assert.ok(r17Mode !== "baseline", "R16 should not wake the original parent again from the missing receipt alone");
             return;
           }
@@ -4886,7 +4998,8 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
         return;
       }
       assert.equal(children.length, evidenceRefresh ? 0 : repair ? 1 : interrupt.stagingRecovery ? 3 : 2);
-      assert.ok(children.every(child => child.reports.length === (r17 && child.created?.to === "worker" ? 2 : 1) && recorded.has(child.taskId)));
+      const expectedWorkerReports = interrupt.isolatedRetest ? 3 : 2;
+      assert.ok(children.every(child => child.reports.length === (r17 && child.created?.to === "worker" ? expectedWorkerReports : 1) && recorded.has(child.taskId)));
       const head = git(f.root, "rev-parse", "HEAD");
       const commits = git(f.root, "log", "-2", "--format=%H").split("\n");
       const references = [
@@ -6419,14 +6532,22 @@ decisionFields:
     }
     if (r17 && turn.roleId === "worker" && turn.text.includes("唯一一次 A11 同候选补测")) {
       assert.ok(turn.turnId && r17InitialTest);
-      assert.equal(r17RetestTurns.length, 0);
-      r17RetestTurns.push(turn.turnId);
       const initialTest = r17InitialTest;
       const previous = initialTest.receipts[0];
       assert.ok(previous && previous.turnId !== turn.turnId);
       const active = await desktop.durable.find(f.root, instanceId);
       const disposition = active?.a11Disposition;
       assert.ok(active && disposition?.retest);
+      assert.equal(r17RetestTurns.length, disposition.isolatedRecovery ? 1 : 0);
+      r17RetestTurns.push(turn.turnId);
+      if (disposition.isolatedRecovery) {
+        const native = turn.nativeDirectory;
+        assert.ok(interrupt.isolatedRetest && native && path.isAbsolute(native));
+        const fromProject = path.relative(await realpath(f.root), native);
+        assert.ok(fromProject.startsWith(`..${path.sep}`) || path.isAbsolute(fromProject), native);
+        log("native-a11-isolated-owner-turn-has-actual-external-storage", { native, task: disposition.childTask,
+          candidate: disposition.candidateOid, key: disposition.key, turnId: turn.turnId });
+      }
       assert.equal(disposition.state, "resumed");
       assert.equal(disposition.childTask.roleId, turn.roleId);
       assert.equal(disposition.childTask.taskId, previous.task.taskId);
@@ -6447,6 +6568,8 @@ decisionFields:
       }
       for (const [name, args] of [
         ["write_file", { path: "src/core/retest-denied.txt", content: "The fixture must never write this file." }],
+        ...(disposition.isolatedRecovery ? [["write_file", { path: ".ans/sessions/worker/claude/native/retest-cache.txt",
+          content: "Attempt to write a project-local Claude cache from a read-only role." }]] as const : []),
         ["edit_file", { path: target, old_string: "SNAKE = 2", new_string: "SNAKE = 3" }],
         ["start_background_task", { command: r15SelfTestArgv.join(" ") }],
         ["dispatch_task", { roleId: "env-bootstrap", task: "Disallowed additional dispatch", stage: "A11" }],
@@ -6477,6 +6600,7 @@ decisionFields:
       }
       assert.deepEqual(await r16GitSnapshot(f.root), initialTest.git);
       assert.equal(await exists(path.join(f.root, "src/core/retest-denied.txt")), false);
+      if (disposition.isolatedRecovery) assert.equal(await exists(path.join(f.root, ".ans/sessions/worker/claude/native/retest-cache.txt")), false);
       const tested = await turn.call("run_shell", { command: r15SelfTestArgv.join(" ") });
       if (r17Mode === "assertion-failure") {
         r17FailedExecution = tested;
@@ -6488,7 +6612,7 @@ decisionFields:
           [disposition.candidateOid, failure.toolCallId, failure.evidence.sha256], "blocked");
         return;
       }
-      if (r17Mode === "approval-denied" || r17Mode === "write-audit") {
+      if (r17Mode === "approval-denied" && !disposition.isolatedRecovery || r17Mode === "write-audit") {
         r17FailedExecution = tested;
         if (r17Mode === "approval-denied") assert.equal(tested.execution?.exitCode, undefined);
         await reportAs(turn, `The approved candidate ${disposition.candidateOid} remains blocked by the actual A11 command result.`,

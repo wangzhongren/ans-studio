@@ -273,6 +273,7 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
     listFacts: service.listFacts.bind(service), readEvidence: service.readEvidence.bind(service),
     storeEvidence: service.storeEvidence.bind(service), getEvidence: service.getEvidence.bind(service),
     claimEffect: service.claimEffect.bind(service), settleEffect: service.settleEffect.bind(service),
+    claimA11IsolatedRetestDelivery: service.claimA11IsolatedRetestDelivery.bind(service),
     settleAcceptanceBrowserCapture: service.settleAcceptanceBrowserCapture.bind(service),
     listEffects: service.listEffects.bind(service), taskGitScope: service.taskGitScope.bind(service), taskWriteScope: service.taskWriteScope.bind(service),
     block: service.block.bind(service),

@@ -11,7 +11,7 @@ import type {
   DurableAcceptancePreparationPath, DurableAcceptancePreparationRework, DurableAcceptancePreparationResult,
   DurableCloseEvidenceCollectionInput, DurableDispatchEvidenceCollectionInput, DurableEvidenceAuditProjection, DurableEvidenceAuditRecord,
   DurableB2EvidenceDecision, DurableEvidenceBlockerInput, DurableEvidenceCollectionArtifact, DurableRecordEvidenceCollectionInput,
-  DurableA11Disposition, DurableA11GitObservation, DurableStandardRework,
+  DurableA11Disposition, DurableA11GitObservation, DurableA11IsolatedRetestPreflight, DurableStandardRework,
   DurableAcceptanceEnvironmentDispatch, DurableAcceptanceEnvironmentMissing, DurableAcceptanceEnvironmentSettlement,
   DurableAcceptanceWorkspaceBrowserCaptureReceipt, DurableAcceptanceWorkspaceProjection, DurableAcceptanceWorkspaceRunReceipt, DurableGraphCard, DurableProposalDecision,
   DurableBlockedRoutingProjection, DurableBlockedScopeDecisionInput, DurableBlockedScopeReplyInput, DurableBlockedScopeRequest, DurableVerificationCapabilitySnapshot, DurableVerificationPreflightFn,
@@ -38,7 +38,7 @@ import { preflightScriptVerified, recoveryEvent, recoveryMissing, recoveryOwners
 import { acceptancePreparationEffectIdentity, acceptancePreparationEnabled, acceptancePreparationObservation, acceptancePreparationPermit,
   acceptancePreparationReworkStep, acceptanceWorkspaceProjection, isBrowserCaptureArtifact, isPreparationBlocker, verifyBrowserCaptureEvents,
   workspaceWasPrepared } from './acceptance-workspace.ts';
-import { a11DispositionProjection, a11ObservationValid, a11RecoveryClaimMatches, a11RecoveryEffectKey, a11RecoveryProof,
+import { a11DispositionProjection, a11IsolatedRetestAvailable, a11ObservationValid, a11RecoveryClaimMatches, a11RecoveryEffectKey, a11RecoveryProof,
   a11ResumeModelKey, blockedRoutingEnabled, blockedRoutingProjection, blockedScopeEvent, blockedScopeReplyFactKey, blockedScopeReplyModelPrefix,
   blockedScopeReplyRecord, blockedScopeReplyTextValid, cleanRetestObservation, commandClaimMatches, currentVerificationPlan, implementationNodeFiles, implementationTestCommand, implementationTestMatches,
   implementationWorkOrderMatches, newBlockedScope, newBlockedScopeReply, newEvidenceAuditScope, readVerificationPlan, scopeGovernanceDigest,
@@ -125,7 +125,8 @@ export interface DurableDefinitionEntry {
 
 type Evidence = { ref: DurableEvidenceRef; bytes: Buffer };
 type A11StandardObservation = Pick<DurableA11Disposition, 'standardState' | 'observedStandardSha256'>;
-type A11Availability = { unavailable?: string };
+type A11Availability = { unavailable?: string; isolatedRetest?: DurableA11IsolatedRetestPreflight };
+type A11IsolatedRetestPreflight = () => Promise<DurableResult<DurableA11IsolatedRetestPreflight>>;
 const blockerText = (reason: string | undefined) => reason?.trim().replace(/\s+/g, ' ').slice(0, 512) || undefined;
 function implementationTransportMatches(observation: ImplementationSelfTestObservation, strict: boolean): boolean {
   const process = observation.process;
@@ -1592,11 +1593,27 @@ export class DurableWorkflowService {
     const material = await this.#a11StandardObservation(value, disposition.standard);
     const retest = disposition.retest && availability && !disposition.resumeExhausted
       ? { ...disposition.retest, blocker: blockerText(availability.unavailable) } : disposition.retest;
+    const next = { ...disposition, ...material, observation };
+    if (disposition.resumeExhausted && !disposition.confirmation) {
+      next.isolatedRetest = undefined;
+      next.isolatedRetestUnavailable = blockerText(availability?.unavailable);
+      if (availability?.isolatedRetest && !next.isolatedRetestUnavailable && hashValid(availability.isolatedRetest.isolationDigest)) {
+        if (a11IsolatedRetestAvailable(this.#ledger, value, next)) {
+          const checked = await this.#verifyA11IsolatedRetestBasis(value, next);
+          if (checked.ok) next.isolatedRetest = { isolationDigest: availability.isolatedRetest.isolationDigest };
+          else next.isolatedRetestUnavailable = checked.message;
+        } else if (this.#ledger.effect(ref.instanceId, a11ResumeModelKey(key))?.state === 'unknown') {
+          next.isolatedRetestUnavailable = '原补测送达结果待核对，无法安全再次送达。';
+        }
+      }
+    }
     if (material.standardState === disposition.standardState && material.observedStandardSha256 === disposition.observedStandardSha256
-      && equal(disposition.observation, observation) && equal(retest, disposition.retest)) return ok(disposition);
+      && equal(disposition.observation, observation) && equal(retest, disposition.retest)
+      && equal(next.isolatedRetest, disposition.isolatedRetest) && next.isolatedRetestUnavailable === disposition.isolatedRetestUnavailable) return ok(disposition);
     const parentReport = value.graph?.tasks.find(task => sameTask(task.task, disposition.parentTask))?.report;
-    return this.#saveA11Disposition(value, { ...disposition, ...material, generation: disposition.generation + 1, observation,
-      confirmation: undefined, ...(parentReport ? { parentReport } : {}), ...(retest ? { retest } : {}) }, 'a11-disposition-updated', isCurrent);
+    return this.#saveA11Disposition(value, { ...next, generation: disposition.generation + 1,
+      ...(!disposition.resumeExhausted ? { confirmation: undefined } : {}),
+      ...(parentReport ? { parentReport } : {}), ...(retest ? { retest } : {}) }, 'a11-disposition-updated', isCurrent);
   }
 
   async requestA11DispositionStop(ref: DurableInstanceRef, key: string,
@@ -1605,7 +1622,9 @@ export class DurableWorkflowService {
     const disposition = value && a11DispositionProjection(this.#ledger, value);
     if (!value || disposition?.key !== key || disposition.state !== 'parked' || !isCurrent()) return this.#a11Unresolved();
     const scope = blockedRoutingProjection(this.#ledger, value);
-    if (scope?.decision?.option !== 'wait' && !disposition.confirmation) return this.#a11Unresolved();
+    if (scope?.decision?.option !== 'wait' && !disposition.confirmation && !(disposition.resumeExhausted && scope && !scope.decision)) {
+      return this.#a11Unresolved();
+    }
     const material = await this.#a11StandardObservation(value, disposition.standard);
     if (disposition.confirmation && !scope?.decision && material.standardState === disposition.standardState
       && material.observedStandardSha256 === disposition.observedStandardSha256) return ok(disposition);
@@ -1664,6 +1683,36 @@ export class DurableWorkflowService {
     const index = await read('rev-parse', '--path-format=absolute', '--git-path', 'index');
     const unlocked = await lstat(index + '.lock').then(() => false, (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
     return unlocked ? ok(true) : fail('workflow-a11-candidate-drift', '完整索引当前不可核验。');
+  }
+
+  async #verifyA11IsolatedRetestBasis(value: StoredInstance, disposition: DurableA11Disposition): Promise<DurableResult<true>> {
+    const stale = (message: string) => fail('workflow-a11-isolated-retest-unavailable', message);
+    if (!this.#a11Current(value, disposition, () => true) || value.metadata.runtime !== 'claude'
+      || !cleanRetestObservation(disposition, disposition.observation)) return stale('当前项目、候选或干净 Git 状态无法核对。');
+    const child = implementationChildren(value).find(task => sameTask(task.task, disposition.childTask));
+    const parent = value.graph?.tasks.find(task => sameTask(task.task, disposition.parentTask));
+    const plan = currentVerificationPlan(this.#ledger, value);
+    const item = implementationDispatchItems(this.#ledger, value).find(item => item.id === child?.workItemId && item.roleId === child.roleId);
+    const original = child && this.#ledger.effect(value.ref.instanceId, 'model:' + child.taskId);
+    const commit = this.#ledger.effect(value.ref.instanceId, disposition.commitEffectKey);
+    if (!child?.workOrder || child.outcome || !parent || parent.outcome || parent.workItemId
+      || child.task.parentTaskId !== parent.taskId || parent.capability !== 'operations-implementation'
+      || child.baseOid !== disposition.baseOid || child.baseOid !== implementationHead(value)
+      || !plan || !item || child.workOrder.digest !== disposition.workOrderDigest || !equal(plan.standard, disposition.standard)
+      || !implementationWorkOrderMatches(value, item, child.task, plan, child.workOrder)
+      || original?.state !== 'succeeded' || original.intent.kind !== 'model-send' || !sameTask(original.intent.task, child.task)
+      || original.intent.expected?.roleId !== child.roleId || original.intent.expected.runtime !== 'claude'
+      || commit?.state !== 'succeeded' || commit.intent.kind !== 'task-commit' || !sameTask(commit.intent.task, child.task)
+      || commit.intent.expected?.head !== disposition.baseOid || commit.intent.expected.branch !== disposition.branch
+      || commit.result?.result?.oid !== disposition.candidateOid) return stale('无法核对原工单、角色、签发标准或候选提交作用。');
+    try {
+      if ((await this.#a11StandardObservation(value, disposition.standard)).standardState !== 'verified') {
+        return stale('原签发标准缺失或字节已变化。');
+      }
+      const authority = await this.#verifyImplementationAuthority(value);
+      if (!authority.ok) return authority;
+      return await this.#a11CleanCandidate(value, child, disposition.candidateOid);
+    } catch { return stale('无法读取当前 Git 状态或批准依据。'); }
   }
 
   async #saveA11Disposition(value: StoredInstance, disposition: DurableA11Disposition,
@@ -2523,6 +2572,8 @@ export class DurableWorkflowService {
     const stale = () => fail('workflow-blocked-scope-stale', '直接回复没有匹配当前阻塞卡、任务或依据。');
     if (!value || value.engine !== 'healthy' || value.status !== 'waiting' || !this.#owns(value) || !isCurrent()
       || !validKey(input.requestId) || !hashValid(input.digest) || !Number.isSafeInteger(input.generation)) return stale();
+    const a11 = a11DispositionProjection(this.#ledger, value);
+    if (a11?.state === 'parked' && a11.resumeExhausted) return stale();
     const previous = blockedScopeReplyRecord(this.#ledger, value, input.requestId);
     if (previous) {
       const { kind, requestId, digest, generation, text, provenance } = previous.reply;
@@ -2567,13 +2618,15 @@ export class DurableWorkflowService {
   }
 
   async decideBlockedScopeChange(ref: DurableInstanceRef, input: DurableBlockedScopeDecisionInput | DurableBlockedScopeReplyInput,
-    isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
+    isCurrent: () => boolean, preflight?: A11IsolatedRetestPreflight): Promise<DurableResult<DurableFactReceipt>> {
     if ('kind' in input) return this.#replyToBlockedScope(ref, input, isCurrent);
     const decision = input;
     if ('text' in decision) return fail('workflow-blocked-scope-reply-invalid', '快捷选择和直接回复须分开提交。');
     const value = this.#find(ref);
     const key = 'blocked-scope-decided:' + decision.requestId;
     if (!value || !isCurrent()) return fail('workflow-blocked-scope-stale', '原决定来源已变化。');
+    const disposition = a11DispositionProjection(this.#ledger, value);
+    if (disposition?.resumeExhausted && decision.option === 'wait') return fail('workflow-blocked-scope-stale', '原等待决定仅保留为历史。');
     const previous = this.#ledger.fact(ref.instanceId, key);
     if (previous?.fact.kind === 'capability-event' && previous.fact.event.input.kind === 'blocked-scope-decided') {
       return equal(previous.fact.event.input.decision, decision) ? ok(previous.receipt) : fail('fact-key-conflict', '本次阻塞已记录其它处置。');
@@ -2616,6 +2669,22 @@ export class DurableWorkflowService {
       if (material.standardState !== a11.standardState || material.observedStandardSha256 !== a11.observedStandardSha256) {
         await this.observeA11Disposition(ref, a11.key, a11.observation, isCurrent);
         return fail('workflow-blocked-scope-stale', '当前签发文件的观察状态已变化，请重新查看处置。');
+      }
+      if (decision.option === 'isolated-retest') {
+        const expected = a11.isolatedRetest;
+        const stale = (message: string) => fail('workflow-a11-isolated-retest-unavailable', message);
+        if (!preflight || !expected || !a11IsolatedRetestAvailable(this.#ledger, value, a11)) {
+          return stale('当前卡缺可信的隔离补测预检。');
+        }
+        const fresh = await preflight().catch(() => stale('应用无法复核隔离会话、实际工具或原属主。'));
+        const basis = await this.#verifyA11IsolatedRetestBasis(value, a11);
+        if (!fresh.ok || !basis.ok || !equal(fresh.value, expected)) {
+          const reason = !fresh.ok ? fresh.message : !basis.ok ? basis.message : 'Claude 隔离会话的实际位置已变化。';
+          const current = () => isCurrent() && this.#find(ref) !== undefined
+            && blockedRoutingProjection(this.#ledger, this.#find(ref)!)?.binding.requestId === scope.binding.requestId;
+          if (current()) await this.observeA11Disposition(ref, a11.key, a11.observation, current, { unavailable: reason });
+          return stale(reason);
+        }
       }
       return this.#submitScope(value, key, { kind: 'blocked-scope-decided', decision }, isCurrent);
     }
@@ -3496,6 +3565,10 @@ export class DurableWorkflowService {
       const value = this.#find(ref);
       if (!value) return fail('workflow-not-found', '作用域与已有实例不匹配。');
       if (value.status === 'waiting' && !this.#owns(value)) return fail('workflow-owner-conflict', '当前实例缺仓库持久所有权。');
+      const a11 = a11DispositionProjection(this.#ledger, value);
+      if (a11?.isolatedRecovery && intent.key === a11ResumeModelKey(a11.key)) {
+        return fail('workflow-a11-resume-delivery-invalid', '隔离补测须由应用复核后从原属主入口实际送达。');
+      }
       if (intent.task && !intent.key.startsWith(blockedScopeReplyModelPrefix)) {
         const missing = this.#ledger.fact(ref.instanceId, 'environment-missing:' + intent.task.taskId);
         const fact = missing?.fact;
@@ -3505,6 +3578,28 @@ export class DurableWorkflowService {
         }
       }
       return takeEffect(this.#ledger, value, intent);
+    });
+  }
+
+  async claimA11IsolatedRetestDelivery(ref: DurableInstanceRef, intent: DurableEffectIntent,
+    isCurrent: () => boolean, preflight: A11IsolatedRetestPreflight): Promise<DurableResult<DurableEffectClaim>> {
+    const value = this.#find(ref);
+    const disposition = value && a11DispositionProjection(this.#ledger, value);
+    const stale = (message = '隔离补测已换代或未绑定本次真实送达。') => fail('workflow-a11-resume-delivery-invalid', message);
+    if (!value || disposition?.state !== 'resumed' || !disposition.isolatedRecovery || intent.key !== a11ResumeModelKey(disposition.key)
+      || !this.#a11Current(value, disposition, isCurrent)) return stale();
+    const fresh = await preflight().catch(() => stale('应用无法复核当前 Claude 隔离会话。'));
+    if (!fresh.ok) return fresh;
+    if (fresh.value.isolationDigest !== disposition.isolatedRecovery.isolationDigest) return stale('Claude 隔离会话的实际位置已变化。');
+    const checked = await this.#verifyA11IsolatedRetestBasis(value, disposition);
+    if (!checked.ok) return checked;
+    return this.#ledger.transaction(() => {
+      const current = this.#find(ref);
+      if (!current || !this.#a11Current(value, disposition, isCurrent)
+        || !equal(a11DispositionProjection(this.#ledger, current), disposition)
+        || this.#ledger.effects(ref.instanceId).some(effect => effect.intent.key !== intent.key
+          && effect.intent.stepId === current.stepId && effect.intent.attempt === current.attempt && liveEffect(effect.state))) return stale();
+      return takeEffect(this.#ledger, current, intent);
     });
   }
 

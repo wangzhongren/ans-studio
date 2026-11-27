@@ -329,6 +329,8 @@ function checkPermission(ledger: DurableLedger, instance: StoredInstance, intent
     return child?.state === 'pending' && sameTask(intent.task, disposition.childTask) && intent.stepId === instance.stepId
       && intent.attempt === instance.attempt && intent.expected?.roleId === child.roleId
       && original?.state === 'succeeded' && intent.expected.runtime === original.intent.expected?.runtime
+      && (!disposition.isolatedRecovery || intent.expected.isolationDigest === disposition.isolatedRecovery.isolationDigest
+        && intent.expected.runtime === 'claude')
       ? ok(true) : fail('workflow-a11-resume-delivery-invalid', '恢复送达须绑定原属主和当前工单。');
   }
   if (isAcceptanceWorkspaceEffect(intent.kind)) return allowAcceptanceWorkspaceEffect(ledger, instance, intent);
@@ -456,6 +458,16 @@ export function settleEffect(ledger: DurableLedger, instance: StoredInstance, ou
     const turnId = outcome.result?.turnId;
     if (typeof turnId !== 'string' || !validKey(turnId)) {
       return fail('workflow-blocked-scope-reply-receipt-invalid', '直接回复送达须有原接收角色的实际模型回合。');
+    }
+  }
+  if (effect.intent.kind === 'model-send' && effect.intent.key.startsWith('model:a11-resume:')
+    && typeof effect.intent.expected?.isolationDigest === 'string' && outcome.outcome === 'succeeded') {
+    const turnId = outcome.result?.turnId;
+    const task = effect.intent.task;
+    if (!task || typeof turnId !== 'string' || !validKey(turnId) || ledger.effects(id).some(prior => prior.intent.key !== effect.intent.key
+      && prior.intent.kind === 'model-send' && sameTask(prior.intent.task, task)
+      && prior.result?.result?.turnId === turnId)) {
+      return fail('workflow-a11-resume-delivery-invalid', '隔离补测须提供原属主的本次真实模型回合。');
     }
   }
   if (effect.intent.kind === 'acceptance-workspace-prepare') {

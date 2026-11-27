@@ -637,7 +637,8 @@ for (const gather of ['none', 'approve', 'unavailable'] as const) test(`B2 prese
   assert.equal(service.lookup(ref)?.stepId, 'implement');
 });
 
-for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retest-wait', 'retest-defect', 'retest-exhausted', 'prep-rework'] as const)
+for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retest-wait', 'retest-defect', 'retest-exhausted',
+  'retest-isolated', 'retest-isolated-unknown', 'prep-rework'] as const)
   test(`operations ${scenario} uses the current authoritative reports`, async t => {
   const optedIn = scenario !== 'legacy';
   const retesting = scenario.startsWith('retest');
@@ -922,8 +923,114 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
       unwrap(await service.resumeA11Disposition(ref, parked.key, observation, current, {}));
       assert.equal(service.taskGitScope(ref, child.taskId, child.roleId), undefined);
       assert.equal(service.taskWriteScope(ref, child.taskId, child.roleId), undefined);
-      const retestTurn = 'worker-current-retest';
+      let retestTurn = 'worker-current-retest';
       model(child, 'a11-resume:' + parked.key, retestTurn)();
+      let activeRetestKey = parked.key;
+      if (scenario === 'retest-isolated' || scenario === 'retest-isolated-unknown') {
+        const previousTurn = retestTurn;
+        unwrap(await childReport(child, previousTurn, 'historical-unqualified-retest', 'Missing A11 evidence',
+          ['{"requirementId":"AC-1","behavior":"A12b"}'], 'completed', parked.key));
+        const exhausted = service.lookup(ref)!.a11Disposition!;
+        const firstCard = service.lookup(ref)!.blockedRouting!;
+        assert.equal(exhausted.resumeExhausted, true);
+        assert.deepEqual(firstCard.options.map(option => option.id), ['stop']);
+        assert.equal(firstCard.replyRequest, undefined);
+        const oldOptions = [
+          { id: 'wait', label: '保留原标准并等待', impact: '等待原要求的前置条件可核验，保持现有批准材料。' },
+          { id: 'stop', label: '停止本次工作流', impact: '保留工作及不满足的证据，按原阻塞出口结束。' },
+        ];
+        const oldDigest = digest(stableJson([ref, exhausted, oldOptions]));
+        const oldWait = { requestId: 'workflow-blocked-scope:' + oldDigest, digest: oldDigest, generation: exhausted.generation,
+          option: 'wait' as const, provenance: { source: 'customer' as const } };
+        const key = 'blocked-scope-decided:' + oldWait.requestId;
+        service.close();
+        const legacy = new DurableLedger(dataDir);
+        legacy.saveFact(ref.instanceId, storedFact({ kind: 'capability-event', source: 'host', key, ...address,
+          event: { ...address, key, source: { roleId: 'host', originId: ref.instanceId, parentTaskId: ref.instanceId },
+            input: { kind: 'blocked-scope-decided', decision: oldWait } } }, { key, state: 'consumed' }));
+        legacy.close();
+        service = new DurableWorkflowService(dataDir, process.cwd());
+        assert.equal(service.lookup(ref)?.blockedRouting?.decision, undefined);
+        assert.notEqual(service.lookup(ref)?.blockedRouting?.binding.requestId, oldWait.requestId);
+        assert.equal((await service.decideBlockedScopeChange(ref, oldWait, current)).ok, false);
+        assert.equal((await service.decideBlockedScopeChange(ref, { ...firstCard.binding, kind: 'reply', text: '重试',
+          provenance: { source: 'customer' } }, current)).ok, false);
+        const isolationDigest = digest('fixture physically verified isolated cache');
+        const preflight = async () => ({ ok: true as const, value: { isolationDigest } });
+        const expose = () => service.observeA11Disposition(ref, parked.key, observation, current, { isolatedRetest: { isolationDigest } });
+        unwrap(await expose());
+        const actionable = service.lookup(ref)!.blockedRouting!;
+        assert.deepEqual(actionable.options.map(choice => choice.id), ['isolated-retest', 'stop']);
+        const wrongCandidate = { ...observation, head: 'f'.repeat(40) };
+        unwrap(await service.observeA11Disposition(ref, parked.key, wrongCandidate, current, { isolatedRetest: { isolationDigest } }));
+        assert.deepEqual(service.lookup(ref)?.blockedRouting?.options.map(choice => choice.id), ['stop']);
+        const authorize = (binding: typeof actionable.binding) => ({ ...binding, option: 'isolated-retest' as const,
+          provenance: scenario === 'retest-isolated' ? { source: 'customer' as const } : {
+            ...binding, source: 'delegated-chief' as const, delegationRevision: 2, reason: '已核对原属主与隔离位置。' } });
+        assert.equal((await service.decideBlockedScopeChange(ref, authorize(actionable.binding), current, preflight)).ok, false);
+        unwrap(await expose());
+        const beforeDrift = service.lookup(ref)!.blockedRouting!.binding;
+        assert.equal((await service.decideBlockedScopeChange(ref, authorize(beforeDrift), current, async () => ({
+          ok: true, value: { isolationDigest: digest('different location') },
+        }))).ok, false);
+        assert.deepEqual(service.lookup(ref)?.blockedRouting?.options.map(choice => choice.id), ['stop']);
+        unwrap(await expose());
+        const decision = authorize(service.lookup(ref)!.blockedRouting!.binding);
+        assert.equal((await service.decideBlockedScopeChange(ref, decision, current)).ok, false);
+        const decided = await Promise.all([service.decideBlockedScopeChange(ref, decision, current, preflight),
+          service.decideBlockedScopeChange(ref, decision, current, preflight)]);
+        assert.deepEqual(unwrap(decided[0]!), unwrap(decided[1]!));
+        const resumed = service.lookup(ref)!.a11Disposition!;
+        assert.equal(resumed.state, 'resumed');
+        assert.equal(resumed.isolatedRecovery?.priorKey, parked.key);
+        assert.equal(resumed.isolatedRecovery?.decision.requestId, decision.requestId);
+        assert.equal(resumed.resumeExhausted, true);
+        assert.notEqual(resumed.key, parked.key);
+        assert.equal(service.lookup(ref)?.pendingTasks?.find(task => task.taskId === child.taskId)?.report, undefined);
+        assert.ok(service.listFacts(ref).some(row => row.fact.key === key));
+        service.close();
+        service = new DurableWorkflowService(dataDir, process.cwd());
+        assert.equal(service.lookup(ref)?.a11Disposition?.key, resumed.key);
+        assert.deepEqual(unwrap(await service.decideBlockedScopeChange(ref, decision, current, preflight)), unwrap(decided[0]!));
+        retestTurn = 'worker-isolated-retest';
+        activeRetestKey = resumed.key;
+        const intent = { ...address, kind: 'model-send' as const, key: 'model:a11-resume:' + resumed.key, task: child.task,
+          expected: { roleId: child.roleId, runtime: 'claude', isolationDigest } };
+        assert.equal(service.claimEffect(ref, intent).ok, false);
+        assert.equal((await service.claimA11IsolatedRetestDelivery(ref, { ...intent, expected: { ...intent.expected,
+          isolationDigest: digest('wrong isolation') } }, current, preflight)).ok, false);
+        const isolated = unwrap(await service.claimA11IsolatedRetestDelivery(ref, intent, current, preflight));
+        assert.equal(isolated.execute, true);
+        service.close();
+        service = new DurableWorkflowService(dataDir, process.cwd());
+        assert.equal(unwrap(await service.claimA11IsolatedRetestDelivery(ref, intent, current, preflight)).execute, false);
+        const settle = (turnId: string) => service.settleEffect(ref, { key: intent.key, token: isolated.token,
+          outcome: 'succeeded', evidence: 'Assigned original task in a freshly observed model turn', result: { turnId } });
+        assert.equal(settle(previousTurn).ok, false);
+        if (scenario === 'retest-isolated-unknown') {
+          unwrap(service.settleEffect(ref, { key: intent.key, token: isolated.token, outcome: 'unknown', evidence: 'Actual delivery cannot be proven' }));
+          const failed = unwrap(await service.failA11Retest(ref, resumed.key, '当前隔离送达结果无法核对。', current));
+          unwrap(await service.observeA11Disposition(ref, failed.key, observation, current, { isolatedRetest: { isolationDigest } }));
+          const stopping = service.lookup(ref)!.blockedRouting!;
+          assert.deepEqual(stopping.options.map(choice => choice.id), ['stop']);
+          assert.equal(stopping.replyRequest, undefined);
+          assert.equal((await service.resumeA11Disposition(ref, resumed.key, observation, current, {})).ok, false);
+          assert.equal((await service.claimA11IsolatedRetestDelivery(ref, intent, current, preflight)).ok, false);
+          const stop = (binding: typeof stopping.binding) => ({ ...binding, option: 'stop' as const, provenance: {
+            ...binding, source: 'delegated-chief' as const, delegationRevision: 2, reason: '送达已不确定，申请本人确认终止。' } });
+          unwrap(await service.decideBlockedScopeChange(ref, stop(stopping.binding), current));
+          const confirmation = service.lookup(ref)!.blockedRouting!;
+          assert.notEqual(confirmation.binding.requestId, stopping.binding.requestId);
+          assert.equal(confirmation.decision, undefined);
+          assert.deepEqual(confirmation.options.map(choice => choice.id), ['stop']);
+          assert.equal((await service.decideBlockedScopeChange(ref, stop(confirmation.binding), current)).ok, false);
+          unwrap(await service.decideBlockedScopeChange(ref, { ...confirmation.binding, option: 'stop', provenance: { source: 'customer' } }, current));
+          assert.deepEqual(service.apply({ ...address, ref, turn: 2, entry: 12 }), { terminal: 'blocked', entry: 13 });
+          return;
+        }
+        unwrap(settle(retestTurn));
+        assert.equal((await childReport(child, previousTurn, 'old-retest-report', 'Old completion', [], 'completed', resumed.key)).ok, false);
+      }
       const observe = async (patch: Partial<Parameters<typeof service.recordImplementationSelfTest>[1]['observation']> = {}) =>
         service.recordImplementationSelfTest(ref, { task: child.task, observation: { argv: ['node', selfTestOp, file], roleId: child.roleId,
           cwd: project, turnId: retestTurn, toolCallId: 'new-real-self-check', reviewedBy: 'fixture-operator', outcome: { exitCode: 0 },
@@ -957,7 +1064,7 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
         if (scenario === 'retest-exhausted') {
           assert.equal(rework.ok ? undefined : rework.code, 'workflow-a11-implementation-rework-exhausted');
           const scope = service.lookup(ref)!.blockedRouting!;
-          assert.deepEqual(scope.options.map(option => option.id), ['wait', 'stop']);
+          assert.deepEqual(scope.options.map(option => option.id), ['stop']);
           assert.match(scope.reason, /返工额度已用尽/);
           assert.equal((await service.resumeA11Disposition(ref, parked.key, observation, current, {})).ok, false);
           return;
@@ -981,7 +1088,7 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
       assert.equal((await childReport(child, workerTurn, 'late-old-retest', 'Old role replay.', [], 'completed', parked.key)).ok, false);
       reportKey = 'worker-retested';
       unwrap(await childReport(child, retestTurn, reportKey, 'Completed same candidate ' + childOid,
-        [claim('new-real-self-check', candidateCase)], 'completed', parked.key));
+        [claim('new-real-self-check', candidateCase)], 'completed', activeRetestKey));
       reviewTurn = 'operations-retest-review';
       settleReview = model(parent, 'a11-wake:' + child.taskId + ':report:' + reportKey, reviewTurn);
       if (scenario === 'retest-wait') {
@@ -998,11 +1105,11 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
         const freshScope = service.lookup(ref)!.blockedRouting!;
         assert.equal(freshScope.binding.generation, waiting.generation);
         assert.deepEqual(freshScope.origin.task, child.task);
-        assert.deepEqual(freshScope.options.map(option => option.id), ['wait', 'stop']);
+        assert.deepEqual(freshScope.options.map(option => option.id), ['stop']);
         assert.match(freshScope.reason, /已保存当期正式回交/);
         assert.equal(freshScope.decision, undefined);
         assert.equal(freshScope.reply, undefined);
-        assert.deepEqual(freshScope.replyRequest, freshScope.binding);
+        assert.equal(freshScope.replyRequest, undefined);
         service.close();
         service = new DurableWorkflowService(dataDir, process.cwd());
         assert.deepEqual(service.lookup(ref)?.blockedRouting, freshScope);
@@ -1012,14 +1119,13 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
         const decision = { ...freshScope.binding, option: 'wait' as const, provenance: { ...freshScope.binding,
           source: 'delegated-chief' as const, delegationRevision: 2, reason: '已核对新卡，等待原签发文件恢复。' } };
         assert.equal((await service.decideBlockedScopeChange(ref, decision, () => false)).ok, false);
-        const decided = unwrap(await service.decideBlockedScopeChange(ref, decision, current));
-        assert.deepEqual(unwrap(await service.decideBlockedScopeChange(ref, decision, current)), decided);
-        assert.deepEqual(service.lookup(ref)?.blockedRouting?.decision, decision);
+        assert.equal((await service.decideBlockedScopeChange(ref, decision, current)).ok, false);
+        assert.equal(service.lookup(ref)?.blockedRouting?.decision, undefined);
         await write(criteria.path, 'Another observation after the fresh wait');
         unwrap(await service.observeA11Disposition(ref, parked.key, observation, current, {}));
         const updatedScope = service.lookup(ref)!.blockedRouting!;
         assert.notEqual(updatedScope.binding.requestId, freshScope.binding.requestId);
-        assert.deepEqual(updatedScope.decision, decision);
+        assert.equal(updatedScope.decision, undefined);
         assert.equal(updatedScope.reply, undefined);
         await write(criteria.path, criteriaText);
         unwrap(await service.observeA11Disposition(ref, parked.key, observation, current, {}));

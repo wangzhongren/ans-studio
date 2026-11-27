@@ -14,7 +14,7 @@ import { assessmentBasis, privateRecoveryVerificationMatches, recoveryBudget, re
   validMissingEvidence } from './acceptance-environment.ts';
 import { acceptancePreparationEffectIdentity, acceptancePreparationEnabled, acceptancePreparationObservation, acceptancePreparationPermit,
   acceptancePreparationReworkStep, acceptanceWorkspaceProjection, isPreparationBlocker } from './acceptance-workspace.ts';
-import { a11DispositionProjection, a11OperationsWakeModelKey, a11RecoveryEffectKey, a11ResumeModelKey, blockedRoutingEnabled, blockedRoutingProjection,
+import { a11DispositionProjection, a11IsolatedRetestAvailable, a11OperationsWakeModelKey, a11RecoveryEffectKey, a11ResumeModelKey, blockedRoutingEnabled, blockedRoutingProjection,
   blockedScopeReplyFactKey, blockedScopeReplyModelPrefix, citesImplementationTest, currentVerificationPlan, implementationTestMatches,
   commandCaseSourcesOverlap, commandEvidenceClaim, implementationCoverage, implementationTestRulesText, implementationWorkOrder, missingImplementationTests, newBlockedScopeReply,
   observedCommandCase, readCommandObservation, verificationBehaviorGroups,
@@ -626,6 +626,15 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
   const currentResume = disposition?.state === 'resumed' ? disposition : undefined;
   const resumedChild = !!(binding && currentResume && sameTask(binding.task, currentResume.childTask));
   const resumedModel = currentResume && ledger.effect(id, a11ResumeModelKey(currentResume.key));
+  const resetReports = (tasks: readonly DurablePendingTask[]) => {
+    for (const task of tasks) {
+      const prior = task.report && ledger.fact(id, task.report.key);
+      if (prior?.receipt.state === 'pending') consume(ledger, id, prior);
+      delete task.report;
+      delete task.aggregate;
+      task.state = 'pending';
+    }
+  };
   const retiredParentReport = currentResume?.parentReport && runtimeReportFromEvidence(ledger, instance, currentResume.parentReport.evidence);
   const resumedParentOperation = (operation: string) => {
     if (!currentResume) return true;
@@ -1110,6 +1119,42 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         || !decisionProvenanceMatches(decision.provenance.source, decision.provenance, scope.binding)) {
         return fail('workflow-blocked-scope-stale', '决定未匹配当前卡、可行选项及真实授权。');
       }
+      if (scope.a11DispositionKey && disposition?.resumeExhausted && decision.option === 'stop') {
+        if (disposition.confirmation && decision.provenance.source !== 'customer') {
+          return fail('workflow-blocked-scope-stale', '停止本次工作流须本人确认。');
+        }
+        if (!disposition.confirmation) {
+          const next: DurableA11Disposition = { ...disposition, generation: disposition.generation + 1, confirmation: 'stop' };
+          const kind = 'a11-disposition-updated';
+          const nextKey = kind + ':' + next.key + ':' + next.generation;
+          const nextEvent: DurableCapabilityEvent = { ...event, key: nextKey, input: { kind, disposition: next } };
+          ledger.saveFact(id, storedFact({ key: nextKey, stepId, attempt, kind: 'capability-event', source: 'host', event: nextEvent },
+            { key: nextKey, state: 'pending' }));
+        }
+      }
+      if (decision.option === 'isolated-retest') {
+        const child = disposition && implementationChildren(instance).find(task => sameTask(task.task, disposition.childTask));
+        if (!implementationParent || !child || child.outcome || disposition?.key !== scope.a11DispositionKey || !disposition.retest
+          || !disposition.isolatedRetest || !hashValid(disposition.isolatedRetest.isolationDigest)
+          || !a11IsolatedRetestAvailable(ledger, instance, disposition)) {
+          return fail('workflow-a11-isolated-retest-unavailable', '当前候选没有可执行的额外隔离补测。');
+        }
+        const { requestId, digest: cardDigest, generation } = decision;
+        const isolatedRecovery = { ...disposition.isolatedRetest, priorKey: disposition.key, decision: { requestId, digest: cardDigest, generation } };
+        const next: DurableA11Disposition = { ...disposition,
+          key: digest(stableJson([instance.ref, stepId, instance.entry, attempt, disposition.childTask, disposition.workOrderDigest,
+            disposition.candidateOid, isolatedRecovery])),
+          state: 'resumed', generation: disposition.generation + 1, isolatedRecovery,
+          isolatedRetest: undefined, isolatedRetestUnavailable: undefined,
+          parentReport: implementationParent.report ?? disposition.parentReport,
+          retest: { missingRequirements: disposition.retest.missingRequirements } };
+        resetReports([child, implementationParent]);
+        const kind = 'a11-disposition-resumed';
+        const nextKey = kind + ':' + next.key + ':' + next.generation;
+        const nextEvent: DurableCapabilityEvent = { ...event, key: nextKey, input: { kind, disposition: next } };
+        ledger.saveFact(id, storedFact({ key: nextKey, stepId, attempt, kind: 'capability-event', source: 'host', event: nextEvent },
+          { key: nextKey, state: 'pending' }));
+      }
       break;
     }
     case 'blocked-scope-replied': {
@@ -1165,13 +1210,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         return fail('workflow-a11-disposition-stale', '原挂起、回交或治理依据已变化。');
       }
       if (resume) {
-        for (const task of next.retest?.reportReviewGeneration ? [implementationParent] : [child, implementationParent]) {
-          const prior = task.report && ledger.fact(id, task.report.key);
-          if (prior?.receipt.state === 'pending') consume(ledger, id, prior);
-          delete task.report;
-          delete task.aggregate;
-          task.state = 'pending';
-        }
+        resetReports(next.retest?.reportReviewGeneration ? [implementationParent] : [child, implementationParent]);
         if (instance.businessReason === '实际作用结果待核对：a11-index-recovery') delete instance.businessReason;
       }
       break;

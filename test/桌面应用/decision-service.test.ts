@@ -10,7 +10,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { createCustomerInputChannel, evaluateDecisionCardRequest, buildMergeMainCardRequest, BLOCKED_SCOPE_CARD_KIND, BLOCKED_SCOPE_REPLY_OPTION, DOCUMENT_REVISION_OPTIONS,
+import { A11_ISOLATED_RETEST_OPTION, createCustomerInputChannel, evaluateDecisionCardRequest, buildMergeMainCardRequest, BLOCKED_SCOPE_CARD_KIND, BLOCKED_SCOPE_REPLY_OPTION, DOCUMENT_REVISION_OPTIONS,
   MERGE_MAIN_OPTION_IDS, type DesktopCustomerInputFn, type OperatorJudgeResultPayload, type OperatorRequestPayload, type ChiefDecisionHost } from "../../app/desktop/customer-input.ts";
 import { presentB2EvidenceScopeCard } from "../../app/desktop/durable-blocked-routing.ts";
 import type { DesktopDurableWorkflow } from "../../app/desktop/durable-workflow.ts";
@@ -310,6 +310,45 @@ test("a customer-opened A11 stop confirmation stays in the main window with dele
   assert.equal((await outcome)?.outcome, "answered");
   assert.equal(decisions, 1);
   assert.equal(h.judgeCalls(), 0);
+});
+
+test("exhausted A11 scope offers only isolated retest and stop to the bounded chief", async () => {
+  const h = channelHarness(true);
+  const id = "a11-isolated-current";
+  const hash = "a".repeat(64);
+  const request: CustomerInputRequest = { kind: "choice", title: "原补测已用尽", cardKind: BLOCKED_SCOPE_CARD_KIND,
+    application: true, sourceRoleId: "application",
+    options: [{ id: A11_ISOLATED_RETEST_OPTION, label: "隔离重测一次" }, { id: "stop", label: "申请结束" }] };
+  const receipt = Promise.withResolvers<{ ok: boolean; message: string }>();
+  let persisted = 0;
+  const durable: Parameters<DesktopCustomerInputFn>[1] = { ...ctx, requestId: id, durableDecision: { cardKind: BLOCKED_SCOPE_CARD_KIND, generation: 7, host: {
+    prepare: async () => ({ baseDigest: hash, context: "Verified same-candidate proof", isCurrent: async () => true,
+      evidenceRefs: [{ snapshotId: hash, path: "docs/quality/criteria.md", sha256: hash }] }),
+    execute: async (context, _evidence, decide, signal) => {
+      assert.deepEqual(context.request.options.map(option => option.id), [A11_ISOLATED_RETEST_OPTION, "stop"]);
+      const [tool] = buildChiefDecisionTools(decide, context);
+      const call = (selected: string[]) => tool!.handler({ name: tool!.name, args: { requestId: id, baseDigest: hash,
+        delegationRevision: h.delegation.get().revision, disposition: "select", selected, reason: "当前可核对隔离路径" }, signal });
+      assert.equal((await call(["wait"])).ok, false);
+      assert.equal((await call([BLOCKED_SCOPE_REPLY_OPTION])).ok, false);
+      receipt.resolve(await call([A11_ISOLATED_RETEST_OPTION]));
+    },
+  } satisfies ChiefDecisionHost }, persistWorkflowDecision: (async (answer, delegated) => {
+    assert.deepEqual(answer, { kind: "choice", selected: [A11_ISOLATED_RETEST_OPTION] });
+    assert.equal(delegated?.source.actorRoleId, "chief");
+    assert.equal(delegated?.isCurrent(), true);
+    persisted++;
+    return { ok: true, decisionId: id };
+  }) satisfies NonNullable<Parameters<DesktopCustomerInputFn>[1]["persistWorkflowDecision"]> };
+  for (const other of ["wait", BLOCKED_SCOPE_REPLY_OPTION]) {
+    const invalid: CustomerInputRequest = { ...request, options: [...request.options, { id: other, label: other }] };
+    assert.equal((await h.channel.customerInput(invalid, durable))?.outcome, "unavailable");
+  }
+  const outcome = h.channel.customerInput(request, durable);
+  const decided = await receipt.promise;
+  assert.equal(decided.ok, true, decided.message);
+  assert.equal((await outcome)?.outcome, "answered");
+  assert.equal(persisted, 1);
 });
 
 test("B2 evidence approval uses the existing main-window gateway and exact scope binding", async () => {

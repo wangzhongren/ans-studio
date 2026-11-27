@@ -390,6 +390,10 @@ export function nextOperationsDelivery(
       if (resumed.retest) return { task: active, wake: { key: a11ResumeKey(resumed.key), sourceRoleId: "application" }, text: [
         `${roleText.pathA.resumeSameCandidateRetest[0]}${active.roleId}${roleText.pathA.resumeSameCandidateRetest[1]}${active.workItemId}${roleText.pathA.resumeSameCandidateRetest[2]}${active.taskId}${roleText.pathA.resumeSameCandidateRetest[3]}${resumed.candidateOid}${roleText.pathA.resumeSameCandidateRetest[4]}`,
         `${roleText.pathA.retestOrderAndCriteria[0]}${resumed.workOrderDigest}${roleText.pathA.retestOrderAndCriteria[1]}${resumed.standard.path}${roleText.pathA.retestOrderAndCriteria[2]}${resumed.standard.sha256}${roleText.pathA.retestOrderAndCriteria[3]}`,
+        ...(resumed.isolatedRecovery ? [roleText.pathA.a11IsolatedRetestAuthorized] : []),
+        roleText.pathA.a11OriginalRetestOrder,
+        ...active.workOrder.requirements.filter(requirement => requirement.capability === "module-shell")
+          .map(({ id, behavior }) => JSON.stringify({ id, ...(behavior ? { behavior } : {}) })),
         receipts.length ? `${roleText.pathA.previousSameCandidateRetestReceipts[0]}${receipts.join("\n")}` : roleText.pathA.noPreviousSameCandidateRetestReceipts,
         `${roleText.pathA.missingRetestRequirements[0]}${implementationTestRulesText(resumed.retest.missingRequirements)}`,
         roleText.pathA.executeRetestsReadOnly,

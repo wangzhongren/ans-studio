@@ -128,6 +128,7 @@ type WorkspaceFixture = Awaited<ReturnType<typeof emptyFixture>> & {
 export type ModelTurn = { roleId: string; text: string; turnId?: string; signal: AbortSignal; toolNames: readonly string[];
   chiefDecisionContext?: ChiefDecisionExecutionContext;
   shellJudgeSystemText?: string;
+  nativeDirectory?: string;
   call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult> };
 export type Log = (event: string, value: unknown) => void;
 
@@ -168,6 +169,7 @@ export function modelFixture(script: (turn: ModelTurn) => Promise<void>, log: Lo
             const originalRequest = text.startsWith("【系统通知·会话重建】") ? text.slice(text.indexOf("\n\n") + 2) : text;
             const next = roleId === "chief" ? ordinaryChiefTurns.get(originalRequest) ?? script : script;
             await next({ roleId, text, turnId, signal: abort.signal, toolNames, chiefDecisionContext: options.chiefDecisionContext,
+              nativeDirectory: options.storage?.nativeDirectory,
               ...(roleId === "shell-judge" ? { shellJudgeSystemText: role.cardText } : {}), async call(name, args, signal) {
               const tool = options.tools.find(candidate => candidate.name === name);
               assert.ok(tool, `${roleId} missing actual ${name} capability`);
@@ -448,7 +450,7 @@ export async function app(f: WorkspaceFixture, model: ReturnType<typeof modelFix
     const digest = expectedDigest ?? (selection.ok ? selection.value.digest : undefined);
     const definitionSource = source ?? (selection.ok ? selection.value.source : undefined);
     assert.ok(digest && definitionSource);
-    const target = { ...project, roleId: "chief", runtime: "pi" as const };
+    const target = { ...project, roleId: "chief", runtime: modelRuntime };
     const opened = await desktop.openSession(target);
     if (!opened.ok) {
       const code = /^([a-z][a-z-]+):/.exec(opened.error ?? "")?.[1] ?? "workflow-start-open-refused";

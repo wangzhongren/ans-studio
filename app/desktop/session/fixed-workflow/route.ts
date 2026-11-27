@@ -170,8 +170,16 @@ export class FixedWorkflowRoute {
     closeRelease(): void;
   }): () => void {
     const unobserve = this.deps.durableWorkflow?.observeProject(projectRoot, async projection => {
-      await ports.resumeReports(projection, (roleId, runtime) =>
-        this.sessions.get(this.sessionKey(projectRoot, roleId, runtime))?.busy ?? false);
+      await ports.resumeReports(projection, (roleId, runtime) => {
+        const session = this.sessions.get(this.sessionKey(projectRoot, roleId, runtime));
+        if (session?.busy) return true;
+        const disposition = projection.a11Disposition;
+        const origin = session?.origins.running;
+        return !!(session && disposition?.isolatedRecovery && disposition.state === "resumed"
+          && disposition.childTask.roleId === roleId && session.assignedTaskId === disposition.childTask.taskId
+          && origin?.taskId === disposition.childTask.taskId && !origin.settled
+          && !session.interactionState.lifetime.signal.aborted && !session.interactionState.turn.signal.aborted);
+      });
       await this.syncDurableTasks(projection);
       await ports.syncRelease(projection);
     });

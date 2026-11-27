@@ -968,7 +968,7 @@ export interface DurableImplementationWorkOrder {
   deferredChecks: readonly DurableVerificationRequirement[];
 }
 
-export type DurableBlockedScopeChoice = 'wait' | 'revise' | 'stop' | 'rework' | 'route' | 'compromise';
+export type DurableBlockedScopeChoice = 'wait' | 'revise' | 'stop' | 'rework' | 'route' | 'compromise' | 'isolated-retest';
 export interface DurableBlockedScopeRequest {
   task: DurableTaskBinding;
   document: DurableEvidenceRef;
@@ -1037,11 +1037,21 @@ export interface DurableA11GitObservation {
   files?: readonly DurableEvidenceRef[];
 }
 
+export interface DurableA11IsolatedRetestPreflight {
+  isolationDigest: string;
+}
+
 export interface DurableA11Disposition {
   key: string;
   state: 'parked' | 'resumed';
   recoveryMode?: 'native' | 'manual';
   resumeExhausted?: true;
+  isolatedRetest?: DurableA11IsolatedRetestPreflight;
+  isolatedRetestUnavailable?: string;
+  isolatedRecovery?: DurableA11IsolatedRetestPreflight & {
+    priorKey: string;
+    decision: DurableDecisionBinding;
+  };
   entry: number;
   generation: number;
   childTask: DurableTaskBinding;

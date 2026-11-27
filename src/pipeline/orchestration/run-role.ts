@@ -234,6 +234,7 @@ import type {
 } from "../../model/runtime.ts";
 import { GOVERNANCE_SLUG_PATTERN, WORKFLOW_LEDGER_SCHEMA, governanceCardGroup } from "../../model/runtime.ts";
 import { createRuntimeAdapter, createBlockedRoleCapabilityCallbacks, isRuntimeEditReadProbe, inspectRuntimeFileGateContext, projectRuntimeLiveHandback, projectRuntimeLegacyHistory, inspectRuntimeConstructionFailure, recheckRuntimeConstructionFailure, discardRuntimeRolePreparation, inspectRuntimeCoreRegistry, type RuntimeSessionOptions } from "../../service/runtime/session.ts";
+import { verifyClaudeNativeSessionIsolation as verifyRuntimeClaudeNativeSessionIsolation } from "../../service/runtime/session.ts";
 import { createTrunkService, type DecisionEvidenceInput, type PreparedIntentConfirmation } from "../../service/trunk/public/trunk-service.ts";
 import { RUNTIME_KINDS } from "../../common/shared/runtime-shared.ts";
 import {
@@ -4797,6 +4798,11 @@ export async function preflightDurableEnvironmentOwner(input: {
   const checked = await buildGate(setup.role, input.project, { writeSet: [path], conditions: [] })(path);
   return checked.allowed ? { ok: true, value: true }
     : { ok: false, code: "environment-owner-denied", message: checked.reason ?? "当前角色没有获批清单写域。" };
+}
+
+/** Verify the durable Claude recovery uses the host location configured by the runtime. */
+export function verifyClaudeNativeSessionIsolation(projectRoot: string, roleId: string, skillRoot?: string): Promise<string> {
+  return verifyRuntimeClaudeNativeSessionIsolation(projectRoot, roleId, skillRoot);
 }
 
 /** Inspect approved module locations against the active role's real write gate without creating files or grants. */

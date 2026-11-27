@@ -486,6 +486,7 @@ export const DOCUMENT_REVISION_CARD_KIND = "document-revision";
 export const DOCUMENT_REVISION_OPTIONS = ["approve-document-revision", "reject-document-revision"] as const;
 export const BLOCKED_SCOPE_CARD_KIND = "workflow-blocked-scope";
 export const BLOCKED_SCOPE_REPLY_OPTION = "reply-text";
+export const A11_ISOLATED_RETEST_OPTION = "isolated-retest";
 
 function blockedScopeReplyTextValid(text: unknown): text is string {
   return typeof text === "string" && text.length <= 4000 && !!text.trim()
@@ -514,6 +515,10 @@ export function isApplicationDecisionReservedForCustomer(request: CustomerInputR
   }
   if (cardKind === BLOCKED_SCOPE_CARD_KIND) {
     const ids = request.options.map(option => option.id);
+    if (ids.includes(A11_ISOLATED_RETEST_OPTION)) {
+      return request.application === true && request.sourceRoleId === "application" && request.multiple !== true
+        && ids.length === 2 && ids.includes("stop");
+    }
     const shortcuts = ids.filter(id => id !== BLOCKED_SCOPE_REPLY_OPTION);
     return request.application === true && request.sourceRoleId === "application" && request.multiple !== true
       && ids.length > 0 && shortcuts.length <= 4 && new Set(ids).size === ids.length

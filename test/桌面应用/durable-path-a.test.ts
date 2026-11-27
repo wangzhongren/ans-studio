@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { stringify } from "yaml";
-import { createCustomerInputChannel, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS,
+import { A11_ISOLATED_RETEST_OPTION, createCustomerInputChannel, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS,
   type DurableCustomerAnswer, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../app/desktop/durable-document-revision.ts";
 import { readCollectionEvidence } from "../../app/desktop/durable-acceptance-workspace.ts";
@@ -16,7 +16,7 @@ import { closeDesktopGraphCard, evidenceCollectionPrompt, evidenceRouteDelivery,
   resumeDesktopGraphCard, workflowReviewProof } from "../../app/desktop/durable-workflow-a.ts";
 import type { SessionManagerDeps } from "../../app/desktop/session/contracts/deps.ts";
 import type { ActualDispatchSource, LiveSession } from "../../app/desktop/session/contracts/session-types.ts";
-import { FixedWorkflowRoute, type FixedWorkflowRefs } from "../../app/desktop/session/fixed-workflow/route.ts";
+import { FixedWorkflowRoute, type FixedWorkflowPorts, type FixedWorkflowRefs } from "../../app/desktop/session/fixed-workflow/route.ts";
 import { FixedWorkflowStageDispatch } from "../../app/desktop/session/fixed-workflow/stage-dispatch.ts";
 import { Handback, type HandbackPorts, type HandbackRefs } from "../../app/desktop/session/handback.ts";
 import { createDesktopTaskGitShellPort, createDurableGraphBaselineGitPort, durableBaselineOrigin, observeA11Git, recoverA11Index,
@@ -28,7 +28,7 @@ import { appendWorkflowEvent } from "../../src/common/编排/workflow-service.ts
 import { verifyImplementationRetestInputs } from "../../src/pipeline/orchestration/durable-workflow.ts";
 import type { TaskHandback } from "../../src/common/编排/handback.ts";
 import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, type DurableCapabilityEvent, type DurableEffectRecord,
-  type DurableAssessmentDisposition, type DurableBlockedScopeReplyInput, type DurableEvidenceRef, type DurableEvidenceWorkOrder, type DurablePendingTask, type DurableProjection, type DurableStandardRework,
+  type DurableAssessmentDisposition, type DurableA11IsolatedRetestPreflight, type DurableBlockedScopeDecisionInput, type DurableBlockedScopeReplyInput, type DurableEvidenceRef, type DurableEvidenceWorkOrder, type DurablePendingTask, type DurableProjection, type DurableStandardRework,
   type DurableResult, type DurableTaskBinding } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputRequest, RuntimeReportSnapshotV1, WorkflowEvent } from "../../src/model/runtime.ts";
 
@@ -1571,6 +1571,7 @@ test("A11 delivers the approved work order and admits retest observations only f
   assert.match(wake.text, /AC-2[\s\S]*接受合法路线[\s\S]*"requirementId"[\s\S]*"receiptId"[\s\S]*"case"/);
   assert.doesNotMatch(wake.text, /original\.test\.js/);
   assert.doesNotMatch(wake.text, /git add|git commit|落实实际产物/);
+  assert.match(wake.text, /原 A11 工单中的执行要求[\s\S]*历史条目没有 behavior 时省略该字段[\s\S]*同一个测试用例不得跨 AC/);
   assert.equal(pendingDeliveryBlocksQueue(live, wake.wake.key, { queued: true }), false);
   assert.equal(pendingDeliveryBlocksQueue(live, wake.wake.key, { queued: false }), true);
   assert.equal(pendingDeliveryBlocksQueue(live, "a11-resume:other", { queued: true }), true);
@@ -1600,6 +1601,20 @@ test("A11 delivers the approved work order and admits retest observations only f
   assert.equal(review?.wake?.key, `a11-wake:${childTask.taskId}:${report.key}:review:5`);
   assert.equal(pendingDeliveryBlocksQueue(live, review.wake.key, { queued: true }), false);
   assert.equal(pendingDeliveryBlocksQueue(live, `a11-wake:${childTask.taskId}:${report.key}`, { queued: true }), true);
+  const recovered = { ...retest, key: "isolated-recovery", generation: 3, isolatedRecovery: { priorKey: retest.key,
+    isolationDigest: "a".repeat(64), decision: { requestId: "isolated-card", digest: "b".repeat(64), generation: 2 } } };
+  const isolated = nextOperationsDelivery(store, { ...live, a11Disposition: recovered, pendingTasks: [parent, child] }, false);
+  assert.equal(isolated?.task.taskId, child.taskId);
+  assert.equal(isolated?.wake?.key, "a11-resume:isolated-recovery");
+  assert.match(isolated?.text ?? "", /一次项目外隔离补测/);
+  live = { ...live, a11Disposition: recovered, pendingTasks: [parent, child] };
+  selectionId = "first-window-registration";
+  assert.deepEqual(await guard(context), { mode: "denied" }, "The former acknowledged send does not authorize this new recovery");
+  const reported = nextOperationsDelivery(store, { ...live, pendingTasks: [parent, { ...child, state: "reported", report }] }, false);
+  assert.equal(reported?.task.taskId, parentTask.taskId);
+  assert.equal(reported?.wake?.key, `a11-wake:${childTask.taskId}:${report.key}`);
+  const closed = nextOperationsDelivery(store, { ...live, pendingTasks: [parent, { ...child, state: "accepted", report }] }, false);
+  assert.equal(closed, undefined);
 });
 
 test("A12a preflight only advertises current allowed capabilities and verified interfaces", async () => {
@@ -1681,6 +1696,49 @@ test("sending a historical A11 retest preserves candidate and criteria checks wi
   assert.equal(await preflightDesktopA11RetestDelivery(store, view, disposition), undefined);
   assert.match(await preflightDesktopA11RetestDelivery(store, { ...view, pendingTasks: [parent] }, disposition) ?? "", /原属主/);
   assert.match(await preflightDesktopA11RetestDelivery(store, view, { ...disposition, candidateOid: "0".repeat(40) }) ?? "", /原候选/);
+  const isolation = { isolationDigest: "e".repeat(64) };
+  const binding = { requestId: "new-exhausted-card", digest: "f".repeat(64), generation: 3 };
+  const exhausted = { ...disposition, state: "parked" as const, resumeExhausted: true as const, generation: 3, isolatedRetest: isolation };
+  const scope: NonNullable<DurableProjection["blockedRouting"]> = { kind: "scope-change", binding, document: standard,
+    a11DispositionKey: exhausted.key, candidateOid, origin: { stepId: parent.stepId, entry: 1, attempt: 1, task: childTask },
+    governanceDigest: exhausted.governanceDigest, reason: "原补测已用尽",
+    options: [{ id: A11_ISOLATED_RETEST_OPTION, label: "隔离重测一次", impact: "原属主原候选" },
+      { id: "stop", label: "申请结束", impact: "本人确认" }],
+    replyRequest: { requestId: "historical-text", digest: "0".repeat(64), generation: 1 } };
+  const parked = { ...view, a11Disposition: exhausted, blockedRouting: scope };
+  let saved = 0;
+  const decisionStore = {
+    lookup: () => parked,
+    listProjections: async () => [parked],
+    observeA11Disposition: async () => ({ ok: true, value: exhausted }),
+    decideBlockedScopeChange: async (_ref: typeof ref, decision: DurableBlockedScopeDecisionInput, current: () => boolean,
+      preflight: () => Promise<DurableResult<DurableA11IsolatedRetestPreflight>>) => {
+      assert.equal(current(), true);
+      assert.deepEqual(await preflight(), { ok: true, value: isolation });
+      assert.deepEqual(decision, { ...binding, option: A11_ISOLATED_RETEST_OPTION, provenance: { source: "customer" } });
+      saved++;
+      return { ok: true };
+    },
+  };
+  const durable = { store: async () => decisionStore, activate: () => undefined } as unknown as DesktopDurableWorkflow;
+  const presented: OperatorRequestPayload[] = [];
+  const channel = createCustomerInputChannel({ operatorId: "customer", presenter: card => presented.push(card) });
+  assert.equal((await openWorkflowBlockedScopeReply(durable, projectRoot, channel.customerInput, () => undefined, () => true)).ok, false);
+  assert.equal(await presentBlockedScopeCard({ durable, view: parked, chief: "chief", customer: channel.customerInput,
+    isRegistered: () => true, preflightIsolatedRetest: async (checkedView, checkedDisposition, observation) => {
+      assert.equal(checkedView.ref, view.ref);
+      assert.equal(checkedDisposition.workOrderDigest, order.digest);
+      assert.equal(observation.head, candidateOid);
+      return { ok: true, value: isolation };
+    } }), true);
+  const visible = presented[0]!.request;
+  assert.deepEqual(visible.kind === "choice" && visible.options.map(option => option.id), [A11_ISOLATED_RETEST_OPTION, "stop"]);
+  assert.equal((await channel.respondDurable({ id: binding.requestId, decision: { kind: "reply", text: "再等等" } }, () => true))?.ok, false);
+  assert.equal((await channel.respondDurable({ id: binding.requestId, decision: { kind: "choice", selected: ["wait"] } }, () => true))?.ok, false);
+  const answer = { id: binding.requestId, decision: { kind: "choice", selected: [A11_ISOLATED_RETEST_OPTION] } };
+  assert.equal((await channel.respondDurable(answer, () => false))?.ok, false);
+  assert.equal((await channel.respondDurable(answer, () => true))?.ok, true);
+  assert.equal(saved, 1);
   await fs.writeFile(path.join(projectRoot, criteriaPath), historicText + "\n");
   assert.match(await preflightDesktopA11RetestDelivery(store, view, disposition) ?? "", /标准的当前字节/);
 });
@@ -1948,6 +2006,108 @@ test("evidence disposition renders only the verified continuation and binds its 
   assert.equal(evidenceRouteDelivery(view)?.key, "evidence-route:evidence-recovery");
   assert.deepEqual(evidenceRouteDelivery(view)?.task, parent);
   closeBlockedScopeCard(durable, view.projectRoot);
+});
+
+test("isolated A11 delivery reconciliation preserves live and saved reports and retires an orphan", async () => {
+  const projectRoot = path.join(os.tmpdir(), "ans-a11-isolated-claim");
+  const ref = { projectId: "project", instanceId: "recovery", definitionId: "path-a", definitionVersion: 11,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const parentTask: DurableTaskBinding = { taskId: "convener", roleId: "convener", parentTaskId: ref.instanceId,
+    stage: "A11", stageAttempt: 1, executionAttempt: 1 };
+  const task = { ...parentTask, taskId: "owner", roleId: "module", parentTaskId: parentTask.taskId };
+  const child: DurablePendingTask = { task, taskId: task.taskId, roleId: task.roleId, stepId: "implement", attempt: 1,
+    flowId: "racing", state: "pending", workItemId: "module", capability: "operations-implementation",
+    dispatch: { actor: "application", flowId: "racing", text: "Awaiting isolated report" } };
+  const evidence = { path: "report.md", sha256: "b".repeat(64) };
+  const recovery: NonNullable<DurableProjection["a11Disposition"]> = { key: "isolated-new", state: "resumed", resumeExhausted: true,
+    isolatedRecovery: { priorKey: "old", isolationDigest: "c".repeat(64), decision: { requestId: "card", digest: "d".repeat(64), generation: 6 } },
+    generation: 7, entry: 1, childTask: task, parentTask, branch: "ans/task/racing", candidateOid: "e".repeat(40),
+    baseOid: "f".repeat(40), commitEffectKey: "commit", workOrderDigest: "0".repeat(64), governanceDigest: "1".repeat(64),
+    standard: evidence, standardState: "verified", observation: { stagedPaths: [], trackedDirty: false, reason: "fixture" },
+    childReport: { key: "older-report", evidence }, retest: { missingRequirements: [] } };
+  const view: DurableProjection = { ref, schema: 2, projectRoot, definitionName: "Path A", stepId: child.stepId, stepName: "A11",
+    action: "operations-implementation", attempt: 1, status: "waiting", engine: "healthy", flowId: child.flowId, pendingFacts: 0,
+    metadata: { runtime: "claude" }, pendingTasks: [child], a11Disposition: recovery };
+  let live = view;
+  const effectKey = "model:a11-resume:isolated-new";
+  const claim: DurableEffectRecord = { intent: { key: effectKey, kind: "model-send", task, stepId: child.stepId,
+    attempt: child.attempt, expected: { runtime: "claude", roleId: task.roleId } }, token: "exact-claim", state: "claimed" };
+  const ack = { ...claim, state: "succeeded" as const, result: { key: effectKey, token: claim.token, outcome: "succeeded" as const,
+    evidence: "ACK", result: { turnId: "exact-turn" } } };
+  let effect = claim;
+  let savedRecoveryKey: string | undefined;
+  let ownerBusy = false;
+  let selectionId = "selected";
+  let changeSelectionDuringRead = false;
+  const runningReports = new Map<string, Promise<void>>();
+  const settled: string[] = [], failures: string[] = [];
+  const store = {
+    lookup: () => live,
+    listEffects: () => [effect],
+    listCapabilityEvents: () => savedRecoveryKey ? [{ receipt: { state: "pending" }, event: { stepId: child.stepId, attempt: child.attempt,
+      flowId: child.flowId, source: { roleId: task.roleId, originId: "exact-turn" },
+      input: { kind: "task-report", recoveryKey: savedRecoveryKey, task } } }] : [],
+    settleEffect: (_ref: typeof ref, result: NonNullable<DurableEffectRecord["result"]>) => {
+      assert.equal(result.key, effectKey);
+      settled.push(result.outcome);
+      effect = { ...effect, state: "unknown", result };
+      return { ok: true };
+    },
+    failA11Retest: async (_ref: typeof ref, key: string, reason: string, current: () => boolean) => {
+      assert.equal(current(), true);
+      assert.equal(key, recovery.key);
+      failures.push(reason);
+      live = { ...live, a11Disposition: { ...recovery, state: "parked", generation: recovery.generation + 1 } };
+      return { ok: true };
+    },
+  };
+  const deps = { durableWorkflow: { store: async () => store, activate() {} },
+    getRegisteredProjectLifecycle: () => ({ selectionId }), readDurableReports: async () => {
+      if (changeSelectionDuringRead) selectionId = "new-window";
+      return [];
+    } } as unknown as SessionManagerDeps;
+  const handback = new Handback({ taskHandbackCommits: () => runningReports } as HandbackRefs, {} as HandbackPorts, deps);
+  const reconcile = () => handback.resumeDurableReports(view, () => ownerBusy);
+  ownerBusy = true;
+  await reconcile();
+  ownerBusy = false;
+  runningReports.set(`${projectRoot}\0${task.taskId}`, Promise.resolve());
+  await reconcile();
+  runningReports.clear();
+  assert.deepEqual([settled.length, failures.length], [0, 0]);
+  await reconcile();
+  await reconcile();
+  assert.deepEqual(settled, ["unknown"]);
+  assert.equal(failures.length, 1);
+  live = view;
+  effect = ack;
+  savedRecoveryKey = recovery.key;
+  await reconcile();
+  assert.equal(failures.length, 1, "a saved report remains available for its usual consumption");
+  savedRecoveryKey = "old";
+  changeSelectionDuringRead = true;
+  await reconcile();
+  assert.equal(failures.length, 1, "a replaced selection cannot settle the ACK");
+  changeSelectionDuringRead = false;
+  await reconcile();
+  assert.equal(failures.length, 2, "a stale historical report does not prove the acknowledged isolated turn");
+  assert.match(failures[1]!, /缺少唯一可核验的正式回交/);
+
+  const origin = { taskId: task.taskId, settled: false };
+  const turn = new AbortController();
+  const owner = { assignedTaskId: task.taskId, busy: false, origins: { running: origin },
+    interactionState: { lifetime: new AbortController(), turn } } as unknown as LiveSession;
+  let observe!: (projection: DurableProjection) => Promise<void>;
+  const route = new FixedWorkflowRoute({ sessions: new Map([[`${projectRoot}\0${task.roleId}\0claude`, owner]]) } as unknown as FixedWorkflowRefs,
+    {} as FixedWorkflowPorts, { durableWorkflow: { observeProject: (_root: string, update: typeof observe) => { observe = update; } } } as unknown as SessionManagerDeps);
+  const activity: boolean[] = [];
+  route.observeDurableProject(projectRoot, { resumeReports: async (_view, isBusy) => { activity.push(isBusy(task.roleId, "claude")); },
+    syncRelease: async () => {}, closeRelease() {} });
+  await observe({ ...view, engine: "offline" });
+  await observe({ ...view, engine: "offline", a11Disposition: { ...recovery, isolatedRecovery: undefined } });
+  turn.abort();
+  await observe({ ...view, engine: "offline" });
+  assert.deepEqual(activity, [true, false, false]);
 });
 
 test("A11 resumes an exact parent report after every approved child is accepted", async context => {

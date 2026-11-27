@@ -1,19 +1,21 @@
 import path from "node:path";
+import { loadEffectiveConfig } from "../../src/common/shared/config-loader.ts";
 import { createTranslator } from "../../src/common/shared/i18n/index.ts";
 import type { RuntimeKind } from "../../src/common/shared/runtime-shared.ts";
 import { DURABLE_EVIDENCE_AUDIT_EXECUTOR } from "../../src/model/durable-workflow.ts";
-import type { DurableA11Disposition, DurableImplementationItem, DurablePendingTask, DurableProjection, DurableResult, DurableVerificationCapabilitySnapshot, DurableVerificationPlan, DurableVerificationPreflightFn } from "../../src/model/durable-workflow.ts";
+import type { DurableA11Disposition, DurableA11GitObservation, DurableA11IsolatedRetestPreflight, DurableImplementationItem, DurablePendingTask, DurableProjection, DurableResult, DurableVerificationCapabilitySnapshot, DurableVerificationPlan, DurableVerificationPreflightFn } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputRequest, ImplementationSelfTestObservation } from "../../src/model/runtime.ts";
-import type { ImplementationRetestGuard } from "../../src/pipeline/orchestration/run-role.ts";
+import { verifyClaudeNativeSessionIsolation, type ImplementationRetestGuard } from "../../src/pipeline/orchestration/run-role.ts";
 import { implementationTestRulesText } from "../../src/pipeline/orchestration/durable-workflow.ts";
-import { BLOCKED_SCOPE_CARD_KIND, BLOCKED_SCOPE_REPLY_OPTION, durableDecisionProvenance, type ChiefDecisionExecutor, type DesktopCustomerInputFn } from "./customer-input.ts";
+import { A11_ISOLATED_RETEST_OPTION, BLOCKED_SCOPE_CARD_KIND, BLOCKED_SCOPE_REPLY_OPTION, durableDecisionProvenance, type ChiefDecisionExecutor, type DesktopCustomerInputFn } from "./customer-input.ts";
 import { a11ResumeKey, graphTurn, operationsTasks, preflightDesktopImplementationOwner, workflowTaskEffectMatches } from "./durable-workflow-a.ts";
-import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableHash, workspacePreparationSummary, type DesktopDurableWorkflow } from "./durable-workflow.ts";
+import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableFailure, durableHash, workspacePreparationSummary, type DesktopDurableWorkflow } from "./durable-workflow.ts";
 import type { SessionManagerDeps } from "./session/contracts/deps.ts";
 import type { LiveSession } from "./session/contracts/session-types.ts";
 import { isRuntimeKind } from "./runtime-config.ts";
 import { observeA11Git, recoverA11Index, sameA11GitSnapshot, type A11IndexExpectation } from "./workflow-git.ts";
 import { prepareDesktopAcceptanceWorkspace } from "./durable-acceptance-workspace.ts";
+import { buildEffectiveProjectConfig } from "./project.ts";
 import { mainT, type MainTranslate } from "./i18n.ts";
 import roleText from "./durable-workflow-role-text.json" with { type: "json" };
 
@@ -21,14 +23,70 @@ export const A11_STOP_COMMAND = roleText.blocker.stopCommand;
 export const BLOCKED_SCOPE_REPLY_COMMAND = "/回复当前阻塞";
 const workflowDecisionT = createTranslator("zh-CN");
 
+function cleanA11RetestCandidate(disposition: DurableA11Disposition, observation: DurableA11GitObservation): boolean {
+  return observation.branch === disposition.branch && observation.head === disposition.candidateOid && !!observation.indexDigest
+    && !!observation.worktreeDigest && !observation.lock && !observation.trackedDirty && !observation.stagedPaths.length
+    && observation.untrackedPaths?.length === 0;
+}
+
+function exhaustedA11Retest(disposition: DurableA11Disposition | undefined): boolean {
+  return !!disposition?.retest && disposition.state === "parked" && disposition.resumeExhausted === true;
+}
+
+export async function verifyDesktopA11Isolation(view: DurableProjection, disposition: DurableA11Disposition,
+  deps: SessionManagerDeps): Promise<DurableResult<DurableA11IsolatedRetestPreflight>> {
+  if (view.metadata.runtime !== "claude" || deps.runtimeOptions?.persistSession === false) {
+    return durableFailure("workflow-a11-isolation-unsupported", roleText.blocker.a11IsolationUnsupported);
+  }
+  const listing = deps.getListing(view.projectRoot);
+  if (!listing || listing.roles.filter(role => role.roleId === disposition.childTask.roleId).length !== 1) {
+    return durableFailure("workflow-a11-isolation-owner-unavailable", roleText.blocker.ownerAndWriteSetUnverified);
+  }
+  try {
+    const { project } = await buildEffectiveProjectConfig(listing, {
+      buildProjectConfig: deps.buildProjectConfig, loadEffectiveConfig: deps.loadEffectiveConfig ?? loadEffectiveConfig,
+    });
+    const isolationDigest = await verifyClaudeNativeSessionIsolation(view.projectRoot, disposition.childTask.roleId, project.skillRoot);
+    if (disposition.isolatedRecovery && isolationDigest !== disposition.isolatedRecovery.isolationDigest) {
+      return durableFailure("workflow-a11-isolation-changed", roleText.blocker.a11IsolationChanged);
+    }
+    return { ok: true, value: { isolationDigest } };
+  } catch {
+    return durableFailure("workflow-a11-isolation-unverified", roleText.blocker.a11IsolationUnavailable);
+  }
+}
+
+async function a11RetestHostBlocker(view: DurableProjection, disposition: DurableA11Disposition, deps: SessionManagerDeps): Promise<string | undefined> {
+  const child = operationsTasks(view).children.find(task => task.taskId === disposition.childTask.taskId
+    && task.roleId === disposition.childTask.roleId && task.workOrder?.digest === disposition.workOrderDigest);
+  const paths = child?.workOrder?.paths;
+  if (!child || !paths) return roleText.blocker.ownerAndWriteSetUnverified;
+  const owner = await preflightDesktopImplementationOwner(view.projectRoot, child.roleId, paths, deps);
+  if (!owner.ok) return roleText.blocker.ownerAndWriteSetUnverified;
+  if (disposition.retest?.pendingReportReview) return;
+  const runtime = view.metadata.runtime;
+  if (!isRuntimeKind(runtime) || runtime === "demo" || !deps.shellGate && (!deps.shellArming || !deps.shellOperatorChannel)) {
+    return roleText.blocker.governedShellUnassembled;
+  }
+  if (!deps.readDurableReports) return roleText.blocker.formalHandbackUnassembled;
+}
+
+export async function preflightDesktopA11IsolatedRecovery(view: DurableProjection, disposition: DurableA11Disposition,
+  deps: SessionManagerDeps, observation: DurableA11GitObservation): Promise<DurableResult<DurableA11IsolatedRetestPreflight>> {
+  if (!cleanA11RetestCandidate(disposition, observation)) {
+    return durableFailure("workflow-a11-isolation-candidate-changed", roleText.blocker.candidateAndIndexUnverified);
+  }
+  const blocker = await a11RetestHostBlocker(view, disposition, deps);
+  if (blocker) return durableFailure("workflow-a11-isolation-host-unavailable", blocker);
+  return verifyDesktopA11Isolation(view, disposition, deps);
+}
+
 export async function preflightDesktopA11RetestDelivery(store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>,
   view: DurableProjection, disposition: DurableA11Disposition): Promise<string | undefined> {
   const checked = await store.readEvidence(view.projectRoot, disposition.standard.path);
   if (!checked.ok || checked.value.sha256 !== disposition.standard.sha256) return roleText.blocker.signedCriteriaBytesUnverified;
   const observation = await observeA11Git(view.projectRoot);
-  if (observation.branch !== disposition.branch || observation.head !== disposition.candidateOid || !observation.indexDigest
-    || !observation.worktreeDigest || observation.lock || observation.trackedDirty || observation.stagedPaths.length
-    || !observation.untrackedPaths || observation.untrackedPaths.length) return roleText.blocker.candidateAndIndexUnverified;
+  if (!cleanA11RetestCandidate(disposition, observation)) return roleText.blocker.candidateAndIndexUnverified;
   const owner = operationsTasks(view).children.find(child => child.taskId === disposition.childTask.taskId
     && child.roleId === disposition.childTask.roleId && child.workOrder?.digest === disposition.workOrderDigest);
   if (!owner?.workOrder || !disposition.retest) return roleText.blocker.ownerAndOrderUnverified;
@@ -49,17 +107,12 @@ export async function reconcileDesktopA11Disposition(durable: DesktopDurableWork
   if (!parked()) return;
   if (prior.retest) {
     const fresh = await observeA11Git(projectRoot);
-    const child = operationsTasks(view).children.find(task => task.taskId === prior.childTask.taskId);
-    const paths = child?.workOrder?.paths;
-    const owner = child && paths && await preflightDesktopImplementationOwner(projectRoot, child.roleId, paths, deps);
-    const runtime = view.metadata.runtime;
-    const unavailable = !owner?.ok || !paths ? roleText.blocker.ownerAndWriteSetUnverified
-      : prior.retest.pendingReportReview ? undefined
-        : !isRuntimeKind(runtime) || runtime === "demo" || !deps.shellGate && (!deps.shellArming || !deps.shellOperatorChannel)
-        ? roleText.blocker.governedShellUnassembled
-        : !deps.readDurableReports ? roleText.blocker.formalHandbackUnassembled : undefined;
+    const isolation = exhaustedA11Retest(prior) && !prior.isolatedRecovery && !prior.confirmation && !prior.retest.pendingReportReview
+      ? await preflightDesktopA11IsolatedRecovery(view, prior, deps, fresh) : undefined;
+    const unavailable = isolation === undefined ? await a11RetestHostBlocker(view, prior, deps) : isolation.ok ? undefined : isolation.message;
     const observed = await store.observeA11Disposition(ref, prior.key,
-      sameA11GitSnapshot(prior.observation, fresh) ? prior.observation : fresh, () => !!parked(), { unavailable });
+      sameA11GitSnapshot(prior.observation, fresh) ? prior.observation : fresh, () => !!parked(),
+      { unavailable, ...(isolation?.ok ? { isolatedRetest: isolation.value } : {}) });
     const active = parked();
     if (!observed.ok || !active) return;
     const current = () => {
@@ -142,6 +195,7 @@ export async function openWorkflowStopConfirmation(durable: DesktopDurableWorkfl
   const parked = (await store.listProjections(projectRoot)).filter(view => view.status === "waiting" && view.engine === "healthy"
     && (view.a11Disposition?.state === "parked" || !!view.blockedRouting?.a12bPrepareKey)
     && (view.blockedRouting?.decision?.option === "wait" || view.a11Disposition?.confirmation === "stop"
+      || exhaustedA11Retest(view.a11Disposition) && view.blockedRouting?.options.some(option => option.id === "stop")
       || view.acceptanceWorkspace?.preparation?.confirmation === "stop"));
   if (!isCurrent() || parked.length !== 1) return { ok: false, code: "workflow-stop-unavailable",
     message: mainT("main.durableWorkflow.blocker.stopConfirmationUnavailable") };
@@ -439,7 +493,7 @@ export async function openWorkflowBlockedScopeReply(
   const store = await durable.store();
   const blocked = (await store.listProjections(projectRoot)).filter(view => {
     const scope = view.blockedRouting;
-    return view.status === "waiting" && view.engine === "healthy" && scope && !scope.resumePending
+    return view.status === "waiting" && view.engine === "healthy" && scope && !scope.resumePending && !exhaustedA11Retest(view.a11Disposition)
       && (scope.decision?.option === "wait" && !!scope.replyRequest
         || !scope.decision && (scope.options.length > 0 || !!scope.replyRequest));
   });
@@ -542,6 +596,8 @@ export async function presentBlockedScopeCard(input: {
   customer: DesktopCustomerInputFn;
   executeDecision?: ChiefDecisionExecutor;
   isRegistered: () => boolean;
+  preflightIsolatedRetest?: (view: DurableProjection, disposition: DurableA11Disposition,
+    observation: DurableA11GitObservation) => Promise<DurableResult<DurableA11IsolatedRetestPreflight>>;
   explicit?: true;
 }): Promise<boolean> {
   const { durable, view, chief, customer, executeDecision, isRegistered, explicit } = input;
@@ -558,11 +614,13 @@ export async function presentBlockedScopeCard(input: {
     ? view.acceptanceWorkspace.preparation : undefined;
   const evidence = scope.evidenceAuditKey ? view.evidenceAudit : undefined;
   const confirmation = disposition?.confirmation === "stop" || preparation?.confirmation === "stop";
-  const wait = explicit && scope.decision?.option === "wait" ? scope.decision : undefined;
-  const afterReply = explicit && !scope.decision && !confirmation ? scope.reply : undefined;
-  const replyBinding = !confirmation && !afterReply ? scope.replyRequest : undefined;
-  const options = wait ? [] : scope.options;
-  if (scope.decision && (!wait || !replyBinding) || scope.reply && !afterReply || !options.length && !replyBinding) return false;
+  const exhausted = exhaustedA11Retest(disposition);
+  const wait = explicit && !exhausted && scope.decision?.option === "wait" ? scope.decision : undefined;
+  const afterReply = explicit && !exhausted && !scope.decision && !confirmation ? scope.reply : undefined;
+  const replyBinding = !exhausted && !confirmation && !afterReply ? scope.replyRequest : undefined;
+  const options = wait ? [] : exhausted ? scope.options.filter(option => option.id === "stop"
+    || !confirmation && option.id === A11_ISOLATED_RETEST_OPTION && !!input.preflightIsolatedRetest) : scope.options;
+  if (scope.decision && (!wait || !replyBinding) || !exhausted && scope.reply && !afterReply || !options.length && !replyBinding) return false;
   const customerOnly = confirmation || !!afterReply;
   const item = disposition && view.pendingTasks?.find(task => task.taskId === disposition.childTask.taskId);
   const visiblePaths = disposition?.observation.stagedPaths.filter(file =>
@@ -601,7 +659,7 @@ export async function presentBlockedScopeCard(input: {
       const live = currentScope();
       return !!live && (wait ? live.decision?.option === "wait" && live.decision.requestId === wait.requestId
         && live.decision.digest === wait.digest && live.decision.generation === wait.generation : !live.decision)
-        && (afterReply ? live.reply?.requestId === afterReply.requestId : !live.reply)
+        && (exhausted || (afterReply ? live.reply?.requestId === afterReply.requestId : !live.reply))
         && (!replyBinding || live.replyRequest?.requestId === replyBinding.requestId
           && live.replyRequest.digest === replyBinding.digest && live.replyRequest.generation === replyBinding.generation);
     };
@@ -622,7 +680,10 @@ export async function presentBlockedScopeCard(input: {
         const fresh = await observeA11Git(projectRoot, disposition.recovery?.paths);
         if (!current()) return false;
         const actual = sameA11GitSnapshot(disposition.observation, fresh) ? disposition.observation : fresh;
-        const refreshed = await store.observeA11Disposition(ref, disposition.key, actual, current);
+        const isolated = exhausted && !disposition.isolatedRecovery && !confirmation && !disposition.retest?.pendingReportReview
+          ? await input.preflightIsolatedRetest?.(view, disposition, fresh) : undefined;
+        const refreshed = await store.observeA11Disposition(ref, disposition.key, actual, current,
+          isolated?.ok ? { isolatedRetest: isolated.value } : isolated ? { unavailable: isolated.message } : undefined);
         if (refreshed.ok && !current()) durable.activate();
         return refreshed.ok && current();
       }
@@ -640,6 +701,7 @@ export async function presentBlockedScopeCard(input: {
     const titleKey = confirmation ? "main.durableWorkflow.blocker.confirmStopTitle" : disposition
       ? disposition.retest ? "main.durableWorkflow.blocker.a11MissingSelfTestReceiptTitle" : "main.durableWorkflow.blocker.a11GitBlockTitle"
       : "main.durableWorkflow.blocker.acceptanceBlockTitle";
+    const title = (t: MainTranslate) => wait ? "回复当前阻塞" : exhausted && !confirmation ? roleText.blocker.a11IsolatedDispositionTitle : t(titleKey);
     const preview = (t: MainTranslate) => {
       const basis = t("main.durableWorkflow.blocker.decisionBasis", {
         step: view.stepName, attempt: view.attempt, path: scope.document.path, sha256: scope.document.sha256,
@@ -655,7 +717,10 @@ export async function presentBlockedScopeCard(input: {
         ...(disposition.retest ? [t("main.durableWorkflow.blocker.a11RemainingRequirements", {
           requirements: implementationTestRulesText(disposition.retest.missingRequirements),
         })] : []),
-        t("main.durableWorkflow.blocker.stopWhileWaiting", { command: A11_STOP_COMMAND }),
+        exhausted ? "\n" + (disposition.isolatedRecovery ? roleText.blocker.a11IsolatedDispositionConsumed
+          : options.some(option => option.id === A11_ISOLATED_RETEST_OPTION) ? roleText.blocker.a11IsolatedDispositionAvailable
+            : roleText.blocker.a11IsolatedDispositionUnavailable)
+          : t("main.durableWorkflow.blocker.stopWhileWaiting", { command: A11_STOP_COMMAND }),
       ].join("") + replyHint;
       if (preparation) {
         const { rework } = preparation;
@@ -673,7 +738,7 @@ export async function presentBlockedScopeCard(input: {
     const replyOption = { id: BLOCKED_SCOPE_REPLY_OPTION, label: "直接回复",
       description: "只发送一段给当前责任方的话，将回复原文写入 reason。" };
     const request: CustomerInputRequest = { kind: "choice", cardKind: BLOCKED_SCOPE_CARD_KIND, application: true, sourceRoleId: "application",
-      flowId: view.flowId, title: wait ? "回复当前阻塞" : mainT(titleKey),
+      flowId: view.flowId, title: title(mainT),
       question: preparation ? workspacePreparationSummary(view) ?? scope.reason : mainT("main.durableWorkflow.blocker.decisionRequired", { reason: scope.reason }),
       preview: preview(mainT),
       options: [...options.map(option => ({ id: option.id, label: option.label, description: option.impact })),
@@ -684,7 +749,7 @@ export async function presentBlockedScopeCard(input: {
         ...(customerOnly ? { customerOnly: true } : {}),
         host: !customerOnly && executeDecision ? {
         execute: (context, ...args) => executeDecision({
-          ...context, request: { ...context.request, question: workflowDecisionT(titleKey) },
+          ...context, request: { ...context.request, question: title(workflowDecisionT) },
         }, ...args),
         prepare: async () => {
           if (!await materialsCurrent()) throw new Error(roleText.blocker.decisionEvidenceChanged);
@@ -707,9 +772,11 @@ export async function presentBlockedScopeCard(input: {
           return { ok: false, stale: !current(), message: mainT("main.durableWorkflow.blocker.validProjectOptionRequired") };
         }
         const address = { requestId, digest, generation, provenance: durableDecisionProvenance(generation, delegated) };
+        const preflight = option === A11_ISOLATED_RETEST_OPTION && disposition && input.preflightIsolatedRetest;
         const result = await store.decideBlockedScopeChange(ref, replyText !== undefined
           ? { ...address, kind: "reply", text: replyText }
-          : { ...address, option: option!, ...(afterReply ? { afterReply: afterReply.requestId } : {}) }, authorized);
+          : { ...address, option: option!, ...(afterReply ? { afterReply: afterReply.requestId } : {}) }, authorized,
+        preflight ? async () => preflight(view, disposition, await observeA11Git(projectRoot, disposition.recovery?.paths)) : undefined);
         if (!result.ok) return { ok: false, stale: !current(), message: result.message };
         durable.activate();
         return { ok: true, decisionId: requestId };

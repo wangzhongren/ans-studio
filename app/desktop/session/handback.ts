@@ -31,7 +31,7 @@ import type { RuntimeKind } from "../../../src/common/shared/runtime-shared.ts";
 import type { RuntimeLiveReportViewV1, RuntimeReportSnapshotV1, TaskStateEvent } from "../../../src/model/runtime.ts";
 import type { GovernanceModel } from "../../../src/model/role.ts";
 import { mainT } from "../i18n.ts";
-import { a11ResumeKey, evidenceOperatorBinding, isOperationsParentEffect, operationsTasks, operationsWakeKey, parkDesktopA11Disposition, workflowTaskEffectMatches, workflowWrittenReviewEvidence } from "../durable-workflow-a.ts";
+import { a11ResumeKey, evidenceOperatorBinding, isOperationsParentEffect, operationsTasks, operationsWakeKey, parkDesktopA11Disposition, workflowTaskBindingMatches, workflowTaskEffectMatches, workflowWrittenReviewEvidence } from "../durable-workflow-a.ts";
 import { recordAcceptanceEnvironmentReport, recoveryWakeKey } from "../durable-acceptance-environment.ts";
 import { readCollectionEvidence } from "../durable-acceptance-workspace.ts";
 import { verifyDurableTaskCommit } from "../workflow-git.ts";
@@ -847,6 +847,7 @@ export class Handback {
     const { ref, task, projectRoot, status } = projection;
     if (!durable || !read || status !== "waiting") return;
     const store = await durable.store();
+    const registration = this.deps.getRegisteredProjectLifecycle?.(projectRoot);
     if (projection.schema === 2) {
       const revision = projection.documentRevision;
       if (revision && revision.status !== "resumed") {
@@ -897,20 +898,40 @@ export class Handback {
         const runtime = effect?.intent.expected?.runtime;
         if (!effect || !isRuntimeKind(runtime) || roleBusy(item.roleId, runtime)) continue;
         const turnId = effect.result?.result?.turnId;
+        const isolated = resumedOwner?.isolatedRecovery;
         const currentRetest = () => {
-          const active = store.lookup(ref)?.a11Disposition;
-          return !!resumedOwner?.retest && active?.key === resumedOwner.key && active.state === "resumed"
-            && active.generation === resumedOwner.generation && !roleBusy(item.roleId, runtime);
+          const live = store.lookup(ref);
+          const active = live?.a11Disposition;
+          if (!resumedOwner?.retest || active?.key !== resumedOwner.key || active.state !== "resumed"
+            || active.generation !== resumedOwner.generation || roleBusy(item.roleId, runtime)) return false;
+          if (!isolated) return true;
+          if (!registration || this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId !== registration.selectionId
+            || live?.status !== "waiting" || live.engine !== "healthy" || live.stepId !== projection.stepId || live.attempt !== projection.attempt
+            || this.taskHandbackCommits.has(`${projectRoot}\0${item.taskId}`)
+            || !live.pendingTasks?.some(task => task.state === "pending" && !task.report && workflowTaskEffectMatches(effect, task))) return false;
+          const sent = store.listEffects(ref, "model-send").find(row => row.intent.key === effect.intent.key && row.token === effect.token);
+          if (!sent || sent.result?.result?.turnId !== turnId
+            || sent.state !== effect.state && !(effect.state === "claimed" && sent.state === "unknown")) return false;
+          return !store.listCapabilityEvents(ref).some(({ event, receipt }) => receipt.state !== "ignored"
+            && event.stepId === item.stepId && event.attempt === item.attempt && event.flowId === item.flowId
+            && event.input.kind === "task-report" && event.input.recoveryKey === active.key
+            && event.source.roleId === item.roleId && (turnId === undefined || event.source.originId === turnId)
+            && workflowTaskBindingMatches(event.input.task, item.task));
         };
+        if (isolated && !currentRetest()) continue;
         const directProduct = isDirectProductCapability(item.capability);
         const matches = (directProduct || resumedOwner?.retest) && typeof turnId !== "string" ? [] : (await read({ projectRoot, runtime, roleId: item.roleId })).filter(report => report.taskId === item.taskId
           && (report.origin === "submitted-report" || !operationsParent && !recoveryParent && !resumedOwner && (directProduct || projection.workflowOwnedDispatch) && report.status !== "completed")
           && (!resumedOwner?.retest || report.source.roleId === item.roleId && report.source.runtime === runtime)
           && (typeof turnId !== "string" || turnId === report.source.turnId));
+        if (isolated && !currentRetest()) continue;
         if (matches.length !== 1) {
           if (resumedOwner?.retest) {
-            if (effect.state === "claimed" && currentRetest()) await store.settleEffect(ref, { key: effect.intent.key, token: effect.token,
-              outcome: "unknown", evidence: "The recorded A11 retest send claim has no live runtime or uniquely matching durable report." });
+            if (effect.state === "claimed" && currentRetest()) {
+              const settled = await store.settleEffect(ref, { key: effect.intent.key, token: effect.token,
+                outcome: "unknown", evidence: "The recorded A11 retest send claim has no live runtime or uniquely matching durable report." });
+              if (isolated && !settled.ok) continue;
+            }
             const reason = typeof turnId === "string" ? "同候选补测回合已结束，缺少唯一可核验的正式回交。"
               : "同候选补测送达已进入执行边界，无法核对实际回合。";
             const failed = await store.failA11Retest(ref, resumedOwner.key, reason, currentRetest);
