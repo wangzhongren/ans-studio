@@ -3,6 +3,16 @@ import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
+import type { DurableBlockedScopeReply, DurableEffectIntent } from '../../../src/model/durable-workflow.ts';
+import { digest } from '../../../src/provider/durable-workflow/public.ts';
+
+export function blockedReplyEffect(reply: DurableBlockedScopeReply): DurableEffectIntent {
+  return {
+    key: reply.effectKey, kind: 'model-send', stepId: reply.origin.stepId, attempt: reply.origin.attempt,
+    task: reply.target, requestId: reply.requestId, snapshotDigest: reply.digest,
+    expected: { roleId: reply.target.roleId, inputDigest: digest(reply.deliveryText) },
+  };
+}
 
 export async function pathAV8Source(): Promise<string> {
   const source = await readFile(new URL('../../../docs/workflows/path-a.yaml', import.meta.url), 'utf8');

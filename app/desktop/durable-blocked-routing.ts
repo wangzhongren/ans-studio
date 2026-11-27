@@ -7,9 +7,9 @@ import type { DurableA11Disposition, DurableImplementationItem, DurablePendingTa
 import type { CustomerInputRequest, ImplementationSelfTestObservation } from "../../src/model/runtime.ts";
 import type { ImplementationRetestGuard } from "../../src/pipeline/orchestration/run-role.ts";
 import { implementationTestRulesText, verifyImplementationRetestInputs } from "../../src/pipeline/orchestration/durable-workflow.ts";
-import { BLOCKED_SCOPE_CARD_KIND, durableDecisionProvenance, type ChiefDecisionExecutor, type DesktopCustomerInputFn } from "./customer-input.ts";
+import { BLOCKED_SCOPE_CARD_KIND, BLOCKED_SCOPE_REPLY_OPTION, durableDecisionProvenance, type ChiefDecisionExecutor, type DesktopCustomerInputFn } from "./customer-input.ts";
 import { a11ResumeKey, graphTurn, operationsTasks, preflightDesktopImplementationOwner, workflowTaskEffectMatches } from "./durable-workflow-a.ts";
-import { durableHash, workspacePreparationSummary, type DesktopDurableWorkflow } from "./durable-workflow.ts";
+import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableHash, workspacePreparationSummary, type DesktopDurableWorkflow } from "./durable-workflow.ts";
 import type { SessionManagerDeps } from "./session/contracts/deps.ts";
 import type { LiveSession } from "./session/contracts/session-types.ts";
 import { isRuntimeKind } from "./runtime-config.ts";
@@ -19,6 +19,7 @@ import { mainT, type MainTranslate } from "./i18n.ts";
 import roleText from "./durable-workflow-role-text.json" with { type: "json" };
 
 export const A11_STOP_COMMAND = roleText.blocker.stopCommand;
+export const BLOCKED_SCOPE_REPLY_COMMAND = "/回复当前阻塞";
 const workflowDecisionT = createTranslator("zh-CN");
 
 async function unavailableA11RetestCommand(projectRoot: string, candidateOid: string, modulePaths: readonly string[],
@@ -221,7 +222,8 @@ export async function holdDesktopUnavailableAssessment(durable: DesktopDurableWo
       && live.pendingTasks?.some(task => task.taskId === pending.taskId && task.roleId === pending.roleId && task.state === "pending") === true;
   };
   if (!isCurrent()) return true;
-  if (store.listEffects(view.ref, "model-send").some(effect => workflowTaskEffectMatches(effect, pending))) return false;
+  if (store.listEffects(view.ref, "model-send").some(effect => !effect.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX)
+    && workflowTaskEffectMatches(effect, pending))) return false;
   if (!pending.reviewWritePath || !view.baseline) {
     await notice("workflow-verification-capabilities-missing", mainT("main.durableWorkflow.blocker.verificationBaselineOrOwnerUnverified"));
     return true;
@@ -431,7 +433,7 @@ export function desktopImplementationRetestGuard(durable: DesktopDurableWorkflow
   };
 }
 
-type OpenScope = { requestId: string; controller: AbortController };
+type OpenScope = { requestId: string; controller: AbortController; current?: () => boolean };
 const cards = new WeakMap<DesktopDurableWorkflow, Map<string, OpenScope>>();
 
 export function closeBlockedScopeCard(durable: DesktopDurableWorkflow, projectRoot: string): void {
@@ -439,6 +441,30 @@ export function closeBlockedScopeCard(durable: DesktopDurableWorkflow, projectRo
   const card = registered?.get(projectRoot);
   registered?.delete(projectRoot);
   card?.controller.abort();
+}
+
+export function retireStaleBlockedScopeCard(durable: DesktopDurableWorkflow, projectRoot: string): void {
+  const card = cards.get(durable)?.get(projectRoot);
+  if (card?.current && !card.current()) closeBlockedScopeCard(durable, projectRoot);
+}
+
+export async function openWorkflowBlockedScopeReply(
+  durable: DesktopDurableWorkflow, projectRoot: string, customer: DesktopCustomerInputFn | undefined,
+  executeDecision: (runtime: unknown) => ChiefDecisionExecutor | undefined, isCurrent: () => boolean,
+): Promise<DurableResult<true>> {
+  const store = await durable.store();
+  const blocked = (await store.listProjections(projectRoot)).filter(view => {
+    const scope = view.blockedRouting;
+    return view.status === "waiting" && view.engine === "healthy" && scope && !scope.resumePending
+      && (scope.decision?.option === "wait" && !!scope.replyRequest
+        || !scope.decision && (scope.options.length > 0 || !!scope.replyRequest));
+  });
+  if (customer && isCurrent() && blocked.length === 1) {
+    const view = blocked[0]!;
+    if (await presentBlockedScopeCard({ durable, view, chief: "chief", customer, isRegistered: isCurrent,
+      executeDecision: executeDecision(view.metadata.runtime), explicit: true })) return { ok: true, value: true };
+  }
+  return { ok: false, code: "workflow-blocked-reply-unavailable", message: "当前项目没有唯一可打开的阻塞回复或处置卡。" };
 }
 
 /** B2 keeps the existing main-window choice surface and binds a separate evidence write range to the original scope. */
@@ -532,50 +558,71 @@ export async function presentBlockedScopeCard(input: {
   customer: DesktopCustomerInputFn;
   executeDecision?: ChiefDecisionExecutor;
   isRegistered: () => boolean;
-}): Promise<void> {
-  const { durable, view, chief, customer, executeDecision, isRegistered } = input;
+  explicit?: true;
+}): Promise<boolean> {
+  const { durable, view, chief, customer, executeDecision, isRegistered, explicit } = input;
   const scope = view.blockedRouting;
-  if (scope?.kind !== "scope-change" || scope.decision || !isRegistered()) return;
+  if (scope?.kind !== "scope-change" || !isRegistered()) return false;
   const review = view.assessmentDisposition;
   const assessment = review?.kind === "scope" && (review.task.taskId === scope.origin.task.taskId
     || view.action === "operations-implementation" && view.attempt === review.task.stageAttempt + 1
       && scope.evidenceCompromise && review.scopeRevision && scope.candidateOid === review.basis.candidateOid
       && scope.document.path === review.basis.standard.path && scope.document.sha256 === review.basis.standard.sha256) ? review : undefined;
-  if (assessment && !assessment.notified) return;
+  if (assessment && !assessment.notified) return false;
   const disposition = scope.a11DispositionKey && view.a11Disposition?.key === scope.a11DispositionKey ? view.a11Disposition : undefined;
   const preparation = scope.a12bPrepareKey && view.acceptanceWorkspace?.preparation?.prepareKey === scope.a12bPrepareKey
     ? view.acceptanceWorkspace.preparation : undefined;
   const evidence = scope.evidenceAuditKey ? view.evidenceAudit : undefined;
   const confirmation = disposition?.confirmation === "stop" || preparation?.confirmation === "stop";
+  const wait = explicit && scope.decision?.option === "wait" ? scope.decision : undefined;
+  const afterReply = explicit && !scope.decision && !confirmation ? scope.reply : undefined;
+  const replyBinding = !confirmation && !afterReply ? scope.replyRequest : undefined;
+  const options = wait ? [] : scope.options;
+  if (scope.decision && (!wait || !replyBinding) || scope.reply && !afterReply || !options.length && !replyBinding) return false;
+  const customerOnly = confirmation || !!afterReply;
   const item = disposition && view.pendingTasks?.find(task => task.taskId === disposition.childTask.taskId);
   const visiblePaths = disposition?.observation.stagedPaths.filter(file =>
     item?.workOrder?.paths.some(allowed => file === allowed || allowed.endsWith("/") && file.startsWith(allowed))).slice(0, 32) ?? [];
   const { projectRoot, ref } = view;
-  const { requestId, digest, generation } = scope.binding;
+  const binding = wait ? replyBinding! : scope.binding;
+  const { requestId, digest, generation } = binding;
+  const transportId = afterReply ? `${requestId}:options-after-reply` : requestId;
   let registered = cards.get(durable);
   if (!registered) {
     registered = new Map();
     cards.set(durable, registered);
   }
-  if (registered.get(projectRoot)?.requestId === requestId) return;
+  if (registered.get(projectRoot)?.requestId === transportId) return true;
   closeBlockedScopeCard(durable, projectRoot);
   const controller = new AbortController();
-  const card = { requestId, controller };
+  const card: OpenScope = { requestId: transportId, controller };
   registered.set(projectRoot, card);
   const release = () => {
     if (registered.get(projectRoot) === card) registered.delete(projectRoot);
   };
   try {
     const store = await durable.store();
-    const current = () => {
-      if (controller.signal.aborted || !isRegistered() || registered.get(projectRoot) !== card) return false;
+    const currentScope = () => {
       const live = store.lookup(ref);
       const liveScope = live?.blockedRouting;
       return live?.status === "waiting" && live.engine === "healthy" && live.stepId === view.stepId && live.attempt === view.attempt
-        && liveScope?.kind === "scope-change" && !liveScope.decision && liveScope.binding.requestId === requestId
-        && liveScope.binding.digest === digest && liveScope.binding.generation === generation && liveScope.governanceDigest === scope.governanceDigest
-        && (!assessment || live.assessmentDisposition?.key === assessment.key && live.assessmentDisposition.notified === true);
+        && liveScope?.kind === "scope-change" && liveScope.binding.requestId === scope.binding.requestId
+        && liveScope.binding.digest === scope.binding.digest && liveScope.binding.generation === scope.binding.generation
+        && liveScope.governanceDigest === scope.governanceDigest
+        && (!assessment || live.assessmentDisposition?.key === assessment.key && live.assessmentDisposition.notified === true)
+        ? liveScope : undefined;
     };
+    const current = () => {
+      if (controller.signal.aborted || !isRegistered() || registered.get(projectRoot) !== card) return false;
+      const live = currentScope();
+      return !!live && (wait ? live.decision?.option === "wait" && live.decision.requestId === wait.requestId
+        && live.decision.digest === wait.digest && live.decision.generation === wait.generation : !live.decision)
+        && (afterReply ? live.reply?.requestId === afterReply.requestId : !live.reply)
+        && (!replyBinding || live.replyRequest?.requestId === replyBinding.requestId
+          && live.replyRequest.digest === replyBinding.digest && live.replyRequest.generation === replyBinding.generation);
+    };
+    card.current = () => current() || !!replyBinding && isRegistered()
+      && currentScope()?.reply?.requestId === replyBinding.requestId;
     const materialsCurrent = async () => {
       if (!current()) return false;
       if (assessment) {
@@ -605,7 +652,7 @@ export async function presentBlockedScopeCard(input: {
       const checked = await store.readEvidence(projectRoot, scope.document.path);
       return checked.ok && checked.value.sha256 === scope.document.sha256 && current();
     };
-    if (!await materialsCurrent()) { release(); return; }
+    if (!await materialsCurrent()) { release(); return false; }
     const titleKey = confirmation ? "main.durableWorkflow.blocker.confirmStopTitle" : disposition
       ? disposition.retest ? "main.durableWorkflow.blocker.a11MissingSelfTestReceiptTitle" : "main.durableWorkflow.blocker.a11GitBlockTitle"
       : "main.durableWorkflow.blocker.acceptanceBlockTitle";
@@ -614,7 +661,9 @@ export async function presentBlockedScopeCard(input: {
         step: view.stepName, attempt: view.attempt, path: scope.document.path, sha256: scope.document.sha256,
       }) + (scope.candidateOid ? t("main.durableWorkflow.blocker.candidateCommit", { candidate: scope.candidateOid }) : "")
         + (assessment ? `\n${roleText.dispatch.assessmentDispositionReportLabel} ${assessment.reportDocument.path} (${assessment.reportDocument.sha256})\n` : "");
+      const replyHint = replyBinding ? `\n等待期间可在当前项目幕僚输入框输入 ${BLOCKED_SCOPE_REPLY_COMMAND}。` : "";
       if (disposition) return basis + [
+        ...(wait ? ["\n原处置：保留原标准并等待。\n"] : []),
         t("main.durableWorkflow.blocker.a11BlockedWorkItem", {
           workItem: item?.workItemId ?? disposition.childTask.taskId, roleId: disposition.childTask.roleId, branch: disposition.branch,
         }),
@@ -623,7 +672,7 @@ export async function presentBlockedScopeCard(input: {
           requirements: implementationTestRulesText(disposition.retest.missingRequirements),
         })] : []),
         t("main.durableWorkflow.blocker.stopWhileWaiting", { command: A11_STOP_COMMAND }),
-      ].join("");
+      ].join("") + replyHint;
       if (preparation) {
         const { rework } = preparation;
         return basis + t("main.durableWorkflow.blocker.preparationObservation", {
@@ -631,22 +680,25 @@ export async function presentBlockedScopeCard(input: {
           rework: rework ? t("main.durableWorkflow.blocker.candidatePreparationRework", {
             workItem: rework.workItemId, roleId: rework.ownerTask.roleId, paths: rework.paths.join("、"),
           }) : "",
-        });
+        }) + (wait ? "\n原处置：保留原标准并等待。" : "") + replyHint;
       }
-      if (evidence) return basis + evidenceScopePreview(view, scope, t);
+      if (evidence) return basis + evidenceScopePreview(view, scope, t) + replyHint;
       return basis + t(scope.options.some(option => option.id === "revise")
-        ? "main.durableWorkflow.blocker.requestRevisionNextAction" : "main.durableWorkflow.blocker.originalRevisionEntryUnavailable");
+        ? "main.durableWorkflow.blocker.requestRevisionNextAction" : "main.durableWorkflow.blocker.originalRevisionEntryUnavailable") + replyHint;
     };
+    const replyOption = { id: BLOCKED_SCOPE_REPLY_OPTION, label: "直接回复",
+      description: "只发送一段给当前责任方的话，将回复原文写入 reason。" };
     const request: CustomerInputRequest = { kind: "choice", cardKind: BLOCKED_SCOPE_CARD_KIND, application: true, sourceRoleId: "application",
-      flowId: view.flowId, title: mainT(titleKey),
+      flowId: view.flowId, title: wait ? "回复当前阻塞" : mainT(titleKey),
       question: preparation ? workspacePreparationSummary(view) ?? scope.reason : mainT("main.durableWorkflow.blocker.decisionRequired", { reason: scope.reason }),
       preview: preview(mainT),
-      options: scope.options.map(option => ({ id: option.id, label: option.label, description: option.impact })) };
+      options: [...options.map(option => ({ id: option.id, label: option.label, description: option.impact })),
+        ...(replyBinding ? [replyOption] : [])] };
     const runtime = isRuntimeKind(view.metadata.runtime) ? view.metadata.runtime : undefined;
-    void Promise.resolve(customer(request, { roleId: chief, runtime, projectRoot, requestId, sessionSignal: controller.signal,
+    void Promise.resolve(customer(request, { roleId: chief, runtime, projectRoot, requestId: transportId, sessionSignal: controller.signal,
       governanceModel: "trio", durableDecision: { cardKind: BLOCKED_SCOPE_CARD_KIND, generation,
-        ...(confirmation ? { customerOnly: true } : {}),
-        host: !confirmation && executeDecision ? {
+        ...(customerOnly ? { customerOnly: true } : {}),
+        host: !customerOnly && executeDecision ? {
         execute: (context, ...args) => executeDecision({
           ...context, request: { ...context.request, question: workflowDecisionT(titleKey) },
         }, ...args),
@@ -654,22 +706,32 @@ export async function presentBlockedScopeCard(input: {
           if (!await materialsCurrent()) throw new Error(roleText.blocker.decisionEvidenceChanged);
           const documents = assessment ? [scope.document, assessment.reportDocument] : [scope.document];
           return { baseDigest: digest, isCurrent: materialsCurrent, evidenceRefs: documents.map(file => ({ ...file, snapshotId: digest })),
-            context: JSON.stringify({ reason: scope.reason, origin: scope.origin, preview: preview(workflowDecisionT), options: scope.options }) };
+            context: JSON.stringify({ reason: scope.reason, origin: scope.origin, preview: preview(workflowDecisionT),
+              options: replyBinding ? [...options, replyOption] : options }) };
         },
       } : undefined },
       persistWorkflowDecision: async (answer, delegated, isMainFrameCurrent) => {
-        const authorized = () => current() && (delegated ? delegated.isCurrent() : isMainFrameCurrent?.() === true);
-        const option = answer.kind === "choice" && answer.selected.length === 1 ? scope.options.find(item => item.id === answer.selected[0])?.id : undefined;
-        if (!option || confirmation && delegated || !authorized() || !await materialsCurrent() || !authorized()) {
+        const sourceCurrent = () => isRegistered() && (delegated ? delegated.isCurrent() : isMainFrameCurrent?.() === true);
+        const replyText = replyBinding && answer.kind === "choice" && answer.selected.length === 1
+          && answer.selected[0] === BLOCKED_SCOPE_REPLY_OPTION ? answer.replyText : undefined;
+        const option = answer.kind === "choice" && answer.replyText === undefined && answer.selected.length === 1
+          ? options.find(item => item.id === answer.selected[0])?.id : undefined;
+        const replay = () => !delegated && replyText !== undefined && currentScope()?.reply?.requestId === requestId;
+        const authorized = () => sourceCurrent() && (current() || replay());
+        if ((!option && replyText === undefined) || customerOnly && delegated || !authorized()
+          || !replay() && !await materialsCurrent() || !authorized()) {
           return { ok: false, stale: !current(), message: mainT("main.durableWorkflow.blocker.validProjectOptionRequired") };
         }
-        const result = await store.decideBlockedScopeChange(ref, { requestId, digest, generation, option,
-          provenance: durableDecisionProvenance(generation, delegated) }, authorized);
+        const address = { requestId, digest, generation, provenance: durableDecisionProvenance(generation, delegated) };
+        const result = await store.decideBlockedScopeChange(ref, replyText !== undefined
+          ? { ...address, kind: "reply", text: replyText }
+          : { ...address, option: option!, ...(afterReply ? { afterReply: afterReply.requestId } : {}) }, authorized);
         if (!result.ok) return { ok: false, stale: !current(), message: result.message };
         durable.activate();
         return { ok: true, decisionId: requestId };
       },
     })).catch(() => undefined).finally(release);
+    return true;
   } catch (error) {
     release();
     throw error;

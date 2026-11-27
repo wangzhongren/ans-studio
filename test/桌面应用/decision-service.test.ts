@@ -10,7 +10,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { createCustomerInputChannel, evaluateDecisionCardRequest, buildMergeMainCardRequest, BLOCKED_SCOPE_CARD_KIND, DOCUMENT_REVISION_OPTIONS,
+import { createCustomerInputChannel, evaluateDecisionCardRequest, buildMergeMainCardRequest, BLOCKED_SCOPE_CARD_KIND, BLOCKED_SCOPE_REPLY_OPTION, DOCUMENT_REVISION_OPTIONS,
   MERGE_MAIN_OPTION_IDS, type DesktopCustomerInputFn, type OperatorJudgeResultPayload, type OperatorRequestPayload, type ChiefDecisionHost } from "../../app/desktop/customer-input.ts";
 import { presentB2EvidenceScopeCard } from "../../app/desktop/durable-blocked-routing.ts";
 import type { DesktopDurableWorkflow } from "../../app/desktop/durable-workflow.ts";
@@ -19,7 +19,7 @@ import { WORKFLOW_START_OPTION_IDS } from "../../app/desktop/workflow-chief-star
 import { mainT } from "../../app/desktop/i18n.ts";
 import { createDecisionDelegationSwitch } from "../../app/desktop/interface.ts";
 import { openRoleSession } from "../../src/pipeline/orchestration/run-role.ts";
-import { createDemoRuntimeAdapter } from "../../src/provider/runtime/tools.ts";
+import { buildChiefDecisionTools, createDemoRuntimeAdapter } from "../../src/provider/runtime/tools.ts";
 import { createHash } from "node:crypto";
 import { createFsTrunkStore } from "../../src/provider/trunk/public/trunk-store.ts";
 import { buildRunChangeCard } from "../../src/common/编排/run-manifest.ts";
@@ -220,6 +220,72 @@ test("blocked scope requires an application card and an actual current customer 
   assert.equal(h.judgeCalls(), 0);
 });
 
+test("a reply-only application card accepts only original text from the current main frame", async () => {
+  const { channel, pushed } = channelHarness(false);
+  const text = "  请确认依据。\n\t第二行，原样保存！\r\n";
+  const id = "blocked-scope-reply";
+  let commits = 0;
+  const result = channel.customerInput({ kind: "choice", title: "已挂起", cardKind: BLOCKED_SCOPE_CARD_KIND,
+    sourceRoleId: "application", application: true, options: [{ id: BLOCKED_SCOPE_REPLY_OPTION, label: "直接回复" }] },
+  { ...ctx, requestId: id, durableDecision: { cardKind: BLOCKED_SCOPE_CARD_KIND, generation: 3 },
+    persistWorkflowDecision: async (answer, delegated, current) => {
+      assert.deepEqual(answer, { kind: "choice", selected: [BLOCKED_SCOPE_REPLY_OPTION], replyText: text });
+      assert.equal(delegated, undefined);
+      assert.equal(current?.(), true);
+      commits++;
+      return { ok: true, decisionId: id };
+    } });
+  assert.equal(pushed.length, 1);
+  const respond = (decision: unknown, current = true) => channel.respondDurable({ id, decision }, () => current);
+  for (const invalid of [" \n\t", "abc\u0000", "abc\u0085", "字".repeat(4001)]) {
+    assert.equal((await respond({ kind: "reply", text: invalid }))?.ok, false);
+  }
+  assert.equal((await respond({ kind: "reply", text, selected: ["wait"] }))?.ok, false);
+  assert.equal((await respond({ kind: "choice", selected: [BLOCKED_SCOPE_REPLY_OPTION] }))?.ok, false);
+  assert.equal((await respond({ kind: "reply", text }, false))?.ok, false);
+  assert.equal(commits, 0);
+  assert.equal((await respond({ kind: "reply", text }))?.ok, true);
+  const outcome = await result;
+  assert.equal(outcome?.outcome, "answered");
+  assert.deepEqual(outcome.value?.selected, []);
+  assert.equal(commits, 1);
+});
+
+test("the real bounded chief tool passes a reply through without treating it as a shortcut", async () => {
+  const h = channelHarness(true);
+  const id = "blocked-scope-chief-reply";
+  const hash = "a".repeat(64);
+  const text = " 请提供原证据。\n第二行。 ";
+  let commits = 0;
+  const settled = Promise.withResolvers<{ ok: boolean; message: string }>();
+  const outcome = h.channel.customerInput({ kind: "choice", title: "需要处理", cardKind: BLOCKED_SCOPE_CARD_KIND,
+    sourceRoleId: "application", application: true,
+    options: [{ id: "wait", label: "等待" }, { id: BLOCKED_SCOPE_REPLY_OPTION, label: "直接回复" }] },
+  { ...ctx, requestId: id, durableDecision: { cardKind: BLOCKED_SCOPE_CARD_KIND, generation: 4, host: {
+    prepare: async () => ({ baseDigest: hash, context: "Current evidence", isCurrent: async () => true,
+      evidenceRefs: [{ path: "docs/quality/criteria.md", sha256: hash, snapshotId: hash }] }),
+    execute: async (context, _evidence, decide, signal) => {
+      const [tool] = buildChiefDecisionTools(decide, context);
+      const result = await tool!.handler({ name: tool!.name, args: { requestId: id, baseDigest: hash, delegationRevision: h.delegation.get().revision,
+        disposition: "select", selected: [BLOCKED_SCOPE_REPLY_OPTION], reason: text }, signal });
+      settled.resolve(result);
+    },
+  } }, persistWorkflowDecision: async (answer, delegated) => {
+    assert.deepEqual(answer, { kind: "choice", selected: [BLOCKED_SCOPE_REPLY_OPTION], replyText: text });
+    assert.equal(delegated?.source.reason, text);
+    assert.equal(delegated?.source.actorRoleId, "chief");
+    assert.equal(delegated?.isCurrent(), true);
+    commits++;
+    return { ok: true, decisionId: id };
+  } });
+  const receipt = await settled.promise;
+  assert.equal(receipt.ok, true, receipt.message);
+  assert.equal((await outcome)?.outcome, "answered");
+  assert.equal(commits, 1);
+  assert.equal(h.pushed.length, 0);
+  assert.equal(h.results.length, 0);
+});
+
 test("a customer-opened A11 stop confirmation stays in the main window with delegation enabled", async () => {
   const h = channelHarness(true);
   const requestId = "workflow-a11-explicit-stop";
@@ -237,6 +303,7 @@ test("a customer-opened A11 stop confirmation stays in the main window with dele
       return { ok: true, decisionId: requestId };
     } });
   assert.equal(h.pushed.at(-1)?.id, requestId);
+  assert.equal((await h.channel.respondDurable({ id: requestId, decision: { kind: "reply", text: "停止" } }, () => true))?.ok, false);
   const decision = { id: requestId, decision: { kind: "choice", selected: ["wait"] } };
   assert.equal((await h.channel.respondDurable(decision, () => false))?.ok, false);
   assert.equal((await h.channel.respondDurable(decision, () => true))?.ok, true);
@@ -267,6 +334,7 @@ test("B2 evidence approval uses the existing main-window gateway and exact scope
   const durable = { store: async () => store, activate() { activations++; } } as unknown as DesktopDurableWorkflow;
   await presentB2EvidenceScopeCard({ durable, view, chief: "chief", customer: h.channel.customerInput, isRegistered: () => active });
   assert.equal(h.pushed.at(-1)?.id, binding.requestId);
+  assert.equal((await h.channel.respondDurable({ id: binding.requestId, decision: { kind: "reply", text: "批准" } }, () => true))?.ok, false);
   const decision = { id: binding.requestId, decision: { kind: "choice", selected: ["route"] } };
   assert.equal((await h.channel.respondDurable(decision, () => false))?.ok, false);
   assert.equal(settled, undefined);

@@ -601,6 +601,7 @@ export type DurableCapabilityInput =
   | { kind: 'implementation-self-test'; receipt: DurableImplementationSelfTest }
   | { kind: 'blocked-scope-prepared'; scope: DurableBlockedRoutingProjection }
   | { kind: 'blocked-scope-decided'; decision: DurableBlockedScopeDecisionInput }
+  | { kind: 'blocked-scope-replied'; reply: DurableBlockedScopeReply }
   | { kind: 'blocked-scope-resumed'; requestId: string; evidence: DurableEvidenceRef; verificationCapabilities?: DurableVerificationCapabilitySnapshot;
     evidenceAction?: 'route' | 'compromise' }
   | { kind: 'acceptance-preparation-observed'; observation: DurableAcceptancePreparationObservation }
@@ -971,6 +972,28 @@ export interface DurableBlockedScopeRequest {
 export interface DurableBlockedScopeDecisionInput extends DurableDecisionBinding {
   option: DurableBlockedScopeChoice;
   provenance: DurableDecisionProvenance;
+  afterReply?: string;
+}
+
+export interface DurableBlockedScopeReplyInput extends DurableDecisionBinding {
+  kind: 'reply';
+  text: string;
+  provenance: DurableDecisionProvenance;
+}
+
+export interface DurableBlockedScopeReply extends DurableBlockedScopeReplyInput {
+  ref: DurableInstanceRef;
+  flowId: string;
+  card: DurableDecisionBinding;
+  wait?: DurableBlockedScopeDecisionInput;
+  origin: DurableBlockedRoutingProjection['origin'];
+  document: DurableEvidenceRef;
+  workOrder?: Pick<DurableImplementationWorkOrder, 'digest' | 'paths'>;
+  candidateOid: string;
+  governanceDigest: string;
+  target: DurableTaskBinding;
+  effectKey: string;
+  deliveryText: string;
 }
 
 export interface DurableBlockedRoutingProjection {
@@ -984,6 +1007,8 @@ export interface DurableBlockedRoutingProjection {
   capability?: DurableVerificationCapability;
   options: readonly { id: DurableBlockedScopeChoice; label: string; impact: string }[];
   decision?: DurableBlockedScopeDecisionInput;
+  replyRequest?: DurableDecisionBinding;
+  reply?: DurableBlockedScopeReply;
   resumePending?: true;
   a11DispositionKey?: string;
   a12bPrepareKey?: string;

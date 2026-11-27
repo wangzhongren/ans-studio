@@ -499,7 +499,13 @@ export async function app(f: WorkspaceFixture, model: ReturnType<typeof modelFix
     if (!activated.instanceId) return { ok: false, code: activated.startup?.code ?? "workflow-start-blocked", message: activated.startup?.message ?? "The approved start is blocked." };
     return desktop.getDurableWorkflowProjection({ ...project, instanceId: activated.instanceId });
   }
-  return { desktop, durable, cards, applicationRequests, listing, proposeViaChief, startViaChief, roleStates, watchdogDeliveryNotes,
+  async function operatorResponse(id: string, decision: unknown, isMainFrameCurrent?: () => boolean) {
+    const input = { id, decision };
+    const result = await channel.respondDurable(input, isMainFrameCurrent) ?? await desktop.replayDurableReleaseDecision(input) ?? channel.respond(input);
+    log("customer-receipt", { input, result });
+    return result;
+  }
+  return { desktop, durable, cards, applicationRequests, listing, proposeViaChief, startViaChief, roleStates, watchdogDeliveryNotes, operatorResponse,
     async observeNow(instanceId: string) {
       const current = await durable.find(f.root, instanceId);
       if (current && observer) await observer(current);
@@ -511,10 +517,7 @@ export async function app(f: WorkspaceFixture, model: ReturnType<typeof modelFix
       log("model-network-state-injected", state);
     },
     async respond(id: string, selected: string | readonly string[], isMainFrameCurrent?: () => boolean) {
-      const input = { id, decision: { kind: "choice", selected: typeof selected === "string" ? [selected] : [...selected] } };
-      const result = await channel.respondDurable(input, isMainFrameCurrent) ?? await desktop.replayDurableReleaseDecision(input) ?? channel.respond(input);
-      log("customer-receipt", { input, result });
-      return result;
+      return operatorResponse(id, { kind: "choice", selected: typeof selected === "string" ? [selected] : [...selected] }, isMainFrameCurrent);
     },
     async close() {
       if (watchdogOptions) desktop.stopWatchdog();

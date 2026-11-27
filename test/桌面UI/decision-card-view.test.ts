@@ -39,6 +39,41 @@ test("唯一推荐项进入 recommendedId，但不自动提交", () => {
   assert.equal(view.recommendedId, "b");
 });
 
+test("a reply-enabled blocked scope card hides its transport option and remains answerable without shortcuts", () => {
+  const reply = { id: "reply-text", label: "Reply transport", recommended: true };
+  const shortcut = { id: "wait", label: "Wait" };
+  const request = {
+    kind: "choice", cardKind: "workflow-blocked-scope", application: true,
+    title: "Resolve a blocked workflow", options: [shortcut, reply],
+  };
+  const view = decisionView({ ...payload, request });
+  assert.equal(view.freeReply, true);
+  assert.deepEqual(view.options.map(option => option.id), [shortcut.id]);
+  assert.equal(view.recommendedId, null);
+
+  const onlyReply = decisionView({ ...payload, request: { ...request, options: [reply] } });
+  assert.equal(onlyReply.freeReply, true);
+  assert.equal(onlyReply.answerable, true);
+  assert.deepEqual(onlyReply.options, []);
+
+  const malformed = decisionView({ ...payload, request: { ...request, options: [reply, reply] } });
+  assert.equal(malformed.freeReply, false);
+  assert.equal(malformed.answerable, false);
+  assert.deepEqual(malformed.options, []);
+
+  for (const legacy of [
+    { ...request, options: [{ id: "stop", label: "Stop" }] },
+    { ...request, options: [{ id: "authorize", label: "Authorize B2 evidence" }] },
+    { ...request, application: false, options: [reply] },
+    { ...request, cardKind: "proposal", options: [reply] },
+    { ...request, kind: "confirm", options: [reply] },
+  ]) {
+    const oldView = decisionView({ ...payload, request: legacy });
+    assert.equal(oldView.freeReply, false);
+    assert.deepEqual(oldView.options.map(option => option.id), legacy.options.map(option => option.id));
+  }
+});
+
 const proposalQuestions = Array.from({ length: 13 }, (_, index) => ({
   id: `question-${index}`,
   label: `Question ${index + 1}`,

@@ -5148,6 +5148,12 @@ function directShapeError(value: unknown, schema: Record<string, unknown>, path 
   }
   return undefined;
 }
+function chiefDecisionShapeError(args: Record<string, unknown>, schema: Record<string, unknown>): string | undefined {
+  const error = directShapeError(args, schema);
+  // The bound card schema joins disjoint option sets to their respective reason rules.
+  if (error || !Array.isArray(schema.anyOf)) return error;
+  return schema.anyOf.some(variant => !directShapeError(args, variant)) ? undefined : "args.reason: string";
+}
 function directUnknownResult(name: string): ToolResult {
   return { ok: false, message: `${name}: 结果未知或回执不完整；请按原operation/request核对恢复，不要假设未提交、旧版未变或重复执行。` };
 }
@@ -5267,7 +5273,8 @@ function fixedActivateReceiptResult(args: Record<string, unknown>, value: unknow
     || typeof value.replay !== "boolean" || typeof value.stageCompleted !== "boolean") return directUnknownResult(name);
   return { ok: true, message: `${name}: ${JSON.stringify(value)}` };
 }
-function makeDirectCapabilityTools(options: GovernedToolsOptions, decisionContext?: ChiefDecisionExecutionContext): ExecutableTool[] {
+function makeDirectCapabilityTools(options: GovernedToolsOptions, decisionContext?: ChiefDecisionExecutionContext,
+  decisionSchema?: Record<string, unknown>): ExecutableTool[] {
   type DirectInvoke = (input: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
   const entries: { name: string; roles: readonly string[]; legacy?: DirectInvoke; fixed?: DirectInvoke }[] = [
     { name: SELECT_RUN_CHANGE_TOOL_NAME, roles: ["rapporteur"], ...(options.selectRunChange && { legacy: (input, signal) => options.selectRunChange!(input as unknown as SelectRunChangeInput, signal) }) },
@@ -5289,7 +5296,9 @@ function makeDirectCapabilityTools(options: GovernedToolsOptions, decisionContex
   return entries.filter(entry => entry.legacy !== undefined || entry.fixed !== undefined).map(entry => ({ name: entry.name, async handler(call) {
     if (!entry.roles.includes(options.roleId ?? "")) return { ok: false, message: `${entry.name}: role-not-allowed（身份来自可信scope）。` };
     const fixedMode = entry.fixed !== undefined;
-    const error = directShapeError(call.args, modeShapeSchema(entry.name, fixedMode));
+    const error = entry.name === DECIDE_PENDING_REQUEST_TOOL_NAME && decisionSchema
+      ? chiefDecisionShapeError(call.args, decisionSchema)
+      : directShapeError(call.args, modeShapeSchema(entry.name, fixedMode));
     if (error) return { ok: false, message: `${entry.name}: invalid-arguments ${error}` };
     if (entry.name === DECIDE_PENDING_REQUEST_TOOL_NAME) {
       const selected = call.args.selected;
@@ -5346,13 +5355,13 @@ export function buildChiefDecisionTools(fn: DecidePendingRequestFn, context: Chi
   if (questions) description.description += " 批准时 selected 首项为 accept，每道必答题加一项，可选题至多一项。修订或拒绝时只提交 revise 或 reject。";
   const boundSchema = request.durableWorkflow !== undefined ? structuredClone(description.parameters) : undefined;
   let attempts = 0;
-  const [tool] = makeDirectCapabilityTools({ roleId: "chief", decidePendingRequest: fn }, bound);
+  const [tool] = makeDirectCapabilityTools({ roleId: "chief", decidePendingRequest: fn }, bound, boundSchema);
   return [{ ...description, name: DECIDE_PENDING_REQUEST_TOOL_NAME,
     inputSchema: description.parameters, displayInputRule: "none", async handler(call) {
       if (call.args.requestId !== request.requestId || call.args.baseDigest !== request.baseDigest
         || call.args.delegationRevision !== request.delegationRevision) return { ok: false, message: "decide_pending_request: stale request/basis/revision" };
       if (boundSchema) {
-        const error = directShapeError(call.args, boundSchema);
+        const error = chiefDecisionShapeError(call.args, boundSchema);
         if (error) return { ok: false, message: `decide_pending_request: invalid-arguments ${error}` };
       }
       if (call.args.disposition === "select" && Array.isArray(call.args.selected)

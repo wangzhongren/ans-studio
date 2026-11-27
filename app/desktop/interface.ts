@@ -471,7 +471,7 @@ import {
 } from "./durable-workflow.ts";
 import type { DurableRequestWorkflowStartFn, DurableResult } from "../../src/model/durable-workflow.ts";
 import { WorkflowChiefStart, type DesktopWorkflowStartProposal } from "./workflow-chief-start.ts";
-import { A11_STOP_COMMAND, openWorkflowStopConfirmation } from "./durable-blocked-routing.ts";
+import { A11_STOP_COMMAND, BLOCKED_SCOPE_REPLY_COMMAND, openWorkflowBlockedScopeReply, openWorkflowStopConfirmation } from "./durable-blocked-routing.ts";
 import { MERGE_MAIN_OPTION_IDS } from "./customer-input.ts";
 
 export interface DesktopDeps {
@@ -3203,6 +3203,15 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
         return workflowInput ? { ...customerMetadata, workflowInput } : customerMetadata;
       };
       const rawImages = input && Array.isArray(input.images) ? input.images : [];
+      if (text.trim() === BLOCKED_SCOPE_REPLY_COMMAND) {
+        if (rawImages.length || !isMainFrameCurrent?.()) {
+          return { ok: false, error: "请在当前项目主窗口的幕僚输入框单独输入回复指令。" };
+        }
+        const result = await durableCall({ projectRoot: customerTarget.projectRoot }, (durable, projectRoot, _request, isCurrent) =>
+          openWorkflowBlockedScopeReply(durable, projectRoot, deps.customerInput,
+            runtime => manager.durableDecisionExecutor(projectRoot, runtime), () => isCurrent() && isMainFrameCurrent()));
+        return result.ok ? { ok: true } : { ok: false, error: result.message };
+      }
       if (text.trim() === A11_STOP_COMMAND) {
         if (rawImages.length || !isMainFrameCurrent?.()) {
           return { ok: false, error: "请在当前项目主窗口的幕僚输入框单独输入停止指令。" };

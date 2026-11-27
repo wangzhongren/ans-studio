@@ -188,7 +188,8 @@ export type OperatorDecisionPayload =
        * 未声明 ⇒ 旧行为零变化。结算回传 `CustomerInputOutcome.acknowledged`，`request.resolved` 不加字段。
        */
       acknowledged?: string[];
-    };
+    }
+  | { kind: "reply"; text: string };
 
 /** 主进程注入的推送端点：把请求如实送到界面（electron webContents.send；测试注入收集器）。 */
 export type OperatorRequestPresenter = (payload: OperatorRequestPayload) => void;
@@ -484,6 +485,19 @@ export function toMergeMainCardDecision(outcome: CustomerInputOutcome | null | u
 export const DOCUMENT_REVISION_CARD_KIND = "document-revision";
 export const DOCUMENT_REVISION_OPTIONS = ["approve-document-revision", "reject-document-revision"] as const;
 export const BLOCKED_SCOPE_CARD_KIND = "workflow-blocked-scope";
+export const BLOCKED_SCOPE_REPLY_OPTION = "reply-text";
+
+function blockedScopeReplyTextValid(text: unknown): text is string {
+  return typeof text === "string" && text.length <= 4000 && !!text.trim()
+    && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text);
+}
+
+function offersBlockedScopeReply(request: CustomerInputRequest): boolean {
+  return request.kind === "choice" && request.cardKind === BLOCKED_SCOPE_CARD_KIND
+    && request.options.some(option => option.id === BLOCKED_SCOPE_REPLY_OPTION);
+}
+
+const invalidReplyText = "请输入 1 至 4000 个字符的回复，避免使用无效控制字符，并且只提交回复文字。";
 
 export function isApplicationDecisionReservedForCustomer(request: CustomerInputRequest): boolean {
   if (request.kind !== "choice") return false;
@@ -500,11 +514,12 @@ export function isApplicationDecisionReservedForCustomer(request: CustomerInputR
   }
   if (cardKind === BLOCKED_SCOPE_CARD_KIND) {
     const ids = request.options.map(option => option.id);
+    const shortcuts = ids.filter(id => id !== BLOCKED_SCOPE_REPLY_OPTION);
     return request.application === true && request.sourceRoleId === "application" && request.multiple !== true
-      && ids.length > 0 && ids.length <= 4 && new Set(ids).size === ids.length
-      && (ids.every(id => id === "wait" || id === "stop" || id === "route" || id === "compromise")
-        || ids.length <= 3 && ids.every(id => id === "wait" || id === "revise" || id === "stop" || id === "rework")
-          && !(ids.includes("revise") && ids.includes("rework")));
+      && ids.length > 0 && shortcuts.length <= 4 && new Set(ids).size === ids.length
+      && (shortcuts.every(id => id === "wait" || id === "stop" || id === "route" || id === "compromise")
+        || shortcuts.length <= 3 && shortcuts.every(id => id === "wait" || id === "revise" || id === "stop" || id === "rework")
+          && !(shortcuts.includes("revise") && shortcuts.includes("rework")));
   }
   // stable workflow 确认卡：app-owned、无 flowId；客户本人，永不判断/委托/指令。
   if (cardKind === STABLE_WRITE_CARD_KIND) {
@@ -891,7 +906,7 @@ export type PersistReleaseDecision = (choice: "approve" | "reject", delegated?: 
 
 export type DurableCustomerAnswer =
   | { kind: "confirm"; confirmed: boolean; acknowledged?: string[] }
-  | { kind: "choice"; selected: string[]; acknowledged?: string[] };
+  | { kind: "choice"; selected: string[]; acknowledged?: string[]; replyText?: string };
 
 export type PersistDurableCustomerAnswer = (answer: DurableCustomerAnswer, delegated?: DelegatedCustomerAnswer,
   isMainFrameCurrent?: () => boolean) => ReturnType<PersistReleaseDecision>;
@@ -2076,6 +2091,9 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
             selected = normalizeProposalQuestionSelection(proposalQuestions, selected);
             if (!selected) return fail("chief-choice-invalid", "请按当前卡片逐题选择必答项，每题最多一项。");
           }
+          const isReply = selected?.includes(BLOCKED_SCOPE_REPLY_OPTION) === true;
+          if (isReply && (!durable || selected?.length !== 1 || !offersBlockedScopeReply(entry.request)
+            || !blockedScopeReplyTextValid(input.reason))) return fail("chief-choice-invalid", invalidReplyText);
           settling = true;
           const current = () => valid() && !signal?.aborted;
           try {
@@ -2089,7 +2107,8 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
             const releaseChoice = durableChoices.get(entry.payload.id);
             let decisionId: string | undefined;
             if (workflowChoice) {
-              const answer: DurableCustomerAnswer = entry.request.kind === "choice" ? { kind: "choice", selected: selected ?? [] }
+              const answer: DurableCustomerAnswer = entry.request.kind === "choice" ? { kind: "choice", selected: selected ?? [],
+                ...(isReply ? { replyText: input.reason } : {}) }
                 : { kind: "confirm", confirmed: selected?.[0] === "confirm" };
               const saved = await workflowChoice.persist(answer, { source: actionSource, isCurrent: current });
               if (!saved.ok) return fail("chief-stale", saved.message);
@@ -2109,15 +2128,17 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
             settleEntry(entry, declined
               ? { outcome: "declined", operatorId: "chief", actionSource, reason: disposition === "revise" ? `${input.reason} ${mainT("main.customerInput.chief.revisionRequested")}` : input.reason }
               : { outcome: "answered", operatorId: "chief", actionSource, ...(decisionId ? { decisionId } : {}),
-                  value: entry.request.kind === "confirm" ? { confirmed: true } : { selected } }, from);
-            if (durable && entry.presented) notifyExpired(entry, "幕僚决定已保存。");
-            try {
-              opts.emitJudgeResult?.({ version: 1, id: `chief-${++judgeResultSeq}`, requestId: request.requestId,
-                anchorKey: entry.payload.anchorKey, toolCallId: entry.payload.toolCallId ?? "", roleId: entry.payload.roleId,
-                projectRoot: entry.payload.projectRoot, runtime: entry.payload.runtime, at: actionSource.at, flowId: request.flowId,
-                requestTitle: entry.request.title, group: "decision", cardKind: request.cardKind, engine: entry.ctx.runtime ?? "demo",
-                reasonCode: "chief-delegated", actionSource, selected, reason: input.reason });
-            } catch (error) { diagnostic.error("chief-decision.notice.failed", error, { requestId: request.requestId }); }
+                  value: entry.request.kind === "confirm" ? { confirmed: true } : { selected: isReply ? [] : selected } }, from);
+            if (durable && entry.presented) notifyExpired(entry, isReply ? "幕僚回复已保存，待送达。" : "幕僚决定已保存。");
+            if (!isReply) {
+              try {
+                opts.emitJudgeResult?.({ version: 1, id: `chief-${++judgeResultSeq}`, requestId: request.requestId,
+                  anchorKey: entry.payload.anchorKey, toolCallId: entry.payload.toolCallId ?? "", roleId: entry.payload.roleId,
+                  projectRoot: entry.payload.projectRoot, runtime: entry.payload.runtime, at: actionSource.at, flowId: request.flowId,
+                  requestTitle: entry.request.title, group: "decision", cardKind: request.cardKind, engine: entry.ctx.runtime ?? "demo",
+                  reasonCode: "chief-delegated", actionSource, selected, reason: input.reason });
+              } catch (error) { diagnostic.error("chief-decision.notice.failed", error, { requestId: request.requestId }); }
+            }
             return { ok: true, requestId: request.requestId, status: "settled", source: actionSource };
           } finally {
             settling = false;
@@ -2630,6 +2651,9 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
     if (req.cardKind === BLOCKED_SCOPE_CARD_KIND && (!durable || !ctx.persistWorkflowDecision || !isApplicationDecisionReservedForCustomer(req))) {
       return { outcome: "unavailable", reason: "A blocked scope decision requires a verified application-issued workflow card." };
     }
+    if (offersBlockedScopeReply(req) && (durable?.customerOnly || req.acknowledgments?.length)) {
+      return { outcome: "unavailable", reason: "This workflow card requires its existing explicit decision." };
+    }
     if (ctx.persistWorkflowDecision && (!ctx.requestId ||
       (req.cardKind !== "intent-confirm" && req.cardKind !== "proposal" && req.cardKind !== "appointment" && req.cardKind !== "workflow-start"
         && req.cardKind !== DOCUMENT_REVISION_CARD_KIND && req.cardKind !== BLOCKED_SCOPE_CARD_KIND))) {
@@ -2949,12 +2973,18 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
         const ack = decision.confirmed ? settleAcknowledgements(workflow.request, decision.acknowledged) : { ok: true as const };
         if (!ack.ok) return { ok: false, error: ack.error };
         answer = { kind: "confirm", confirmed: decision.confirmed, acknowledged: ack.acknowledged };
+      } else if (decision?.kind === "reply") {
+        if (!offersBlockedScopeReply(workflow.request) || workflow.customerOnly || !blockedScopeReplyTextValid(decision.text)
+          || Object.keys(decision).some(field => field !== "kind" && field !== "text")) {
+          return { ok: false, error: invalidReplyText };
+        }
+        answer = { kind: "choice", selected: [BLOCKED_SCOPE_REPLY_OPTION], replyText: decision.text };
       } else if (workflow.request.kind === "choice" && decision?.kind === "choice" && !decision.cancelled
-        && Array.isArray(decision.selected)) {
+        && Array.isArray(decision.selected) && !("text" in decision) && !("replyText" in decision)) {
         const options = new Set(workflow.request.options.map(option => option.id));
         let selected = [...new Set(decision.selected)];
         if (selected.length === 0 || (workflow.request.multiple !== true && selected.length !== 1)
-          || selected.length !== decision.selected.length || selected.some(id => !options.has(id))) return invalid;
+          || selected.length !== decision.selected.length || selected.some(id => id === BLOCKED_SCOPE_REPLY_OPTION || !options.has(id))) return invalid;
         if (workflow.request.proposalQuestions) {
           const normalized = normalizeProposalQuestionSelection(workflow.request.proposalQuestions, selected);
           if (!normalized) return invalid;
@@ -2975,7 +3005,7 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
         if (entry && pending.get(input.id) === entry) {
           settleActive(entry, answer.kind === "confirm" && !answer.confirmed
             ? { outcome: "declined", operatorId, reason: mainT("main.customerInput.customerDeclined") }
-            : { outcome: "answered", value: answer.kind === "choice" ? { selected: answer.selected } : { confirmed: true },
+            : { outcome: "answered", value: answer.kind === "choice" ? { selected: answer.replyText === undefined ? answer.selected : [] } : { confirmed: true },
               acknowledged: answer.acknowledged, decisionId: saved.decisionId, operatorId });
         }
         return { ok: true };

@@ -13,9 +13,11 @@ import { createPortal } from "react-dom";
 import { AlertTriangle, ShieldCheck, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import { useChatStore } from "@/chat/chat-store";
 import { isWorkflowStartCard } from "@/chat/decision-card";
 import {
+  blockedScopeReplyPayload,
   confirmDecisionPayload,
   decisionRequestOf,
   decisionView,
@@ -33,6 +35,7 @@ import { findRole, roleDisplayName } from "@/chat/role-view";
 import { useConfirmStore } from "@/stores/confirm-store";
 import { useDecisionCenterStore } from "@/stores/decision-center-store";
 import { translate, useLocaleState, useT } from "@/i18n";
+import type { OperatorDecisionPayload } from "@/lib/platform";
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
@@ -46,18 +49,24 @@ function optionLabel(option: DecisionOptionView): string {
   return `${option.label}${option.recommended ? " ★" : ""}`;
 }
 
-function ChoiceOption({ option, name, checked, onChange, multiple = false, required = false }: {
+const REPLY_COPY = {
+  "zh-CN": { label: "直接回复", submit: "提交回复", clear: "清除选择", invalid: "请输入 1–4000 字的回复。可换行，请移除无效控制字符。" },
+  "en-US": { label: "Reply directly", submit: "Submit reply", clear: "Clear selection", invalid: "Enter a reply of 1–4000 characters. Line breaks are allowed. Remove any unsupported control characters." },
+};
+
+function ChoiceOption({ option, name, checked, onChange, multiple = false, required = false, disabled = false }: {
   option: DecisionOptionView;
   name: string;
   checked: boolean;
   onChange: () => void;
   multiple?: boolean;
   required?: boolean;
+  disabled?: boolean;
 }) {
   return (
     <label className={"dd-option" + (checked ? " is-checked" : "")}>
       <input type={multiple ? "checkbox" : "radio"} name={name} value={option.id}
-        checked={checked} required={required} onChange={onChange} />
+        checked={checked} required={required} disabled={disabled} onChange={onChange} />
       <span className="dd-option-label">{optionLabel(option)}</span>
       {option.description ? <span className="dd-option-desc">{option.description}</span> : null}
     </label>
@@ -75,6 +84,7 @@ export function DecisionDialog() {
   const resolve = useDecisionCenterStore((s) => s.resolve);
   const shellBlocking = useConfirmStore((s) => Boolean(s.shellConfirm || s.recoveryConfirm));
   const [selected, setSelected] = useState<string[]>([]);
+  const [replyDraft, setReplyDraft] = useState<{ id: string; text: string } | null>(null);
   const [proposalAnswers, setProposalAnswers] = useState<{ id: string; answerIds: string[] } | null>(null);
   const [acknowledged, setAcknowledged] = useState<string[]>([]);
   const [armed, setArmed] = useState(false);
@@ -83,6 +93,7 @@ export function DecisionDialog() {
   const sendLock = useRef(false);
   const laterRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const replyInputRef = useRef<HTMLTextAreaElement>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
 
   const payload = activeId ? pending[activeId] : undefined;
@@ -93,6 +104,7 @@ export function DecisionDialog() {
   const more = activeId ? pendingMoreCount(pending, activeId) + Object.keys(queued).length : 0;
 
   useEffect(() => {
+    setReplyDraft(null);
     setProposalAnswers(null);
     if (!activeId) {
       setSelected([]);
@@ -109,7 +121,7 @@ export function DecisionDialog() {
     if (document.activeElement instanceof HTMLElement) {
       restoreRef.current = document.activeElement;
     }
-    const recommended = workflowStart || view?.proposalQuestions !== undefined
+    const recommended = workflowStart || view?.freeReply || view?.proposalQuestions !== undefined
       ? []
       : view?.options.filter((option) => option.recommended).map((option) => option.id) ?? [];
     setSelected(recommended);
@@ -154,6 +166,10 @@ export function DecisionDialog() {
   if (shellBlocking || !activeId || !view || !payload) return null;
 
   const proposal = view.proposalQuestions;
+  const freeReply = view.freeReply && proposal === undefined;
+  const replyCopy = REPLY_COPY[locale];
+  const replyText = replyDraft?.id === activeId ? replyDraft.text : "";
+  const replyDecision = freeReply ? blockedScopeReplyPayload(replyText, selected) : null;
   const proposalSelected = proposalAnswers?.id === activeId ? proposalAnswers.answerIds : [];
   const proposalApproval = proposal ? proposalDecisionPayload(proposal, "accept", proposalSelected) : null;
   const selectProposalAnswer = (question: ProposalQuestionView, answer: string | null) => {
@@ -198,11 +214,13 @@ export function DecisionDialog() {
     (proposal !== undefined ? proposalApproval !== null : view.kind === "confirm"
       ? view.answerable
       : view.answerable && selected.length > 0 && (view.multiple || selected.length === 1)) &&
-    acknowledgmentsSatisfied;
+    acknowledgmentsSatisfied && (!freeReply || replyText === "");
+  const canSubmitReply = replyDecision !== null && acknowledgmentsSatisfied;
 
-  const send = async (decision: unknown, options?: { allowCancel?: boolean }) => {
+  const send = async (decision: OperatorDecisionPayload, options?: { allowCancel?: boolean }) => {
     // 取消/拒绝不要求选项完整性；只有正向提交受 canSubmit 约束。
-    if (sendLock.current || busy || (!canSubmit && options?.allowCancel !== true)) return;
+    const allowed = decision.kind === "reply" ? canSubmitReply : canSubmit || options?.allowCancel === true;
+    if (sendLock.current || busy || !allowed) return;
     sendLock.current = true;
     setBusy(true);
     setError("");
@@ -428,7 +446,7 @@ export function DecisionDialog() {
               </fieldset>
             ))}
           </div>
-        ) : view.kind === "choice" ? (
+        ) : view.kind === "choice" && (!freeReply || view.options.length > 0) ? (
           <div className="dd-options" role="group" aria-label={t("ui.decisionDialog.optionsAria")}>
             {view.options.length === 0 ? (
               <p className="dd-empty" role="alert">
@@ -437,19 +455,46 @@ export function DecisionDialog() {
             ) : (
               view.options.map((option) => (
                 <ChoiceOption key={option.id} option={option} name={"dd-option-" + view.id}
-                  checked={selected.includes(option.id)} multiple={view.multiple} onChange={() => toggle(option.id)} />
+                  checked={selected.includes(option.id)} multiple={view.multiple} disabled={freeReply && replyText !== ""}
+                  onChange={() => toggle(option.id)} />
               ))
             )}
             {view.multiple && selected.length === 0 ? (
               <p className="dd-hint">{t("ui.decisionDialog.selectMany")}</p>
             ) : null}
-            {!view.multiple && selected.length === 0 ? (
+            {!view.multiple && !freeReply && selected.length === 0 ? (
               <p className="dd-hint">{t("ui.decisionDialog.selectOne")}</p>
             ) : null}
+            {freeReply && selected.length > 0 ? (
+              <Button type="button" variant="outline" size="xs" className="self-start" disabled={busy}
+                onClick={() => {
+                  setSelected([]);
+                  setError("");
+                  requestAnimationFrame(() => replyInputRef.current?.focus());
+                }}>
+                {replyCopy.clear}
+              </Button>
+            ) : null}
           </div>
-        ) : (
+        ) : freeReply ? null : (
           <p className="dd-hint">{view.answerable ? "" : t("ui.decisionDialog.loading")}</p>
         )}
+
+        {freeReply ? (
+          <div className="dd-options">
+            <label className="dd-option-label font-medium" htmlFor="dd-reply">{replyCopy.label}</label>
+            <Textarea id="dd-reply" ref={replyInputRef} rows={4} value={replyText} disabled={busy || selected.length > 0}
+              aria-invalid={replyText !== "" && replyDecision === null}
+              aria-describedby={replyText !== "" && replyDecision === null ? "dd-reply-error" : undefined}
+              onChange={(event) => {
+                setReplyDraft({ id: activeId, text: event.target.value });
+                setError("");
+              }} />
+            {replyText !== "" && replyDecision === null ? (
+              <p id="dd-reply-error" className="dd-error" role="alert">{replyCopy.invalid}</p>
+            ) : null}
+          </div>
+        ) : null}
 
         {view.destructive && armed ? (
           <p className="dd-second-confirm" role="alert">
@@ -481,6 +526,18 @@ export function DecisionDialog() {
               </button>
               <Button type="button" className="dd-submit" disabled={!canSubmit || busy} onClick={submitChoice}>
                 {proposal.actions.accept.label}
+              </Button>
+            </>
+          ) : freeReply ? (
+            <>
+              {view.options.length > 0 ? (
+                <Button type="button" className="dd-submit" disabled={!canSubmit || busy} onClick={submitChoice}>
+                  {t("ui.decisionDialog.submit")}
+                </Button>
+              ) : null}
+              <Button type="button" className="dd-submit dd-reply-submit" disabled={!canSubmitReply || busy}
+                onClick={() => { if (replyDecision) void send(replyDecision); }}>
+                {replyCopy.submit}
               </Button>
             </>
           ) : view.kind === "choice" ? (

@@ -231,12 +231,12 @@ function validateRoleLogEntry(value: unknown): value is RoleLogEntry {
 }
 
 /**
- * 读取角色日志（`.N` 旧 → 当前新），按 `since` 过滤并取最近 `limit` 条。
+ * 读取角色日志（`.N` 旧 → 当前新），按 `since` 和可选的通知引用过滤后取最近 `limit` 条。
  * 返回**按时间正序**的条目；坏行计入 `skipped`。文件不存在 ⇒ `ok:true` + 空（不是错误）。
  */
 export async function readRoleLog(
   projectRoot: string,
-  query: { roleId: string; since?: string; limit?: number },
+  query: { roleId: string; since?: string; limit?: number; matchNoticeRef?: string },
 ): Promise<RoleLogReadResult> {
   const file = roleLogPath(projectRoot, query.roleId);
   if (file === undefined) return { ok: false, entries: [], skipped: 0, files: [], message: `非法角色 id：${query.roleId}` };
@@ -276,6 +276,7 @@ export async function readRoleLog(
         continue;
       }
       if (Number.isFinite(sinceMs) && Date.parse(value.at) < sinceMs) continue;
+      if (query.matchNoticeRef !== undefined && (value.kind !== "workflow.notice" || value.ref !== query.matchNoticeRef)) continue;
       entries.push(value);
     }
   }

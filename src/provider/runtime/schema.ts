@@ -225,23 +225,47 @@ function directCapabilityDescription(name: string): ToolDescription | undefined 
 export function describeDurableChiefDecisionTool(request: DurableChiefPendingDecisionRequest): ToolDescription {
   const base = describeTool("decide_pending_request");
   const properties = base.parameters.properties as Record<string, Record<string, unknown>>;
-  return {
-    ...base,
-    description: request.cardKind === "workflow-blocked-scope"
+  const optionIds = request.options.map(option => option.id);
+  const blockedScope = request.cardKind === "workflow-blocked-scope";
+  const replyOptionId = "reply-text";
+  const parameters = {
+    type: "object", additionalProperties: false,
+    properties: {
+      ...properties,
+      disposition: { ...properties.disposition, enum: ["select"] },
+      selected: {
+        ...properties.selected,
+        maxItems: request.durableWorkflow.multiple ? Math.min(optionIds.length, 64) : 1,
+        items: { ...(properties.selected?.items as Record<string, unknown>), enum: optionIds },
+      },
+    },
+    required: [...(base.parameters.required as string[]), "selected"],
+  };
+  if (!blockedScope || !optionIds.includes(replyOptionId)) return {
+    ...base, parameters,
+    description: blockedScope
       ? "仅处理当前应用绑定的阻塞处置卡。用 select 提交当期卡片给出的具体选项 ID 和理由。后续申请修订或等待由原工作流处理。"
       : "仅处理当前应用绑定的持久工作流卡。用 select 提交卡片上实际提供的选项 ID 和理由。若决定拒绝或修订，选择卡片对应的选项。",
-    parameters: {
-      type: "object", additionalProperties: false,
-      properties: {
-        ...properties,
-        disposition: { ...properties.disposition, enum: ["select"] },
-        selected: {
-          ...properties.selected,
-          maxItems: request.durableWorkflow.multiple ? Math.min(request.options.length, 64) : 1,
-          items: { ...(properties.selected?.items as Record<string, unknown>), enum: request.options.map(option => option.id) },
-        },
-      },
-      required: [...(base.parameters.required as string[]), "selected"],
+  };
+  const replyReason = {
+    ...properties.reason,
+    pattern: "^(?=[\\s\\S]*\\S)[^\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f]{1,4000}(?![\\s\\S])",
+  };
+  const forOptions = (ids: string[], reason: Record<string, unknown>) => ({
+    ...parameters,
+    properties: { ...parameters.properties, reason, selected: {
+      ...parameters.properties.selected, items: { ...parameters.properties.selected.items, enum: ids },
+    } },
+  });
+  const shortcuts = optionIds.filter(id => id !== replyOptionId);
+  const replyParameters = forOptions([replyOptionId], replyReason);
+  return {
+    ...base,
+    description: "仅处理当前应用绑定的阻塞处置卡。需要直接回复时，用 select 和唯一技术值 reply-text，把回复完整原文写入 reason，可保留换行。快捷处置使用卡片给出的选项 ID。后续申请修订或等待由原工作流处理。",
+    parameters: shortcuts.length === 0 ? replyParameters : {
+      ...parameters,
+      properties: { ...parameters.properties, reason: { type: "string", minLength: 1, maxLength: 4000 } },
+      anyOf: [replyParameters, forOptions(shortcuts, properties.reason!)],
     },
   };
 }

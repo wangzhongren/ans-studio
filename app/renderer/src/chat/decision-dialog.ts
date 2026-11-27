@@ -19,6 +19,15 @@ export interface DecisionOptionView {
 
 const PROPOSAL_ACTIONS = ["accept", "revise", "reject"] as const;
 type ProposalAction = typeof PROPOSAL_ACTIONS[number];
+const BLOCKED_SCOPE_REPLY_OPTION = "reply-text";
+
+export function blockedScopeReplyPayload(
+  replyText: string, selected: readonly string[],
+): Extract<OperatorDecisionPayload, { kind: "reply" }> | null {
+  if (selected.length > 0 || replyText.length > 4000 || !replyText.trim()
+    || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(replyText)) return null;
+  return { kind: "reply", text: replyText };
+}
 
 export interface ProposalQuestionView {
   id: string;
@@ -108,6 +117,7 @@ export interface DecisionView {
   options: DecisionOptionView[];
   /** undefined：旧卡；null：题组数据无效，不可作答。 */
   proposalQuestions: ProposalQuestionsView | null | undefined;
+  freeReply: boolean;
   /** C1 对象数组防御读取结果（缺失/非法 ⇒ 空数组 = 旧卡行为）。 */
   acknowledgments: DecisionAcknowledgementView[];
   multiple: boolean;
@@ -285,7 +295,7 @@ export function decisionView(payload: unknown, locale: Locale = DEFAULT_LOCALE):
   const request = decisionRequestOf(payload);
   const kindRaw = text(request.kind);
   const kind = kindRaw === "choice" ? "choice" : "confirm";
-  const options: DecisionOptionView[] = Array.isArray(request.options)
+  const parsedOptions: DecisionOptionView[] = Array.isArray(request.options)
     ? request.options
         .map((item): DecisionOptionView | null => {
           const option = asRecord(item);
@@ -301,6 +311,10 @@ export function decisionView(payload: unknown, locale: Locale = DEFAULT_LOCALE):
         })
         .filter((item): item is DecisionOptionView => item !== null)
     : [];
+  const blockedScope = kindRaw === "choice" && request.application === true && request.cardKind === "workflow-blocked-scope";
+  const freeReply = blockedScope
+    && parsedOptions.filter(option => option.id === BLOCKED_SCOPE_REPLY_OPTION).length === 1;
+  const options = blockedScope ? parsedOptions.filter(option => option.id !== BLOCKED_SCOPE_REPLY_OPTION) : parsedOptions;
   const recommended = options.filter((option) => option.recommended);
   const title = text(request.title) || translate(locale, "ui.decisionDialog.titleFallback");
   const cardKind = decisionCardKind(payload);
@@ -321,13 +335,14 @@ export function decisionView(payload: unknown, locale: Locale = DEFAULT_LOCALE):
     acknowledgments: readAcknowledgments(request.acknowledgments),
     options,
     proposalQuestions,
+    freeReply,
     multiple: request.multiple === true,
     recommendedId: recommended.length === 1 ? recommended[0]!.id : null,
     judgeNotice: text(asRecord(payload).judgeNotice),
     priority: decisionPriority(payload),
     highRisk: decisionPriority(payload) === 0,
     destructive: isDestructiveDecision(payload),
-    answerable: proposalQuestions !== null && (kind === "confirm" || options.length > 0),
+    answerable: proposalQuestions !== null && (kind === "confirm" || options.length > 0 || freeReply),
   };
 }
 

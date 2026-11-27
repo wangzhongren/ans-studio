@@ -8,9 +8,9 @@ import type {
   DurableAcceptanceWorkspaceEvidenceReceipt, DurableAcceptanceWorkspaceProjection, DurableAcceptanceWorkspaceRunReceipt, DurableEffectIntent, DurableEvidenceRef,
   DurableEvidenceCollectionArtifact, DurableEvidenceCollectionMissing, DurablePendingTask, DurableProjection, DurableResult, DurableTaskBinding,
 } from "../../src/model/durable-workflow.ts";
-import type { DesktopDurableWorkflow } from "./durable-workflow.ts";
+import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, type DesktopDurableWorkflow } from "./durable-workflow.ts";
 import { prepareAcceptanceEnvironmentDispatch, type VerifiedAcceptanceDependencyProof } from "./durable-acceptance-environment.ts";
-import { workflowTaskEffectMatches } from "./durable-workflow-a.ts";
+import { blockedScopeReplyDeliveryCurrent, workflowTaskEffectMatches } from "./durable-workflow-a.ts";
 import type { SessionManagerDeps } from "./session/contracts/deps.ts";
 import {
   inspectAcceptanceDependencies, readAcceptanceEnvironmentGit, readAcceptanceWorkspaceCandidate,
@@ -684,6 +684,9 @@ export async function desktopQueuedAcceptanceIsCurrent(durable: DesktopDurableWo
   const store = await durable.store();
   const view = store.lookup(delivery.ref);
   if (!view) return false;
+  if (delivery.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX)) {
+    return blockedScopeReplyDeliveryCurrent(view, delivery.intent);
+  }
   const expected = delivery.intent.expected;
   if (view.evidenceAuditEnabled) {
     const permit = store.evidenceAuditDispatchPermit(delivery.ref, task);

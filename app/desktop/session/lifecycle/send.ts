@@ -12,8 +12,8 @@ import { createGitRoleRuntime, createDirectRoleRuntime, recordTaskObservation, p
 import type { OrchestrationEvent, HandbackEvent } from "../../../../src/common/编排/handback.ts";
 import { createDiagnosticLogger, getDiagnosticsStatus } from "../../../../src/common/shared/diagnostics.ts";
 import { mainT } from "../../i18n.ts";
-import { durableHash, recordWorkflowNotice } from "../../durable-workflow.ts";
-import { a11ResumeKey, a11RetestReviewWakeKey } from "../../durable-workflow-a.ts";
+import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableHash, recordWorkflowNotice } from "../../durable-workflow.ts";
+import { a11ResumeKey, a11RetestReviewWakeKey, blockedScopeReplyDeliveryCurrent } from "../../durable-workflow-a.ts";
 import { preflightDesktopA11RetestDelivery } from "../../durable-blocked-routing.ts";
 import { desktopQueuedAcceptanceIsCurrent } from "../../durable-acceptance-workspace.ts";
 import { DURABLE_EVIDENCE_AUDIT_EXECUTOR, DURABLE_GRAPH_EXECUTOR } from "../../../../src/model/durable-workflow.ts";
@@ -348,6 +348,12 @@ export class LifecycleSend {
       const review = disposition?.retest && sent.intent.task?.taskId === disposition.parentTask.taskId
         && sent.intent.key.startsWith(`model:a11-wake:${disposition.childTask.taskId}:`);
       const selected = () => !!sent.selectionId && sent.selectionId === this.deps.getRegisteredProjectLifecycle?.(entry.projectRoot)?.selectionId;
+      const scopeReply = sent.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX);
+      const replyCurrent = () => !scopeReply || selected() && blockedScopeReplyDeliveryCurrent(store.lookup(sent.ref), sent.intent);
+      if (!replyCurrent()) {
+        origin.assignmentRejectionCode = "effect-attempt-retired";
+        throw new Error("workflow-blocked-reply-retired: 当前项目、卡点或原责任任务已变化。");
+      }
       const reviewCurrent = () => !review || selected() && sent.intent.key === `model:${a11RetestReviewWakeKey(store.lookup(sent.ref))}`;
       const retestCurrent = () => {
         const view = store.lookup(sent.ref);
@@ -383,7 +389,7 @@ export class LifecycleSend {
       }
       const { key: effectKey, token } = claim.value;
       const task = sent.intent.task;
-      if (task?.stage === "A12b" && (!selected()
+      if (!scopeReply && task?.stage === "A12b" && (!selected()
         || !await desktopQueuedAcceptanceIsCurrent(durable, entry.projectRoot, origin.clientMessageId).catch(() => false)
         || !selected())) {
         origin.assignmentRejectionCode = "effect-attempt-retired";
@@ -391,13 +397,14 @@ export class LifecycleSend {
         durable.activate();
         throw new Error("evidence-audit-generation-stale: 当前 A12b 证据或冻结回执已发生变化。");
       }
-      if (!current() || retest && !retestCurrent() || !reviewCurrent()) {
+      if (!current() || retest && !retestCurrent() || !reviewCurrent() || !replyCurrent()) {
+        if (scopeReply) origin.assignmentRejectionCode = "effect-attempt-retired";
         await store.settleEffect(sent.ref, { key: effectKey, token, outcome: "not-started", evidence: "session changes before model send" });
         throw new Error("workflow-send-session-changed: The intended session is no longer current.");
       }
       const graph = sent.ref.executor === DURABLE_GRAPH_EXECUTOR || sent.ref.executor === DURABLE_EVIDENCE_AUDIT_EXECUTOR;
       const stage = sent.intent.task?.stage;
-      const directProduct = graph && (stage === "A1" || stage === "A2")
+      const directProduct = !scopeReply && graph && (stage === "A1" || stage === "A2")
         && sent.intent.task?.roleId === "product" && sent.intent.task.parentTaskId === sent.ref.instanceId;
       const writeAcknowledgement = (turnId: string) => store.settleEffect(sent.ref, { key: effectKey, token,
         outcome: "succeeded", evidence: directProduct
@@ -428,7 +435,7 @@ export class LifecycleSend {
           if (settled.ok && retest) {
             const failed = await store.failA11Retest(sent.ref, retest.key, "补测送达已进入实际执行边界，无法核对原回合。", retestCurrent);
             if (failed.ok) durable.activate();
-          } else if (settled.ok && (directProduct && stage === "A2" || sent.workflowOwnedDispatch)) {
+          } else if (settled.ok && !scopeReply && (directProduct && stage === "A2" || sent.workflowOwnedDispatch)) {
             const chief = chiefTaskRoleIdOf(entry.projectRoot, this.deps);
             const taskId = sent.intent.task?.taskId;
             const summary = `${stage ?? sent.intent.stepId} 工作流投递结果待核对（${sent.ref.instanceId}${taskId ? `，任务 #${taskId}` : ""}）。发送已进入运行时边界，请幕僚核对原回执。`;

@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import * as z from "zod";
+import { toClaudeSchema } from "../../src/common/claude-adapter/schema.ts";
 import {
   GOVERNANCE_APP_OWNED_CARD_KINDS, governanceCardGroup, isChiefDecisionExecutionContext,
   type ChiefDecisionExecutionContext, type DecidePendingRequestFn, type DecidePendingRequestInput,
@@ -94,6 +96,38 @@ test("the blocked-scope card only settles through the app-bound chief decision t
   assert.equal((await tool!.handler({ name: tool!.name, args: choice(context, ["stop-unoffered"]) })).ok, false);
   assert.equal((await tool!.handler({ name: tool!.name, args: choice(context, ["seek-revision"]) })).ok, true);
   assert.deepEqual(accepted, [choice(context, ["seek-revision"])]);
+});
+
+test("the app-bound chief can submit exact multiline text only as a blocked-scope reply", async () => {
+  const context = contextFor("workflow-blocked-scope");
+  const reply = { id: "reply-text", label: "直接回复" };
+  context.request.options = [{ id: "wait", label: "等待" }, reply];
+  const seen: DecidePendingRequestInput[] = [];
+  const [tool] = buildChiefDecisionTools(settle(context, input => seen.push(input)), context);
+  const providerInput = toClaudeSchema(tool!.inputSchema, z);
+  const invoke = (args: Record<string, unknown>) => tool!.handler({ name: tool!.name, args });
+  const body = "  请补原证据。\r\n\t补好后告诉我。  ";
+  const response = { ...choice(context, [reply.id]), reason: body };
+  for (const invalid of [
+    { ...response, selected: ["wait"] }, { ...response, selected: [reply.id, "wait"] },
+    ...[" \r\n\t", "有效\0文字", "有效\x7f文字", "有效\x85文字", "😀".repeat(2000) + "a"].map(reason => ({ ...response, reason })),
+  ]) {
+    assert.equal(providerInput.safeParse(invalid).success, false);
+    assert.equal((await invoke(invalid)).ok, false);
+  }
+  assert.deepEqual(seen, []);
+  assert.deepEqual(providerInput.parse(response), response);
+  assert.equal((await invoke(response)).ok, true);
+  assert.deepEqual(seen, [response]);
+  assert.equal((await invoke(response)).ok, false);
+
+  for (const unrelated of [contextFor("workflow-blocked-scope"), contextFor("merge-main")]) {
+    if (unrelated.request.cardKind === "merge-main") unrelated.request.options = [reply];
+    const [ordinary] = buildChiefDecisionTools(settle(unrelated, () => assert.fail("Unexpected settlement")), unrelated);
+    const args = { ...choice(unrelated, [reply.id]), reason: body };
+    assert.equal(toClaudeSchema(ordinary!.inputSchema, z).safeParse(args).success, false);
+    assert.equal((await ordinary!.handler({ name: ordinary!.name, args })).ok, false);
+  }
 });
 
 test("R10-L the durable tool checks current identifiers, actual single or multiple options, and one attempt", async () => {

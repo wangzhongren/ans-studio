@@ -37,7 +37,7 @@ import { readCollectionEvidence } from "../durable-acceptance-workspace.ts";
 import { verifyDurableTaskCommit } from "../workflow-git.ts";
 import type { SessionManagerDeps } from "./contracts/deps.ts";
 import type { DurableEvidenceRef, DurableFact, DurablePendingTask, DurableProjection } from "../../../src/model/durable-workflow.ts";
-import { durableTaskId, isDirectProductCapability, recordWorkflowNotice } from "../durable-workflow.ts";
+import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableTaskId, isDirectProductCapability, recordWorkflowNotice } from "../durable-workflow.ts";
 import { isRuntimeKind } from "../runtime-config.ts";
 import type { DeliveryItem, DesktopOrchestrationEvent, LiveSession } from "./contracts/session-types.ts";
 import { now } from "./shared/clock.ts";
@@ -506,7 +506,8 @@ export class Handback {
     if (!workStep) return false;
     const cleanHandback = this.durableHandbackOf(report);
     if (projection.workflowOwnedDispatch && report.taskId) {
-      const effect = store.listEffects(ref, "model-send").find(row => row.intent.stepId === workStep && row.intent.attempt === workAttempt
+      const effect = store.listEffects(ref, "model-send").find(row => !row.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX)
+        && row.intent.stepId === workStep && row.intent.attempt === workAttempt
         && row.intent.task?.taskId === report.taskId && row.intent.task.roleId === report.source.roleId
         && row.intent.expected?.runtime === runtime);
       if (!effect || effect.state === "not-started" || effect.result?.result?.turnId !== report.source.turnId) return false;
@@ -985,7 +986,8 @@ export class Handback {
     ].filter((id): id is string => id !== undefined);
     const effects = store.listEffects(ref, "model-send");
     for (const taskId of required) {
-      const remote = effects.filter(effect => effect.intent.task?.taskId === taskId && effect.state !== "not-started");
+      const remote = effects.filter(effect => !effect.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX)
+        && effect.intent.task?.taskId === taskId && effect.state !== "not-started");
       // The production dispatch and the operations review each have a single authorized reporting turn.
       const effect = remote.find(row => row.intent.key.startsWith("model:report:")) ?? (taskId === task.taskId && remote.length === 1 ? remote[0] : undefined);
       const roleId = effect?.intent.task?.roleId;

@@ -8,9 +8,9 @@ import { stringify } from "yaml";
 import { createCustomerInputChannel, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS,
   type DurableCustomerAnswer, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../app/desktop/durable-document-revision.ts";
-import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, presentBlockedScopeCard,
+import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, openWorkflowBlockedScopeReply, presentBlockedScopeCard,
   verificationStandardPrompt } from "../../app/desktop/durable-blocked-routing.ts";
-import { durableHash, durableTaskId, type DesktopDurableWorkflow } from "../../app/desktop/durable-workflow.ts";
+import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, DesktopDurableWorkflow, durableHash, durableTaskId, recordWorkflowNotice } from "../../app/desktop/durable-workflow.ts";
 import { closeDesktopGraphCard, evidenceRouteDelivery, nextOperationsDelivery, pendingDeliveryBlocksQueue, prepareDesktopGraphCard, requestOperationsChild,
   resumeDesktopGraphCard, workflowReviewProof } from "../../app/desktop/durable-workflow-a.ts";
 import type { SessionManagerDeps } from "../../app/desktop/session/contracts/deps.ts";
@@ -20,14 +20,14 @@ import { FixedWorkflowStageDispatch } from "../../app/desktop/session/fixed-work
 import { Handback, type HandbackPorts, type HandbackRefs } from "../../app/desktop/session/handback.ts";
 import { createDesktopTaskGitShellPort, createDurableGraphBaselineGitPort, durableBaselineOrigin, observeA11Git, recoverA11Index,
   verifyDurableGraphBaseline, type A11IndexExpectation, type ClaimDurableTaskGit } from "../../app/desktop/workflow-git.ts";
-import { readRoleLog } from "../../src/common/编排/role-log.ts";
+import { appendRoleLog, readRoleLog, ROLE_ACTIVITY_DEFAULT_LIMIT, roleLogPath } from "../../src/common/编排/role-log.ts";
 import { proposalDecisionChoiceId } from "../../src/common/编排/workflow-preconditions.ts";
 import { appendTaskEvent, readTaskState, taskEvent } from "../../src/common/编排/task-state.ts";
 import { appendWorkflowEvent } from "../../src/common/编排/workflow-service.ts";
 import { verifyImplementationRetestInputs } from "../../src/pipeline/orchestration/durable-workflow.ts";
 import type { TaskHandback } from "../../src/common/编排/handback.ts";
 import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, type DurableCapabilityEvent, type DurableEffectRecord,
-  type DurableAssessmentDisposition, type DurableEvidenceRef, type DurableEvidenceWorkOrder, type DurablePendingTask, type DurableProjection, type DurableStandardRework,
+  type DurableAssessmentDisposition, type DurableBlockedScopeReplyInput, type DurableEvidenceRef, type DurableEvidenceWorkOrder, type DurablePendingTask, type DurableProjection, type DurableStandardRework,
   type DurableResult, type DurableTaskBinding } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputRequest, RuntimeReportSnapshotV1, WorkflowEvent } from "../../src/model/runtime.ts";
 
@@ -1641,6 +1641,103 @@ test("R15 scope card persists its current allowed choice and refuses drifting ev
   assert.equal(activate, 1);
   registered = false;
   closeBlockedScopeCard(durable, projectRoot);
+});
+
+test("an already selected wait needs an explicit current-project reply card and keeps the original decision", async () => {
+  const projectRoot = path.join(os.tmpdir(), "ans-paused-scope-reply");
+  const ref = { projectId: "project", instanceId: "scope-wait", definitionId: "path-a", definitionDigest: "a".repeat(64), definitionVersion: 8,
+    executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const binding = { requestId: "current-blocked-card", digest: "b".repeat(64), generation: 2 };
+  const replyRequest = { requestId: "independent-reply-card", digest: "c".repeat(64), generation: 2 };
+  const decision = { requestId: binding.requestId, digest: "d".repeat(64), generation: 1, option: "wait", provenance: { source: "customer" } } as const;
+  const task: DurableTaskBinding = { taskId: "original-owner", roleId: "verifier", parentTaskId: ref.instanceId,
+    stage: "A12b", stageAttempt: 1, executionAttempt: 1 };
+  const document = { path: "docs/quality/criteria.md", sha256: "e".repeat(64) };
+  const scope: NonNullable<DurableProjection["blockedRouting"]> = { kind: "scope-change", binding, decision, replyRequest, document,
+    governanceDigest: "f".repeat(64), candidateOid: "0".repeat(40), origin: { stepId: "scope", entry: 2, attempt: 1, task },
+    reason: "核对原候选证据", options: [{ id: "wait", label: "等待", impact: "保留原决定" }] };
+  const view: DurableProjection = { ref, schema: 2, projectRoot, status: "waiting", engine: "healthy", stepId: "scope",
+    stepName: "A12b", action: "independent-assessment", attempt: 1, pendingFacts: 0, metadata: {}, definitionName: "Path A",
+    flowId: "test", blockedRouting: scope };
+  const text = "保留标准。\n\t请解释原卡点。";
+  let writes = 0;
+  const store = {
+    listProjections: async () => [view],
+    lookup: () => view,
+    readEvidence: async () => ({ ok: true, value: document }),
+    decideBlockedScopeChange: async (_ref: typeof ref, input: DurableBlockedScopeReplyInput, current: () => boolean) => {
+      assert.equal(current(), true);
+      assert.equal(scope.decision, decision);
+      if (scope.reply) return input.text === text ? { ok: true } : { ok: false, message: "已有不同文本" };
+      assert.deepEqual(input, { ...replyRequest, kind: "reply", text, provenance: { source: "customer" } });
+      scope.reply = { ...input, ref, card: binding, wait: decision, flowId: view.flowId!, origin: scope.origin, document,
+        candidateOid: scope.candidateOid!, governanceDigest: scope.governanceDigest, target: task,
+        effectKey: BLOCKED_SCOPE_REPLY_MODEL_PREFIX + "independent-reply-card", deliveryText: input.text };
+      scope.replyRequest = undefined;
+      writes++;
+      return { ok: true };
+    },
+  };
+  const durable = { store: async () => store, activate: () => {} } as unknown as DesktopDurableWorkflow;
+  const cards: OperatorRequestPayload[] = [];
+  const channel = createCustomerInputChannel({ operatorId: "local-customer", presenter: card => { cards.push(card); } });
+  let current = true;
+  const explicit = () => openWorkflowBlockedScopeReply(durable, projectRoot, channel.customerInput, () => undefined, () => current);
+  assert.equal(await presentBlockedScopeCard({ durable, view, chief: "chief", customer: channel.customerInput, isRegistered: () => current }), false);
+  assert.equal(cards.length, 0);
+  assert.equal((await explicit()).ok, true);
+  assert.equal(cards[0]?.id, replyRequest.requestId);
+  assert.deepEqual(cards[0]?.request.kind === "choice" && cards[0].request.options.map(option => option.id), ["reply-text"]);
+  const submit = (body: string) => channel.respondDurable({ id: replyRequest.requestId, decision: { kind: "reply", text: body } }, () => true);
+  assert.equal((await submit(text))?.ok, true);
+  assert.equal((await submit(text))?.ok, true);
+  assert.equal((await submit("另一个内容"))?.ok, false);
+  current = false;
+  assert.equal((await submit(text))?.ok, false);
+  assert.equal(writes, 1);
+  assert.equal(scope.decision, decision);
+  assert.equal((await explicit()).ok, false);
+});
+
+test("an informational blocker reply cannot claim the assigned task's write or Git authority", async () => {
+  const projectRoot = path.join(os.tmpdir(), "ans-blocked-reply-write-guard");
+  const durable = new DesktopDurableWorkflow({ userDataRoot: projectRoot, resourceRoot: projectRoot });
+  const task: DurableTaskBinding = { taskId: "original-assignment", roleId: "verifier", parentTaskId: "scope-instance",
+    stage: "A12b", stageAttempt: 1, executionAttempt: 1 };
+  const ref = { projectId: "project", instanceId: "scope-instance", definitionId: "path-a", definitionDigest: "a".repeat(64), definitionVersion: 8,
+    executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  durable.registerDelivery(projectRoot, "reply-delivery", { ref, roleId: task.roleId, runtime: "pi",
+    intent: { key: BLOCKED_SCOPE_REPLY_MODEL_PREFIX + "readonly", kind: "model-send", stepId: "assessment", attempt: 1, task } });
+  const claims = durable.taskEffectClaims({ projectRoot, taskId: task.taskId, roleId: task.roleId }, () => "reply-delivery");
+  const denied = await claims.claimTaskGit({ kind: "task-write", key: "write", expected: { paths: ["docs/quality/criteria.md"] } });
+  assert.equal(!denied.ok && denied.code, "workflow-blocked-reply-readonly");
+});
+
+test("concurrent reply observers record one notice and can retry a failed write", async t => {
+  const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "ans-reply-notice-"));
+  t.after(() => fs.rm(projectRoot, { recursive: true, force: true }));
+  const saved = { ref: BLOCKED_SCOPE_REPLY_MODEL_PREFIX + "current:saved", summary: "回复已保存，待送达" };
+  const chiefLog = roleLogPath(projectRoot, "chief")!;
+  await fs.mkdir(chiefLog, { recursive: true });
+  const unavailable = await Promise.all([recordWorkflowNotice(projectRoot, "chief", saved), recordWorkflowNotice(projectRoot, "chief", saved)]);
+  assert.deepEqual(unavailable, ["failed", "failed"]);
+  await fs.rmdir(chiefLog);
+  const submit = () => recordWorkflowNotice(projectRoot, "chief", saved);
+  const outcomes = await Promise.all(Array.from({ length: 8 }, submit));
+  assert.deepEqual(outcomes, ["recorded", ...Array(7).fill("existing")]);
+  assert.equal(await submit(), "existing");
+  const log = await readRoleLog(projectRoot, { roleId: "chief" });
+  assert.equal(log.ok, true);
+  assert.deepEqual(log.entries.map(entry => entry.ref), [saved.ref]);
+  for (let index = 0; index < ROLE_ACTIVITY_DEFAULT_LIMIT; index++) {
+    const activity = await appendRoleLog(projectRoot, "chief", { kind: "activity", summary: `活动 ${index}` });
+    assert.equal(activity.ok, true);
+  }
+  const recent = await readRoleLog(projectRoot, { roleId: "chief" });
+  assert.equal(recent.entries.some(entry => entry.ref === saved.ref), false);
+  assert.equal(await submit(), "existing");
+  const retained = await readRoleLog(projectRoot, { roleId: "chief", matchNoticeRef: saved.ref });
+  assert.deepEqual(retained.entries.map(entry => entry.ref), [saved.ref]);
 });
 
 test("A12b scope choice waits for its report and opens only the approved A11 governance revision", async t => {

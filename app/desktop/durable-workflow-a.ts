@@ -14,12 +14,12 @@ import {
   loadLatestRoster, parseTeamPlan, prepareIntent, readBasisLedger, readTaskState, taskBranchName, taskEvent,
   type CompleteTeamPlanFixedInput, type CompleteTeamPlanFixedResult, type FixedActivateRoleDocumentsDep, type TaskHandback,
 } from "./workflow.ts";
-import type { DurableCapability, DurableCapabilityEvent, DurableDomainOperation, DurableEffectRecord, DurableEvidenceRef, DurableGraphCard, DurablePendingTask, DurableProjection, DurableResult, DurableReviewPreflight, DurableTaskBinding } from "../../src/model/durable-workflow.ts";
+import type { DurableCapability, DurableCapabilityEvent, DurableDomainOperation, DurableEffectIntent, DurableEffectRecord, DurableEvidenceRef, DurableGraphCard, DurablePendingTask, DurableProjection, DurableResult, DurableReviewPreflight, DurableTaskBinding } from "../../src/model/durable-workflow.ts";
 import type { DurableProposalDecisionValue } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputMetadata, CustomerInputOutcome, CustomerInputRequest, DispatchReceipt, DispatchTaskPayload, GovernedPackageLockGenerator, TaskClosedOutcome, WorkflowDocumentRef, WorkflowStage } from "../../src/model/runtime.ts";
 import { normalizeProposalQuestionSelection } from "../../src/model/runtime.ts";
 import { durableDecisionProvenance, type ChiefDecisionExecutor, type ChiefDecisionHost, type DesktopCustomerInputFn, type PersistDurableCustomerAnswer } from "./customer-input.ts";
-import { durableHash, type DesktopDurableWorkflow } from "./durable-workflow.ts";
+import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableHash, type DesktopDurableWorkflow } from "./durable-workflow.ts";
 import { isRuntimeKind } from "./runtime-config.ts";
 import { latestVersionedDoc } from "./session/shared/text.ts";
 import type { SessionManagerDeps } from "./session/contracts/deps.ts";
@@ -456,12 +456,37 @@ export function nextOperationsDelivery(
     wake: { key, sourceRoleId: last.roleId } };
 }
 
-export function workflowTaskEffectMatches(effect: DurableEffectRecord, pending: DurablePendingTask): boolean {
+export function workflowTaskEffectMatches(effect: Pick<DurableEffectRecord, "intent">, pending: DurablePendingTask): boolean {
   const { stepId, attempt, task } = effect.intent;
   return stepId === pending.stepId && attempt === pending.attempt && task?.taskId === pending.taskId
-    && task.taskId === pending.task.taskId && task.roleId === pending.roleId && task.roleId === pending.task.roleId
-    && task.stage === pending.task.stage && task.stageAttempt === pending.task.stageAttempt
-    && task.executionAttempt === pending.task.executionAttempt && task.parentTaskId === pending.task.parentTaskId;
+    && task.roleId === pending.roleId && workflowTaskBindingMatches(task, pending.task);
+}
+
+export function workflowTaskBindingMatches(task: DurableTaskBinding | undefined, expected: DurableTaskBinding): boolean {
+  return !!task && task.taskId === expected.taskId && task.roleId === expected.roleId && task.stage === expected.stage
+    && task.stageAttempt === expected.stageAttempt && task.executionAttempt === expected.executionAttempt
+    && task.parentTaskId === expected.parentTaskId;
+}
+
+export function blockedScopeReplyDeliveryCurrent(view: DurableProjection | undefined, intent: DurableEffectIntent): boolean {
+  const scope = view?.blockedRouting;
+  const reply = scope?.reply;
+  const task = reply?.target;
+  const decision = scope?.decision;
+  if (!view || view.engine !== "healthy" || view.status !== "waiting" || !scope || scope.resumePending || !task || !reply
+    || intent.kind !== "model-send" || intent.key !== reply.effectKey || intent.requestId !== reply.requestId
+    || intent.snapshotDigest !== reply.digest || intent.stepId !== view.stepId || intent.attempt !== view.attempt
+    || scope.binding.requestId !== reply.card.requestId || scope.binding.digest !== reply.card.digest || scope.binding.generation !== reply.card.generation
+    || view.flowId !== reply.flowId || view.a11Disposition?.confirmation || view.acceptanceWorkspace?.preparation?.confirmation
+    || !workflowTaskBindingMatches(intent.task, task) || intent.expected?.roleId !== task.roleId
+    || intent.expected.inputDigest !== durableHash(reply.deliveryText)) return false;
+  if (decision && (decision.option !== "wait" || decision.afterReply !== reply.requestId &&
+    (decision.requestId !== reply.wait?.requestId || decision.digest !== reply.wait.digest || decision.generation !== reply.wait.generation))) return false;
+  if (view.action === "b3-implement-and-accept" && scope.evidenceAuditKey && task.stage === "B3" && task.roleId === "convener"
+    && view.task?.parentTaskId === task.taskId && task.parentTaskId === view.ref.instanceId && task.stageAttempt === view.attempt) return true;
+  return view.pendingTasks?.some(pending => !pending.outcome && (pending.state === "pending" || pending.state === "reported")
+    && pending.flowId === reply.flowId && pending.taskId === task.taskId && pending.roleId === task.roleId
+    && workflowTaskEffectMatches({ intent }, pending)) === true;
 }
 
 export async function workflowWrittenReviewEvidence(
@@ -600,7 +625,8 @@ export function graphTurn(durable: DesktopDurableWorkflow, session: () => LiveSe
     const origin = entry?.origins.running;
     if (!entry || !origin?.turnId) return undefined;
     const delivery = durable.delivery(entry.projectRoot, origin.clientMessageId);
-    if (!delivery || delivery.roleId !== entry.roleId || delivery.runtime !== entry.runtime) return undefined;
+    if (!delivery || delivery.roleId !== entry.roleId || delivery.runtime !== entry.runtime
+      || delivery.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX)) return undefined;
     const current = () => session() === entry && entry.busy && entry.origins.running === origin && !origin.settled
       && !entry.interactionState.turn.signal.aborted && !entry.interactionState.lifetime.signal.aborted;
     const view = await durable.lookup(delivery.ref);

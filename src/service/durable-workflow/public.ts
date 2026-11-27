@@ -14,7 +14,7 @@ import type {
   DurableA11Disposition, DurableA11GitObservation, DurableStandardRework,
   DurableAcceptanceEnvironmentDispatch, DurableAcceptanceEnvironmentMissing, DurableAcceptanceEnvironmentSettlement,
   DurableAcceptanceWorkspaceBrowserCaptureReceipt, DurableAcceptanceWorkspaceProjection, DurableAcceptanceWorkspaceRunReceipt, DurableGraphCard, DurableProposalDecision,
-  DurableBlockedRoutingProjection, DurableBlockedScopeDecisionInput, DurableBlockedScopeRequest, DurableVerificationCapabilitySnapshot, DurableVerificationPreflightFn,
+  DurableBlockedRoutingProjection, DurableBlockedScopeDecisionInput, DurableBlockedScopeReplyInput, DurableBlockedScopeRequest, DurableVerificationCapabilitySnapshot, DurableVerificationPreflightFn,
   DurableCapabilityEvent, DurableDecisionBinding, DurableDefinitionSelection, DurableDefinitionSnapshot, DurableDelivery, DurableDomainRequest, DurableEffect, DurableEffectClaim, DurableEffectIntent, DurableEffectOutcome, DurableEffectRecord,
   DurableEvidenceRef, DurableFact, DurableFactReceipt, DurableInstanceRef, DurableOwner, DurablePendingTask, DurableProjection, DurableResult, DurableStartInput,
   DurableReleaseDecisionInput, DurableStartProposal, DurableStartProposalDecisionInput, DurableStartProposalInput, DurableTaskBinding, DurableReviewPreflightFn,
@@ -39,8 +39,10 @@ import { acceptancePreparationEffectIdentity, acceptancePreparationEnabled, acce
   acceptancePreparationReworkStep, acceptanceWorkspaceProjection, isBrowserCaptureArtifact, isPreparationBlocker, verifyBrowserCaptureEvents,
   workspaceWasPrepared } from './acceptance-workspace.ts';
 import { a11DispositionProjection, a11ObservationValid, a11RecoveryClaimMatches, a11RecoveryEffectKey, a11RecoveryProof,
-  a11ResumeModelKey, blockedRoutingEnabled, blockedRoutingProjection, blockedScopeEvent, cleanRetestObservation, currentVerificationPlan, implementationTestCommand, implementationTestMatches, implementationWorkOrder, newBlockedScope,
-  newEvidenceAuditScope, readVerificationPlan, scopeGovernanceDigest, unavailableVerification, verificationCapabilitiesValid } from './blocked-routing.ts';
+  a11ResumeModelKey, blockedRoutingEnabled, blockedRoutingProjection, blockedScopeEvent, blockedScopeReplyFactKey, blockedScopeReplyModelPrefix,
+  blockedScopeReplyRecord, blockedScopeReplyTextValid, cleanRetestObservation, currentVerificationPlan, implementationTestCommand, implementationTestMatches,
+  implementationWorkOrder, newBlockedScope, newBlockedScopeReply, newEvidenceAuditScope, readVerificationPlan, scopeGovernanceDigest,
+  unavailableVerification, verificationCapabilitiesValid } from './blocked-routing.ts';
 import { DocumentRevisionService, documentRevisionEnabled, documentRevisionOwner, documentRevisionProjection, effectiveRevisionEvidence,
   revisionParksNode } from './document-revision.ts';
 import { WorkflowStartActivation } from './activation.ts';
@@ -2236,6 +2238,7 @@ export class DurableWorkflowService {
       || !result.paths?.length || result.paths.some(path => path.state !== 'present'
         || /^(?:docs\/(?:product|intents|proposals|contracts|scheduling|quality|acceptance|verification)\/)/.test(path.path))) return;
     if (this.#ledger.effects(value.ref.instanceId).some(effect => (effect.intent.kind === 'model-send' || effect.intent.kind === 'dispatch')
+      && !effect.intent.key.startsWith(blockedScopeReplyModelPrefix)
       && sameTask(effect.intent.task, input.basis.assessmentTask) && effect.state !== 'not-started')) return;
     return this.#originalAssessmentOwnerRepair(value, input.basis.candidateOid, input.basis.branch, input.basis.criteria,
       result.paths.map(path => path.path), result.reason);
@@ -2481,6 +2484,7 @@ export class DurableWorkflowService {
     if (task.capability === 'independent-assessment' && task.state === 'pending' && !task.report && preflight && value.baseline && task.reviewWritePath) {
       const plan = currentVerificationPlan(this.#ledger, value);
       const sent = this.#ledger.effects(ref.instanceId).some(effect => sameTask(effect.intent.task, task.task)
+        && !effect.intent.key.startsWith(blockedScopeReplyModelPrefix)
         && (effect.intent.kind === 'dispatch' || effect.intent.kind === 'model-send'));
       if (!plan || sent || !equal(plan.standard, input.document) || !plan.requirements.some(row => row.stage === 'A12b' && row.capability === input.capability)) return invalid();
       const checked = await preflight({ ref, projectRoot: value.projectRoot, roleId: task.roleId, taskId: task.taskId,
@@ -2512,8 +2516,63 @@ export class DurableWorkflowService {
     } catch { return invalid(); }
   }
 
-  async decideBlockedScopeChange(ref: DurableInstanceRef, decision: DurableBlockedScopeDecisionInput,
+  async #replyToBlockedScope(ref: DurableInstanceRef, input: DurableBlockedScopeReplyInput,
     isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
+    if (!blockedScopeReplyTextValid(input.text) || Object.keys(input).length !== 6) {
+      return fail('workflow-blocked-scope-reply-invalid', '请单独提交非空正文，最多 4,000 字符，且只能使用普通文本、制表符及换行。');
+    }
+    const value = this.#find(ref);
+    const stale = () => fail('workflow-blocked-scope-stale', '直接回复没有匹配当前阻塞卡、任务或依据。');
+    if (!value || value.engine !== 'healthy' || value.status !== 'waiting' || !this.#owns(value) || !isCurrent()
+      || !validKey(input.requestId) || !hashValid(input.digest) || !Number.isSafeInteger(input.generation)) return stale();
+    const previous = blockedScopeReplyRecord(this.#ledger, value, input.requestId);
+    if (previous) {
+      const { kind, requestId, digest, generation, text, provenance } = previous.reply;
+      return equal(input, { kind, requestId, digest, generation, text, provenance }) ? ok(previous.receipt)
+        : fail('fact-key-conflict', '本次阻塞已经保存另一次直接回复。');
+    }
+    const scope = blockedRoutingProjection(this.#ledger, value);
+    const reply = scope && newBlockedScopeReply(this.#ledger, value, scope, input);
+    if (!scope || !reply) return stale();
+    try {
+      if (scope.a11DispositionKey) {
+        const a11 = a11DispositionProjection(this.#ledger, value);
+        if (!a11) return stale();
+        const read = (...args: string[]) => gitRead(value.projectRoot, ['--no-optional-locks', ...args]).catch(() => undefined);
+        const [observed, head, branch, staged, dirty] = await Promise.all([
+          this.#a11StandardObservation(value, a11.standard), read('rev-parse', '--verify', 'HEAD'),
+          read('symbolic-ref', '--short', 'HEAD'), read('diff', '--cached', '--name-only', '-z'), read('diff', '--name-only', '-z'),
+        ]);
+        if (head !== a11.observation.head || branch !== a11.observation.branch
+          || staged !== undefined && !equal(staged.split('\0').filter(safePath).slice(0, 256).sort(), [...a11.observation.stagedPaths].sort())
+          || dirty !== undefined && !!dirty !== a11.observation.trackedDirty
+          || observed.standardState !== a11.standardState || observed.observedStandardSha256 !== a11.observedStandardSha256) return stale();
+      } else if (scope.a12bPrepareKey) {
+        const preparation = acceptancePreparationObservation(this.#ledger, value);
+        if (!preparation || !isPreparationBlocker(preparation.result)) return stale();
+        const [materials, candidate] = await Promise.all([
+          this.#acceptancePreparationMaterials(value, preparation.basis), this.#acceptancePreparationCandidate(value, preparation.basis),
+        ]);
+        if (!equal(materials, preparation.materials) || !equal(candidate, preparation.result.candidate)
+          || !equal(preparation.effect, acceptancePreparationEffectIdentity(this.#ledger.effect(ref.instanceId, preparation.prepareKey)))) return stale();
+      } else {
+        await this.#capture(value, scope.document);
+        const assessment = assessmentDispositionProjection(this.#ledger, value);
+        if (assessment?.kind === 'scope' && sameTask(assessment.task, scope.origin.task)) {
+          await this.#capture(value, assessment.reportDocument);
+        }
+        const checked = await this.#verifyImplementationGit(value, reply.candidateOid);
+        if (!checked.ok) return checked;
+      }
+    } catch { return stale(); }
+    return this.#submitAuditEvent(value, blockedScopeReplyFactKey(reply.requestId), { kind: 'blocked-scope-replied', reply }, isCurrent);
+  }
+
+  async decideBlockedScopeChange(ref: DurableInstanceRef, input: DurableBlockedScopeDecisionInput | DurableBlockedScopeReplyInput,
+    isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
+    if ('kind' in input) return this.#replyToBlockedScope(ref, input, isCurrent);
+    const decision = input;
+    if ('text' in decision) return fail('workflow-blocked-scope-reply-invalid', '快捷选择和直接回复须分开提交。');
     const value = this.#find(ref);
     const key = 'blocked-scope-decided:' + decision.requestId;
     if (!value || !isCurrent()) return fail('workflow-blocked-scope-stale', '原决定来源已变化。');
@@ -3439,7 +3498,7 @@ export class DurableWorkflowService {
       const value = this.#find(ref);
       if (!value) return fail('workflow-not-found', '作用域与已有实例不匹配。');
       if (value.status === 'waiting' && !this.#owns(value)) return fail('workflow-owner-conflict', '当前实例缺仓库持久所有权。');
-      if (intent.task) {
+      if (intent.task && !intent.key.startsWith(blockedScopeReplyModelPrefix)) {
         const missing = this.#ledger.fact(ref.instanceId, 'environment-missing:' + intent.task.taskId);
         const fact = missing?.fact;
         if (missing?.receipt.state !== 'ignored' && fact?.kind === 'capability-event' && fact.event.input.kind === 'environment-missing'

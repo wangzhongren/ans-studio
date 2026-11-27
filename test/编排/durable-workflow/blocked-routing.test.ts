@@ -10,7 +10,7 @@ import { preflightDurableImplementationOwner } from '../../../src/pipeline/orche
 import { DurableLedger, digest } from '../../../src/provider/durable-workflow/public.ts';
 import { readVerificationPlan } from '../../../src/service/durable-workflow/blocked-routing.ts';
 import { DurableWorkflowService, parseDefinition, verifyImplementationRetestInputs } from '../../../src/service/durable-workflow/public.ts';
-import { fixture, git, pathAV8Source, pinPathAV8 } from './fixture.ts';
+import { blockedReplyEffect, fixture, git, pathAV8Source, pinPathAV8 } from './fixture.ts';
 
 const current = () => true;
 const standard = '---\nverificationRequirements:\n  - {id: AC-1, stage: A12b, capability: workspace-browser, evidence: [browser-input, browser-screenshot]}\n---\n'
@@ -222,11 +222,59 @@ for (const reportStatus of ['completed', 'blocked'] as const) test(`known unavai
   await writeFile(join(project, doc.path), standard + 'Drift');
   assert.equal((await service.decideBlockedScopeChange(ref, choice, current)).ok, false);
   await writeFile(join(project, doc.path), standard);
-  const decided = unwrap(await service.decideBlockedScopeChange(ref, choice, current));
+  if (reportStatus === 'completed') {
+    const binding = scope.replyRequest!;
+    assert.deepEqual(binding, scope.binding);
+    const text = '请解释阻塞，保留原文。\r\n  再补一轮可核对的证据。  ';
+    const input = { ...binding, kind: 'reply' as const, text, provenance: { source: 'customer' as const } };
+    for (const malformed of [
+      { ...input, text: '\r\n \t' }, { ...input, text: '含\u0000非法字符' }, { ...input, text: '长'.repeat(4001) },
+      { ...input, option: 'stop' }, { ...input, generation: binding.generation + 1 },
+    ]) assert.equal((await service.decideBlockedScopeChange(ref, malformed, current)).ok, false);
+    assert.equal((await service.decideBlockedScopeChange(ref, input, () => false)).ok, false);
+    assert.equal((await service.decideBlockedScopeChange({ ...ref, projectId: 'other-project' }, input, current)).ok, false);
+    const simultaneous = await Promise.all([
+      service.decideBlockedScopeChange(ref, input, current),
+      service.decideBlockedScopeChange(ref, input, current),
+    ]);
+    assert.ok(simultaneous[0]!.ok && simultaneous[1]!.ok);
+    assert.equal((await service.decideBlockedScopeChange(ref, { ...input, provenance: { ...binding,
+      source: 'delegated-chief', delegationRevision: 3, reason: text } }, current)).ok, false);
+    const saved = service.lookup(ref)!.blockedRouting!;
+    assert.equal(saved.decision, undefined);
+    assert.equal(saved.replyRequest, undefined);
+    assert.deepEqual(saved.reply?.target, task);
+    assert.equal(saved.reply?.text, text);
+    assert.deepEqual(saved.reply?.card, scope.binding);
+    assert.equal((await service.decideBlockedScopeChange(ref, choice, current)).ok, false, 'choice on the answered presentation is stale');
+    const forged = { ...saved.reply!, target: { ...task, roleId: 'chief' } };
+    assert.equal((await service.submitCapability(ref, { ...address, key: 'blocked-scope-replied:forged',
+      source: { roleId: 'host', originId: ref.instanceId, parentTaskId: ref.instanceId },
+      input: { kind: 'blocked-scope-replied', reply: forged } }, current)).ok, false);
+    service.close();
+    service = new DurableWorkflowService(dataDir, process.cwd());
+    const recorded = service.lookup(ref)!.blockedRouting!.reply!;
+    assert.deepEqual(recorded, saved.reply);
+    const effect = blockedReplyEffect(recorded);
+    assert.equal(service.claimEffect(ref, { ...effect, kind: 'task-write' }).ok, false);
+    assert.equal(service.claimEffect(ref, { ...effect, expected: { ...effect.expected, inputDigest: digest('other body') } }).ok, false);
+    assert.equal(service.claimEffect(ref, { ...effect, key: effect.key + ':forged' }).ok, false);
+    const claimed = unwrap(service.claimEffect(ref, effect));
+    assert.equal(claimed.execute, true);
+    assert.equal(unwrap(service.claimEffect(ref, effect)).execute, false);
+    assert.equal(service.settleEffect(ref, { key: claimed.key, token: claimed.token, outcome: 'succeeded', evidence: 'No receipt' }).ok, false);
+    unwrap(service.settleEffect(ref, { key: claimed.key, token: claimed.token, outcome: 'succeeded',
+      evidence: 'Fixture model turn receipt', result: { turnId: 'blocked-reply-turn' } }));
+    assert.equal(unwrap(service.claimEffect(ref, effect)).state, 'succeeded');
+    assert.equal(service.listFacts(ref).filter(row => row.fact.kind === 'capability-event'
+      && row.fact.event.input.kind === 'blocked-scope-replied').length, 1);
+  }
+  const waitChoice = { ...choice, ...(reportStatus === 'completed' ? { afterReply: scope.binding.requestId } : {}) };
+  const decided = unwrap(await service.decideBlockedScopeChange(ref, waitChoice, current));
   assert.deepEqual(service.apply({ ref, ...address, entry: 11, turn: 0 }), { entry: 11 });
   service.close();
   service = new DurableWorkflowService(dataDir, process.cwd());
-  assert.deepEqual(unwrap(await service.decideBlockedScopeChange(ref, choice, current)), decided);
+  assert.deepEqual(unwrap(await service.decideBlockedScopeChange(ref, waitChoice, current)), decided);
   assert.equal((await service.resumeBlockedScopeChange(ref, scope.binding.requestId, async () => ({ ok: true, value: capabilities('candidate-pending') }), current)).ok, false);
   unwrap(await service.resumeBlockedScopeChange(ref, scope.binding.requestId, async () => ({ ok: true, value: capabilities('available') }), current));
   if (reportStatus === 'blocked') {

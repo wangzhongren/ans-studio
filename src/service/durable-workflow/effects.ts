@@ -8,8 +8,9 @@ import { currentDocumentRevision, revisionParksNode } from './document-revision.
 import { privateInstallClaimMatches, privateInstallReceiptMatches, recoveryBudget, recoveryInstallKey, recoveryMissing, recoveryTasks } from './acceptance-environment.ts';
 import { acceptancePreparationPermit, acceptanceWorkspaceProjection, allowAcceptanceWorkspaceEffect, isAcceptanceWorkspaceEffect,
   verifyAcceptanceWorkspaceEffect } from './acceptance-workspace.ts';
-import { a11DispositionProjection, a11OperationsWakeModelKey, a11RecoveryClaimMatches, a11RecoveryEffectKey, a11ResumeModelKey, blockedRoutingEnabled, blockedRoutingProjection } from './blocked-routing.ts';
-import { evidenceAuditDeliveryPermit, evidenceAuditProjection } from './path-a.ts';
+import { a11DispositionProjection, a11OperationsWakeModelKey, a11RecoveryClaimMatches, a11RecoveryEffectKey, a11ResumeModelKey,
+  blockedRoutingEnabled, blockedRoutingProjection, blockedScopeReplyEffectCurrent, blockedScopeReplyModelPrefix } from './blocked-routing.ts';
+import { blockedScopeAuditBasisCurrent, evidenceAuditDeliveryPermit, evidenceAuditProjection } from './path-a.ts';
 import { activeAction, equal, evidenceAuditConfiguration, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 
 function allowedPath(allowed: readonly string[], path: string): boolean {
@@ -19,6 +20,8 @@ function allowedPath(allowed: readonly string[], path: string): boolean {
 const transportKinds = new Set<DurableEffectIntent['kind']>(['model-send', 'dispatch', 'report-delivery']);
 export function requiresEffectResolution(ledger: DurableLedger, instance: StoredInstance, effect: StoredEffect): boolean {
   if (effect.intent.kind === 'model-send' && effect.state === 'unknown') {
+    // Informational delivery can stay unresolved without holding the original blocker recovery.
+    if (effect.intent.key.startsWith(blockedScopeReplyModelPrefix)) return false;
     const a11 = a11DispositionProjection(ledger, instance);
     if (a11?.retest && a11.resumeExhausted && a11.state === 'parked' && effect.intent.key === a11ResumeModelKey(a11.key)) return false;
   }
@@ -279,6 +282,12 @@ function checkPermission(ledger: DurableLedger, instance: StoredInstance, intent
   if (instance.engine === 'incompatible' || instance.engine === 'history-missing') {
     return fail('effect-engine-blocked', '兼容性或历史核验阻止了新的作用。');
   }
+  if (intent.key.startsWith(blockedScopeReplyModelPrefix)) {
+    const scope = blockedRoutingProjection(ledger, instance);
+    return scope && !revisionParksNode(instance) && blockedScopeReplyEffectCurrent(ledger, instance, scope, intent)
+      && blockedScopeAuditBasisCurrent(ledger, instance, scope)
+      ? ok(true) : fail('effect-attempt-retired', '直接回复的原卡点、接收任务或已保存内容发生变化。');
+  }
   const revision = currentDocumentRevision(instance);
   if (revision && intent.stepId === instance.stepId && intent.attempt === instance.attempt) {
     if (intent.kind === 'model-send' && revision.status === 'pending' && sameTask(intent.task, revision.task)
@@ -393,7 +402,7 @@ export function takeEffect(ledger: DurableLedger, instance: StoredInstance, inte
   if (evidenceAuditConfiguration(instance) && (isAcceptanceWorkspaceEffect(intent.kind) || intent.kind === 'environment-install'
     || intent.kind === 'acceptance-check-command')) return fail('evidence-audit-execution-retired', '当前证据审计合同没有旧独立执行作用。');
   let permittedPreparationKey: string | undefined;
-  if (intent.task && (intent.kind === 'dispatch' || intent.kind === 'model-send')) {
+  if (intent.task && !intent.key.startsWith(blockedScopeReplyModelPrefix) && (intent.kind === 'dispatch' || intent.kind === 'model-send')) {
     const assigned = instance.graph?.tasks.find(task => sameTask(task.task, intent.task!));
     if (assigned?.environmentRecovery) return fail('evidence-audit-execution-retired', '旧独立验收执行任务已退役。');
     if (intent.task.stage === 'A12b' && evidenceAuditConfiguration(instance)) {
@@ -442,6 +451,12 @@ export function settleEffect(ledger: DurableLedger, instance: StoredInstance, ou
   if (effect.state === 'succeeded' || effect.state === 'not-started') {
     if (!equal(outcome, effect.result)) return fail('effect-outcome-conflict', '此前已确认该操作的结果。');
     return ok({ key: outcome.key, token: outcome.token, state: effect.state, execute: false, result: effect.result });
+  }
+  if (effect.intent.key.startsWith(blockedScopeReplyModelPrefix) && outcome.outcome === 'succeeded') {
+    const turnId = outcome.result?.turnId;
+    if (typeof turnId !== 'string' || !validKey(turnId)) {
+      return fail('workflow-blocked-scope-reply-receipt-invalid', '直接回复送达须有原接收角色的实际模型回合。');
+    }
   }
   if (effect.intent.kind === 'acceptance-workspace-prepare') {
     const scope = blockedRoutingProjection(ledger, instance);

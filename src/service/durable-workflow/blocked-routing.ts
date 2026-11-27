@@ -3,12 +3,12 @@ import { parseDocument } from 'yaml';
 import { parseCriteriaText } from '../../common/编排/evidence-check.ts';
 import { DURABLE_EVIDENCE_AUDIT_CAPABILITIES, DURABLE_VERIFICATION_CAPABILITIES } from '../../model/durable-workflow.ts';
 import type { DurableA11Disposition, DurableA11GitObservation, DurableAcceptancePreparationObservation, DurableBlockedRoutingProjection, DurableEffectIntent, DurableEvidenceRef, DurableImplementationItem, DurableImplementationWorkOrder,
-  DurableCapabilityEvent, DurablePendingTask, DurableResult, DurableTaskBinding, DurableVerificationCapability, DurableVerificationCapabilitySnapshot,
+  DurableBlockedScopeReply, DurableBlockedScopeReplyInput, DurableCapabilityEvent, DurableDecisionBinding, DurablePendingTask, DurableResult, DurableTaskBinding, DurableVerificationCapability, DurableVerificationCapabilitySnapshot,
   DurableVerificationPlan, DurableVerificationRequirement } from '../../model/durable-workflow.ts';
 import { digest, stableJson } from '../../provider/durable-workflow/public.ts';
 import type { DurableLedger, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { acceptancePreparationObservation, acceptancePreparationReworkStep, isPreparationBlocker } from './acceptance-workspace.ts';
-import { activeAction, assessmentDispositionEnabled, equal, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
+import { activeAction, assessmentDispositionEnabled, decisionProvenanceMatches, equal, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 
 const requiredEvidence: Readonly<Record<DurableVerificationCapability, readonly string[]>> = {
   'module-inspection': ['file'], 'module-shell': ['command-receipt'], 'governed-commit': ['git-commit'],
@@ -195,7 +195,7 @@ export function cleanRetestObservation(disposition: Pick<DurableA11Disposition, 
     && observation.untrackedPaths?.length === 0;
 }
 
-export function blockedRoutingProjection(ledger: DurableLedger, value: StoredInstance): DurableBlockedRoutingProjection | undefined {
+function activeBlockedScope(ledger: DurableLedger, value: StoredInstance): DurableBlockedRoutingProjection | undefined {
   if (value.status !== 'waiting') return;
   const rows = ledger.facts(value.ref.instanceId).flatMap(row => row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event'
     && row.fact.event.stepId === value.stepId && row.fact.event.attempt === value.attempt ? [row.fact.event.input] : []);
@@ -251,8 +251,129 @@ export function blockedRoutingProjection(ledger: DurableLedger, value: StoredIns
     ...(resumePending ? { resumePending: true as const } : {}) };
 }
 
+export const blockedScopeReplyFactKey = (requestId: string) => 'blocked-scope-replied:' + requestId;
+export const blockedScopeReplyModelPrefix = 'model:blocked-scope-reply:';
+
+export function blockedScopeReplyRecord(ledger: DurableLedger, value: StoredInstance, requestId: string) {
+  const row = ledger.fact(value.ref.instanceId, blockedScopeReplyFactKey(requestId));
+  return row?.receipt.state !== 'ignored' && row?.fact.kind === 'capability-event'
+    && row.fact.event.input.kind === 'blocked-scope-replied' ? { reply: row.fact.event.input.reply, receipt: row.receipt } : undefined;
+}
+
+function blockedScopeReplyTarget(ledger: DurableLedger, value: StoredInstance, scope: DurableBlockedRoutingProjection): DurableTaskBinding | undefined {
+  if (value.engine !== 'healthy' || scope.resumePending || !scope.candidateOid || !value.graph?.flowId
+    || scope.origin.entry !== value.entry || scope.origin.attempt !== value.attempt || scope.origin.stepId !== value.stepId
+    || scope.governanceDigest !== scopeGovernanceDigest(value)) return;
+  const currentTask = (binding: DurableTaskBinding) => value.graph?.tasks.find(task => sameTask(task.task, binding)
+    && task.stepId === value.stepId && task.attempt === value.attempt && task.flowId === value.graph?.flowId
+    && task.taskId === binding.taskId && task.roleId === binding.roleId && !task.outcome
+    && (task.state === 'pending' || task.state === 'reported'));
+  if (!currentTask(scope.origin.task)) {
+    const task = scope.origin.task;
+    const dispatch = ledger.effect(value.ref.instanceId, 'model:' + task.taskId);
+    if (!scope.evidenceAuditKey || activeAction(value) !== 'b3-implement-and-accept' || value.scope?.attempt !== value.attempt
+      || value.task?.parentTaskId !== task.taskId || task.roleId !== 'convener' || task.stage !== 'B3'
+      || task.stageAttempt !== value.attempt || task.parentTaskId !== value.ref.instanceId
+      || dispatch?.state !== 'succeeded' || dispatch.intent.kind !== 'model-send' || !sameTask(dispatch.intent.task, task)
+      || dispatch.intent.stepId !== value.stepId || dispatch.intent.attempt !== value.attempt
+      || dispatch.intent.expected?.roleId !== task.roleId) return;
+  }
+  if (scope.a11DispositionKey) {
+    const disposition = a11DispositionProjection(ledger, value);
+    if (disposition?.key !== scope.a11DispositionKey || disposition.state !== 'parked' || disposition.confirmation
+      || !sameTask(disposition.childTask, scope.origin.task) || !equal(disposition.standard, scope.document)
+      || disposition.candidateOid !== scope.candidateOid) return;
+    const parent = currentTask(disposition.parentTask);
+    return parent?.capability === 'operations-implementation' && !parent.workItemId
+      && scope.origin.task.parentTaskId === parent.taskId ? parent.task : undefined;
+  }
+  if (scope.a12bPrepareKey) {
+    const preparation = acceptancePreparationObservation(ledger, value);
+    if (preparation?.prepareKey !== scope.a12bPrepareKey || preparation.confirmation
+      || !sameTask(preparation.basis.assessmentTask, scope.origin.task)) return;
+  }
+  return scope.origin.task;
+}
+
+function blockedScopeReplyAddress(value: StoredInstance, scope: DurableBlockedRoutingProjection,
+  target: DurableTaskBinding): DurableDecisionBinding {
+  const wait = scope.decision;
+  if (wait?.option !== 'wait') return scope.binding;
+  return {
+    requestId: 'workflow-blocked-reply:' + digest(stableJson([value.ref, wait.requestId, wait.digest, wait.generation])),
+    digest: digest(stableJson([value.ref, scope.binding, wait, target])),
+    generation: scope.binding.generation,
+  };
+}
+
+export function blockedRoutingProjection(ledger: DurableLedger, value: StoredInstance): DurableBlockedRoutingProjection | undefined {
+  const scope = activeBlockedScope(ledger, value);
+  if (!scope) return;
+  const current = blockedScopeReplyRecord(ledger, value, scope.binding.requestId);
+  if (current) return { ...scope, reply: current.reply };
+  const target = blockedScopeReplyTarget(ledger, value, scope);
+  if (!target || scope.decision && scope.decision.option !== 'wait') return scope;
+  const replyRequest = blockedScopeReplyAddress(value, scope, target);
+  const prior = blockedScopeReplyRecord(ledger, value, replyRequest.requestId)
+    ?? (scope.decision?.option === 'wait' ? blockedScopeReplyRecord(ledger, value, scope.decision.requestId) : undefined);
+  return prior ? { ...scope, reply: prior.reply } : { ...scope, replyRequest };
+}
+
+export function blockedScopeReplyTextValid(text: unknown): text is string {
+  return typeof text === 'string' && text.length <= 4000 && !!text.trim() && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text);
+}
+
+export function newBlockedScopeReply(ledger: DurableLedger, value: StoredInstance, scope: DurableBlockedRoutingProjection,
+  input: DurableBlockedScopeReplyInput): DurableBlockedScopeReply | undefined {
+  const request = scope.replyRequest;
+  const target = blockedScopeReplyTarget(ledger, value, scope);
+  if (!request || !target || !scope.candidateOid || !value.graph?.flowId || input.kind !== 'reply'
+    || input.requestId !== request.requestId || input.digest !== request.digest || input.generation !== request.generation
+    || !blockedScopeReplyTextValid(input.text) || !decisionProvenanceMatches(input.provenance?.source, input.provenance, request)
+    || input.provenance.source === 'delegated-chief' && input.provenance.reason !== input.text) return;
+  const { text, provenance } = input;
+  const effectKey = blockedScopeReplyModelPrefix + digest(stableJson([value.ref, request]));
+  const source = provenance.source === 'customer' ? '本人' : '获授权幕僚';
+  const workOrder = value.graph.tasks.find(task => sameTask(task.task, scope.origin.task))?.workOrder;
+  const deliveryText = [
+    '工作流卡点收到' + source + '的直接回复。请按当前原工单职责处理。涉及签发材料、范围或权限的变更，须沿原受信审批入口提出。',
+    '原卡：' + scope.binding.requestId,
+    '原卡点任务：' + scope.origin.task.taskId + '（' + scope.origin.task.roleId + '）',
+    '当前接收任务：' + target.taskId,
+    '原卡点：' + scope.reason,
+    '依据：' + scope.document.path + '（SHA-256 ' + scope.document.sha256 + '），候选 ' + scope.candidateOid,
+    ...(workOrder ? ['原工单范围：' + workOrder.paths.join('、') + '（工单摘要 ' + workOrder.digest + '）'] : []),
+    ...(scope.decision?.option === 'wait' ? ['原处置：保留原标准并等待。'] : []),
+    '回复原文：\n' + text,
+  ].join('\n');
+  return {
+    ...request, kind: 'reply', text, provenance, ref: value.ref, flowId: value.graph.flowId, card: scope.binding,
+    ...(scope.decision?.option === 'wait' ? { wait: scope.decision } : {}),
+    ...(workOrder ? { workOrder: { digest: workOrder.digest, paths: workOrder.paths } } : {}),
+    origin: scope.origin, document: scope.document, candidateOid: scope.candidateOid, governanceDigest: scope.governanceDigest,
+    target, effectKey, deliveryText,
+  };
+}
+
+export function blockedScopeReplyEffectCurrent(ledger: DurableLedger, value: StoredInstance, scope: DurableBlockedRoutingProjection,
+  intent: DurableEffectIntent): boolean {
+  const reply = scope.reply;
+  const target = blockedScopeReplyTarget(ledger, value, scope);
+  return !!reply && !!target && intent.kind === 'model-send' && intent.key === reply.effectKey
+    && intent.stepId === value.stepId && intent.attempt === value.attempt && equal(reply.card, scope.binding)
+    && equal(reply.ref, value.ref) && reply.flowId === value.graph?.flowId && equal(reply.origin, scope.origin)
+    && equal(reply.document, scope.document) && reply.governanceDigest === scope.governanceDigest && reply.candidateOid === scope.candidateOid
+    && (!scope.decision || scope.decision.option === 'wait'
+      && (equal(reply.wait, scope.decision) || scope.decision.afterReply === reply.requestId))
+    && sameTask(target, reply.target) && sameTask(intent.task, target)
+    && intent.requestId === reply.requestId && intent.snapshotDigest === reply.digest
+    && intent.expected?.roleId === target.roleId && intent.expected.inputDigest === digest(reply.deliveryText)
+    && (!reply.workOrder || value.graph?.tasks.some(task => sameTask(task.task, reply.origin.task)
+      && task.workOrder?.digest === reply.workOrder?.digest && equal(task.workOrder?.paths, reply.workOrder?.paths)));
+}
+
 export function blockedScopeEvent(input: DurableCapabilityEvent['input']): boolean {
-  return ['blocked-scope-prepared', 'blocked-scope-decided', 'blocked-scope-resumed',
+  return ['blocked-scope-prepared', 'blocked-scope-decided', 'blocked-scope-replied', 'blocked-scope-resumed',
     'a11-disposition-updated', 'a11-disposition-resumed', 'a11-retest-observed', 'acceptance-preparation-observed',
     'evidence-collection-dispatched', 'evidence-collection-recorded', 'evidence-collection-closed', 'evidence-execution-recorded',
     'evidence-audit-blocked', 'assessment-disposition-recorded', 'assessment-disposition-notified',

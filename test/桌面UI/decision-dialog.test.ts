@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  blockedScopeReplyPayload,
   confirmDecisionPayload,
   decisionPriority,
   decisionView,
@@ -364,4 +365,17 @@ test("VCA 卡底部「拒绝」：选中 reject-version-change 并提交（不�
     .replace(/(^|[^:])\/\/.*$/gm, "$1");
   assert.match(source, /view\.options\.find\(\(option\) => option\.id === "reject-version-change"\)/);
   assert.match(source, /send\(\{ kind: "choice", selected: \[rejectOption\.id\] \}, \{ allowCancel: true \}\)/);
+});
+
+test("blocked scope free reply preserves whitespace, paragraphs and Unicode in its own IPC payload", () => {
+  const body = "  请运营核对 🧪\r\n\r\n第二段\t继续  ";
+  assert.deepEqual(blockedScopeReplyPayload(body, []), { kind: "reply", text: body });
+  assert.equal(blockedScopeReplyPayload(body, ["wait"]), null);
+  assert.equal(blockedScopeReplyPayload(body, ["reply-text"]), null);
+  const maximum = "🧪".repeat(2000);
+  assert.deepEqual(blockedScopeReplyPayload(maximum, []), { kind: "reply", text: maximum });
+  assert.equal(blockedScopeReplyPayload(`${maximum}末`, []), null);
+  for (const disallowed of ["", " 　\r\n\t", "回复\u0000", "回复\u000b", "回复\u000c", "回复\u001f", "回复\u007f", "回复\u009f"]) {
+    assert.equal(blockedScopeReplyPayload(disallowed, []), null);
+  }
 });

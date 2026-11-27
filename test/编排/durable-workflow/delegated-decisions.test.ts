@@ -96,6 +96,8 @@ test('a settled delegated A3 authorizes exactly one writeback and gates the next
   const card: DurableGraphCard = { ...binding, ...details };
   unwrap(await service.submitCapability(ref, { ...address, key: 'card-prepared:' + card.requestId,
     source: { roleId: 'host', originId: ref.instanceId }, input: { kind: 'card-prepared', card } }, current));
+  assert.equal((await service.decideBlockedScopeChange(ref, { ...binding, kind: 'reply', text: 'Apply the intent without an explicit choice.',
+    provenance: { source: 'customer' } }, current)).ok, false);
   const provenance: DurableDecisionProvenance = { source: 'delegated-chief', ...binding, delegationRevision: 7,
     reason: 'The reviewed intent matches this request.' };
   const decision = { kind: 'card-decided', ...binding, authority: 'delegated-chief', delegationRevision: 7,

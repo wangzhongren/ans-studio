@@ -32,6 +32,7 @@ import roleText from "./durable-workflow-role-text.json" with { type: "json" };
 type WorkflowStore = Awaited<ReturnType<typeof openDurableWorkflow>>;
 type DaprHost = ReturnType<typeof createDaprHost>;
 type DurableSessionOwner = { projectRoot: string } & ({ ref: DurableInstanceRef } | { foreign: DurableOwner });
+export const BLOCKED_SCOPE_REPLY_MODEL_PREFIX = "model:blocked-scope-reply:";
 
 type DecisionSessionHost = Pick<LifecycleHost, "openObservedRoleSession" | "disposeObservedHandle" | "loadEffectiveConfig">;
 
@@ -175,13 +176,28 @@ export function isDirectProductCapability(capability: DurableCapability | undefi
   return capability === "product-prepare-direct" || capability === "author-intent-direct";
 }
 
+type WorkflowNoticeResult = "recorded" | "existing" | "failed";
+const pendingWorkflowNotices = new Map<string, Promise<WorkflowNoticeResult>>();
+
 export async function recordWorkflowNotice(
   projectRoot: string, chief: string, notice: { ref: string; summary: string; taskId?: string },
-): Promise<"recorded" | "existing" | "failed"> {
-  const prior = await readRoleLog(projectRoot, { roleId: chief });
-  if (prior.entries.some(entry => entry.kind === "workflow.notice" && entry.ref === notice.ref)) return "existing";
-  const result = await appendRoleLog(projectRoot, chief, { kind: "workflow.notice", status: "blocked", ...notice });
-  return result.ok ? "recorded" : "failed";
+): Promise<WorkflowNoticeResult> {
+  const key = JSON.stringify([path.resolve(projectRoot), chief, notice.ref]);
+  const pending = pendingWorkflowNotices.get(key);
+  if (pending) return await pending === "failed" ? "failed" : "existing";
+  const writing = (async (): Promise<WorkflowNoticeResult> => {
+    const prior = await readRoleLog(projectRoot, { roleId: chief, matchNoticeRef: notice.ref, limit: 1 });
+    if (!prior.ok) return "failed";
+    if (prior.entries.length > 0) return "existing";
+    const result = await appendRoleLog(projectRoot, chief, { kind: "workflow.notice", status: "blocked", ...notice });
+    return result.ok ? "recorded" : "failed";
+  })();
+  pendingWorkflowNotices.set(key, writing);
+  try {
+    return await writing;
+  } finally {
+    pendingWorkflowNotices.delete(key);
+  }
 }
 
 function deliverySummary(delivery: DurableDeliveryNote): DesktopDurableDeliverySummary {
@@ -305,6 +321,7 @@ export class DesktopDurableWorkflow {
   private retryAfter = 0;
   private readonly projectWorkers = new Map<string, (projection: DurableProjection) => Promise<void>>();
   private readonly observedEnvironmentBlocks = new Set<string>();
+  private readonly observedTerminalReplies = new Map<string, string>();
   private readonly deliveries = new Map<string, DurableDelivery>();
   private readonly sessions = new WeakMap<object, DurableSessionOwner | undefined>();
 
@@ -382,11 +399,18 @@ export class DesktopDurableWorkflow {
       await this.projectWorkers.get(projection.projectRoot)?.(projection);
     }
     for (const [projectRoot, update] of this.projectWorkers) {
-      const waiting = (await store.listProjections(projectRoot)).filter(projection => projection.acceptanceEnvironment?.state === "blocked"
-        && !this.observedEnvironmentBlocks.has(projection.ref.instanceId));
-      for (const projection of waiting) {
+      for (const projection of await store.listProjections(projectRoot)) {
+        const { instanceId } = projection.ref;
+        const blocked = projection.acceptanceEnvironment?.state === "blocked" && !this.observedEnvironmentBlocks.has(instanceId);
+        const signature = projection.status !== "waiting" && projection.blockedRoutingEnabled
+          && store.listCapabilityEvents(projection.ref).some(({ event, receipt }) => receipt.state !== "ignored" && event.input.kind === "blocked-scope-replied")
+          ? JSON.stringify(store.listEffects(projection.ref, "model-send").filter(effect => effect.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX))
+            .map(effect => [effect.intent.key, effect.state]))
+          : undefined;
+        if (!blocked && (signature === undefined || this.observedTerminalReplies.get(instanceId) === signature)) continue;
         await update(projection);
-        this.observedEnvironmentBlocks.add(projection.ref.instanceId);
+        if (blocked) this.observedEnvironmentBlocks.add(instanceId);
+        if (signature !== undefined) this.observedTerminalReplies.set(instanceId, signature);
       }
     }
   }
@@ -536,7 +560,8 @@ export class DesktopDurableWorkflow {
       && task.stage === "A2" && task.parentTaskId === ref.instanceId;
     if (!view || view.status !== "waiting" || !view.flowId || task.stageAttempt !== view.attempt
       || !view.workflowOwnedDispatch && !legacyIntent) return undefined;
-    const effect = store.listEffects(ref, "model-send").find(item => item.intent.task?.taskId === task.taskId);
+    const effect = store.listEffects(ref, "model-send").find(item => item.intent.task?.taskId === task.taskId
+      && !item.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX));
     if (effect && effect.state !== "not-started") return undefined;
     const revision = view.documentRevision;
     if (revision?.status === "pending" && revision.task.taskId === task.taskId && revision.roleId === task.roleId
@@ -576,6 +601,9 @@ export class DesktopDurableWorkflow {
       const task = delivery?.intent.task;
       if (!delivery || delivery.roleId !== session.roleId || task?.taskId !== session.taskId || task && task.roleId !== session.roleId) {
         return durableFailure("workflow-task-write-forbidden", "The current session does not hold the authorized role turn or task.");
+      }
+      if (delivery.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX)) {
+        return durableFailure("workflow-blocked-reply-readonly", "当前回合只接收卡点回复，请按原正式入口申请所需授权。");
       }
       const store = await this.store();
       const projection = await this.lookup(delivery.ref);

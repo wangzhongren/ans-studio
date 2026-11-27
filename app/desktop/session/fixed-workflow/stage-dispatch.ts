@@ -8,7 +8,7 @@ import type { DurableAssessmentDisposition, DurableDispatchDetails, DurableEvide
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice, workspacePreparationSummary } from "../../durable-workflow.ts";
 import { closeDesktopGraphCard, closeWorkflowTask, evidenceOperatorInstructions, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../durable-document-revision.ts";
-import { closeBlockedScopeCard, desktopVerificationPreflight, holdDesktopUnavailableAssessment, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
+import { BLOCKED_SCOPE_REPLY_COMMAND, desktopVerificationPreflight, holdDesktopUnavailableAssessment, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
 import { acceptanceEnvironmentTask, confirmAcceptanceEnvironmentAssessment, recoveryWakeKey } from "../../durable-acceptance-environment.ts";
 import { closeDesktopAcceptanceWorkspace, verifyDesktopAcceptanceWorkspaceEvidence } from "../../durable-acceptance-workspace.ts";
 import type { SessionManagerDeps } from "../contracts/deps.ts";
@@ -243,6 +243,7 @@ export class FixedWorkflowStageDispatch {
   private async syncBlockedScope(view: DurableProjection, chief: string, convener: string): Promise<boolean> {
     const durable = this.deps.durableWorkflow!;
     const { projectRoot, ref } = view;
+    retireStaleBlockedScopeCard(durable, projectRoot);
     if (view.assessmentDisposition && !view.assessmentDisposition.notified) {
       await this.deliverAssessmentDisposition(view, chief, view.assessmentDisposition);
       return true;
@@ -256,17 +257,20 @@ export class FixedWorkflowStageDispatch {
       return true;
     }
     const scope = view.blockedRouting;
-    if (!scope || scope.decision || !scope.options.length) closeBlockedScopeCard(durable, projectRoot);
     if (!scope) return false;
     if (scope.a12bPrepareKey || scope.evidenceAuditKey) await this.noteWorkflowException(view, chief, scope.binding.requestId, workspacePreparationSummary(view) ?? scope.reason, scope.origin.task.taskId);
-    if (!scope.options.length) return true;
     const registration = this.deps.getRegisteredProjectLifecycle?.(projectRoot);
     const isRegistered = () => !!registration && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === registration.selectionId;
     if (!scope.decision) {
+      if (scope.reply || !scope.options.length && !scope.replyRequest) return true;
       if (this.deps.customerInput) await presentBlockedScopeCard({ durable, view, chief, customer: this.deps.customerInput, isRegistered,
         executeDecision: this.port.durableDecisionExecutor(projectRoot, view.metadata.runtime) });
       else await this.noteWorkflowException(view, chief, "workflow-blocked-scope-card-unavailable", mainT("main.durableWorkflow.dispatch.scopeCardUnavailable"), scope.origin.task.taskId);
       return true;
+    }
+    if (scope.decision.option === "wait" && scope.replyRequest && isRegistered()) {
+      await this.noteWorkflowException(view, chief, `${scope.replyRequest.requestId}:reply-entry`,
+        `工作流仍在等待。可在当前项目幕僚输入框输入 ${BLOCKED_SCOPE_REPLY_COMMAND}，打开独立回复卡。`, scope.origin.task.taskId);
     }
     if (scope.a11DispositionKey || scope.a12bPrepareKey || !isRegistered() || scope.decision.option === "stop") return true;
     const choice = scope.decision.option;

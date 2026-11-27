@@ -11,7 +11,7 @@ import { DurableLedger, digest, stableJson } from '../../../src/provider/durable
 import { storedFact } from '../../../src/service/durable-workflow/facts.ts';
 import { DurableWorkflowService } from '../../../src/service/durable-workflow/public.ts';
 import { scopeGovernanceDigest } from '../../../src/service/durable-workflow/blocked-routing.ts';
-import { fixture, git, pinPathAV7, pinPathAV8 } from './fixture.ts';
+import { blockedReplyEffect, fixture, git, pinPathAV7, pinPathAV8 } from './fixture.ts';
 
 const current = () => true;
 function unwrap<T>(result: DurableResult<T>): T {
@@ -296,6 +296,22 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
         assert.deepEqual(order?.parentTask, parent.task);
         assert.deepEqual(unwrap(await service.dispatchEvidenceCollection(ref, dispatch, current)), sent);
         assert.equal((await service.dispatchEvidenceCollection(ref, { ...dispatch, requestId: 'duplicate-different-key' }, current)).ok, false);
+        if (scenario === 'evidence') {
+          unwrap(await service.recordEvidenceBlocker(ref, { parentTask: parent.task, originId,
+            generation: next.evidenceAudit!.basis.generation, reason: 'Current frozen evidence gap.' }, current));
+          const scope = service.lookup(ref)!.blockedRouting!;
+          assert.deepEqual(scope.options, [], 'the real evidence audit has no eligible shortcut');
+          const input = { ...scope.replyRequest!, kind: 'reply' as const, text: '请在相同范围内说明取证缺项。', provenance: { source: 'customer' as const } };
+          unwrap(await service.decideBlockedScopeChange(ref, input, current));
+          const reply = service.lookup(ref)!.blockedRouting!.reply!;
+          assert.deepEqual(reply.target, parent.task);
+          const intent = blockedReplyEffect(reply);
+          const claim = unwrap(service.claimEffect(ref, intent));
+          unwrap(service.settleEffect(ref, { key: claim.key, token: claim.token, outcome: 'succeeded',
+            evidence: 'Fixture records current operations model turn', result: { turnId: 'zero-options-reply' } }));
+          assert.equal(service.lookup(ref)?.blockedRouting?.decision, undefined);
+          assert.deepEqual(service.lookup(ref)?.evidenceAudit?.basis, next.evidenceAudit?.basis);
+        }
         if (refreshPair) {
           assert.ok(order);
           const address = { stepId: parent.stepId, attempt: parent.attempt };
@@ -464,6 +480,8 @@ for (const gather of ['none', 'approve', 'unavailable'] as const) test(`B2 prese
     const card = view.b2EvidenceDecision;
     assert.ok(card);
     assert.equal(view.scope, undefined);
+    assert.equal((await service.decideBlockedScopeChange(ref, { ...card.binding, kind: 'reply', text: '请授予取证写域。',
+      provenance: { source: 'customer' } }, current)).ok, false);
     const decision = { ...card.binding, action: 'approve' as const, provenance: { source: 'customer' as const } };
     assert.equal((await service.decideB2EvidenceScope(ref, { ...decision, digest: '0'.repeat(64) }, () => true)).ok, false);
     await writeFile(ownerBoundaryPath, ownerBoundary.replace('src/', 'another/'));
@@ -541,6 +559,16 @@ for (const gather of ['none', 'approve', 'unavailable'] as const) test(`B2 prese
     await writeFile(join(project, modulePath), 'export const limit = 5;\n');
   }
   unwrap(await service.decideBlockedScopeChange(ref, decision, current));
+  if (gather === 'unavailable') {
+    const waiting = service.lookup(ref)!.blockedRouting!;
+    unwrap(await service.decideBlockedScopeChange(ref, { ...waiting.replyRequest!, kind: 'reply',
+      text: '请运营报告原取证环节的缺项。', provenance: { source: 'customer' } }, current));
+    const reply = service.lookup(ref)!.blockedRouting!.reply!;
+    assert.deepEqual(reply.target, parent);
+    const claim = unwrap(service.claimEffect(ref, blockedReplyEffect(reply)));
+    assert.equal(claim.execute, true);
+    assert.deepEqual(service.lookup(ref)?.blockedRouting?.decision, decision);
+  }
   if (gather === 'approve') {
     unwrap(await service.resumeBlockedScopeChange(ref, scope.binding.requestId, undefined, current));
     const resumed = service.lookup(ref)?.evidenceAudit;
@@ -782,7 +810,44 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
         assert.equal(parked.standardState, 'drifted');
         assert.equal((await service.resumeA11Disposition(ref, parked.key, observation, current, {})).ok, false);
         const scope = service.lookup(ref)!.blockedRouting!;
-        unwrap(await service.decideBlockedScopeChange(ref, { ...scope.binding, option: 'wait', provenance: { source: 'customer' } }, current));
+        const wait = { ...scope.binding, option: 'wait' as const, provenance: { source: 'customer' as const } };
+        const priorWait = unwrap(await service.decideBlockedScopeChange(ref, wait, current));
+        const originalReplyBinding = service.lookup(ref)!.blockedRouting!.replyRequest!;
+        await write(criteria.path, 'A new observation of the same signed standard drift');
+        unwrap(await service.observeA11Disposition(ref, parked.key, observation, current, {}));
+        service.close();
+        service = new DurableWorkflowService(dataDir, process.cwd());
+        const parkedScope = service.lookup(ref)!.blockedRouting!;
+        const binding = parkedScope.replyRequest!;
+        assert.deepEqual(parkedScope.decision, wait);
+        assert.notEqual(binding.requestId, scope.binding.requestId);
+        assert.equal(binding.requestId, originalReplyBinding.requestId);
+        assert.notEqual(binding.digest, originalReplyBinding.digest);
+        const text = '请运营解释同一候选为何无法补测。\n如需改签发要求，请走原审批。';
+        const input = { ...binding, kind: 'reply' as const, text, provenance: { ...binding,
+          source: 'delegated-chief' as const, delegationRevision: 2, reason: text } };
+        assert.equal((await service.decideBlockedScopeChange(ref, { ...input, ...originalReplyBinding,
+          provenance: { ...input.provenance, ...originalReplyBinding } }, current)).ok, false);
+        assert.equal((await service.decideBlockedScopeChange(ref, { ...input, provenance: { ...input.provenance,
+          digest: scope.binding.digest } }, current)).ok, false);
+        assert.equal((await service.decideBlockedScopeChange(ref, input, () => false)).ok, false);
+        const receipt = unwrap(await service.decideBlockedScopeChange(ref, input, current));
+        assert.deepEqual(unwrap(await service.decideBlockedScopeChange(ref, input, current)), receipt);
+        const reply = service.lookup(ref)!.blockedRouting!.reply!;
+        assert.deepEqual(reply.wait, wait);
+        assert.deepEqual(reply.card, parkedScope.binding);
+        assert.deepEqual(reply.origin.task, child.task);
+        assert.deepEqual(reply.target, parent.task);
+        assert.deepEqual(reply.workOrder?.paths, child.workOrder?.paths);
+        const intent = blockedReplyEffect(reply);
+        assert.equal(service.claimEffect(ref, { ...intent, task: child.task }).ok, false);
+        const effect = unwrap(service.claimEffect(ref, intent));
+        unwrap(service.settleEffect(ref, { key: effect.key, token: effect.token, outcome: 'succeeded',
+          evidence: 'Fixture records the original operations model turn', result: { turnId: 'operations-blocked-reply' } }));
+        assert.equal(unwrap(service.claimEffect(ref, intent)).execute, false);
+        assert.deepEqual(unwrap(await service.decideBlockedScopeChange(ref, wait, current)), priorWait);
+        assert.equal(service.taskWriteScope(ref, child.taskId, child.roleId), undefined);
+        assert.deepEqual(service.lookup(ref)?.blockedRouting?.decision, wait);
         await write(criteria.path, criteriaText);
         unwrap(await service.observeA11Disposition(ref, parked.key, observation, current, {}));
       } else {
@@ -925,7 +990,11 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
         unwrap(await service.decideBlockedScopeChange(ref, { ...wait, option: 'wait', provenance: { source: 'customer' } }, current));
         const stop = unwrap(await service.requestA11DispositionStop(ref, parking.key, current));
         assert.equal(stop.confirmation, 'stop');
-        const cancelled = service.lookup(ref)!.blockedRouting!.binding;
+        const stopCard = service.lookup(ref)!.blockedRouting!;
+        assert.equal(stopCard.replyRequest, undefined);
+        const cancelled = stopCard.binding;
+        assert.equal((await service.decideBlockedScopeChange(ref, { ...cancelled, kind: 'reply', text: '停止',
+          provenance: { source: 'customer' } }, current)).ok, false);
         unwrap(await service.decideBlockedScopeChange(ref, { ...cancelled, option: 'wait', provenance: { source: 'customer' } }, current));
         const requestedAgain = unwrap(await service.requestA11DispositionStop(ref, parking.key, current));
         assert.equal(requestedAgain.generation, stop.generation + 1);
@@ -1026,6 +1095,20 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
     const noWriteProof = unwrap(await record('env/entry.mjs'));
     assert.equal(noWriteProof.rework, undefined);
     assert.deepEqual(service.lookup(ref)?.blockedRouting?.options.map(option => option.id), ['wait', 'stop']);
+    const replyRequest = service.lookup(ref)!.blockedRouting!.replyRequest!;
+    unwrap(await service.decideBlockedScopeChange(ref, { ...replyRequest, kind: 'reply',
+      text: '请说明准备条件中哪项缺少真实证据。', provenance: { source: 'customer' } }, current));
+    const prepReply = service.lookup(ref)!.blockedRouting!.reply!;
+    assert.deepEqual(prepReply.target, original.basis.assessmentTask);
+    const replyIntent = blockedReplyEffect(prepReply);
+    assert.equal(service.claimEffect(ref, { ...replyIntent, key: 'model:' + prepReply.target.taskId }).ok, false,
+      'the informational delivery does not permit formal A12b dispatch');
+    const claimed = unwrap(service.claimEffect(ref, replyIntent));
+    unwrap(service.settleEffect(ref, { key: claimed.key, token: claimed.token, outcome: 'unknown',
+      evidence: 'Fixture did not receive a model acknowledgement' }));
+    const unresolved = unwrap(service.claimEffect(ref, replyIntent));
+    assert.equal(unresolved.execute, false);
+    assert.equal(unresolved.state, 'unknown');
     const scoped = unwrap(await record('index.html'));
     const oldOwner = accepted[0]!.child;
     assert.equal(scoped.generation, noWriteProof.generation + 1);

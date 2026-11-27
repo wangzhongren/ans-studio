@@ -1,5 +1,5 @@
 import type {
-  DurableA11Disposition, DurableAssessmentDisposition, DurableCapability, DurableCapabilityEvent, DurableEvidenceRef, DurableFact, DurableFactReceipt, DurableGraphCard,
+  DurableA11Disposition, DurableAssessmentDisposition, DurableBlockedRoutingProjection, DurableCapability, DurableCapabilityEvent, DurableEvidenceRef, DurableFact, DurableFactReceipt, DurableGraphCard,
   DurableAcceptancePreparationRework, DurableImplementationAggregate, DurableImplementationItem,
   DurableEvidenceAuditBasis, DurableEvidenceAuditProjection, DurableEvidenceAuditRecord, DurableEvidenceCollectionMissing,
   DurableVerificationRequirement,
@@ -15,7 +15,8 @@ import { assessmentBasis, privateRecoveryVerificationMatches, recoveryBudget, re
 import { acceptancePreparationEffectIdentity, acceptancePreparationEnabled, acceptancePreparationObservation, acceptancePreparationPermit,
   acceptancePreparationReworkStep, acceptanceWorkspaceProjection, isPreparationBlocker } from './acceptance-workspace.ts';
 import { a11DispositionProjection, a11OperationsWakeModelKey, a11RecoveryEffectKey, a11ResumeModelKey, blockedRoutingEnabled, blockedRoutingProjection,
-  citesImplementationTest, currentVerificationPlan, implementationTestMatches, implementationTestRulesText, implementationTestsSatisfied, implementationWorkOrder, missingImplementationTests,
+  blockedScopeReplyFactKey, blockedScopeReplyModelPrefix, citesImplementationTest, currentVerificationPlan, implementationTestMatches,
+  implementationTestRulesText, implementationTestsSatisfied, implementationWorkOrder, missingImplementationTests, newBlockedScopeReply,
   scopeGovernanceDigest, verificationCapabilitiesValid, workOrderText } from './blocked-routing.ts';
 import { requiresEffectResolution } from './effects.ts';
 import { b2EvidenceDecisionProjection, currentProposalDecision, proposalDecisionTaskText, storedFact } from './facts.ts';
@@ -242,6 +243,13 @@ export function implementationChildren(value: StoredInstance): DurablePendingTas
 export function implementationHead(value: StoredInstance): string | undefined {
   return implementationChildren(value).findLast(task => task.commitOid)?.commitOid
     ?? value.graph?.proofs.implementationTip ?? value.baseline?.oid;
+}
+
+export function blockedScopeAuditBasisCurrent(ledger: DurableLedger, instance: StoredInstance, scope: DurableBlockedRoutingProjection): boolean {
+  if (!scope.evidenceAuditKey) return true;
+  const audit = evidenceAuditProjection(ledger, instance);
+  return audit?.basis.generation === scope.binding.generation
+    && audit.basis.candidateOid === scope.candidateOid && equal(audit.basis.standard, scope.document);
 }
 
 export function assessmentRetryStep(value: StoredInstance, assessmentId = value.stepId) {
@@ -549,6 +557,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       }));
   };
   const parentEffect = () => implementationParent && ledger.effects(id).find(effect => effect.intent.kind === 'model-send'
+    && !effect.intent.key.startsWith(blockedScopeReplyModelPrefix)
     && sameTask(effect.intent.task, implementationParent.task)
     && effect.intent.stepId === stepId && effect.intent.attempt === attempt
     && resumedParentOperation(effect.intent.key)
@@ -979,6 +988,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         || scope.origin.stepId !== stepId || scope.origin.attempt !== attempt || scope.origin.entry !== instance.entry
         || scope.governanceDigest !== scopeGovernanceDigest(instance) || scope.binding.generation !== attempt
         || owner.capability === 'independent-assessment' && ledger.effects(id).some(effect => sameTask(effect.intent.task, owner.task)
+          && !effect.intent.key.startsWith(blockedScopeReplyModelPrefix)
           && (effect.intent.kind === 'model-send' || effect.intent.kind === 'dispatch'))
         || key !== 'blocked-scope-prepared:' + scope.binding.requestId) {
         return fail('workflow-blocked-scope-stale', '阻塞决定未绑定当前任务与获批依据。');
@@ -991,7 +1001,9 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       const recovery = disposition && ledger.effect(id, a11RecoveryEffectKey(disposition.key));
       const preparation = scope?.a12bPrepareKey ? acceptancePreparationObservation(ledger, instance) : undefined;
       const preparing = preparation && acceptancePreparationEffectIdentity(ledger.effect(id, preparation.prepareKey));
+      const afterReply = scope?.reply && equal(scope.reply.card, scope.binding) ? scope.reply.requestId : undefined;
       if (!trustedBlockedRouting || !host || !scope || scope.decision || scope.governanceDigest !== scopeGovernanceDigest(instance)
+        || decision.afterReply !== afterReply || afterReply !== undefined && decision.provenance.source !== 'customer'
         || scope.a11DispositionKey && (recovery?.state === 'claimed' || recovery?.state === 'succeeded'
           && disposition?.observation.indexDigest === recovery.intent.expected?.beforeIndex)
         || preparation && (!equal(preparing, preparation.effect) || preparing?.state === 'claimed'
@@ -1002,6 +1014,17 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         || !scope.options.some(option => option.id === decision.option)
         || !decisionProvenanceMatches(decision.provenance.source, decision.provenance, scope.binding)) {
         return fail('workflow-blocked-scope-stale', '决定未匹配当前卡、可行选项及真实授权。');
+      }
+      break;
+    }
+    case 'blocked-scope-replied': {
+      const scope = blockedRoutingProjection(ledger, instance);
+      const { reply } = input;
+      const current = scope && newBlockedScopeReply(ledger, instance, scope, reply);
+      if (!trustedBlockedRouting || !trustedLiveSource || !host || originId !== id || !scope || !current
+        || !blockedScopeAuditBasisCurrent(ledger, instance, scope)
+        || key !== blockedScopeReplyFactKey(reply.requestId) || !equal(current, reply)) {
+        return fail('workflow-blocked-scope-stale', '直接回复未匹配当前普通卡、真实来源、卡点及接收任务。');
       }
       break;
     }
@@ -1519,6 +1542,7 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
   const pending = ledger.facts(id, true);
   for (const item of pending) {
     if (item.fact.kind === 'document-revision' || revisionParksNode(instance) && item.fact.kind === 'effect-settled') consume(ledger, id, item);
+    if (item.fact.kind === 'capability-event' && item.fact.event.input.kind === 'blocked-scope-replied') consume(ledger, id, item);
   }
   if (revisionParksNode(instance)) return { entry: instance.entry };
   const events = pending.filter((item): item is StoredFact & { fact: Extract<DurableFact, { kind: 'capability-event' }> } =>
