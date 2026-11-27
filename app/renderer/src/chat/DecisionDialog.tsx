@@ -20,9 +20,12 @@ import {
   decisionRequestOf,
   decisionView,
   pendingMoreCount,
+  proposalDecisionPayload,
   rejectDecisionPayload,
   sameDisplayText,
+  updateProposalAnswer,
   type DecisionOptionView,
+  type ProposalQuestionView,
 } from "@/chat/decision-dialog";
 import { renderMarkdown } from "@/chat/markdown";
 import { operatorFinalNote } from "@/chat/operator-view";
@@ -43,6 +46,24 @@ function optionLabel(option: DecisionOptionView): string {
   return `${option.label}${option.recommended ? " ★" : ""}`;
 }
 
+function ChoiceOption({ option, name, checked, onChange, multiple = false, required = false }: {
+  option: DecisionOptionView;
+  name: string;
+  checked: boolean;
+  onChange: () => void;
+  multiple?: boolean;
+  required?: boolean;
+}) {
+  return (
+    <label className={"dd-option" + (checked ? " is-checked" : "")}>
+      <input type={multiple ? "checkbox" : "radio"} name={name} value={option.id}
+        checked={checked} required={required} onChange={onChange} />
+      <span className="dd-option-label">{optionLabel(option)}</span>
+      {option.description ? <span className="dd-option-desc">{option.description}</span> : null}
+    </label>
+  );
+}
+
 export function DecisionDialog() {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
@@ -54,6 +75,7 @@ export function DecisionDialog() {
   const resolve = useDecisionCenterStore((s) => s.resolve);
   const shellBlocking = useConfirmStore((s) => Boolean(s.shellConfirm || s.recoveryConfirm));
   const [selected, setSelected] = useState<string[]>([]);
+  const [proposalAnswers, setProposalAnswers] = useState<{ id: string; answerIds: string[] } | null>(null);
   const [acknowledged, setAcknowledged] = useState<string[]>([]);
   const [armed, setArmed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -71,6 +93,7 @@ export function DecisionDialog() {
   const more = activeId ? pendingMoreCount(pending, activeId) + Object.keys(queued).length : 0;
 
   useEffect(() => {
+    setProposalAnswers(null);
     if (!activeId) {
       setSelected([]);
       setAcknowledged([]);
@@ -86,7 +109,7 @@ export function DecisionDialog() {
     if (document.activeElement instanceof HTMLElement) {
       restoreRef.current = document.activeElement;
     }
-    const recommended = workflowStart
+    const recommended = workflowStart || view?.proposalQuestions !== undefined
       ? []
       : view?.options.filter((option) => option.recommended).map((option) => option.id) ?? [];
     setSelected(recommended);
@@ -130,6 +153,16 @@ export function DecisionDialog() {
 
   if (shellBlocking || !activeId || !view || !payload) return null;
 
+  const proposal = view.proposalQuestions;
+  const proposalSelected = proposalAnswers?.id === activeId ? proposalAnswers.answerIds : [];
+  const proposalApproval = proposal ? proposalDecisionPayload(proposal, "accept", proposalSelected) : null;
+  const selectProposalAnswer = (question: ProposalQuestionView, answer: string | null) => {
+    setProposalAnswers((current) => ({
+      id: activeId,
+      answerIds: updateProposalAnswer(question, current?.id === activeId ? current.answerIds : [], answer),
+    }));
+    setError("");
+  };
   const acceptanceReport = view.acceptanceReport;
   const previewDuplicate =
     view.acceptance &&
@@ -162,7 +195,7 @@ export function DecisionDialog() {
     acknowledged.includes(id),
   );
   const canSubmit =
-    (view.kind === "confirm"
+    (proposal !== undefined ? proposalApproval !== null : view.kind === "confirm"
       ? view.answerable
       : view.answerable && selected.length > 0 && (view.multiple || selected.length === 1)) &&
     acknowledgmentsSatisfied;
@@ -227,9 +260,15 @@ export function DecisionDialog() {
     // C1/F1：回传**已勾选的必选项 id**（`required` 恰覆盖；可选勾选项不混入，D1 按 required 结算）。
     void send({
       kind: "choice",
-      selected,
+      selected: proposalApproval?.selected ?? selected,
       ...(requiredAcknowledgments.length > 0 ? { acknowledged: requiredAcknowledgments } : {}),
     });
+  };
+
+  const submitProposalDisposition = (action: "revise" | "reject") => {
+    if (!proposal) return;
+    const decision = proposalDecisionPayload(proposal, action);
+    if (decision) void send(decision, { allowCancel: true });
   };
 
   const dialog = (
@@ -365,31 +404,41 @@ export function DecisionDialog() {
           </div>
         ) : null}
 
-        {view.kind === "choice" ? (
+        {proposal === null ? (
+          <p className="dd-empty" role="alert">{t("ui.decisionDialog.noOptions")}</p>
+        ) : proposal ? (
+          <div className="dd-options">
+            {proposal.questions.map((question) => (
+              <fieldset className="dd-options min-w-0 py-1" key={question.id}>
+                <legend className="dd-option-label font-medium">
+                  {t(question.required ? "ui.runtimeConfig.fieldRequired" : "ui.runtimeConfig.fieldOptional", { label: question.label })}
+                </legend>
+                {question.options.map((option) => (
+                  <ChoiceOption key={option.id} option={option} name={`dd-proposal-${question.id}`}
+                    checked={proposalSelected.includes(option.id)} required={question.required}
+                    onChange={() => selectProposalAnswer(question, option.id)} />
+                ))}
+                {!question.required ? (
+                  <Button type="button" variant="outline" size="xs" className="self-start"
+                    disabled={!question.options.some(({ id }) => proposalSelected.includes(id))}
+                    onClick={() => selectProposalAnswer(question, null)}>
+                    {t("shared.common.none")}
+                  </Button>
+                ) : null}
+              </fieldset>
+            ))}
+          </div>
+        ) : view.kind === "choice" ? (
           <div className="dd-options" role="group" aria-label={t("ui.decisionDialog.optionsAria")}>
             {view.options.length === 0 ? (
               <p className="dd-empty" role="alert">
                 {t("ui.decisionDialog.noOptions")}
               </p>
             ) : (
-              view.options.map((option) => {
-                const checked = selected.includes(option.id);
-                return (
-                  <label className={"dd-option" + (checked ? " is-checked" : "")} key={option.id}>
-                    <input
-                      type={view.multiple ? "checkbox" : "radio"}
-                      name={"dd-option-" + view.id}
-                      value={option.id}
-                      checked={checked}
-                      onChange={() => toggle(option.id)}
-                    />
-                    <span className="dd-option-label">{optionLabel(option)}</span>
-                    {option.description ? (
-                      <span className="dd-option-desc">{option.description}</span>
-                    ) : null}
-                  </label>
-                );
-              })
+              view.options.map((option) => (
+                <ChoiceOption key={option.id} option={option} name={"dd-option-" + view.id}
+                  checked={selected.includes(option.id)} multiple={view.multiple} onChange={() => toggle(option.id)} />
+              ))
             )}
             {view.multiple && selected.length === 0 ? (
               <p className="dd-hint">{t("ui.decisionDialog.selectMany")}</p>
@@ -422,7 +471,19 @@ export function DecisionDialog() {
           >
             {t("ui.decisionDialog.later")}
           </button>
-          {view.kind === "choice" ? (
+          {proposal === null ? null : proposal ? (
+            <>
+              <button type="button" value="revise" className="dd-reject" disabled={busy} onClick={() => submitProposalDisposition("revise")}>
+                {proposal.actions.revise.label}
+              </button>
+              <button type="button" value="reject" className="dd-reject" disabled={busy} onClick={() => submitProposalDisposition("reject")}>
+                {proposal.actions.reject.label}
+              </button>
+              <Button type="button" className="dd-submit" disabled={!canSubmit || busy} onClick={submitChoice}>
+                {proposal.actions.accept.label}
+              </Button>
+            </>
+          ) : view.kind === "choice" ? (
             <>
               <button type="button" className="dd-reject" disabled={busy} onClick={reject}>
                 {rejectWorkflowStart?.label ?? t("ui.decisionDialog.reject")}

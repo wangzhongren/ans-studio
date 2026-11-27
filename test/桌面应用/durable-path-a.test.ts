@@ -11,7 +11,7 @@ import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../ap
 import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, presentBlockedScopeCard,
   verificationStandardPrompt } from "../../app/desktop/durable-blocked-routing.ts";
 import { durableHash, durableTaskId, type DesktopDurableWorkflow } from "../../app/desktop/durable-workflow.ts";
-import { evidenceRouteDelivery, nextOperationsDelivery, pendingDeliveryBlocksQueue, prepareDesktopGraphCard, requestOperationsChild,
+import { closeDesktopGraphCard, evidenceRouteDelivery, nextOperationsDelivery, pendingDeliveryBlocksQueue, prepareDesktopGraphCard, requestOperationsChild,
   resumeDesktopGraphCard, workflowReviewProof } from "../../app/desktop/durable-workflow-a.ts";
 import type { SessionManagerDeps } from "../../app/desktop/session/contracts/deps.ts";
 import type { ActualDispatchSource, LiveSession } from "../../app/desktop/session/contracts/session-types.ts";
@@ -21,6 +21,7 @@ import { Handback, type HandbackPorts, type HandbackRefs } from "../../app/deskt
 import { createDesktopTaskGitShellPort, createDurableGraphBaselineGitPort, durableBaselineOrigin, observeA11Git, recoverA11Index,
   verifyDurableGraphBaseline, type A11IndexExpectation, type ClaimDurableTaskGit } from "../../app/desktop/workflow-git.ts";
 import { readRoleLog } from "../../src/common/编排/role-log.ts";
+import { proposalDecisionChoiceId } from "../../src/common/编排/workflow-preconditions.ts";
 import { appendTaskEvent, readTaskState, taskEvent } from "../../src/common/编排/task-state.ts";
 import { appendWorkflowEvent } from "../../src/common/编排/workflow-service.ts";
 import { verifyImplementationRetestInputs } from "../../src/pipeline/orchestration/durable-workflow.ts";
@@ -28,7 +29,7 @@ import type { TaskHandback } from "../../src/common/编排/handback.ts";
 import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, type DurableCapabilityEvent, type DurableEffectRecord,
   type DurableAssessmentDisposition, type DurableEvidenceRef, type DurableEvidenceWorkOrder, type DurablePendingTask, type DurableProjection,
   type DurableResult, type DurableTaskBinding } from "../../src/model/durable-workflow.ts";
-import type { RuntimeReportSnapshotV1, WorkflowEvent } from "../../src/model/runtime.ts";
+import type { CustomerInputRequest, RuntimeReportSnapshotV1, WorkflowEvent } from "../../src/model/runtime.ts";
 
 function unwrap<T>(result: DurableResult<T>): T {
   if (!result.ok) assert.fail(`${result.code}: ${result.message}`);
@@ -519,7 +520,12 @@ test("A3 presents only revision or rejection for the invalid field declaration a
   assert.equal(await fs.readFile(path.join(projectRoot, product(1)), "utf8"), original);
 });
 
-for (const delegated of [false, true]) test(`structured A6 preserves ${delegated ? "delegated" : "customer"} approval for the tool and A8 mirror`, async t => {
+const a6ProposalCases = [false, true].flatMap(grouped => [false, true].map(delegated => ({ grouped, delegated, invalid: false })));
+a6ProposalCases.push(...[false, true].map(grouped => ({ grouped, delegated: false, invalid: true })));
+for (const { grouped, delegated, invalid } of a6ProposalCases) test(
+  invalid ? grouped ? "Invalid A6 displays the exact per-question validation reason and preserves the original question"
+    : "Legacy invalid A6 retains its original envelope, digest and request on resubmission"
+    : `${grouped ? "Grouped" : "Legacy"} A6 preserves ${delegated ? "delegated" : "customer"} approval for the tool and A8 mirror`, async t => {
   const temporary = path.resolve(os.tmpdir());
   const projectRoot = await fs.mkdtemp(path.join(temporary, "ans-a6-receipt-"));
   t.after(() => {
@@ -532,7 +538,9 @@ for (const delegated of [false, true]) test(`structured A6 preserves ${delegated
   const architecture = `docs/contracts/${flowId}-architecture-v1.md`;
   const modules = [{ id: "track", name: "Track", purpose: "Race track", path: "src/track/", category: "core",
     publicContract: "Defines the track", architectureSource: architecture }];
-  const decisionValues = { laps: 3 };
+  const questionIds = grouped ? Array.from({ length: 13 }, (_, index) => `question-${index + 1}`) : ["laps"];
+  const required = grouped ? questionIds.slice(0, 12) : questionIds;
+  const decisionValues = Object.fromEntries(required.map((id, index) => [id, grouped ? index % 4 + 1 : 3]));
   const docs = new Map<string, DurableEvidenceRef>();
   const write = async (file: string, header: object, body = `# ${flowId}\n`) => {
     const bytes = `---\n${stringify(header)}---\n${body}`;
@@ -540,9 +548,11 @@ for (const delegated of [false, true]) test(`structured A6 preserves ${delegated
     await fs.writeFile(path.join(projectRoot, file), bytes);
     docs.set(file, { path: file, sha256: durableHash(bytes) });
   };
-  await write(intent, { flowId, version: 1, requiredDecisionFields: ["laps"] });
+  await write(intent, { flowId, version: 1, requiredDecisionFields: required });
   await write(proposal, { schema: "project-proposal/v2", flowId, version: 1, intent,
-    decisionFields: [{ id: "laps", label: "Laps", required: true, options: [{ value: 3, label: "Three" }] }] });
+    decisionFields: questionIds.map(id => ({ id, label: id, required: required.includes(id),
+      options: (invalid && id === questionIds[0] ? grouped ? [1, 2, 3, 4, 5] : [3, 3] : grouped ? [1, 2, 3, 4] : [3])
+        .map(value => ({ value, label: String(value) })) })) });
   await write(architecture, { schema: "project-architecture/v1", flowId, version: 1, proposal });
   await write(`docs/proposals/${flowId}-modules-v1.md`, { schema: "project-modules/v2", flowId, version: 1, modules });
   await write(`docs/proposals/${flowId}-roster-v1.md`, { schema: "project-roster/v3", flowId, version: 1, intent, proposal, architecture,
@@ -551,10 +561,11 @@ for (const delegated of [false, true]) test(`structured A6 preserves ${delegated
   `# Roster\n## 人员+模块拓扑图\n\`\`\`topology\n${stringify({ schema: "project-topology/v2", management: ["convener", "track-owner"],
     modules: [{ id: "track", path: "src/track/", roleId: "track-owner" }], roles: [{ id: "track-owner", modules: ["track"] }] })}\`\`\`\n`);
 
-  const ref = { projectId: "project", instanceId: "dw-structured-a6", definitionId: "path-a", definitionVersion: 7,
+  const ref = { projectId: "project", instanceId: "dw-structured-a6", definitionId: "path-a", definitionVersion: grouped ? 11 : invalid ? 10 : 7,
     definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT } as const;
   const view: DurableProjection = { ref, schema: 2, projectRoot, stepId: "proposal", attempt: 1, flowId,
-    metadata: { runtime: "claude" }, pendingFacts: 0, definitionName: "Path A", stepName: "A6", status: "waiting", engine: "healthy", action: "confirm-proposal" };
+    metadata: { runtime: "claude" }, pendingFacts: 0, definitionName: "Path A", stepName: "A6", status: "waiting", engine: "healthy", action: "confirm-proposal",
+    ...(grouped ? { proposalQuestionGroupsEnabled: true } : {}) };
   const source = { roleId: "chief", originId: "a6-turn" };
   const prior = { requestId: "intent-request", digest: "b".repeat(64), generation: 1 };
   const rows: { receipt: { state: "consumed" }; event: DurableCapabilityEvent }[] = [];
@@ -562,39 +573,109 @@ for (const delegated of [false, true]) test(`structured A6 preserves ${delegated
     event: { key, input, source, flowId, stepId, attempt: 1 } });
   push({ kind: "card-prepared", card: { ...prior, cardKind: "intent-confirm", documents: [docs.get(intent)!] } }, "intent", "prior-prepared");
   push({ kind: "card-decided", ...prior, selected: ["confirm"], decision: "approve", authority: "customer" }, "intent", "prior-decided");
-  const store = { listCapabilityEvents: () => rows, graphCardDigest: () => "d".repeat(64),
+  const store = { listCapabilityEvents: () => rows,
+    graphCardDigest: (_ref: unknown, content: unknown) => invalid ? durableHash(JSON.stringify(content)) : "d".repeat(64),
     readEvidence: async (_root: string, file: string) => ({ ok: true, value: docs.get(file)! }),
     submitCapability: async (_ref: unknown, event: DurableCapabilityEvent) => {
       rows.push({ receipt: { state: "consumed" }, event });
       return { ok: true, value: { state: "consumed" } };
     } };
   const durable = { store: async () => store, lookup: async () => view } as unknown as DesktopDurableWorkflow;
-  let option = "";
-  const result = await prepareDesktopGraphCard({ durable, view, source, isCurrent: () => true,
-    request: { kind: "choice", cardKind: "proposal", flowId, title: "Proposal",
-      options: ["accept", "revise", "reject"].map(id => ({ id, label: id })) },
+  const request: CustomerInputRequest = { kind: "choice", cardKind: "proposal", flowId, title: "Proposal", question: "Review this game proposal.",
+    options: ["accept", "revise", "reject"].map(id => ({ id, label: id })) };
+  if (invalid) {
+    const presented: (string | undefined)[] = [];
+    const prepare = () => prepareDesktopGraphCard({ durable, view, source, isCurrent: () => true, request,
+      window: { isRegistered: () => true, customer: async (visible, context) => {
+        assert.equal(visible.kind, "choice");
+        presented.push(context.requestId);
+        assert.deepEqual(visible.options.map(option => option.id), ["revise", "reject"]);
+        const recorded = rows.at(-1)?.event.input;
+        assert.equal(recorded?.kind, "card-prepared");
+        if (grouped) {
+          assert.match(recorded.card.decisionProblem ?? "", /question-1.*5 个选项，每题最多 4 个/);
+          assert.ok(visible.question?.startsWith(request.question!));
+          assert.ok(visible.question?.includes(recorded.card.decisionProblem!));
+        } else {
+          assert.equal(visible.question, request.question);
+          assert.ok("description" in visible && typeof visible.description === "string");
+          assert.ok(visible.description.includes(recorded.card.decisionProblem!));
+        }
+        return { outcome: "declined" };
+      } } });
+    await prepare();
+    await prepare();
+    const recorded = rows.at(-1)?.event.input;
+    assert.equal(recorded?.kind, "card-prepared");
+    assert.equal(recorded.card.generation, 1);
+    assert.deepEqual(presented, [recorded.card.requestId, recorded.card.requestId]);
+    assert.equal(rows.filter(row => row.event.stepId === "proposal").length, 1);
+    return;
+  }
+  if (grouped && !delegated) {
+    const openWindow = () => {
+      const presented = Promise.withResolvers<OperatorRequestPayload>();
+      const channel = createCustomerInputChannel({ operatorId: "local-customer", presenter: presented.resolve });
+      return { presented: presented.promise, window: { isRegistered: () => true, customer: channel.customerInput } };
+    };
+    const original = openWindow();
+    const originalOutcome = prepareDesktopGraphCard({ durable, view, source, isCurrent: () => true, request, window: original.window });
+    const originalCard = await original.presented;
+    closeDesktopGraphCard(durable, projectRoot);
+    assert.equal((await originalOutcome)?.outcome, "unavailable");
+    const reopened = openWindow();
+    assert.equal(await resumeDesktopGraphCard(durable, view, reopened.window), true);
+    const restoredCard = await reopened.presented;
+    assert.equal(restoredCard.id, originalCard.id);
+    assert.deepEqual(restoredCard.request, originalCard.request);
+    closeDesktopGraphCard(durable, projectRoot);
+  }
+  let selected: string[] = [];
+  const result = await prepareDesktopGraphCard({ durable, view, source, isCurrent: () => true, request,
     window: { isRegistered: () => true, customer: async (request, ctx) => {
       assert.equal(request.kind, "choice");
-      option = request.options.find(item => item.id.startsWith("choice-"))!.id;
+      if (grouped) {
+        assert.equal(request.application, true);
+        assert.equal(request.multiple, true);
+        assert.equal(request.options.length, 55);
+        const questions = request.proposalQuestions!;
+        assert.deepEqual(questions.map(question => question.id), questionIds);
+        assert.ok(questions.every(question => question.optionIds.length === 4));
+        assert.equal(questions.at(-1)?.required, false);
+        selected = ["accept", ...questions.slice(0, 12).map((question, index) => question.optionIds[index % 4]!)];
+        for (const invalid of [
+          selected.slice(0, -1), [...selected, questions[0]!.optionIds[1]!],
+          [...selected, selected[1]!], [...selected, "unknown"], ["revise", ...selected.slice(1)], ["reject", selected[1]!],
+        ]) {
+          const denied = await ctx.persistWorkflowDecision!({ kind: "choice", selected: invalid }, undefined, () => true);
+          assert.equal(denied.ok, false);
+          assert.equal(rows.at(-1)?.event.input.kind, "card-prepared");
+        }
+      } else {
+        assert.equal(request.proposalQuestions, undefined);
+        selected = [request.options.find(item => item.id.startsWith("choice-"))!.id];
+      }
       const actionSource = delegated ? { kind: "chief-delegated" as const, actorRoleId: "chief" as const, originRoleId: "chief",
         requestId: ctx.requestId!, baseDigest: "d".repeat(64), delegationRevision: 2, disposition: "select" as const,
-        selected: [option], reason: "Approved signed laps", at: new Date().toISOString() } : undefined;
-      const saved = await ctx.persistWorkflowDecision!({ kind: "choice", selected: [option] },
+        selected, reason: "Approved signed answers", at: new Date().toISOString() } : undefined;
+      const saved = await ctx.persistWorkflowDecision!({ kind: "choice", selected },
         actionSource ? { source: actionSource, isCurrent: () => true } : undefined, () => true);
       assert.ok(saved.ok);
-      return { outcome: "answered", value: { selected: [option] }, decisionId: saved.decisionId, actionSource };
+      return { outcome: "answered", value: { selected }, decisionId: saved.decisionId, actionSource };
     } } });
   assert.equal(result?.outcome, "answered", JSON.stringify(result));
   assert.deepEqual(result.value.selected, ["accept"]);
   assert.deepEqual(result.durableProposalSelection, { requestId: result.decisionId?.slice("decision-".length),
-    baseDigest: "d".repeat(64), selectedOptionId: option, decisionValues });
+    baseDigest: "d".repeat(64), selectedOptionId: proposalDecisionChoiceId(decisionValues), decisionValues,
+    ...(grouped ? { selectedOptionIds: selected } : {}) });
   const actual = rows.at(-1)?.event.input;
+  assert.equal(rows.filter(row => row.event.stepId === "proposal" && row.event.input.kind === "card-prepared").length, 1);
   assert.equal(actual?.kind, "card-decided");
   assert.deepEqual(actual.decisionValues, decisionValues);
-  assert.deepEqual(actual.selected, [option]);
+  assert.deepEqual(actual.selected, selected);
   const mirror = (await readTaskState(projectRoot)).events.find(event => event.kind === "request.resolved");
   assert.equal(mirror?.choice, "accept");
-  assert.deepEqual(mirror.selectedOptionIds, [option]);
+  assert.deepEqual(mirror.selectedOptionIds, selected);
   if (delegated) assert.deepEqual(mirror.actionSource, result.actionSource);
 });
 

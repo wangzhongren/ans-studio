@@ -556,6 +556,7 @@ export interface DurableGraphCard extends DurableDecisionBinding {
   cardKind: 'intent-confirm' | 'proposal' | 'appointment';
   documents: readonly DurableEvidenceRef[];
   options?: readonly string[];
+  proposalDecisionMode?: 'question-groups';
   decisionFields?: readonly DurableProposalDecisionField[];
   decisionProblem?: string;
   payload?: Readonly<Record<string, unknown>>;
@@ -843,6 +844,7 @@ export interface DurableProjection {
   acceptanceEnvironment?: DurableAcceptanceEnvironmentProjection;
   acceptanceWorkspace?: DurableAcceptanceWorkspaceProjection;
   proposalDecision?: DurableProposalDecision;
+  proposalQuestionGroupsEnabled?: true;
   documentRevisionEnabled?: boolean;
   documentRevision?: DurableDocumentRevision;
   writeSets?: readonly DurableWriteSet[];

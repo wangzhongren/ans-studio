@@ -20,6 +20,7 @@ import { makeMechanicalRejection, type MechanicalRejection } from "./mechanical-
 import { collectDispatchAdvisories } from "./dispatch-advisories.ts";
 import type { DispatchAdvisory } from "./dispatch-advisories.ts";
 import type { ContractSchemaTopic } from "../../model/runtime.ts";
+import { proposalDecisionAnswerPayload, proposalDecisionChoicePayload } from "../../model/runtime.ts";
 import { isValidIntentId } from "../shared/intent-entry-contract.ts";
 // X-R4（E2 S3）：convener 来源的派发硬授权改读角色模块 `dispatch()`（来源模块权威；R-2：hub/legacy/
 // review 路由、run/module/D3/roster/交付属主与报告时点仍留在引擎，不进入模块）。
@@ -88,42 +89,64 @@ export function parseIntentDecisionRequirements(text: string): DurableResult<{
 }
 
 /** Only the signed proposal/intent frontmatter supplies current approval choices. */
-export function parseProposalDecisionFields(proposalText: string, intentText: string): DurableResult<readonly DurableProposalDecisionField[]> {
+export function parseProposalDecisionFields(proposalText: string, intentText: string,
+  options: { questionGroups?: boolean } = {}): DurableResult<readonly DurableProposalDecisionField[]> {
   const failure = (message: string): DurableResult<never> => ({ ok: false, code: "proposal-decision-fields-invalid", message });
+  const grouped = options.questionGroups === true;
   try {
     const intent = parseIntentDecisionRequirements(intentText);
     if (!intent.ok) return failure(intent.message);
     const proposal = decisionHeader(proposalText);
     const proposalIds = proposal.requiredDecisionFields === undefined ? [] : proposal.requiredDecisionFields;
-    if (!decisionIds(proposalIds)) return failure("正式提案的必选定案标识无效或重复。");
+    if (!decisionIds(proposalIds)) {
+      const invalid = Array.isArray(proposalIds) ? proposalIds.findIndex((id, index) => typeof id !== "string"
+        || !decisionId.test(id) || proposalIds.indexOf(id) !== index) : -1;
+      return failure(!grouped ? "正式提案的必选定案标识无效或重复。" : invalid >= 0 && Array.isArray(proposalIds)
+        ? `必选定案 requiredDecisionFields[${invalid + 1}] 的标识 ${String(JSON.stringify(proposalIds[invalid])).slice(0, 180)} 无效或重复。`
+        : "正式提案的必选定案标识无效或重复，最多 16 个。");
+    }
     const required = new Set([...intent.value.fields, ...proposalIds]);
     const fixed = intent.value.values;
     const raw = proposal.decisionFields;
     if (raw === undefined && required.size === 0) return { ok: true, value: [] };
     if (!Array.isArray(raw) || raw.length < 1 || raw.length > 16) return failure("当前提案缺少有限的可落实定案选项，须修订提案。");
     const fields: DurableProposalDecisionField[] = [];
-    for (const field of raw) {
+    for (const [index, field] of raw.entries()) {
+      const fieldName = decisionRecord(field) && typeof field.id === "string"
+        ? `定案字段 ${JSON.stringify(field.id.slice(0, 160))}` : `第 ${index + 1} 个定案字段`;
       if (!decisionRecord(field) || Object.keys(field).some(key => !["id", "label", "required", "options", "defaultValue"].includes(key))
         || typeof field.id !== "string" || !decisionId.test(field.id) || fields.some(item => item.id === field.id)
         || !decisionLabel(field.label) || typeof field.required !== "boolean" || !Array.isArray(field.options)
-        || field.options.length < 1 || field.options.length > 16) return failure("提案定案维度缺字段、重复或超出上限。");
+        || field.options.length < 1 || field.options.length > (grouped ? 4 : 16)) {
+        if (!grouped) return failure("提案定案维度缺字段、重复或超出上限。");
+        if (!decisionRecord(field) || typeof field.id !== "string" || !decisionId.test(field.id)) {
+          return failure(`${fieldName}的标识无效，须从小写英文字母开始，仅使用英文字母、数字和短横线，最多 64 个字符。`);
+        }
+        if (fields.some(item => item.id === field.id)) return failure(`${fieldName}的标识重复。`);
+        if (Array.isArray(field.options) && field.options.length > 4) return failure(`${fieldName}有 ${field.options.length} 个选项，每题最多 4 个。`);
+        return failure(`${fieldName}须有有效的 label、布尔 required 和 1–4 个实际选项，且只能使用允许的字段。`);
+      }
       const options: DurableProposalDecisionField["options"][number][] = [];
       for (const option of field.options) {
         if (!decisionRecord(option) || Object.keys(option).length !== 2 || !decisionValue(option.value) || !decisionLabel(option.label)
-          || options.some(prior => prior.value === option.value || prior.label === option.label)) return failure("提案定案选项无效或重复。");
+          || options.some(prior => prior.value === option.value || prior.label === option.label))
+          return failure(grouped ? `${fieldName}的第 ${options.length + 1} 个选项无效或重复。` : "提案定案选项无效或重复。");
         options.push({ value: option.value, label: option.label });
       }
       const requiredValue = Object.hasOwn(fixed, field.id) ? fixed[field.id] : undefined;
       const available = requiredValue === undefined ? options : options.filter(option => option.value === requiredValue);
       const chosenDefault = field.defaultValue;
       if (!available.length || chosenDefault !== undefined && (!decisionValue(chosenDefault) || !available.some(option => option.value === chosenDefault))) {
-        return failure("提案默认值或实际选项与已确认意图不兼容，须修订提案。");
+        return failure(grouped ? `${fieldName}的默认值或实际选项与已确认意图的固定值不兼容。`
+          : "提案默认值或实际选项与已确认意图不兼容，须修订提案。");
       }
       fields.push({ id: field.id, label: field.label, required: field.required || required.has(field.id), options: available,
         ...(chosenDefault === undefined ? {} : { defaultValue: chosenDefault }) });
     }
-    if ([...required].some(id => !fields.some(field => field.id === id))) return failure("当前提案没有覆盖已确认的必选定案维度，须修订提案。");
-    if (fields.reduce((count, field) => count * (field.options.length + Number(!field.required)), 1) > 16) {
+    const missing = [...required].find(id => !fields.some(field => field.id === id));
+    if (missing) return failure(grouped ? `当前提案缺少已确认的必选定案字段 ${JSON.stringify(missing)}。`
+      : "当前提案没有覆盖已确认的必选定案维度，须修订提案。");
+    if (!grouped && fields.reduce((count, field) => count * (field.options.length + Number(!field.required)), 1) > 16) {
       return failure("当前定案超过 16 种可呈现组合，须缩小提案选项。");
     }
     return { ok: true, value: fields };
@@ -136,8 +159,35 @@ export function proposalDecisionValuesValid(fields: readonly DurableProposalDeci
 }
 
 export function proposalDecisionChoiceId(values: Readonly<Record<string, DurableProposalDecisionValue>>): string {
-  const ordered = Object.entries(values).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
-  return "choice-" + createHash("sha256").update(JSON.stringify(ordered)).digest("hex").slice(0, 32);
+  return "choice-" + createHash("sha256").update(proposalDecisionChoicePayload(values)).digest("hex").slice(0, 32);
+}
+
+export function proposalDecisionAnswerId(fieldId: string, value: DurableProposalDecisionValue): string {
+  return "answer-" + createHash("sha256").update(proposalDecisionAnswerPayload(fieldId, value)).digest("hex").slice(0, 32);
+}
+
+export function proposalDecisionQuestions(fields: readonly DurableProposalDecisionField[]) {
+  return fields.map(field => ({ id: field.id, label: field.label, required: field.required,
+    options: field.options.map(option => ({ id: proposalDecisionAnswerId(field.id, option.value), label: option.label,
+      ...(field.defaultValue === option.value ? { recommended: true as const } : {}) })) }));
+}
+
+/** The caller checked the live request identity. Resolve only frozen answers and never fill a default. */
+export function proposalDecisionAnswers(fields: readonly DurableProposalDecisionField[], selected: readonly string[]):
+  DurableResult<Readonly<Record<string, DurableProposalDecisionValue>>> {
+  const failure = (message: string): DurableResult<never> => ({ ok: false, code: "proposal-decision-answers-invalid", message });
+  if (!Array.isArray(selected) || selected[0] !== "accept" || selected.length > fields.length + 1
+    || new Set(selected).size !== selected.length) return failure("批准须一次提交批准动作与每题至多一个答案。");
+  const answers = new Set(selected.slice(1));
+  const entries: [string, DurableProposalDecisionValue][] = [];
+  for (const field of fields) {
+    const chosen = field.options.filter(option => answers.delete(proposalDecisionAnswerId(field.id, option.value)));
+    if (chosen.length > 1) return failure(`定案字段 ${JSON.stringify(field.id)} 只能选择一个答案。`);
+    if (!chosen.length && field.required) return failure(`必选定案字段 ${JSON.stringify(field.id)} 尚未作答。`);
+    if (chosen[0]) entries.push([field.id, chosen[0].value]);
+  }
+  if (answers.size) return failure("提交包含当前题组没有的答案或冲突动作。");
+  return { ok: true, value: Object.fromEntries(entries) };
 }
 
 export function proposalDecisionChoices(fields: readonly DurableProposalDecisionField[]): Record<string, Readonly<Record<string, DurableProposalDecisionValue>>> {

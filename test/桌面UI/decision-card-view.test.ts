@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { decisionView } from "../../app/renderer/src/chat/decision-dialog.ts";
+import { decisionView, proposalDecisionPayload, updateProposalAnswer } from "../../app/renderer/src/chat/decision-dialog.ts";
 
 const payload = {
   id: "op-1",
@@ -28,6 +28,7 @@ test("decision 卡视图：标题/来源/选项逐项可见；无推荐项时不
   assert.deepEqual(view.options.map((option) => option.id), ["accept", "revise"]);
   assert.equal(view.recommendedId, null);
   assert.equal(view.answerable, true);
+  assert.equal(view.proposalQuestions, undefined);
 });
 
 test("唯一推荐项进入 recommendedId，但不自动提交", () => {
@@ -36,4 +37,80 @@ test("唯一推荐项进入 recommendedId，但不自动提交", () => {
     request: { ...payload.request, options: [{ id: "a", label: "A" }, { id: "b", label: "B", recommended: true }] },
   });
   assert.equal(view.recommendedId, "b");
+});
+
+const proposalQuestions = Array.from({ length: 13 }, (_, index) => ({
+  id: `question-${index}`,
+  label: `Question ${index + 1}`,
+  required: index < 12,
+  optionIds: Array.from({ length: 4 }, (_, choice) =>
+    `answer-${(index * 4 + choice).toString(16).padStart(32, "0")}`),
+}));
+const groupedRequest = {
+  ...payload.request,
+  application: true,
+  multiple: true,
+  options: [
+    ...payload.request.options,
+    { id: "reject", label: "拒绝" },
+    ...proposalQuestions.flatMap(question => question.optionIds.map((id, index) => ({ id, label: `Option ${index + 1}` }))),
+  ],
+  proposalQuestions,
+};
+
+test("A6 groups thirteen questions with independent choices and canonical one-time approval", () => {
+  const view = decisionView({ ...payload, request: groupedRequest });
+  const proposal = view.proposalQuestions;
+  assert.ok(proposal);
+  assert.deepEqual(proposal.questions.map(question => question.options.length), Array(13).fill(4));
+  const [first, second] = proposal.questions;
+  const optional = proposal.questions[12]!;
+  assert.ok(first && second);
+  const secondAnswer = second.options[0]!.id;
+  const firstInitial = first.options[0]!.id;
+  const firstChanged = first.options[2]!.id;
+  const optionalAnswer = optional.options[1]!.id;
+  let selection = updateProposalAnswer(second, [], secondAnswer);
+  selection = updateProposalAnswer(first, selection, firstInitial);
+  selection = updateProposalAnswer(first, selection, firstChanged);
+  assert.deepEqual(selection, [secondAnswer, firstChanged]);
+  assert.deepEqual(updateProposalAnswer(first, selection, null), selection);
+  assert.deepEqual(updateProposalAnswer(first, selection, optionalAnswer), selection);
+  selection = updateProposalAnswer(optional, selection, optionalAnswer);
+  assert.equal(selection.includes(optionalAnswer), true);
+  selection = updateProposalAnswer(optional, selection, null);
+  assert.equal(selection.includes(optionalAnswer), false);
+  assert.equal(proposalDecisionPayload(proposal, "accept", selection), null);
+
+  const remaining = proposal.questions.slice(2, 12).map(question => question.options[3]!.id);
+  assert.equal(proposalDecisionPayload(proposal, "accept", [...selection, ...remaining, firstInitial]), null);
+  assert.deepEqual(proposalDecisionPayload(proposal, "accept", [...remaining.toReversed(), ...selection]), {
+    kind: "choice", selected: ["accept", firstChanged, secondAnswer, ...remaining],
+  });
+  for (const action of ["revise", "reject"] as const) {
+    assert.deepEqual(proposalDecisionPayload(proposal, action, selection), { kind: "choice", selected: [action] });
+  }
+});
+
+test("A6 invalid group metadata cannot become an approval via flat options", () => {
+  const [first, ...others] = proposalQuestions;
+  assert.ok(first);
+  for (const overrides of [
+    { proposalQuestions: undefined },
+    { proposalQuestions: [] },
+    { multiple: false },
+    { application: false },
+    { cardKind: "appointment" },
+    { options: [...groupedRequest.options, groupedRequest.options[0]] },
+    { proposalQuestions: [{ ...first, optionIds: [...first.optionIds, "accept"] }, ...others] },
+    { proposalQuestions: [{ ...first, optionIds: ["revise"] }, ...others] },
+    { proposalQuestions: [{ ...first, optionIds: [others[0]!.optionIds[0]] }, ...others] },
+    { proposalQuestions: [{ ...first, required: "yes" }, ...others] },
+    { proposalQuestions: [{ ...first, id: others[0]!.id }, ...others] },
+    { proposalQuestions: [{ ...first, optionIds: first.optionIds.slice(1) }, ...others] },
+  ]) {
+    const view = decisionView({ ...payload, request: { ...groupedRequest, ...overrides } });
+    assert.equal(view.proposalQuestions, null);
+    assert.equal(view.answerable, false);
+  }
 });

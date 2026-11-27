@@ -8,7 +8,7 @@ import type {
 import type { ImplementationSelfTestObservation, RuntimeReportSnapshotV1 } from '../../model/runtime.ts';
 import type { DurableLedger, StoredFact, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { digest, stableJson } from '../../provider/durable-workflow/public.ts';
-import { INTENT_DECISION_REQUIREMENTS_AUTHORING, proposalDecisionChoiceId, proposalDecisionValuesValid } from '../../common/编排/workflow-preconditions.ts';
+import { INTENT_DECISION_REQUIREMENTS_AUTHORING, proposalDecisionAnswers, proposalDecisionChoiceId, proposalDecisionValuesValid } from '../../common/编排/workflow-preconditions.ts';
 import { capabilities, workflowTaskRoles } from './capabilities.ts';
 import { assessmentBasis, privateRecoveryVerificationMatches, recoveryBudget, recoveryCommandConfirms, recoveryInstallKey, recoveryMissing, recoveryOwners, recoveryTasks, recoveryVisitsKey,
   validMissingEvidence } from './acceptance-environment.ts';
@@ -20,7 +20,7 @@ import { a11DispositionProjection, a11OperationsWakeModelKey, a11RecoveryEffectK
 import { requiresEffectResolution } from './effects.ts';
 import { b2EvidenceDecisionProjection, currentProposalDecision, proposalDecisionTaskText, storedFact } from './facts.ts';
 import { currentDocumentRevision, revisionParksNode } from './document-revision.ts';
-import { activeAction, applyStep, assessmentDispositionEnabled, changeStep, decisionProvenanceMatches, equal, evidenceAuditConfiguration, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
+import { activeAction, applyStep, assessmentDispositionEnabled, changeStep, decisionProvenanceMatches, equal, evidenceAuditConfiguration, fail, hashValid, liveEffect, oidValid, ok, proposalQuestionGroupsEnabled, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 import type { ActivityInput, ActivityOutcome } from './rules.ts';
 
 const preparations = ['product-prepare', 'planning-prepare', 'personnel-prepare'] as const;
@@ -32,11 +32,12 @@ const cardKinds = { 'confirm-intent': 'intent-confirm', 'confirm-proposal': 'pro
 const evidencePath = (ref: DurableEvidenceRef) => hashValid(ref.sha256) && (safePath(ref.path)
   || /^角色卡\/[a-z0-9][a-z0-9-]*\/(?:role-card\.md|boundary\.(?:yaml|md))$/.test(ref.path));
 
-export function graphCardDigest(ref: DurableInstanceRef, input: Pick<DurableGraphCard, 'cardKind' | 'documents' | 'options' | 'payload' | 'decisionFields' | 'decisionProblem'> &
+export function graphCardDigest(ref: DurableInstanceRef, input: Pick<DurableGraphCard, 'cardKind' | 'documents' | 'options' | 'payload' | 'decisionFields' | 'decisionProblem' | 'proposalDecisionMode'> &
   { stepId: string; attempt: number }): string {
   return digest(stableJson([ref.projectId, ref.instanceId, input.stepId, input.attempt, input.cardKind, input.documents,
     input.options ?? [], input.payload ?? {}, ...(input.decisionFields !== undefined || input.decisionProblem !== undefined
-      ? [{ fields: input.decisionFields, problem: input.decisionProblem }] : [])]));
+      ? [{ fields: input.decisionFields, problem: input.decisionProblem }] : []),
+    ...(input.proposalDecisionMode === undefined ? [] : [input.proposalDecisionMode])]));
 }
 
 export function capabilityEvidence(event: DurableCapabilityEvent): readonly DurableEvidenceRef[] {
@@ -156,6 +157,40 @@ function revisedIntentDecisionProblem(ledger: DurableLedger, instance: StoredIns
   if (prepared?.receipt.state === 'consumed' && preparation?.kind === 'card-prepared'
     && preparation.card.cardKind === 'intent-confirm' && preparation.card.generation === decision.generation
     && preparation.card.digest === decision.digest) return preparation.card.decisionProblem;
+}
+
+/** A revision is admitted and consumed by the exact earlier A6 card before the bounded retry edge. */
+export function proposalRevisionContext(ledger: DurableLedger, instance: StoredInstance) {
+  const flow = instance.graph?.flowId;
+  const key = instance.graph?.proofs['proposal-revision'];
+  if (!proposalQuestionGroupsEnabled(instance) || activeAction(instance) !== 'author-proposal' || !flow || !key) return;
+  const id = instance.ref.instanceId;
+  const prior = ledger.fact(id, key);
+  const event = prior?.fact.kind === 'capability-event' ? prior.fact.event : undefined;
+  const decision = event?.input;
+  if (prior?.receipt.state !== 'consumed' || !event || decision?.kind !== 'card-decided' || decision.decision !== 'revise'
+    || event.flowId !== flow || event.attempt + 1 !== instance.attempt || key !== 'card-decided:' + decision.requestId) return;
+  const assessment = instance.definition.steps[event.stepId];
+  const retryId = assessment && 'action' in assessment && assessment.action === 'confirm-proposal' ? assessment.on?.revise : undefined;
+  const retry = retryId && instance.definition.steps[retryId];
+  if (!retry || !('action' in retry) || retry.action !== 'retry-proposal' || retry.next !== instance.stepId) return;
+  const stored = ledger.fact(id, 'card-prepared:' + decision.requestId);
+  const prepared = stored?.fact.kind === 'capability-event' ? stored.fact.event : undefined;
+  const card = prepared?.input.kind === 'card-prepared' ? prepared.input.card : undefined;
+  if (stored?.receipt.state !== 'consumed' || !prepared || prepared.stepId !== event.stepId
+    || prepared.attempt !== event.attempt || prepared.flowId !== event.flowId || card?.cardKind !== 'proposal'
+    || card.requestId !== decision.requestId || card.digest !== decision.digest || card.generation !== decision.generation
+    || graphCardDigest(instance.ref, { ...card, stepId: prepared.stepId, attempt: prepared.attempt }) !== card.digest
+    || !decisionProvenanceMatches(decision.authority, decision.provenance, card)) return;
+  const versioned = new RegExp('^docs/proposals/' + flow + '-proposal-v([1-9][0-9]*)\\.md$');
+  const proposal = card.documents.find(document => versioned.test(document.path));
+  const version = Number(proposal && versioned.exec(proposal.path)?.[1]);
+  if (!proposal || !Number.isSafeInteger(version) || !instance.graph?.tasks.some(task => task.capability === 'author-proposal'
+    && task.attempt === event.attempt && task.flowId === flow && task.outcome === 'accepted'
+    && task.documents?.some(document => equal(document, proposal)))) return;
+  return { proposal, version, requestId: card.requestId, digest: card.digest, generation: card.generation,
+    problem: card.decisionProblem,
+    reason: decision.provenance?.source === 'delegated-chief' ? decision.provenance.reason : undefined };
 }
 
 export function graphTaskId(ref: DurableInstanceRef, roleId: string, stepId: string, attempt: number): string {
@@ -676,8 +711,16 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         : input.verificationCapabilities !== undefined) return fail('verification-capabilities-invalid', '验收能力须由当前应用实际核对。');
       const bound: DurablePendingTask = { ...recordBinding(event, step.action, input.task), bindingKey: event.key, baselineOid: instance.baseline?.oid };
       if (step.action === 'author-proposal') {
+        const revision = proposalRevisionContext(ledger, instance);
         bound.dispatch = { ...bound.dispatch, text: bound.dispatch.text
           + '\n如已确认意图要求 A6 定案，正式提案 YAML 前置区必须含 decisionFields 数组。每项包含 id、label、required、options（由 value、label 组成），可声明集合内的 defaultValue。须完整覆盖意图要求的标识与固定值，保留标识大小写，条件性要求照已确认正文处理。'
+          + (proposalQuestionGroupsEnabled(instance) ? '\n本流程在 A6 按题选择。每题必须有 1–4 个实际选项，字段在同一张卡一次提交。' : '')
+          + (revision ? '\n本轮是 A6 实际退回后的修订派发。上一张卡的正式提案、请求及代次：'
+            + JSON.stringify({ proposal: revision.proposal, version: revision.version, requestId: revision.requestId,
+              digest: revision.digest, generation: revision.generation })
+            + (revision.problem ? '\n应用校验结果：' + revision.problem : '')
+            + (revision.reason ? '\n原卡已记录的修订说明：' + revision.reason : '')
+            + '\n请提交大于 v' + revision.version + ' 的新正式提案版本及一致的配套材料供 A6 重审。' : '')
           + (configuration ? '\n候选名单应提议独立项目角色 ' + configuration.collectorRoleId
             + '（验收取证）。模块清单与名单中使用 acceptance-evidence、category: evidence，唯一属主为该角色，唯一路径 docs/verification/'
             + flowId + '/。该角色只按应用工单收集和回交原件与索引。' : '') };
@@ -1261,6 +1304,8 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       const expected = cardKinds[step.action as keyof typeof cardKinds];
       if (expected !== card.cardKind || roleId !== 'chief' && roleId !== 'host' || !card.documents.length
         || card.cardKind !== 'proposal' && card.decisionFields !== undefined
+        || card.proposalDecisionMode !== undefined && (card.proposalDecisionMode !== 'question-groups' || card.cardKind !== 'proposal'
+          || !proposalQuestionGroupsEnabled(instance) || !card.decisionFields?.length)
         || card.cardKind === 'appointment' && card.decisionProblem !== undefined
         || !validKey(card.requestId) || !Number.isSafeInteger(card.generation) || card.generation < 1
         || card.requestId !== 'dw-card:' + card.digest + ':' + card.generation
@@ -1280,8 +1325,10 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       const card = state.card;
       const selected = input.selected ?? [];
       const structuredApproval = card?.cardKind === 'proposal' && !!card.decisionFields?.length && input.decision === 'approve';
+      const groupedApproval = structuredApproval && card.proposalDecisionMode === 'question-groups';
+      const answers = groupedApproval ? proposalDecisionAnswers(card.decisionFields!, selected) : undefined;
       const expectedChoice = input.decision === 'approve' ? card?.cardKind === 'intent-confirm' ? 'confirm'
-        : structuredApproval && input.decisionValues ? proposalDecisionChoiceId(input.decisionValues) : 'accept' : input.decision;
+        : structuredApproval && !groupedApproval && input.decisionValues ? proposalDecisionChoiceId(input.decisionValues) : 'accept' : input.decision;
       if (!trustedLiveSource || !card || cardKinds[step.action as keyof typeof cardKinds] !== card.cardKind
         || card.requestId !== input.requestId || card.digest !== input.digest || card.generation !== input.generation
         || key !== 'card-decided:' + card.requestId || originId !== card.requestId
@@ -1291,15 +1338,16 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
           || input.delegationRevision !== input.provenance.delegationRevision)
         || !['approve', 'revise', 'reject'].includes(input.decision)
         || input.decision === 'approve' && card.decisionProblem !== undefined
-        || (structuredApproval ? !proposalDecisionValuesValid(card.decisionFields!, input.decisionValues)
+        || (groupedApproval ? !answers?.ok || !equal(answers.value, input.decisionValues)
+          : structuredApproval ? !proposalDecisionValuesValid(card.decisionFields!, input.decisionValues)
           || !equal((card.payload?.decisionOptions as Record<string, unknown> | undefined)?.[expectedChoice], input.decisionValues)
           : input.decisionValues !== undefined)
         || facts().some(item => item.fact.kind === 'capability-event' && item.fact.event.input.kind === 'card-decided'
           && item.fact.event.input.requestId === input.requestId)
-        || new Set(selected).size !== selected.length || selected.some(choice => !card.options?.includes(choice))
+        || !Array.isArray(selected) || new Set(selected).size !== selected.length || selected.some(choice => !card.options?.includes(choice))
         || (card.cardKind === 'appointment' ? input.decision !== 'approve' || selected.length === 0
           || selected.some(role => !state.activatedRoles?.includes(role))
-          : selected.length !== 1 || selected[0] !== expectedChoice)) {
+          : !groupedApproval && (selected.length !== 1 || selected[0] !== expectedChoice))) {
         return fail('capability-card-decision-invalid', '客户裁决不匹配此能力的当前有效卡。');
       }
       if (card.cardKind === 'appointment' && input.decision === 'approve') {
@@ -1693,6 +1741,10 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
       if (applied) consume(ledger, id, applied);
       if (action !== 'confirm-intent' || result.decision !== 'approve' || !decision.fact.decisionRecordedAt || applied) {
         source = decision;
+        if (action === 'confirm-proposal' && proposalQuestionGroupsEnabled(instance)) {
+          if (result.decision === 'revise') graph.proofs['proposal-revision'] = decision.fact.key;
+          else delete graph.proofs['proposal-revision'];
+        }
         outcome = result.decision === 'approve' ? 'approved' : result.decision === 'reject' ? 'rejected' : 'revise';
       }
     }

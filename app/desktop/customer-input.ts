@@ -57,6 +57,7 @@ import type {
   GovernanceJudgeRequest,
   RuntimeKind,
 } from "../../src/model/runtime.ts";
+import { normalizeProposalQuestionSelection } from "../../src/model/runtime.ts";
 import type { DirectActionSource, SnapshotArtifactRef } from "../../src/model/trunk.ts";
 // 客户授权平面 decision 消费者（C1，2026-11-03）：只经 B1 Pipeline 公共出口（类型只读；实现在主进程控制器）。
 import type {
@@ -2047,9 +2048,11 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
           ...(entry.metadata?.taskId !== undefined ? { taskId: entry.metadata.taskId } : {}),
           question: entry.request.title, options: structuredClone(options), evidenceRefs: structuredClone(basis.evidenceRefs),
         };
+        const proposalQuestions = entry.request.kind === "choice" ? entry.request.proposalQuestions : undefined;
         const request: ChiefPendingDecisionRequest = durable
           ? { ...binding, cardKind: durable.cardKind, durableWorkflow: { generation: durable.generation,
-              multiple: entry.request.kind === "choice" && entry.request.multiple === true } }
+              multiple: entry.request.kind === "choice" && entry.request.multiple === true,
+              ...(proposalQuestions ? { proposalQuestions: structuredClone(proposalQuestions) } : {}) } }
           : { ...binding, cardKind: kind as "appointment" | "acceptance" | "decision" | "proposal" };
         const context: ChiefDecisionExecutionContext = {
           roleId: "chief", executionId: `chief-${entry.payload.id}-${mode.revision}`, mode: "bounded-decision",
@@ -2064,11 +2067,15 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
           if (!input.reason.trim()) return fail("chief-reason-missing", "需要选择理由");
           const disposition = input.disposition;
           if (disposition !== "select" && (durable || disposition !== "reject" && disposition !== "revise")) return fail("chief-choice-invalid", "非法决定");
-          const selected = input.disposition === "select" ? [...new Set(input.selected)] : undefined;
+          let selected = input.disposition === "select" ? [...new Set(input.selected)] : undefined;
           if (selected !== undefined && (selected.length === 0 || durable && input.disposition === "select" && selected.length !== input.selected.length
             || selected.some(id => !options.some(option => option.id === id))
             || (entry.request.kind === "choice" && entry.request.multiple !== true && selected.length !== 1)
             || (entry.request.kind === "confirm" && (selected.length !== 1 || !["confirm", "reject"].includes(selected[0]!))))) return fail("chief-choice-invalid", "选择不在本次合法选项内");
+          if (proposalQuestions && selected) {
+            selected = normalizeProposalQuestionSelection(proposalQuestions, selected);
+            if (!selected) return fail("chief-choice-invalid", "请按当前卡片逐题选择必答项，每题最多一项。");
+          }
           settling = true;
           const current = () => valid() && !signal?.aborted;
           try {
@@ -2610,6 +2617,10 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
       || (durable.cardKind === MERGE_MAIN_CARD_KIND ? !ctx.persistReleaseDecision : !ctx.persistWorkflowDecision))) {
       return { outcome: "unavailable", reason: "The decision requires a verified application workflow card." };
     }
+    if (req.kind === "choice" && req.proposalQuestions !== undefined
+      && (req.application !== true || req.multiple !== true || durable?.cardKind !== "proposal")) {
+      return { outcome: "unavailable", reason: "Proposal questions require a verified application proposal card." };
+    }
     if (req.cardKind === "workflow-start" && (!ctx.persistWorkflowDecision || !isApplicationDecisionReservedForCustomer(req))) {
       return { outcome: "unavailable", reason: "Workflow activation requires an application-issued customer card." };
     }
@@ -2941,9 +2952,14 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
       } else if (workflow.request.kind === "choice" && decision?.kind === "choice" && !decision.cancelled
         && Array.isArray(decision.selected)) {
         const options = new Set(workflow.request.options.map(option => option.id));
-        const selected = [...new Set(decision.selected)];
+        let selected = [...new Set(decision.selected)];
         if (selected.length === 0 || (workflow.request.multiple !== true && selected.length !== 1)
           || selected.length !== decision.selected.length || selected.some(id => !options.has(id))) return invalid;
+        if (workflow.request.proposalQuestions) {
+          const normalized = normalizeProposalQuestionSelection(workflow.request.proposalQuestions, selected);
+          if (!normalized) return invalid;
+          selected = normalized;
+        }
         const ack = settleAcknowledgements(workflow.request, decision.acknowledged);
         if (!ack.ok) return { ok: false, error: ack.error };
         answer = { kind: "choice", selected, acknowledged: ack.acknowledged };

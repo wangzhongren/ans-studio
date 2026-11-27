@@ -27,7 +27,7 @@ import type { OutboxItem, StoredInstance, StoredStartSelection, WorkspaceIdentit
 import { checkGitProtectionFactsCurrent, readGitProtectionFacts } from '../../provider/trunk/public/trunk-store.ts';
 import { deriveDurableEvidenceWriter, deriveDurablePathBWriteSets, finalizeIntent, readWorkflowLedger } from '../../common/编排/workflow-service.ts';
 import { appendTaskEvent, DEFAULT_TASKS_MAX_BYTES, readTaskState, TASKS_STATE_REL, taskEvent, validateTaskStateEvent } from '../../common/编排/task-state.ts';
-import { loadLatestRoster, parseIntentDecisionRequirements, parseProposalDecisionFields, proposalDecisionChoices, reviewRoleIdOfRoster } from '../../common/编排/workflow-preconditions.ts';
+import { loadLatestRoster, parseIntentDecisionRequirements, parseProposalDecisionFields, proposalDecisionChoices, proposalDecisionQuestions, reviewRoleIdOfRoster } from '../../common/编排/workflow-preconditions.ts';
 import { parseCriteriaText, parseEvidenceMeta } from '../../common/编排/evidence-check.ts';
 import { domainWorkflowView, withWorkflowValidation } from '../../common/编排/workflow-state.ts';
 import { WORKFLOW_LEDGER_SCHEMA } from '../../model/runtime.ts';
@@ -47,10 +47,10 @@ import { WorkflowStartActivation } from './activation.ts';
 import { capabilities, graphNeedsWrite, workflowTaskRoles } from './capabilities.ts';
 import { activeAssessmentRetry, admitCapability, applyGraph, assessmentDispositionProjection, assessmentRetryStep, auditCommandReceipt, capabilityEvidence, graphCardDigest, graphTaskId, implementationAggregate,
   evidenceAuditDeliveryPermit, evidenceAuditProjection, implementationChildren, implementationDispatchItems, implementationHead, implementationItems,
-  implementationPreparationRepair, missingAuditEvidence, runtimeReportFromEvidence, sameAuditBasis } from './path-a.ts';
+  implementationPreparationRepair, missingAuditEvidence, proposalRevisionContext, runtimeReportFromEvidence, sameAuditBasis } from './path-a.ts';
 import { graphDocumentRoots, graphImplementationPaths, requiresEffectResolution, takeEffect, settleEffect } from './effects.ts';
 import { acceptancePreparationArchitecture, admitFact, b2EvidenceDecisionProjection, currentProposalDecision, deliveryFor, evidenceRequirementsFromB1, scopeDecisionFor, storedFact } from './facts.ts';
-import { activeAction, applyStep, assessmentDispositionEnabled, decisionProvenanceMatches, equal, evidenceAuditConfiguration, factShape, fail, hashValid, liveEffect, oidValid, ok, project as baseProjection, safePath, sameInstance, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
+import { activeAction, applyStep, assessmentDispositionEnabled, decisionProvenanceMatches, equal, evidenceAuditConfiguration, factShape, fail, hashValid, liveEffect, oidValid, ok, project as baseProjection, proposalQuestionGroupsEnabled, safePath, sameInstance, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 import type { ActivityInput, ActivityOutcome } from './rules.ts';
 
 export type { ActivityInput, ActivityOutcome } from './rules.ts';
@@ -233,6 +233,7 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
     ...(acceptanceEnvironment ? { acceptanceEnvironment } : {}),
     ...(acceptanceWorkspace ? { acceptanceWorkspace } : {}),
     ...(proposalDecision ? { proposalDecision } : {}),
+    ...(proposalQuestionGroupsEnabled(value) ? { proposalQuestionGroupsEnabled: true as const } : {}),
     ...(routing ? { blockedRoutingEnabled: true, verificationPlan, verificationCapabilities } : {}),
     ...(blockedRouting ? { blockedRouting } : {}),
     ...(a11Disposition ? { a11Disposition } : {}),
@@ -847,6 +848,7 @@ export class DurableWorkflowService {
     const parsed = parseIntentDecisionRequirements(intent?.bytes.toString('utf8') ?? '');
     if (approving && !parsed.ok) return parsed;
     if (card.decisionFields === undefined && card.payload?.decisionOptions === undefined
+      && card.proposalDecisionMode === undefined && card.payload?.decisionQuestions === undefined
       && (parsed.ok ? card.decisionProblem === undefined : card.decisionProblem === parsed.message
         && equal([...(card.options ?? [])].sort(), ['reject', 'revise']))) return ok(true);
     return fail('workflow-intent-decision-card-drift', 'A3 卡须显示当前意图的定案核对结果，无效声明只允许修订或拒绝。');
@@ -857,16 +859,27 @@ export class DurableWorkflowService {
       && /^[1-9][0-9]*\.md$/.test(item.ref.path.slice(prefix.length)));
     const proposal = versioned('docs/proposals/' + flowId + '-proposal-v');
     const intent = versioned('docs/product/' + flowId + '-intent-v');
-    const parsed = parseProposalDecisionFields(proposal?.bytes.toString('utf8') ?? '', intent?.bytes.toString('utf8') ?? '');
+    const questionGroups = proposalQuestionGroupsEnabled(value);
+    const parsed = parseProposalDecisionFields(proposal?.bytes.toString('utf8') ?? '', intent?.bytes.toString('utf8') ?? '', { questionGroups });
     if (parsed.ok && !parsed.value.length) return card.decisionFields === undefined && card.decisionProblem === undefined
-      && card.payload?.decisionOptions === undefined;
+      && card.proposalDecisionMode === undefined && card.payload?.decisionOptions === undefined && card.payload?.decisionQuestions === undefined;
     if (!proposal || !intent) return false;
     const authored = value.graph?.tasks.findLast(task => task.capability === 'author-proposal' && task.outcome === 'accepted');
     if (!authored?.documents?.some(document => document.path === proposal.ref.path && document.sha256 === proposal.ref.sha256)) return false;
-    if (!parsed.ok) return equal(card.decisionFields, []) && card.decisionProblem === parsed.message
+    if (questionGroups && (authored.attempt !== value.attempt || authored.flowId !== flowId)) return false;
+    if (!parsed.ok) return card.proposalDecisionMode === undefined && card.payload?.decisionQuestions === undefined
+      && equal(card.decisionFields, []) && card.decisionProblem === parsed.message
       && equal(card.payload?.decisionOptions ?? {}, {}) && equal([...(card.options ?? [])].sort(), ['reject', 'revise']);
+    if (questionGroups) {
+      const questions = proposalDecisionQuestions(parsed.value);
+      const options = ['accept', 'revise', 'reject', ...questions.flatMap(question => question.options.map(option => option.id))];
+      return card.proposalDecisionMode === 'question-groups' && card.decisionProblem === undefined && equal(card.decisionFields, parsed.value)
+        && card.payload?.decisionOptions === undefined && equal(card.payload?.decisionQuestions, questions)
+        && equal([...(card.options ?? [])].sort(), options.sort());
+    }
     const options = proposalDecisionChoices(parsed.value);
-    return card.decisionProblem === undefined && equal(card.decisionFields, parsed.value)
+    return card.proposalDecisionMode === undefined && card.payload?.decisionQuestions === undefined
+      && card.decisionProblem === undefined && equal(card.decisionFields, parsed.value)
       && equal(card.payload?.decisionOptions, options)
       && equal([...(card.options ?? [])].sort(), [...Object.keys(options), 'reject', 'revise'].sort());
   }
@@ -2711,6 +2724,18 @@ export class DurableWorkflowService {
       const currentProposal = currentProposalDecision(ledger, value);
       const eventStep = value.definition.steps[event.stepId];
       const reviewAction = eventStep && 'action' in eventStep ? eventStep.action : undefined;
+      if (reviewAction === 'author-proposal' && input.kind === 'task-closed' && input.outcome === 'accepted') {
+        const revision = proposalRevisionContext(ledger, value);
+        if (revision) {
+          const prefix = 'docs/proposals/' + event.flowId + '-proposal-v';
+          const proposals = input.documents?.filter(document => document.path.startsWith(prefix)
+            && /^[1-9][0-9]*\.md$/.test(document.path.slice(prefix.length))) ?? [];
+          const version = Number(proposals[0]?.path.slice(prefix.length, -3));
+          if (proposals.length !== 1 || !Number.isSafeInteger(version) || version <= revision.version) {
+            return fail('workflow-proposal-revision-version-required', 'A5 修订须提供本次实际退回版本 v' + revision.version + ' 之后的新提案文件。');
+          }
+        }
+      }
       const auditConfigured = !!evidenceAuditConfiguration(value);
       if (input.kind === 'task-closed' && input.outcome !== 'rework' && (blockedRoutingEnabled(value) || auditConfigured)
         && reviewAction === 'independent-standard') {

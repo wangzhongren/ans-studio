@@ -17,6 +17,46 @@ export interface DecisionOptionView {
   recommended: boolean;
 }
 
+const PROPOSAL_ACTIONS = ["accept", "revise", "reject"] as const;
+type ProposalAction = typeof PROPOSAL_ACTIONS[number];
+
+export interface ProposalQuestionView {
+  id: string;
+  label: string;
+  required: boolean;
+  options: DecisionOptionView[];
+}
+
+interface ProposalQuestionsView {
+  questions: ProposalQuestionView[];
+  actions: Record<ProposalAction, DecisionOptionView>;
+}
+
+export function updateProposalAnswer(
+  question: ProposalQuestionView, selected: readonly string[], answer: string | null,
+): string[] {
+  const options = question.options.map(({ id }) => id);
+  if (answer === null ? question.required : !options.includes(answer)) return [...selected];
+  const remaining = selected.filter((id) => !options.includes(id));
+  if (answer !== null) remaining.push(answer);
+  return remaining;
+}
+
+export function proposalDecisionPayload(
+  card: ProposalQuestionsView, action: ProposalAction, selected: readonly string[] = [],
+): Extract<OperatorDecisionPayload, { kind: "choice" }> | null {
+  if (action !== "accept") return { kind: "choice", selected: [action] };
+  const answers = new Set(selected);
+  if (answers.size !== selected.length) return null;
+  const ordered: string[] = [action];
+  for (const question of card.questions) {
+    const chosen = question.options.filter(({ id }) => answers.delete(id));
+    if (chosen.length > 1 || (question.required && chosen.length === 0)) return null;
+    if (chosen[0]) ordered.push(chosen[0].id);
+  }
+  return answers.size === 0 ? { kind: "choice", selected: ordered } : null;
+}
+
 /**
  * 卡片勾选项视图（C1 `CustomerInputAcknowledgement` 对象数组；2026-11-04 trunk-amendment C1/F1）。
  * 客户必须逐项勾选（`required`）后才能提交正向选项；不预勾选、不默认全选。
@@ -66,6 +106,8 @@ export interface DecisionView {
   cardKind: string;
   paths: string[];
   options: DecisionOptionView[];
+  /** undefined：旧卡；null：题组数据无效，不可作答。 */
+  proposalQuestions: ProposalQuestionsView | null | undefined;
   /** C1 对象数组防御读取结果（缺失/非法 ⇒ 空数组 = 旧卡行为）。 */
   acknowledgments: DecisionAcknowledgementView[];
   multiple: boolean;
@@ -167,6 +209,45 @@ function readAcknowledgments(value: unknown): DecisionAcknowledgementView[] {
   return out;
 }
 
+function readProposalQuestions(
+  request: Record<string, unknown>, options: readonly DecisionOptionView[],
+): ProposalQuestionsView | null | undefined {
+  if (!Object.hasOwn(request, "proposalQuestions")) return undefined;
+  const groups = request.proposalQuestions;
+  if (request.kind !== "choice" || request.cardKind !== "proposal" || request.application !== true
+    || request.multiple !== true || !Array.isArray(request.options)
+    || !Array.isArray(groups) || groups.length < 1 || groups.length > 16) return null;
+
+  const remaining = new Map(options.map(option => [option.id, option]));
+  const accept = remaining.get("accept");
+  const revise = remaining.get("revise");
+  const reject = remaining.get("reject");
+  if (!accept || !revise || !reject || remaining.size !== request.options.length) return null;
+  for (const action of PROPOSAL_ACTIONS) remaining.delete(action);
+
+  const seen = new Set<string>();
+  const questions: ProposalQuestionView[] = [];
+  for (const group of groups) {
+    const { id, label, required, optionIds } = asRecord(group);
+    if (typeof id !== "string" || !/^[a-z][A-Za-z0-9-]{0,63}$/.test(id) || seen.has(id)
+      || typeof label !== "string" || label !== label.trim() || label.length < 1 || label.length > 160
+      || /[\x00-\x1f\x7f]/.test(label) || typeof required !== "boolean"
+      || !Array.isArray(optionIds) || optionIds.length < 1 || optionIds.length > 4) return null;
+
+    const answers: DecisionOptionView[] = [];
+    for (const optionId of optionIds) {
+      if (typeof optionId !== "string" || !/^answer-[a-f0-9]{32}$/.test(optionId)) return null;
+      const answer = remaining.get(optionId);
+      if (!answer) return null;
+      answers.push(answer);
+      remaining.delete(optionId);
+    }
+    seen.add(id);
+    questions.push({ id, label, required, options: answers });
+  }
+  return remaining.size === 0 ? { questions, actions: { accept, revise, reject } } : null;
+}
+
 export function decisionRequestOf(payload: unknown): Record<string, unknown> {
   return asRecord(asRecord(payload).request);
 }
@@ -224,6 +305,7 @@ export function decisionView(payload: unknown, locale: Locale = DEFAULT_LOCALE):
   const title = text(request.title) || translate(locale, "ui.decisionDialog.titleFallback");
   const cardKind = decisionCardKind(payload);
   const acceptance = cardKind === "acceptance";
+  const proposalQuestions = readProposalQuestions(request, options);
   return {
     id: text(asRecord(payload).id),
     sourceRoleId: decisionSourceRoleId(payload),
@@ -238,13 +320,14 @@ export function decisionView(payload: unknown, locale: Locale = DEFAULT_LOCALE):
     paths: stringList(request.paths),
     acknowledgments: readAcknowledgments(request.acknowledgments),
     options,
+    proposalQuestions,
     multiple: request.multiple === true,
     recommendedId: recommended.length === 1 ? recommended[0]!.id : null,
     judgeNotice: text(asRecord(payload).judgeNotice),
     priority: decisionPriority(payload),
     highRisk: decisionPriority(payload) === 0,
     destructive: isDestructiveDecision(payload),
-    answerable: kind === "confirm" || options.length > 0,
+    answerable: proposalQuestions !== null && (kind === "confirm" || options.length > 0),
   };
 }
 

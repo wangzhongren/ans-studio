@@ -17,7 +17,7 @@ import type {
   VersionDecisionStatus,
 } from "./project-state.ts";
 import type { DownloadJudgeFacts, RequestDownloadFn } from "./download.ts";
-import type { DurableRequestWorkflowStartFn, DurableResult } from "./durable-workflow.ts";
+import type { DurableProposalDecisionValue, DurableRequestWorkflowStartFn, DurableResult } from "./durable-workflow.ts";
 import type { GovernanceMatrixFn } from "./governance-matrix.ts";
 import type {
   DirectActionReceipt,
@@ -1065,6 +1065,42 @@ export interface CustomerInputOption {
   recommended?: boolean;
 }
 
+/** One frozen A6 question with answers pointing at this card's existing choice options. */
+export interface ProposalDecisionQuestion {
+  id: string;
+  label: string;
+  required: boolean;
+  optionIds: readonly string[];
+}
+
+/** Canonical JSON hashed by the workflow and the tool receipt verifier. */
+export function proposalDecisionAnswerPayload(id: string, value: DurableProposalDecisionValue): string {
+  return JSON.stringify([id, value]);
+}
+
+export function proposalDecisionChoicePayload(values: Readonly<Record<string, DurableProposalDecisionValue>>): string {
+  const ordered = Object.entries(values).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+  return JSON.stringify(ordered);
+}
+
+/** Validates one choice per question and preserves frozen order for the recorded decision. */
+export function normalizeProposalQuestionSelection(
+  questions: readonly ProposalDecisionQuestion[], selected: readonly string[],
+): string[] | undefined {
+  const [action] = selected;
+  if (action === "revise" || action === "reject") return selected.length === 1 ? [action] : undefined;
+  if (action !== "accept") return undefined;
+  const answers = new Set(selected.slice(1));
+  if (answers.size !== selected.length - 1) return undefined;
+  const ordered: string[] = [action];
+  for (const question of questions) {
+    const chosen = question.optionIds.filter(id => answers.delete(id));
+    if (chosen.length > 1 || (question.required && chosen.length === 0)) return undefined;
+    ordered.push(...chosen);
+  }
+  return answers.size === 0 ? ordered : undefined;
+}
+
 /**
  * 客户交互卡的勾选项（2026-11-04 trunk-amendment C1 加法；依据 PM 复审 F1 裁决）：
  * 对象数组 `{id, label, required}`——不是 `string[]`。`id` 词表由桌面/文案层定义，
@@ -1101,6 +1137,8 @@ export type CustomerInputRequest = (
       options: CustomerInputOption[];
 
       multiple?: boolean;
+      /** Issued by the application for a frozen grouped A6 proposal. */
+      proposalQuestions?: readonly ProposalDecisionQuestion[];
       preview?: string;
     }
 ) &
@@ -1127,6 +1165,8 @@ export type CustomerInputOutcome =
         readonly baseDigest: string;
         readonly selectedOptionId: string;
         readonly decisionValues: Readonly<Record<string, string | number | boolean>>;
+        /** Actual grouped approval action and answer IDs; omitted on frozen combination cards. */
+        readonly selectedOptionIds?: readonly string[];
       };
       /** Host-observed domain apply result, independent of the retained choice. Not approval or later write authority. */
       intentConfirmation?: { status: "committed" | "pending-recovery"; code?: string; message?: string };
@@ -3341,7 +3381,7 @@ export type DurableChiefDecisionCardKind = typeof DURABLE_CHIEF_DECISION_CARD_KI
 /** Only the application binds a verified durable card, its generation and its selection mode. */
 export interface DurableChiefPendingDecisionRequest extends ChiefPendingDecisionRequestBase {
   cardKind: DurableChiefDecisionCardKind;
-  durableWorkflow: { generation: number; multiple: boolean };
+  durableWorkflow: { generation: number; multiple: boolean; proposalQuestions?: readonly ProposalDecisionQuestion[] };
 }
 
 type LegacyChiefPendingDecisionRequest = ChiefPendingDecisionRequestBase & {
@@ -3375,16 +3415,38 @@ export interface ChiefDecisionExecutionContext {
   limits: { maxTurns: number; timeoutMs: number; maxAttempts: number };
 }
 
+function validProposalQuestions(questions: readonly ProposalDecisionQuestion[], options: ChiefPendingDecisionRequestBase["options"]): boolean {
+  if (!Array.isArray(questions) || questions.length < 1 || questions.length > 16) return false;
+  const remaining = new Set(options.map(option => option.id));
+  if (!["accept", "revise", "reject"].every(id => remaining.delete(id))) return false;
+  const questionIds = new Set<string>();
+  for (const question of questions) {
+    if (!question || typeof question !== "object" || typeof question.id !== "string"
+      || !/^[a-z][A-Za-z0-9-]{0,63}$/.test(question.id) || questionIds.has(question.id)
+      || typeof question.label !== "string" || question.label !== question.label.trim()
+      || question.label.length < 1 || question.label.length > 160 || /[\x00-\x1f\x7f]/.test(question.label)
+      || typeof question.required !== "boolean" || !Array.isArray(question.optionIds)
+      || question.optionIds.length < 1 || question.optionIds.length > 4
+      || !Array.from(question.optionIds).every(id => typeof id === "string"
+        && /^answer-[a-f0-9]{32}$/.test(id) && remaining.delete(id))) return false;
+    questionIds.add(question.id);
+  }
+  return remaining.size === 0;
+}
+
 function isChiefPendingDecisionCard(request: ChiefPendingDecisionRequest): boolean {
   const binding = request.durableWorkflow;
   if (binding === undefined) return ["appointment", "acceptance", "decision", "proposal"].includes(request.cardKind);
   return !!binding && typeof binding === "object" && !Array.isArray(binding)
     && Number.isSafeInteger(binding.generation) && binding.generation >= 1
-    && typeof binding.multiple === "boolean" && (!binding.multiple || request.cardKind === "appointment")
+    && typeof binding.multiple === "boolean"
     && (DURABLE_CHIEF_DECISION_CARD_KINDS as readonly string[]).includes(request.cardKind)
     && request.evidenceRefs.length > 0 && Array.from(request.evidenceRefs).every(isSnapshotArtifactRef)
     && Array.from(request.options).every(option => !!option && Array.from(option.id).length <= 500
-      && !/[\x00-\x1f]/.test(option.id));
+      && !/[\x00-\x1f]/.test(option.id))
+    && (binding.proposalQuestions === undefined
+      ? !binding.multiple || request.cardKind === "appointment"
+      : binding.multiple && request.cardKind === "proposal" && validProposalQuestions(binding.proposalQuestions, request.options));
 }
 
 export function isChiefDecisionExecutionContext(value: unknown): value is ChiefDecisionExecutionContext {

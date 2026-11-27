@@ -676,6 +676,67 @@ if (!process.versions.electron) {
       { id: "approval-a10", decision: { kind: "choice", selected: ["operator"] } },
     ]);
 
+    const a6Questions = Array.from({ length: 13 }, (_, index) => ({
+      id: `question-${index}`, label: `Proposal detail ${index + 1}`, required: index < 12,
+      optionIds: Array.from({ length: 4 }, (_, choice) =>
+        `answer-${(index * 4 + choice).toString(16).padStart(32, "0")}`),
+    }));
+    const groupedA6 = {
+      kind: "choice", application: true, cardKind: "proposal", multiple: true, title: "Approve proposal details",
+      proposalQuestions: a6Questions,
+      options: [
+        { id: "accept", label: "Approve" }, { id: "revise", label: "Request changes" },
+        { id: "reject", label: "Reject proposal" },
+        ...a6Questions.flatMap(question => question.optionIds.map((id, index) => ({
+          id, label: `Option ${index + 1}`, recommended: index === 0,
+        }))),
+      ],
+    };
+    const showGroupedA6 = async (id: string) => {
+      page.send("session:operator-request", { id, request: groupedA6, projectRoot: emptyRoot, roleId: "chief" });
+      await waitFor(`document.querySelector("#decision-dialog")?.dataset.requestId === ${JSON.stringify(id)}`);
+    };
+    const answerSelector = (question: number, option: number) =>
+      `#decision-dialog input[value="${a6Questions[question]!.optionIds[option]}"]`;
+    const a6Submit = 'document.querySelector("#decision-dialog .dd-submit")';
+    const a6ResponseIndex = calls.operator.length;
+    await showGroupedA6("approval-a6-groups");
+    assert.deepEqual(await js(`Array.from(document.querySelectorAll('#decision-dialog fieldset'), group => ({
+      radios: group.querySelectorAll('input[type=radio]').length,
+      groupNames: Array.from(new Set(Array.from(group.querySelectorAll('input'), input => input.name))),
+      checks: group.querySelectorAll('input:checked').length,
+    }))`), a6Questions.map(question => ({ radios: 4, groupNames: [`dd-proposal-${question.id}`], checks: 0 })));
+    assert.equal(await js(`${a6Submit}.disabled`), true);
+    await click(answerSelector(1, 0));
+    await click(answerSelector(0, 0));
+    await click(answerSelector(0, 2));
+    assert.equal(await js(`document.querySelector(${JSON.stringify(answerSelector(0, 0))}).checked`), false);
+    assert.equal(await js(`document.querySelector(${JSON.stringify(answerSelector(1, 0))}).checked`), true);
+    await click(answerSelector(12, 1));
+    await click("#decision-dialog fieldset:last-of-type button");
+    assert.equal(await js(`document.querySelector(${JSON.stringify(answerSelector(12, 1))}).checked`), false);
+    for (let index = 2; index < 11; index++) await click(answerSelector(index, 3));
+    assert.equal(await js(`${a6Submit}.disabled`), true);
+    assert.equal(calls.operator.length, a6ResponseIndex);
+    await click(answerSelector(11, 3));
+    await waitFor(`!${a6Submit}.disabled`);
+    await js(`{ const submit = ${a6Submit}; submit.click(); submit.click(); }`);
+    await waitFor('!document.querySelector("#decision-dialog")');
+    for (const action of ["revise", "reject"]) {
+      await showGroupedA6(`approval-a6-groups-${action}`);
+      assert.equal(await js(`${a6Submit}.disabled`), true);
+      await click(`#decision-dialog button[value="${action}"]`);
+      await waitFor('!document.querySelector("#decision-dialog")');
+    }
+    assert.deepEqual(calls.operator.slice(a6ResponseIndex), [
+      { id: "approval-a6-groups", decision: { kind: "choice", selected: ["accept",
+        a6Questions[0]!.optionIds[2], a6Questions[1]!.optionIds[0],
+        ...a6Questions.slice(2, 12).map(question => question.optionIds[3]),
+      ] } },
+      { id: "approval-a6-groups-revise", decision: { kind: "choice", selected: ["revise"] } },
+      { id: "approval-a6-groups-reject", decision: { kind: "choice", selected: ["reject"] } },
+    ]);
+
     await openDefinitions();
     await select("preset:path-a.yaml");
     await clickButton("Copy preset to project");

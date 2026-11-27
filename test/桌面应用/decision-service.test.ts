@@ -86,9 +86,15 @@ function channelHarness(
 
 const ctx = { roleId: "application", projectRoot: "/p", runtime: "demo" as const, governanceModel: "trio" as const };
 
+const proposalQuestions = [
+  { id: "platform", label: "Platform", required: true, optionIds: ["browser", "terminal"] },
+  { id: "replay", label: "Replay", required: false, optionIds: ["keep-record", "skip-record"] },
+] as const;
+
 const durableChoices = [
   ["intent-confirm", ["confirm", "revise", "reject"]],
   ["proposal", ["accept", "revise", "reject"]],
+  ["proposal", ["accept", "revise", "reject", ...proposalQuestions.flatMap(question => question.optionIds)], proposalQuestions],
   ["appointment", ["builder", "reviewer"]],
   ["workflow-start", [...WORKFLOW_START_OPTION_IDS]],
   ["document-revision", [...DOCUMENT_REVISION_OPTIONS]],
@@ -96,11 +102,13 @@ const durableChoices = [
   ["merge-main", [...MERGE_MAIN_OPTION_IDS]],
 ] as const;
 
-for (const [cardKind, options] of durableChoices) test(`durable ${cardKind} delegates through one exact application-bound decision port`, async () => {
+for (const [cardKind, options, questions] of durableChoices) test(`durable ${cardKind}${questions ? " with questions" : ""} delegates through one exact application-bound decision port`, async () => {
   const h = channelHarness(true);
   const requestId = `verified-${cardKind}`;
   const digest = "c".repeat(64);
-  const selected = cardKind === "appointment" ? [...options] : [options[1]!];
+  const multiple = cardKind === "appointment" || questions !== undefined;
+  const selected = questions ? ["accept", "terminal", "keep-record"] : cardKind === "appointment" ? [...options] : [options[1]!];
+  const submitted = questions ? ["accept", "keep-record", "terminal"] : selected;
   const reviewGate = Promise.withResolvers<void>();
   let attempts = 0;
   const host: ChiefDecisionHost = {
@@ -108,13 +116,18 @@ for (const [cardKind, options] of durableChoices) test(`durable ${cardKind} dele
       evidenceRefs: [{ snapshotId: digest, path: "docs/evidence.md", sha256: digest }] }),
     execute: async (context, _evidence, decide) => {
       assert.equal(context.request.cardKind, cardKind);
-      assert.deepEqual(context.request.durableWorkflow, { generation: 7, multiple: cardKind === "appointment" });
+      assert.deepEqual(context.request.durableWorkflow, { generation: 7, multiple, ...(questions ? { proposalQuestions: questions } : {}) });
       assert.deepEqual(context.tools, ["decide_pending_request"]);
       assert.equal(context.productionWriteAuthority, false);
       const binding = { requestId, baseDigest: digest, delegationRevision: h.delegation.get().revision, reason: "Verified evidence supports this choice" };
       assert.equal((await decide({ ...binding, disposition: "reject" })).ok, false);
-      const valid = decide({ ...binding, disposition: "select", selected });
-      assert.equal((await decide({ ...binding, disposition: "select", selected })).ok, false);
+      if (questions) {
+        for (const invalid of [["accept", "keep-record"], ["accept", "browser", "terminal"], ["revise", "terminal"]]) {
+          assert.equal((await decide({ ...binding, disposition: "select", selected: invalid })).ok, false);
+        }
+      }
+      const valid = decide({ ...binding, disposition: "select", selected: submitted });
+      assert.equal((await decide({ ...binding, disposition: "select", selected: submitted })).ok, false);
       reviewGate.resolve();
       assert.equal((await valid).ok, true);
     },
@@ -123,6 +136,7 @@ for (const [cardKind, options] of durableChoices) test(`durable ${cardKind} dele
     assert.equal(delegated?.source.requestId, requestId);
     assert.equal(delegated?.source.baseDigest, digest);
     assert.equal(delegated?.isCurrent(), true);
+    assert.deepEqual(delegated?.source.selected, selected);
     assert.deepEqual(answer.kind === "choice" ? answer.selected : [], selected);
     attempts++;
     return { ok: true, decisionId: "persisted-decision" };
@@ -130,7 +144,8 @@ for (const [cardKind, options] of durableChoices) test(`durable ${cardKind} dele
   const request: CustomerInputRequest = cardKind === "merge-main"
     ? buildMergeMainCardRequest({ workflowId: "fixture", flowId: "test", releaseId: "release", mainBaseOid: "base",
       branchTipOid: "tip", branchBaseOid: "base", nonMainBaseline: false, fileCount: 1, diffStat: "feature.txt", mergeKind: "merge", highRiskNotes: [] })
-    : { kind: "choice", title: cardKind, cardKind, application: true, sourceRoleId: "application", multiple: cardKind === "appointment",
+    : { kind: "choice", title: cardKind, cardKind, application: true, sourceRoleId: "application", multiple,
+      ...(questions ? { proposalQuestions: questions } : {}),
       options: options.map(id => ({ id, label: id })) };
   const bound: Parameters<DesktopCustomerInputFn>[1] = { ...ctx, runtime: "claude", requestId, durableDecision: { cardKind, generation: 7, host },
     ...(cardKind === "merge-main" ? { persistReleaseDecision: (choice, delegated) => persist({ kind: "choice",
@@ -145,6 +160,36 @@ for (const [cardKind, options] of durableChoices) test(`durable ${cardKind} dele
   assert.deepEqual(h.pushed, []);
   assert.equal(h.judgeCalls(), 0);
   assert.equal(h.results[0]?.actionSource?.kind, "chief-delegated");
+});
+
+test("application proposal questions require a verified binding and normalize manual answers", async () => {
+  const h = channelHarness(false);
+  const requestId = "grouped-proposal-request";
+  const request: CustomerInputRequest = { kind: "choice", title: "Current proposal", cardKind: "proposal", application: true,
+    multiple: true, proposalQuestions, options: ["accept", "revise", "reject", ...proposalQuestions.flatMap(question => question.optionIds)]
+      .map(id => ({ id, label: id })) };
+  assert.equal((await h.channel.customerInput(request, ctx))?.outcome, "unavailable");
+  assert.equal(h.pushed.length, 0);
+  const accepted: string[][] = [];
+  const result = h.channel.customerInput(request, { ...ctx, requestId, durableDecision: { cardKind: "proposal", generation: 3 },
+    persistWorkflowDecision: async answer => {
+      assert.equal(answer.kind, "choice");
+      accepted.push([...answer.selected]);
+      return { ok: true as const, decisionId: "grouped-result" };
+    } });
+  assert.deepEqual(h.pushed[0]?.request, request);
+  const answer = (selected: string[], id = requestId) => h.channel.respondDurable({ id, decision: { kind: "choice", selected } }, () => true);
+  assert.equal((await answer(["accept", "terminal"], "previous-proposal"))?.ok, undefined);
+  for (const invalid of [["accept"], ["accept", "keep-record"], ["accept", "browser", "terminal"], ["reject", "terminal"]]) {
+    assert.equal((await answer(invalid))?.ok, false);
+  }
+  assert.deepEqual(accepted, []);
+  assert.equal((await answer(["accept", "keep-record", "terminal"]))?.ok, true);
+  assert.deepEqual(accepted, [["accept", "terminal", "keep-record"]]);
+  const outcome = await result;
+  assert.equal(outcome?.outcome, "answered");
+  assert.deepEqual(outcome.value.selected, accepted[0]);
+  assert.equal(h.judgeCalls(), 0);
 });
 
 test("blocked scope requires an application card and an actual current customer when delegation is off", async () => {

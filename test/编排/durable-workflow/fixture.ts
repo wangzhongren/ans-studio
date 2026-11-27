@@ -6,7 +6,7 @@ import type { TestContext } from 'node:test';
 
 export async function pathAV8Source(): Promise<string> {
   const source = await readFile(new URL('../../../docs/workflows/path-a.yaml', import.meta.url), 'utf8');
-  return source.replace(/^version: 10$/m, 'version: 8').replace(/^evidenceAudit:\r?\n  version: 1\r?\n  collectorRoleId: acceptance-evidence-collector\r?\n/m, '');
+  return source.replace(/^version: 11$/m, 'version: 8').replace(/^evidenceAudit:\r?\n  version: 1\r?\n  collectorRoleId: acceptance-evidence-collector\r?\n/m, '');
 }
 
 export async function pathAV7Source(): Promise<string> {

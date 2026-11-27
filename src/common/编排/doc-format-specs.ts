@@ -561,6 +561,7 @@ export const DOC_FORMAT_SPECS: readonly DocFormatSpec[] = Object.freeze([
       cf("intentId", "string", "意图入口契约要求写小写 slug；解析器缺省回落 flowId"),
       cf("flowId", "string", "写作约定；当前解析器不校验"),
       cf("version", "正整数", "写作约定；当前解析器不校验（文件名决定版本）"),
+      vf("decisionFields", "数组", "conditional", "有正式定案要求时提供。逐题填写 id、label、required、options，defaultValue 可选。默认路径 A v11 同卡逐题提交，每题 1–4 项。", "旧冻结流程沿用原组合上限；定案标识与意图声明区分大小写，固定值须有实际选项。"),
       vf("正文", "任意", "required", "正文必须出现 roster 声明的 intent 路径（机器链，字符串包含）"),
     ],
     loadChecks: [
@@ -568,12 +569,14 @@ export const DOC_FORMAT_SPECS: readonly DocFormatSpec[] = Object.freeze([
       load("roster-reference-inconsistent", "roster 加载：提案正文未引用名单 intent 路径"),
       load("trunk-item-invalid", "upgrade/首建链 schema 不符或 frontmatter intent 与已确认意图不一致"),
       load("run-pin-schema-mismatch", "run pin：frontmatter schema 存在且 ≠ 期望"),
+      load("proposal-decision-fields-invalid", "A6：按当前冻结提案与意图核对题目、固定值和选项。"),
     ],
     commonErrors: [
       err("roster-reference-invalid", "旧 v1 schema 或缺 schema 子串", "按 v2 重出提案"),
       err("roster-reference-inconsistent", "未引用名单 intent 路径", "在提案中写全 docs/product/<flowId>-intent-vM.md"),
       err("trunk-item-invalid", "首建 frontmatter intent 缺失/错误", "frontmatter intent 指向已确认意图路径"),
       err("run-pin-schema-mismatch", "schema 写错", "schema 必须恰为 project-proposal/v2"),
+      err("proposal-decision-fields-invalid", "A6 定案字段、选项或固定值不合规", "按实际退回的字段和原因提交新提案版本。"),
     ],
     example: A2_EXAMPLE,
     exampleKind: "full-document",

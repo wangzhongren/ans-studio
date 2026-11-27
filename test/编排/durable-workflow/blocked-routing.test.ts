@@ -44,12 +44,12 @@ test('v8 opt-in preserves every signed requirement and separates evidence from d
   ]) assert.equal(valid(invalid).ok, false);
 });
 
-test('v10 admits the exact non-production evidence scope and refuses legacy or foreign ownership', async () => {
+test('v11 admits the exact non-production evidence scope and refuses legacy or foreign ownership', async () => {
   const yaml = await readFile(new URL('../../../docs/workflows/path-a.yaml', import.meta.url), 'utf8');
   const definition = unwrap(parseDefinition(yaml));
-  assert.equal(definition.version, 10);
+  assert.equal(definition.version, 11);
   assert.equal(definition.schema, 2);
-  assert.equal(unwrap(parseDefinition(yaml.replace('id: path-a', 'id: external-audit'))).version, 10);
+  assert.equal(unwrap(parseDefinition(yaml.replace('id: path-a', 'id: external-audit'))).version, 11);
   const role = 'acceptance-evidence-collector';
   const path = 'docs/verification/demo/';
   const module = (text: string) => text.replaceAll('core', 'acceptance-evidence')

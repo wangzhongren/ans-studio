@@ -123,6 +123,9 @@ import {
   isChiefDecisionExecutionContext,
   isDispatchTaskReviewTarget,
   isDispatchTaskResumeController,
+  normalizeProposalQuestionSelection,
+  proposalDecisionAnswerPayload,
+  proposalDecisionChoicePayload,
 } from "../../model/runtime.ts";
 import {
   AMENDMENT_ID_PATTERN,
@@ -3161,16 +3164,28 @@ function durableProposalSelectionReceipt(
     || !/^[a-f0-9]{64}$/.test(selection.baseDigest) || typeof selection.selectedOptionId !== "string"
     || !/^choice-[a-f0-9]{32}$/.test(selection.selectedOptionId) || !directRecord(selection.decisionValues)) return invalid;
   const values = Object.entries(selection.decisionValues);
-  if (values.length > 16 || values.some(([key, value]) => !/^[a-z][a-z0-9-]{0,63}$/.test(key)
+  const grouped = selection.selectedOptionIds !== undefined;
+  const idPattern = grouped ? /^[a-z][A-Za-z0-9-]{0,63}$/ : /^[a-z][a-z0-9-]{0,63}$/;
+  if (values.length > 16 || values.some(([key, value]) => !idPattern.test(key)
     || !(typeof value === "boolean" || Number.isSafeInteger(value) || typeof value === "string" && value.trim() === value
       && value.length > 0 && value.length <= 160 && !/[\x00-\x1f\x7f]/.test(value)))) return invalid;
+
+  const actualSelection = selection.selectedOptionIds ?? [selection.selectedOptionId];
+  if (grouped) {
+    const answers = new Set(values.map(([key, value]) =>
+      "answer-" + createHash("sha256").update(proposalDecisionAnswerPayload(key, value)).digest("hex").slice(0, 32)));
+    const choiceId = "choice-" + createHash("sha256").update(proposalDecisionChoicePayload(selection.decisionValues)).digest("hex").slice(0, 32);
+    if (!Array.isArray(actualSelection) || actualSelection.length !== values.length + 1 || actualSelection[0] !== "accept"
+      || !Array.from(actualSelection.slice(1)).every(id => answers.delete(id)) || choiceId !== selection.selectedOptionId) return invalid;
+  }
 
   const source = out.actionSource;
   let attribution = operatorTag(out.operatorId);
   if (source !== undefined && !isDirectActionSource(source)) return invalid;
   if (source?.kind === "chief-delegated") {
     if (!roleId || source.originRoleId !== roleId || source.disposition !== "select" || source.requestId !== selection.requestId
-      || source.baseDigest !== selection.baseDigest || source.selected?.length !== 1 || source.selected[0] !== selection.selectedOptionId) return invalid;
+      || source.baseDigest !== selection.baseDigest || source.selected?.length !== actualSelection.length
+      || source.selected.some((id, index) => id !== actualSelection[index])) return invalid;
     attribution = `幕僚代决策（chief-delegated；理由：${source.reason}）`;
   } else {
     if (out.operatorId === "chief" || isJudgeOperator(out.operatorId) || out.operatorId?.startsWith("system:")) return invalid;
@@ -3195,7 +3210,7 @@ function makeRequestChoiceTool(
   return {
     name,
     async handler(call) {
-      const hostResult = ["intentConfirmation", "domainApply", "durableProposalSelection"].find(key => Object.hasOwn(call.args, key));
+      const hostResult = ["intentConfirmation", "domainApply", "durableProposalSelection", "proposalQuestions"].find(key => Object.hasOwn(call.args, key));
       if (hostResult !== undefined) return { ok: false, message: `${name}: ${hostResult} is host-only；未发起选择请求` };
       const baseMetadata = customerMetadata(call.signal, currentTurnId?.(), scope, call.toolCallId);
       const taskId = readStringArg(call.args, ["taskId", "task_id"]);
@@ -5327,6 +5342,8 @@ export function buildChiefDecisionTools(fn: DecidePendingRequestFn, context: Chi
   const { request } = bound;
   const description = request.durableWorkflow !== undefined
     ? describeDurableChiefDecisionTool(request) : describeTool(DECIDE_PENDING_REQUEST_TOOL_NAME);
+  const questions = request.durableWorkflow?.proposalQuestions;
+  if (questions) description.description += " 批准时 selected 首项为 accept，每道必答题加一项，可选题至多一项。修订或拒绝时只提交 revise 或 reject。";
   const boundSchema = request.durableWorkflow !== undefined ? structuredClone(description.parameters) : undefined;
   let attempts = 0;
   const [tool] = makeDirectCapabilityTools({ roleId: "chief", decidePendingRequest: fn }, bound);
@@ -5340,9 +5357,14 @@ export function buildChiefDecisionTools(fn: DecidePendingRequestFn, context: Chi
       }
       if (call.args.disposition === "select" && Array.isArray(call.args.selected)
         && call.args.selected.some(id => !request.options.some(option => option.id === id))) return { ok: false, message: "decide_pending_request: invalid selected option" };
+      let selected: string[] | undefined;
+      if (questions) {
+        selected = Array.isArray(call.args.selected) ? normalizeProposalQuestionSelection(questions, call.args.selected) : undefined;
+        if (!selected) return { ok: false, message: "decide_pending_request: invalid grouped proposal selection" };
+      }
       if (attempts >= bound.limits.maxAttempts) return { ok: false, message: "decide_pending_request: decision attempt budget exhausted; inspect the existing request state" };
       attempts++;
-      return tool!.handler(call);
+      return tool!.handler(selected ? { ...call, args: { ...call.args, selected } } : call);
     } }];
 }
 

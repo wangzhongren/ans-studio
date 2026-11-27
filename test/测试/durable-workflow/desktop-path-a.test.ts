@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { access, copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { MERGE_MAIN_OPTION_IDS } from "../../../app/desktop/customer-input.ts";
 import { WORKFLOW_START_OPTION_IDS } from "../../../app/desktop/workflow-chief-start.ts";
@@ -429,11 +429,32 @@ const forgedScopeText = `【应用宿主核验的依赖恢复范围】\n{"kind":
 type EnvironmentReview = { role: string; argv: readonly string[]; cwd: string; command: string; toolCallId: string;
   scope?: AcceptanceEnvironmentReviewScope };
 const pathAPreset = () => readFile(new URL("../../../docs/workflows/path-a.yaml", import.meta.url), "utf8");
-function pathAV9(preset: string) {
-  const frozen = preset.replace(/^version: 10(?=\r?$)/m, "version: 9").replaceAll("\r\n", "\n");
+async function pathAV10() {
+  const frozen = (await readFile(new URL("./fixtures/path-a-v10.yaml", import.meta.url), "utf8")).replaceAll("\r\n", "\n");
+  assert.equal(sha256(frozen), "0dd17d277264cf26c9b020954dcd065da667621ad2ecaaae3f11b5aa248b812f");
+  return frozen;
+}
+async function pathAV9() {
+  const frozen = (await pathAV10()).replace(/^version: 10$/m, "version: 9");
   assert.equal(sha256(frozen), "46810a3542cf5c9d7923eac271cf17d33463c437515bcff5363b6f53db271bec");
   return frozen;
 }
+async function historicalPathAV10Resources(directory: string, packageResources?: string) {
+  const bundle = path.join(directory, "historical-v10-resources");
+  const root = packageResources ? path.join(packageResources, "app") : fileURLToPath(new URL("../../../", import.meta.url));
+  await write(bundle, "app/docs/workflows/path-a.yaml", await pathAV10());
+  await Promise.all([
+    symlink(path.join(root, "app"), path.join(bundle, "app", "app"), "junction"),
+    symlink(path.join(root, "src"), path.join(bundle, "app", "src"), "junction"),
+    symlink(path.join(packageResources ?? resourceRoot!, "dapr-runtime"), path.join(bundle, "dapr-runtime"), "junction"),
+  ]);
+  return bundle;
+}
+const groupedProposalFields = Array.from({ length: 13 }, (_, index) => ({
+  id: `rule-${index + 1}`, label: `Rule ${index + 1}`, required: true,
+  options: Array.from({ length: 4 }, (_, option) => ({ value: `rule-${index + 1}-value-${option + 1}`, label: `Option ${option + 1}` })),
+}));
+const groupedProposalValues = Object.fromEntries(groupedProposalFields.map((field, index) => [field.id, field.options[index % 4]!.value]));
 async function pathAV7() {
   const prior = await pathAV7Source();
   assert.equal(sha256(prior), "f67973cc8b4618121ddb73ea05e13f2f204a09dfc8102d125a41458bff9498e9");
@@ -1088,7 +1109,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   "workflow-owned-r16-a11-seed", "workflow-owned-r17-a11-receipts", "workflow-owned-r20-evidence-audit", "workflow-owned-r20-evidence-missing",
   "workflow-owned-r20-evidence-external", "workflow-owned-r20-evidence-external-command", "workflow-owned-r20-evidence-external-reviewer", "workflow-owned-r20-evidence-static",
   "workflow-owned-r20-evidence-route", "workflow-owned-r20-evidence-compromise", "workflow-owned-r20-evidence-compromise-approved",
-  "workflow-owned-v10-assessment-evidence",
+  "workflow-owned-v10-assessment-evidence", "workflow-owned-v11-a6-groups", "workflow-owned-v11-a6-revise-invalid",
   "workflow-owned-r20-legacy-v8-publish",
   "workflow-owned-r21-roster-author", "workflow-owned-r21-roster-mapped", "workflow-owned-r21-roster-external", "workflow-owned-r21-roster-unconfigured",
   "workflow-owned-delegated-first", "workflow-owned-delegated-restart", "workflow-owned-delegated-intent-drift",
@@ -1120,7 +1141,9 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const rosterUnconfigured = checkpoint === "workflow-owned-r21-roster-unconfigured";
   const rosterBaseline = rosterContext && (rosterUnconfigured || process.env.ANS_R21_EXPECT_R20 === "1");
   const assessmentEvidence = checkpoint === "workflow-owned-v10-assessment-evidence";
-  const evidenceAudit = rosterContext || checkpoint.startsWith("workflow-owned-r20-evidence-") || assessmentEvidence;
+  const groupedRevision = checkpoint === "workflow-owned-v11-a6-revise-invalid";
+  const groupedProposal = checkpoint === "workflow-owned-v11-a6-groups" || groupedRevision;
+  const evidenceAudit = rosterContext || checkpoint.startsWith("workflow-owned-r20-evidence-") || assessmentEvidence || groupedProposal;
   const evidenceCompromise = checkpoint.startsWith("workflow-owned-r20-evidence-compromise");
   const compromiseApproved = checkpoint === "workflow-owned-r20-evidence-compromise-approved";
   const evidenceMissing = checkpoint === "workflow-owned-r20-evidence-missing" || evidenceCompromise;
@@ -1389,17 +1412,17 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const preset = packageResources
     ? await readFile(path.join(packageResources, "app", "docs", "workflows", "path-a.yaml"), "utf8") : await pathAPreset();
   const usePreset = !definitionImport && !v6Project && (!workflowOwned || boundedWorkers) && version3;
-  const pinV9 = usePreset && evidenceAudit && !assessmentEvidence;
+  const pinV9 = usePreset && evidenceAudit && !assessmentEvidence && !groupedProposal;
   const pinV7 = usePreset && !r15 && !r16 && !r17 && !legacyFrozenA && !preparationRepair && !v5Reopen && checkpoint !== "previous-approved-a-resume"
     && !evidenceAudit && /^version: (?:[89]|\d{2,})\s*$/m.test(preset);
   let evidenceDefinition = externalEvidence
-    ? pathAV9(preset)
+    ? (await pathAV9())
       .replace("id: path-a", `id: ${definitionId}`).replaceAll(/\bassess\b/g, "audit-current-candidate")
     : undefined;
   if (customReview && evidenceDefinition) evidenceDefinition = evidenceDefinition.replaceAll("role: verifier", "role: independent-reviewer");
   if (definitionImport) await write(f.directory, "path-a.yaml", rosterUnconfigured ? await pathAV7() : evidenceDefinition ?? renamedRecovery ?? (reviewerPrecheck
     ? (await pathAV6()).replaceAll("role: verifier", "role: worker") : legacyPathA));
-  else if (pinV9) await write(f.root, "docs/workflows/path-a.yaml", pathAV9(preset));
+  else if (pinV9) await write(f.root, "docs/workflows/path-a.yaml", await pathAV9());
   else if (pinV7) await write(f.root, "docs/workflows/path-a.yaml", await pathAV7());
   else if (v6Project) await write(f.root, "docs/workflows/path-a.yaml", await pathAV6());
   else if (workflowOwned && !boundedWorkers) await write(f.root, "docs/workflows/path-a.yaml", legacyPathAWorkflowOwned);
@@ -1410,6 +1433,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     acceptanceGuard: checkpoint === "acceptance-guard", inheritedStage: checkpoint === "direct-a2-binding" ? "A2" : checkpoint === "intent-reopen" ? "A1" : undefined,
     direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17,
     evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA, assessmentEvidence,
+    groupedProposal, groupedRevision,
     rosterContext, rosterBaseline, rosterMapped,
     legacyA2Recovery: checkpoint === "legacy-v2-a2-recovery",
     workflowOwned,
@@ -1539,10 +1563,11 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   });
   const previousResources = legacyFrozenA ? historicalR19Resources : v5Reopen ? process.env.ANS_F8_PREVIOUS_PACKAGE_RESOURCES
     : checkpoint === "previous-approved-a-resume" ? process.env.ANS_F6_PREVIOUS_PACKAGE_RESOURCES : undefined;
+  const frozenPresetResources = assessmentEvidence ? await historicalPathAV10Resources(f.directory, packageResources) : undefined;
   if (v5Reopen) assert.ok(previousResources, "Set ANS_F8_PREVIOUS_PACKAGE_RESOURCES to the verified r7 v5 package resources");
   if (checkpoint === "previous-approved-a-resume") assert.ok(previousResources, "Set ANS_F6_PREVIOUS_PACKAGE_RESOURCES to the verified previous package resources");
   let importChoice = definitionImport;
-  let handle = await app(f, scenario.model, log, { ...shellOptions, pickWorkflowDefinition: async () => importChoice ?? null, bundleResources: previousResources,
+  let handle = await app(f, scenario.model, log, { ...shellOptions, pickWorkflowDefinition: async () => importChoice ?? null, bundleResources: previousResources ?? frozenPresetResources,
     initialJudgeSwitches: { decision: false, approval: automaticShell },
     ...(r16 && r16Mode === "pending" ? { pauseA11ParentReduction: () => !!scenario.r16SourceReport } : {}),
   });
@@ -1564,7 +1589,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   }
   const selected = unwrap(definitionImport ? await handle.desktop.importDurableWorkflow(definition)
     : await handle.desktop.validateDurableWorkflow({ ...definition, source }));
-  assert.equal(selected.version, assessmentEvidence ? 10 : rosterUnconfigured ? 7 : evidenceAudit ? 9 : r15 || r16 || r17 || preparationRepair || legacyFrozenA ? 8
+  assert.equal(selected.version, groupedProposal ? 11 : assessmentEvidence ? 10 : rosterUnconfigured ? 7 : evidenceAudit ? 9 : r15 || r16 || r17 || preparationRepair || legacyFrozenA ? 8
     : currentPathA ? 7 : v5Reopen ? 5 : boundedWorkers ? 6 : workflowOwned ? 4 : version3 ? 3 : version2 ? 2 : 1);
   assert.ok(selected.digest);
   if (externalEvidence) {
@@ -1597,11 +1622,11 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     }
     return view;
   };
-  const cardOf = (kind: string) => until(`real ${kind} card`, async () => {
+  const cardOf = (kind: string, supersededId?: string) => until(`real ${kind} card`, async () => {
     await projection();
     const source = (delegated && !delegatedRestart || concreteBrowserDecision && kind === "proposal" || intentCheck && kind === "intent-confirm")
       ? handle.applicationRequests : handle.cards;
-    return [...source.values()].find(card => card.request.cardKind === kind);
+    return [...source.values()].find(card => card.request.cardKind === kind && card.id !== supersededId);
   }, scenario.model.errors).catch(async error => {
     log("path-a-card-not-reached", { kind, projection: await projection(), tasks: (await readTaskState(f.root)).events,
       sqlite: sqliteSnapshot(f, instanceId), gitExists: await exists(path.join(f.root, ".git")) });
@@ -1612,6 +1637,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     await handle.close();
     await whileStopped?.();
     handle = await app(f, scenario.model, log, { ...shellOptions,
+      bundleResources: frozenPresetResources,
       initialJudgeSwitches: { decision: delegate, approval: automaticShell } });
     scenario.bind(handle);
     scenario.resume();
@@ -1696,7 +1722,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     assert.equal(paths.intent, `docs/product/${boundFlow}-intent-v1.md`);
   }
   if (definitionImport) assert.equal(sha256(await readFile(path.join(f.root, `docs/workflows/${definitionId}.yaml`))), sha256(await readFile(definitionImport)));
-  else if (pinV9) assert.equal(sha256(await readFile(path.join(f.root, "docs/workflows/path-a.yaml"))), sha256(pathAV9(preset)));
+  else if (pinV9) assert.equal(sha256(await readFile(path.join(f.root, "docs/workflows/path-a.yaml"))), sha256(await pathAV9()));
   else if (pinV7) assert.equal(sha256(await readFile(path.join(f.root, "docs/workflows/path-a.yaml"))), sha256(await pathAV7()));
   else if (v6Project) assert.equal(sha256(await readFile(path.join(f.root, "docs/workflows/path-a.yaml"))), sha256(await pathAV6()));
   else if (workflowOwned && !boundedWorkers) assert.equal(sha256(await readFile(path.join(f.root, "docs/workflows/path-a.yaml"))), sha256(legacyPathAWorkflowOwned));
@@ -1902,8 +1928,29 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     log("r21-r20-actual-author-positive-file-write-negative-tool-read", { baseline, actual: await projection(), sqlite: sqliteSnapshot(f, instanceId) });
     return;
   }
-  const proposedCard = await cardOf("proposal");
-  const proposalCard = rosterContext && !rosterBaseline ? await reopenPendingCard(proposedCard, "proposal")
+  let proposedCard = await cardOf("proposal");
+  if (groupedRevision) {
+    const invalid = proposedCard;
+    assert.equal(invalid.request.kind, "choice");
+    assert.deepEqual(invalid.request.options.map(option => option.id), ["revise", "reject"]);
+    assert.match(invalid.request.question ?? "", /rule-7.*5.*4/);
+    const refused = await handle.respond(invalid.id, "accept", () => true);
+    assert.equal(refused.ok, false);
+    assert.equal((await handle.respond(invalid.id, "revise", () => true)).ok, true);
+    proposedCard = await cardOf("proposal", invalid.id);
+    const revision = scenario.groupedProposalRevisionTurn;
+    assert.ok(revision);
+    assert.ok(revision.text.includes(invalid.id));
+    assert.match(revision.text, /应用校验结果：定案字段 "rule-7"有 5 个选项，每题最多 4 个/);
+    assert.match(paths.proposal, /-v2\.md$/);
+    const refusedReplay = await handle.respond(invalid.id, "revise", () => true);
+    const revisionFacts = sqliteSnapshot(f, instanceId).fact?.filter(row => row.business_key === `card-decided:${invalid.id}`);
+    assert.equal(revisionFacts?.length, 1);
+    assert.equal(revisionFacts[0].state, "consumed");
+    assert.equal(JSON.parse(String(revisionFacts[0].data)).fact.event.input.decision, "revise");
+    log("v11-a6-invalid-field-revised-by-real-a5-then-represented", { invalid, refused, refusedReplay, revision, revisionFacts, proposedCard });
+  }
+  const proposalCard = groupedProposal || rosterContext && !rosterBaseline ? await reopenPendingCard(proposedCard, "proposal")
     : delegated || environment || evidenceAudit || legacyFrozenA ? proposedCard : await reopenPendingCard(proposedCard, "proposal");
   assert.equal(await exists(path.join(f.root, ".git")), false);
   const proposalRequest = (await readTaskState(f.root)).events.find(event => event.kind === "request.created" && event.requestId === proposalCard.id);
@@ -1964,6 +2011,55 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     assert.equal(await exists(path.join(f.root, ".git")), false);
     log("r21-original-byte-mapping-to-real-a6-authorization", { original: r21HistoricalFlow, mapped: (await projection()).instance?.flowId,
       proposalRequest, approved, selected: recommended.id });
+    return;
+  }
+  if (groupedProposal) {
+    assert.equal(proposalCard.request.kind, "choice");
+    const groups = proposalCard.request.proposalQuestions;
+    assert.ok(groups);
+    assert.deepEqual(groups.map(group => [group.id, group.required, group.optionIds.length]),
+      groupedProposalFields.map(field => [field.id, true, 4]));
+    const answerIds = new Set(groups.flatMap(group => group.optionIds));
+    assert.equal(answerIds.size, 52);
+    const optionIds = proposalCard.request.options.map(option => option.id);
+    assert.equal(optionIds.length, 55);
+    assert.deepEqual(optionIds.filter(id => !answerIds.has(id)), ["accept", "revise", "reject"]);
+    assert.ok([...answerIds].every(id => optionIds.includes(id)));
+    const selected = ["accept", ...groups.map((group, index) => group.optionIds[index % 4]!)];
+    const approvalKey = `card-decided:${proposalCard.id}`;
+    const approvalRows = () => sqliteSnapshot(f, instanceId).fact?.filter(row => row.business_key === approvalKey) ?? [];
+    const rejected = await handle.respond(proposalCard.id, selected.slice(0, -1), () => true);
+    assert.equal(rejected.ok, false, JSON.stringify(rejected));
+    const duplicate = await handle.respond(proposalCard.id, [...selected.slice(0, -1), groups[0]!.optionIds[1]!], () => true);
+    assert.equal(duplicate.ok, false, JSON.stringify(duplicate));
+    assert.deepEqual(approvalRows(), []);
+    const result = await handle.respond(proposalCard.id, selected, () => true);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const approved = await until("one consumed A6 approval", async () => {
+      const rows = approvalRows();
+      return rows.length === 1 && rows[0].state === "consumed" ? rows[0] : undefined;
+    }, scenario.model.errors);
+    const instance = await handle.durable.find(f.root, instanceId);
+    assert.ok(instance);
+    const decision = (await handle.durable.store()).lookup(instance.ref)?.proposalDecision;
+    assert.equal(decision?.requestId, proposalCard.id);
+    assert.equal(decision?.authority, "customer");
+    assert.deepEqual(decision?.values, groupedProposalValues);
+    assert.equal(decision?.proposal.sha256, sha256(await readFile(path.join(f.root, paths.proposal))));
+    const attempt = await handle.respond(proposalCard.id, selected, () => true);
+    assert.deepEqual(approvalRows(), [approved]);
+    const mirrors = (await readTaskState(f.root)).events.filter(event => event.kind === "request.resolved" && event.requestId === proposalCard.id);
+    assert.equal(mirrors.length, 1);
+    const mirror = mirrors[0];
+    assert.ok(mirror?.kind === "request.resolved");
+    assert.equal(mirror.choice, "accept");
+    assert.deepEqual(mirror.selectedOptionIds, selected);
+    const appointment = await cardOf("appointment");
+    assert.equal((await handle.respond(appointment.id, ["worker", "env-bootstrap", DEFAULT_EVIDENCE_COLLECTOR], () => true)).ok, true);
+    const downstream = await until("the actual A11 role receives the A6 decision values", async () =>
+      scenario.groupedProposalHandback, scenario.model.errors);
+    log("v11-a6-grouped-decision-reopened-once-and-delivered-to-a11", { requestId: proposalCard.id, groups, rejected, duplicate, attempt,
+      approved, decision, mirror, downstream });
     return;
   }
   const proposalChoice = concreteBrowserDecision ? proposalDecisionChoiceId(browserValues) : "accept";
@@ -4211,7 +4307,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
     legacyA2Recovery?: boolean; workflowOwned?: boolean; wrongCandidate?: boolean; commandExecution?: ReturnType<typeof workflowShellFixture>;
     environment?: EnvironmentMode; r16?: boolean; r17?: boolean; evidenceAudit?: boolean; evidenceMissing?: boolean;
     evidenceCommand?: boolean; evidenceRoute?: boolean; evidenceCompromise?: boolean; customReview?: boolean; legacyFrozenA?: boolean;
-    assessmentEvidence?: boolean;
+    assessmentEvidence?: boolean; groupedProposal?: boolean; groupedRevision?: boolean;
     rosterContext?: boolean; rosterBaseline?: boolean; rosterMapped?: boolean;
     judge?(turn: ModelTurn): Promise<void>;
     replayOrdinary?(turn: ModelTurn): Promise<void>;
@@ -4222,6 +4318,8 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
   const evidenceCommandArgv = interrupt.assessmentEvidence ? r15SelfTestArgv : r20Command;
   let initialAudit: { taskId: string; collectorTaskId: string; candidate: string; generation: number } | undefined;
   let assessmentEvidenceAcceptedPath: string | undefined;
+  let groupedProposalHandback: { role: string; turnId: string; selectionDigest: string } | undefined;
+  let groupedProposalRevisionTurn: { turnId: string; text: string } | undefined;
   const environment = interrupt.environment;
   const workspace = isWorkspace(environment) ? environment : undefined;
   const nativeBrowser = isNativeBrowserWorkspace(workspace);
@@ -4728,6 +4826,14 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
       return;
     }
     if (stage === "A5") {
+      const version = interrupt.groupedRevision ? (await current()).instance?.attempt ?? 1 : 1;
+      if (version > 1) {
+        assert.ok(turn.turnId);
+        groupedProposalRevisionTurn = { turnId: turn.turnId, text: turn.text };
+        for (const file of ["proposal", "modules", "roster", "architecture"] as const) {
+          paths[file] = paths[file].replace(/-v1\.md$/, `-v${version}.md`);
+        }
+      }
       if (interrupt.rosterContext) {
         const formats = await Promise.all([
           turn.call("doc_format", { format: "project-modules/v2", part: "fields" }),
@@ -4744,7 +4850,9 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
         }
         log("r21-actual-a5-formats-before-author-writes", { formats, flowId, taskId: taskInPrompt(turn.text), turnId: turn.turnId });
       }
-      const decisions = hasConcreteBrowserDecision(workspace) ? `
+      const decisionFields = interrupt.groupedRevision && version === 1 ? groupedProposalFields.map((field, index) => index === 6
+        ? { ...field, options: [...field.options, { value: "rule-7-value-5", label: "Option 5" }] } : field) : groupedProposalFields;
+      const decisions = interrupt.groupedProposal ? `\ndecisionFields: ${JSON.stringify(decisionFields)}` : hasConcreteBrowserDecision(workspace) ? `
 decisionFields:
   - id: platform
     label: Runtime platform
@@ -4758,9 +4866,13 @@ decisionFields:
     options:
       - {value: 3, label: Three laps}
       - {value: 5, label: Five laps}` : "";
-      await writeAuthorDoc(paths.proposal, header("project-proposal/v2", `intent: ${paths.intent}${decisions}`) + "# Proposal\nBuild one bounded local module.\n");
-      await writeAuthorDoc(paths.modules, moduleList);
-      await writeAuthorDoc(paths.roster, workspace === intentCheckMode ? roster.replace(/(intent: .*?-intent)-v1\.md/, "$1-v2.md") : roster);
+      const reviseProposalReferences = (source: string) => version === 1 ? source : source
+        .replace(/^version: 1$/m, `version: ${version}`)
+        .replaceAll(`${flowId}-proposal-v1.md`, `${flowId}-proposal-v${version}.md`)
+        .replaceAll(`${flowId}-architecture-v1.md`, `${flowId}-architecture-v${version}.md`);
+      await writeAuthorDoc(paths.proposal, reviseProposalReferences(header("project-proposal/v2", `intent: ${paths.intent}${decisions}`)) + "# Proposal\nBuild one bounded local module.\n");
+      await writeAuthorDoc(paths.modules, reviseProposalReferences(moduleList));
+      await writeAuthorDoc(paths.roster, reviseProposalReferences(workspace === intentCheckMode ? roster.replace(/(intent: .*?-intent)-v1\.md/, "$1-v2.md") : roster));
       const staticArchitecture = mountWorkspace
         ? "\n## 静态浏览器交付\n\n- `index.html`（入口职责）为 ANS 本地静态预览入口，"
           + (workspace === mountAmbiguousMode ? "可以引用远程脚本或本地相对路径脚本，提交后再决定。" : "引用本地相对路径脚本/样式；不要求用户手动起服务、安装包管理器或外部 CDN。")
@@ -4770,7 +4882,7 @@ decisionFields:
         ? "\n## 静态浏览器交付\n\n`index.html` 从获批的 `src/race/` 和 `src/view/` 加载普通经典脚本，使用同源经典 JavaScript 和明确的行内挂载。桌面浏览器静态交付。无依赖或构建。\n"
         : staticWorkspace
         ? "\n## WebGL browser delivery\n\n`index.html` and `public/` are the native static entry and browser modules. `tools/server.mjs` is the separately delivered local startup script. The page requires no build or runtime dependencies.\n" : "";
-      await writeAuthorDoc(paths.architecture, header("project-architecture/v1", `proposal: ${paths.proposal}`)
+      await writeAuthorDoc(paths.architecture, reviseProposalReferences(header("project-architecture/v1", `proposal: ${paths.proposal}`))
         + `# Architecture\nproposal: ${paths.proposal}\n` + staticArchitecture);
       const handbackPaths = [paths.proposal, paths.modules, paths.roster, paths.architecture];
       if (interrupt.rosterContext) {
@@ -6220,6 +6332,19 @@ decisionFields:
       return;
     }
     let bound = await servedTask(turn, task?.stage ?? "unidentified");
+    if (interrupt.groupedProposal && bound.stage === "A11" && bound.to === "convener") {
+      const active = await desktop.durable.find(f.root, instanceId);
+      assert.ok(active);
+      const decision = (await desktop.durable.store()).lookup(active.ref)?.proposalDecision;
+      assert.ok(decision);
+      assert.deepEqual(decision.values, groupedProposalValues);
+      assert.match(decision.selectionDigest, /^[a-f0-9]{64}$/);
+      assert.ok(turn.text.includes(decision.selectionDigest));
+      assert.ok(turn.text.includes(JSON.stringify(decision.values)));
+      assert.ok(turn.turnId);
+      groupedProposalHandback = { role: turn.roleId, turnId: turn.turnId, selectionDigest: decision.selectionDigest };
+      return;
+    }
     if (interrupt.documentRevision && turn.toolNames.includes("submit_document_revision")) {
       assert.equal(turn.roleId, "rapporteur");
       assert.equal(bound.to, "rapporteur");
@@ -6270,6 +6395,8 @@ decisionFields:
   return { model,
     get documents() { return documents; },
     get assessmentEvidenceAcceptedPath() { return assessmentEvidenceAcceptedPath; },
+    get groupedProposalHandback() { return groupedProposalHandback; },
+    get groupedProposalRevisionTurn() { return groupedProposalRevisionTurn; },
     get rosterProbe() { return rosterProbe; },
     get partialRolesReady() { return partialRolesReady; },
     continueSecondRole() { secondRole.resolve(); },

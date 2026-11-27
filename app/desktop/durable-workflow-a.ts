@@ -5,7 +5,8 @@ import { parse } from "yaml";
 import { loadEffectiveConfig } from "../../src/common/shared/config-loader.ts";
 import { createTranslator } from "../../src/common/shared/i18n/index.ts";
 import { renderWorkReportPrompt } from "../../src/common/编排/handback.ts";
-import { parseIntentDecisionRequirements, parseProposalDecisionFields, proposalDecisionChoiceId, proposalDecisionChoices } from "../../src/common/编排/workflow-preconditions.ts";
+import { parseIntentDecisionRequirements, parseProposalDecisionFields, proposalDecisionAnswers, proposalDecisionChoiceId,
+  proposalDecisionChoices, proposalDecisionQuestions } from "../../src/common/编排/workflow-preconditions.ts";
 import { preflightDurableEnvironmentOwner, preflightDurableImplementationOwner, preflightDurableReviewWrite } from "../../src/pipeline/orchestration/run-role.ts";
 import { implementationWorkOrderText, implementationTestRulesText } from "../../src/pipeline/orchestration/durable-workflow.ts";
 import {
@@ -16,6 +17,7 @@ import {
 import type { DurableCapability, DurableCapabilityEvent, DurableDomainOperation, DurableEffectRecord, DurableEvidenceRef, DurableGraphCard, DurablePendingTask, DurableProjection, DurableResult, DurableReviewPreflight, DurableTaskBinding } from "../../src/model/durable-workflow.ts";
 import type { DurableProposalDecisionValue } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputMetadata, CustomerInputOutcome, CustomerInputRequest, DispatchReceipt, DispatchTaskPayload, GovernedPackageLockGenerator, TaskClosedOutcome, WorkflowDocumentRef, WorkflowStage } from "../../src/model/runtime.ts";
+import { normalizeProposalQuestionSelection } from "../../src/model/runtime.ts";
 import { durableDecisionProvenance, type ChiefDecisionExecutor, type ChiefDecisionHost, type DesktopCustomerInputFn, type PersistDurableCustomerAnswer } from "./customer-input.ts";
 import { durableHash, type DesktopDurableWorkflow } from "./durable-workflow.ts";
 import { isRuntimeKind } from "./runtime-config.ts";
@@ -944,6 +946,7 @@ type CardPayload = {
   documentRefs: WorkflowDocumentRef[];
   intentId?: string;
   decisionOptions?: Readonly<Record<string, Readonly<Record<string, DurableProposalDecisionValue>>>>;
+  decisionQuestions?: ReturnType<typeof proposalDecisionQuestions>;
 };
 
 const workflowDecisionT = createTranslator("zh-CN");
@@ -970,7 +973,24 @@ async function readCardMaterial(projectRoot: string, refs: readonly WorkflowDocu
 }
 
 function concreteProposalCard(request: Extract<CustomerInputRequest, { kind: "choice" }>,
-  fields: NonNullable<DurableGraphCard["decisionFields"]>, decisionProblem?: string, t: MainTranslate = mainT) {
+  fields: NonNullable<DurableGraphCard["decisionFields"]>, questionGroups: boolean,
+  decisionProblem?: string, t: MainTranslate = mainT): {
+    request: Extract<CustomerInputRequest, { kind: "choice" }>;
+    decisionOptions?: CardPayload["decisionOptions"];
+    decisionQuestions?: CardPayload["decisionQuestions"];
+  } {
+  const revisions = revisionOptions(request, t("main.durableWorkflow.pathA.proposalMaterial"), t);
+  if (questionGroups && !decisionProblem && fields.length) {
+    const decisionQuestions = proposalDecisionQuestions(fields);
+    const approve = request.options.find(option => option.id === "accept")
+      ?? { id: "accept", label: t("main.durableWorkflow.pathA.approveDecisionSet") };
+    return { request: { ...request, application: true, multiple: true,
+      options: [approve, ...revisions, ...decisionQuestions.flatMap(question => question.options)],
+      proposalQuestions: decisionQuestions.map(({ id, label, required, options }) => ({
+        id, label, required, optionIds: options.map(option => option.id),
+      })),
+    }, decisionQuestions };
+  }
   const decisionOptions = decisionProblem ? {} : proposalDecisionChoices(fields);
   const approvalOptions = Object.entries(decisionOptions).map(([id, values]) => {
     const chosen = fields.flatMap(field => {
@@ -985,9 +1005,12 @@ function concreteProposalCard(request: Extract<CustomerInputRequest, { kind: "ch
       ? [field.options.find(option => option.value === values[field.id])!.label] : []).join(" · ");
     return { id, label: label || t("main.durableWorkflow.pathA.approveDecisionSet"), description: chosen.join("。"), ...(recommended ? { recommended: true } : {}) };
   });
+  const revisionNotice = decisionProblem ? t("main.durableWorkflow.pathA.proposalRevisionRequired", { problem: decisionProblem }) : undefined;
+  const problemDisplay = revisionNotice === undefined ? {} : questionGroups
+    ? { question: [request.question, revisionNotice].filter(Boolean).join("\n\n") }
+    : { description: revisionNotice };
   return {
-    request: { ...request, multiple: false, options: [...approvalOptions, ...revisionOptions(request, t("main.durableWorkflow.pathA.proposalMaterial"), t)],
-      ...(decisionProblem ? { description: t("main.durableWorkflow.pathA.proposalRevisionRequired", { problem: decisionProblem }) } : {}) },
+    request: { ...request, multiple: false, options: [...approvalOptions, ...revisions], ...problemDisplay },
     decisionOptions,
   };
 }
@@ -1037,7 +1060,8 @@ export async function prepareDesktopGraphCard(input: {
   const flowId = view.flowId;
   const store = await durable.store();
   if (!profile || source.roleId !== "chief" || profile.kind !== input.request.cardKind || !flowId
-    || (input.request.flowId ?? input.metadata?.flowId) !== flowId || !input.isCurrent() || !window.isRegistered()) {
+    || (input.request.flowId ?? input.metadata?.flowId) !== flowId || !input.isCurrent() || !window.isRegistered()
+    || input.request.kind === "choice" && input.request.proposalQuestions !== undefined) {
     return notPresented("The current role turn does not own this customer card.");
   }
   const previous = graphCardRows(store, view).at(-1)?.event.input;
@@ -1117,8 +1141,11 @@ export async function prepareDesktopGraphCard(input: {
     return notPresented("The choices do not match the current workflow card.");
   }
   let decisionFields: DurableGraphCard["decisionFields"];
+  let proposalDecisionMode: DurableGraphCard["proposalDecisionMode"];
   let decisionProblem: string | undefined;
   let decisionOptions: CardPayload["decisionOptions"];
+  let decisionQuestions: CardPayload["decisionQuestions"];
+  const questionGroups = view.proposalQuestionGroupsEnabled === true;
   const sourceRequest = request;
   let cardRequest = sourceRequest;
   if (profile.kind === "intent-confirm") {
@@ -1136,22 +1163,29 @@ export async function prepareDesktopGraphCard(input: {
       const [proposalText, intentText] = await Promise.all([
         readCardMaterial(view.projectRoot, refs, "proposal"), readCardMaterial(view.projectRoot, refs, "intent"),
       ]);
-      const parsed = parseProposalDecisionFields(proposalText, intentText);
+      const parsed = parseProposalDecisionFields(proposalText, intentText, { questionGroups });
       if (!parsed.ok) {
         decisionProblem = parsed.message;
         decisionFields = [];
-      } else if (parsed.value.length) decisionFields = parsed.value;
+      } else if (parsed.value.length) {
+        if (questionGroups && !provided.includes("accept")) return notPresented("The proposal request is missing its approval action.");
+        decisionFields = parsed.value;
+        if (questionGroups) proposalDecisionMode = "question-groups";
+      }
     } catch (error) {
       return notPresented(error instanceof Error ? error.message : "Cannot read the current proposal decisions.");
     }
-    if (decisionFields) ({ request: cardRequest, decisionOptions } = concreteProposalCard(sourceRequest, decisionFields, decisionProblem));
+    if (decisionFields) ({ request: cardRequest, decisionOptions, decisionQuestions } =
+      concreteProposalCard(sourceRequest, decisionFields, questionGroups, decisionProblem));
   }
   const options = cardRequest.options.map(option => option.id);
   const address = graphEventAddress(view);
   const documents = refs.map(({ path, sha256 }) => ({ path, sha256 }));
   const payload: CardPayload = { request: cardRequest, documentRefs: refs, ...(intentId ? { intentId } : {}),
-    ...(decisionOptions ? { decisionOptions } : {}), ...(decisionOptions || decisionProblem ? { sourceRequest } : {}) };
-  const decisionBinding = { ...(decisionFields ? { decisionFields } : {}), ...(decisionProblem ? { decisionProblem } : {}) };
+    ...(decisionOptions ? { decisionOptions } : {}), ...(decisionQuestions ? { decisionQuestions } : {}),
+    ...(decisionOptions || decisionQuestions || decisionProblem ? { sourceRequest } : {}) };
+  const decisionBinding = { ...(decisionFields ? { decisionFields } : {}), ...(decisionProblem ? { decisionProblem } : {}),
+    ...(proposalDecisionMode ? { proposalDecisionMode } : {}) };
   const digestFor = (body: CardPayload) => store.graphCardDigest(view.ref, {
     ...address, cardKind: profile.kind, documents, options, payload: body, ...decisionBinding,
   });
@@ -1165,7 +1199,7 @@ export async function prepareDesktopGraphCard(input: {
       // before reusing its pending card, including the original visible text and generation.
       const alternateT = mainLocale() === "en-US" ? workflowDecisionT : createTranslator("en-US");
       const alternateRequest = profile.kind === "proposal" && decisionFields
-        ? concreteProposalCard(sourceRequest, decisionFields, decisionProblem, alternateT).request
+        ? concreteProposalCard(sourceRequest, decisionFields, questionGroups, decisionProblem, alternateT).request
         : profile.kind === "intent-confirm" && decisionProblem
           ? intentRevisionCard(sourceRequest, decisionProblem, alternateT) : undefined;
       if (alternateRequest && last.card.digest === digestFor({ ...payload, request: alternateRequest })) {
@@ -1194,6 +1228,10 @@ function graphCardDecision(store: DesktopStore, view: DurableProjection, card: D
   const event = store.listCapabilityEvents(view.ref).find(row => row.event.input.kind === "card-decided"
     && row.event.input.requestId === card.requestId && row.event.input.digest === card.digest && row.receipt.state !== "ignored")?.event;
   return event?.input.kind === "card-decided" ? { ...event, input: event.input } : undefined;
+}
+
+function sameCardSelection(recorded: readonly string[] | undefined, selected: readonly string[]): boolean {
+  return recorded?.length === selected.length && recorded.every((id, index) => id === selected[index]);
 }
 
 export async function resumeDesktopGraphCard(
@@ -1269,6 +1307,12 @@ async function openDesktopGraphCard(
   const payload = card.payload as CardPayload | undefined;
   const flowId = view.flowId;
   if (!profile || !payload || !flowId || card.cardKind !== profile.kind) return notPresented("The stored workflow card is incomplete.");
+  const { request } = payload;
+  const grouped = card.proposalDecisionMode === "question-groups";
+  const questions = grouped && request.kind === "choice" ? request.proposalQuestions : undefined;
+  if (grouped && (!questions?.length || !card.decisionFields?.length || !payload.decisionQuestions?.length)) {
+    return notPresented("The stored proposal questions are incomplete.");
+  }
   const store = await durable.store();
   const decisionId = `decision-${card.requestId}`;
   const { projectRoot, ref } = view;
@@ -1278,10 +1322,20 @@ async function openDesktopGraphCard(
   const persist: PersistDurableCustomerAnswer = async (answer, delegated, isMainFrameCurrent) => {
     const currentAuthority = () => present() && (delegated ? delegated.isCurrent() : isMainFrameCurrent?.() === true);
     if (!currentAuthority()) return staleCard("The workflow card's project or delegation is no longer current in this window.");
-    const selected = answer.kind === "choice" ? [...answer.selected].sort() : [];
+    const rawSelection = answer.kind === "choice" ? answer.selected : [];
+    const selected = questions ? normalizeProposalQuestionSelection(questions, rawSelection) : [...rawSelection].sort();
+    if (!selected || questions && delegated
+      && (delegated.source.disposition !== "select" || !sameCardSelection(delegated.source.selected, selected))) {
+      return { ok: false as const, message: roleText.pathA.proposalDecisionReceiptUnverified };
+    }
     const choice = delegated?.source.disposition === "revise" || delegated?.source.disposition === "reject" ? delegated.source.disposition
       : answer.kind === "confirm" ? answer.confirmed ? "confirm" : "reject" : selected[0];
-    const decisionValues = choice && Object.hasOwn(payload.decisionOptions ?? {}, choice) ? payload.decisionOptions?.[choice] : undefined;
+    let decisionValues = choice && Object.hasOwn(payload.decisionOptions ?? {}, choice) ? payload.decisionOptions?.[choice] : undefined;
+    if (questions && choice === "accept" && card.decisionFields) {
+      const answers = proposalDecisionAnswers(card.decisionFields, selected);
+      if (!answers.ok) return { ok: false as const, message: answers.message };
+      decisionValues = answers.value;
+    }
     const decision = choice === "revise" ? "revise" : choice === "reject" ? "reject"
       : decisionValues || profile.kind === "appointment" || choice === "confirm" || choice === "accept" ? "approve" : "reject";
     if (choice !== "revise" && choice !== "reject") {
@@ -1331,7 +1385,6 @@ async function openDesktopGraphCard(
   };
   const state = await readTaskState(projectRoot);
   if (!state.events.some(event => event.kind === "request.created" && event.requestId === card.requestId)) {
-    const request = payload.request;
     await appendTaskEvent(projectRoot, taskEvent("request.created", {
       ...identity, flowId, sourceRoleId: source.roleId, title: request.title,
       options: request.kind === "choice" ? request.options : [],
@@ -1346,7 +1399,8 @@ async function openDesktopGraphCard(
       let options = context.request.options;
       // Recreate only app-generated captions for the model; the saved customer card is presented verbatim.
       if (source?.kind === "choice" && card.cardKind === "proposal" && card.decisionFields) {
-        options = concreteProposalCard(source, card.decisionFields, card.decisionProblem, workflowDecisionT).request.options;
+        options = concreteProposalCard(source, card.decisionFields, view.proposalQuestionGroupsEnabled === true,
+          card.decisionProblem, workflowDecisionT).request.options;
       } else if (source?.kind === "choice" && card.cardKind === "intent-confirm" && card.decisionProblem) {
         options = intentRevisionCard(source, card.decisionProblem, workflowDecisionT).options;
       }
@@ -1377,19 +1431,23 @@ async function openDesktopGraphCard(
         evidenceRefs: card.documents.map(doc => ({ ...doc, snapshotId: card.digest })) };
     },
   } : undefined;
-  const outcome = await window.customer(payload.request, { roleId: source.roleId, runtime, projectRoot, requestId: card.requestId, sessionSignal: signal,
+  const outcome = await window.customer(request, { roleId: source.roleId, runtime, projectRoot, requestId: card.requestId, sessionSignal: signal,
     governanceModel: "trio", durableDecision: { cardKind: card.cardKind, generation: card.generation, host }, persistWorkflowDecision: persist });
-  if (card.cardKind !== "proposal" || payload.sourceRequest?.kind !== "choice" || outcome?.outcome !== "answered"
-    || outcome.value.selected?.length !== 1) return outcome;
-  const selectedOptionId = outcome.value.selected[0]!;
-  if (!Object.hasOwn(payload.decisionOptions ?? {}, selectedOptionId)) return outcome;
+  if (card.cardKind !== "proposal" || payload.sourceRequest?.kind !== "choice" || outcome?.outcome !== "answered") return outcome;
+  const selected = outcome.value.selected ?? [];
+  const actionId = selected[0];
+  if (grouped ? selected.length === 1 && (actionId === "revise" || actionId === "reject")
+    : selected.length !== 1 || !actionId || !Object.hasOwn(payload.decisionOptions ?? {}, actionId)) return outcome;
 
+  const invalidReceipt: CustomerInputOutcome = { outcome: "unavailable", reason: roleText.pathA.proposalDecisionReceiptUnverified };
+  const submitted = grouped && card.decisionFields ? proposalDecisionAnswers(card.decisionFields, selected) : undefined;
+  if (grouped && !submitted?.ok) return invalidReceipt;
+  const selectedOptionId = submitted?.ok ? proposalDecisionChoiceId(submitted.value) : actionId!;
   const recorded = graphCardDecision(store, view, card);
   const approval = recorded?.input;
-  const invalidReceipt: CustomerInputOutcome = { outcome: "unavailable", reason: roleText.pathA.proposalDecisionReceiptUnverified };
   if (recorded?.stepId !== view.stepId || recorded.attempt !== view.attempt
     || approval?.decision !== "approve" || approval.generation !== card.generation || outcome.decisionId !== decisionId
-    || approval.selected?.length !== 1 || approval.selected[0] !== selectedOptionId || !approval.decisionValues
+    || !sameCardSelection(approval.selected, selected) || !approval.decisionValues
     || proposalDecisionChoiceId(approval.decisionValues) !== selectedOptionId
     || !payload.sourceRequest.options.some(option => option.id === "accept")) return invalidReceipt;
   const provenance = approval.provenance;
@@ -1397,10 +1455,11 @@ async function openDesktopGraphCard(
   if (approval.authority === "delegated-chief") {
     if (action?.kind !== "chief-delegated" || provenance?.source !== "delegated-chief" || action.disposition !== "select"
       || action.originRoleId !== source.roleId || action.requestId !== card.requestId || action.baseDigest !== card.digest
-      || action.selected?.length !== 1 || action.selected[0] !== selectedOptionId
+      || !sameCardSelection(action.selected, selected)
       || action.delegationRevision !== provenance.delegationRevision || action.reason !== provenance.reason) return invalidReceipt;
   } else if (provenance?.source !== "customer" || action !== undefined) return invalidReceipt;
   return { ...outcome, value: { ...outcome.value, selected: ["accept"] }, durableProposalSelection: {
     requestId: card.requestId, baseDigest: card.digest, selectedOptionId, decisionValues: approval.decisionValues,
+    ...(grouped ? { selectedOptionIds: selected } : {}),
   } };
 }

@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   GOVERNANCE_APP_OWNED_CARD_KINDS, governanceCardGroup, isChiefDecisionExecutionContext,
   type ChiefDecisionExecutionContext, type DecidePendingRequestFn, type DecidePendingRequestInput,
@@ -143,6 +144,75 @@ test("A6 accepts only the exact concrete profiles offered on the current bounded
   assert.deepEqual(seen, [exact]);
 });
 
+const digestFor = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex").slice(0, 32);
+const formatHtml = "answer-" + digestFor(["outputFormat", "html"]);
+const formatPdf = "answer-" + digestFor(["outputFormat", "pdf"]);
+const reviewPasses = "answer-" + digestFor(["review-passes", 2]);
+
+function groupedProposalContext() {
+  const context = contextFor("proposal");
+  context.request.options = [
+    { id: "accept", label: "Approve" }, { id: "revise", label: "Revise" }, { id: "reject", label: "Reject" },
+    { id: formatHtml, label: "HTML" }, { id: formatPdf, label: "PDF" }, { id: reviewPasses, label: "Two review passes" },
+  ];
+  const questions = [
+    { id: "outputFormat", label: "Output format", required: true, optionIds: [formatHtml, formatPdf] },
+    { id: "review-passes", label: "Review passes", required: false, optionIds: [reviewPasses] },
+  ];
+  context.request.durableWorkflow = { ...context.request.durableWorkflow, multiple: true, proposalQuestions: questions };
+  return { context, questions };
+}
+
+test("only current app-bound A6 cards can add groups with up to four known options per question", () => {
+  const { context, questions } = groupedProposalContext();
+  const binding = context.request.durableWorkflow;
+  assert.equal(isChiefDecisionExecutionContext(context), true);
+  for (const invalid of [
+    { durableWorkflow: { ...binding, proposalQuestions: undefined } },
+    { durableWorkflow: { ...binding, proposalQuestions: [] } },
+    { durableWorkflow: { ...binding, multiple: false } },
+    { durableWorkflow: { ...binding, proposalQuestions: [questions[0], questions[0]] } },
+    { durableWorkflow: { ...binding, proposalQuestions: [questions[0], { ...questions[1], optionIds: [formatHtml] }] } },
+    { durableWorkflow: { ...binding, proposalQuestions: [questions[0], { ...questions[1], optionIds: ["accept"] }] } },
+    { durableWorkflow: { ...binding, proposalQuestions: [questions[0], { ...questions[1], optionIds: ["answer-" + "a".repeat(32)] }] } },
+    { cardKind: "appointment" }, { cardKind: "merge-main" },
+    { options: context.request.options.filter(option => option.id !== "reject") },
+    { options: [...context.request.options, { id: "unexpected", label: "Unexpected" }] },
+  ]) assert.equal(isChiefDecisionExecutionContext({ ...context, request: { ...context.request, ...invalid } }), false);
+
+  const extraFormatOptions = ["markdown", "text", "json"].map(label => ({ id: "answer-" + digestFor(["outputFormat", label]), label }));
+  for (const count of [2, 3]) {
+    const added = extraFormatOptions.slice(0, count);
+    const request = { ...context.request, options: [...context.request.options, ...added],
+      durableWorkflow: { ...binding, proposalQuestions: [
+        { ...questions[0], optionIds: [formatHtml, formatPdf, ...added.map(option => option.id)] }, questions[1],
+      ] } };
+    assert.equal(isChiefDecisionExecutionContext({ ...context, request }), count === 2);
+  }
+});
+
+test("grouped A6 decisions validate all required answers before consuming the attempt and bind a canonical selection", async () => {
+  const { context } = groupedProposalContext();
+  const seen: DecidePendingRequestInput[] = [];
+  const [tool] = buildChiefDecisionTools(settle(context, input => seen.push(input)), context);
+  const invoke = (selected: string[]) => tool!.handler({ name: tool!.name, args: choice(context, selected) });
+  assert.match(tool!.description, /每道必答题/);
+  for (const invalid of [
+    ["accept"], ["accept", reviewPasses], ["accept", formatHtml, formatPdf], ["accept", formatHtml, formatHtml],
+    ["accept", formatHtml, "reject"], ["revise", formatHtml], [formatHtml], [formatHtml, "accept"], ["accept", "not-offered"],
+  ]) assert.equal((await invoke(invalid)).ok, false, JSON.stringify(invalid));
+  assert.equal(seen.length, 0);
+  const exact = ["accept", formatHtml, reviewPasses];
+  assert.equal((await invoke(["accept", reviewPasses, formatHtml])).ok, true);
+  assert.deepEqual(seen, [choice(context, exact)]);
+
+  for (const valid of [["accept", formatPdf], ["revise"], ["reject"]]) {
+    const [fresh] = buildChiefDecisionTools(settle(context, input => seen.push(input)), context);
+    assert.equal((await fresh!.handler({ name: fresh!.name, args: choice(context, valid) })).ok, true);
+    assert.deepEqual(seen.at(-1), choice(context, valid));
+  }
+});
+
 test("the initiating A6 choice receives only the bound host projection and preserves actual delegated provenance", async () => {
   const requestId = "a6-current-card";
   const baseDigest = "a".repeat(64);
@@ -186,6 +256,50 @@ test("the initiating A6 choice receives only the bound host projection and prese
   assert.equal((await invoke(answer, undefined, false)).ok, false);
   const beforeForgery = presentations;
   assert.equal((await invoke(answer, { durableProposalSelection: proof })).ok, false);
+  assert.equal(presentations, beforeForgery);
+});
+
+test("a grouped A6 projection matches the actual delegated action and exact hashed answers", async () => {
+  const requestId = "a6-grouped-card";
+  const baseDigest = "a".repeat(64);
+  const selectedOptionIds = ["accept", formatHtml, reviewPasses];
+  const decisionValues = { "review-passes": 2, outputFormat: "html" };
+  const selectedOptionId = "choice-" + digestFor([["outputFormat", "html"], ["review-passes", 2]]);
+  const proof = { requestId, baseDigest, selectedOptionId, selectedOptionIds, decisionValues };
+  const actionSource = { kind: "chief-delegated", actorRoleId: "chief", originRoleId: "chief", requestId, baseDigest,
+    delegationRevision: 3, disposition: "select", selected: selectedOptionIds, reason: "Selected the current proposal.", at: "2026-11-27T00:00:00.000Z" } as const;
+  const answer: Extract<CustomerInputOutcome, { outcome: "answered" }> = {
+    outcome: "answered", operatorId: "chief", value: { selected: ["accept"] },
+    decisionId: `decision-${requestId}`, durableProposalSelection: proof, actionSource,
+  };
+  const args = { title: "确认方案", flowId: "fixture", cardKind: "proposal", options: [{ id: "accept", label: "接受" }, { id: "reject", label: "拒绝" }] };
+  let presentations = 0;
+  const invoke = (outcome: CustomerInputOutcome, extraArgs?: Record<string, unknown>) => {
+    const tool = buildGovernedTools(allow, {
+      durableFixedWorkflow: true, roleId: "chief",
+      customerInput: async () => { presentations++; return outcome; },
+    }).find(entry => entry.name === "request_choice")!;
+    return tool.handler({ name: tool.name, args: { ...args, ...extraArgs } });
+  };
+  const approved = await invoke(answer);
+  assert.equal(approved.ok, true, approved.message);
+  assert.match(approved.message, /chief-delegated/);
+  assert.match(approved.message, /"outputFormat":"html"/);
+  const customer = { ...answer, operatorId: "customer", actionSource: undefined };
+  assert.equal((await invoke(customer)).ok, true);
+  for (const invalid of [
+    { ...answer, durableProposalSelection: { ...proof, selectedOptionIds: undefined } },
+    { ...answer, durableProposalSelection: { ...proof, selectedOptionId: "choice-" + "a".repeat(32) } },
+    { ...answer, durableProposalSelection: { ...proof, decisionValues: { ...decisionValues, outputFormat: "pdf" } } },
+    { ...answer, actionSource: { ...actionSource, selected: [selectedOptionId] } },
+    { ...answer, actionSource: { ...actionSource, selected: ["accept", reviewPasses, formatHtml] } },
+    { ...answer, actionSource: { ...actionSource, selected: ["accept", formatPdf, reviewPasses] } },
+    { ...customer, durableProposalSelection: { ...proof, selectedOptionIds: ["accept", formatHtml] } },
+    { ...customer, durableProposalSelection: { ...proof, selectedOptionIds: ["accept", formatHtml, formatHtml] } },
+    { ...customer, durableProposalSelection: { ...proof, selectedOptionIds: ["revise", formatHtml, reviewPasses] } },
+  ]) assert.equal((await invoke(invalid)).ok, false);
+  const beforeForgery = presentations;
+  assert.equal((await invoke(answer, { proposalQuestions: groupedProposalContext().questions })).ok, false);
   assert.equal(presentations, beforeForgery);
 });
 

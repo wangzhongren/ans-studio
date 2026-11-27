@@ -21,6 +21,8 @@ export const evidenceAuditConfiguration = (value: StoredInstance) =>
 export const assessmentDispositionEnabled = (value: StoredInstance): boolean =>
   value.definitionSource === 'preset' && value.definition.id === 'path-a' && value.definition.version >= 10
     && !!evidenceAuditConfiguration(value);
+export const proposalQuestionGroupsEnabled = (value: StoredInstance): boolean =>
+  assessmentDispositionEnabled(value) && value.definition.version >= 11;
 
 export function decisionProvenanceMatches(source: unknown, provenance: DurableDecisionProvenance | undefined, binding: DurableDecisionBinding): boolean {
   if (source === 'customer') return provenance === undefined || equal(provenance, { source });
