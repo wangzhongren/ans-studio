@@ -427,11 +427,22 @@ function activeBlockedScope(ledger: DurableLedger, value: StoredInstance): Durab
   if (a11?.state === 'parked' && (!a11.retest || a11.retest.blocker || !cleanRetestObservation(a11, a11.observation)
     || a11.standardState !== 'verified' || a11.resumeExhausted || a11.confirmation)) {
     const scope = a11Scope(value, a11);
-    const decisions = rows.flatMap(row => row.kind === 'blocked-scope-decided' ? [row.decision] : []);
-    const decision = decisions.find(row => row.requestId === scope.binding.requestId)
-      ?? (!a11.confirmation ? decisions.findLast(row => row.option === 'wait' &&
-        rows.some(saved => saved.kind === 'a11-disposition-updated' && saved.disposition.key === a11.key
-          && a11Scope(value, saved.disposition).binding.requestId === row.requestId)) : undefined);
+    const current = rows.find(row => row.kind === 'blocked-scope-decided' && row.decision.requestId === scope.binding.requestId);
+    if (current?.kind === 'blocked-scope-decided') return { ...scope, decision: current.decision };
+    if (a11.confirmation) return scope;
+
+    const belongsToCurrentDisposition = (disposition: DurableA11Disposition) => disposition.key === a11.key && disposition.entry === a11.entry;
+    const lastResume = rows.findLastIndex(row => row.kind === 'a11-disposition-resumed' && belongsToCurrentDisposition(row.disposition));
+    const parkedRequests = new Set<string>();
+    let decision: DurableBlockedRoutingProjection['decision'];
+    for (const row of rows.slice(lastResume + 1)) {
+      if ((row.kind === 'a11-disposition-updated' || row.kind === 'a11-retest-observed') && row.disposition.state === 'parked'
+        && belongsToCurrentDisposition(row.disposition)) {
+        parkedRequests.add(a11Scope(value, row.disposition).binding.requestId);
+      } else if (row.kind === 'blocked-scope-decided' && row.decision.option === 'wait' && parkedRequests.has(row.decision.requestId)) {
+        decision = row.decision;
+      }
+    }
     return { ...scope, ...(decision ? { decision } : {}) };
   }
   const prepared = rows.findLast(row => row.kind === 'blocked-scope-prepared');

@@ -991,9 +991,36 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
           source: { ...closeEvent.source, originId: reviewTurn }, input: { kind: 'task-closed', task: child.task,
             reportKey: 'report:' + reportKey, outcome: 'accepted', tipOid: childOid } };
         const waiting = unwrap(await park(checkAgain));
+        assert.equal(waiting.key, parked.key);
         assert.equal(waiting.standardState, 'drifted');
         assert.equal(waiting.retest?.pendingReportReview, true);
         assert.equal(waiting.resumeExhausted, true);
+        const freshScope = service.lookup(ref)!.blockedRouting!;
+        assert.equal(freshScope.binding.generation, waiting.generation);
+        assert.deepEqual(freshScope.origin.task, child.task);
+        assert.deepEqual(freshScope.options.map(option => option.id), ['wait', 'stop']);
+        assert.match(freshScope.reason, /已保存当期正式回交/);
+        assert.equal(freshScope.decision, undefined);
+        assert.equal(freshScope.reply, undefined);
+        assert.deepEqual(freshScope.replyRequest, freshScope.binding);
+        service.close();
+        service = new DurableWorkflowService(dataDir, process.cwd());
+        assert.deepEqual(service.lookup(ref)?.blockedRouting, freshScope);
+        const history = service.listCapabilityEvents(ref).map(row => row.event.input.kind);
+        assert.ok(history.lastIndexOf('blocked-scope-decided') < history.lastIndexOf('a11-disposition-resumed'));
+        assert.ok(history.includes('blocked-scope-replied'));
+        const decision = { ...freshScope.binding, option: 'wait' as const, provenance: { ...freshScope.binding,
+          source: 'delegated-chief' as const, delegationRevision: 2, reason: '已核对新卡，等待原签发文件恢复。' } };
+        assert.equal((await service.decideBlockedScopeChange(ref, decision, () => false)).ok, false);
+        const decided = unwrap(await service.decideBlockedScopeChange(ref, decision, current));
+        assert.deepEqual(unwrap(await service.decideBlockedScopeChange(ref, decision, current)), decided);
+        assert.deepEqual(service.lookup(ref)?.blockedRouting?.decision, decision);
+        await write(criteria.path, 'Another observation after the fresh wait');
+        unwrap(await service.observeA11Disposition(ref, parked.key, observation, current, {}));
+        const updatedScope = service.lookup(ref)!.blockedRouting!;
+        assert.notEqual(updatedScope.binding.requestId, freshScope.binding.requestId);
+        assert.deepEqual(updatedScope.decision, decision);
+        assert.equal(updatedScope.reply, undefined);
         await write(criteria.path, criteriaText);
         unwrap(await service.observeA11Disposition(ref, parked.key, observation, current, {}));
         const ready = unwrap(await service.resumeA11Disposition(ref, parked.key, observation, current, {}));
