@@ -19,7 +19,7 @@ function toolText(tool: ToolDefinition): string {
   return [tool.description, ...(tool.promptGuidelines ?? [])].join("\n");
 }
 
-test("A11 self-test observer receives the approved live foreground process and actual write audit", async t => {
+test("A11 self-test observer receives actual foreground output and write audit", async t => {
   const project = await neutralProjectRoot();
   t.after(project.cleanup);
   const captured: ImplementationSelfTestObservation[] = [];
@@ -40,7 +40,7 @@ test("A11 self-test observer receives the approved live foreground process and a
   assert.deepEqual(tools.map(tool => tool.name), buildGovernedTools(allow, { ...options, observeImplementationSelfTest: undefined }).map(tool => tool.name));
   assert.equal(tools.some(tool => tool.name === "exercise_acceptance_browser"), false);
   const run = tools.find(tool => tool.name === "run_shell")!;
-  const argv = [process.execPath, "-e", "process.exit(0)"];
+  const argv = [process.execPath, "-e", "[console.log('actual test output'),console.error('actual test diagnostic')]"];
   let returned = false;
   const pending = run.handler({ name: run.name, toolCallId: "real-shell-call",
     args: { command: `"${argv[0]}" -e "${argv[2]}"`, roleId: "invented", turnId: "invented",
@@ -55,9 +55,14 @@ test("A11 self-test observer receives the approved live foreground process and a
     roleId: "fixture-developer", turnId: "actual-a11-turn", toolCallId: "real-shell-call", cwd: project.root,
     argv, reviewedBy: "fixture-operator", outcome: { exitCode: 0 }, writeAuditPassed: true,
     process: { started: true, transport: { kind: "direct", executable: argv[0], argv: argv.slice(1) } },
+    output: {
+      stdout: "actual test output\n", stderr: "actual test diagnostic\n",
+      stdoutTruncated: false, stderrTruncated: false,
+    },
   }]);
   assert.ok(Object.isFrozen(captured[0]) && Object.isFrozen(captured[0]?.argv) && Object.isFrozen(captured[0]?.outcome));
   assert.ok(Object.isFrozen(captured[0]?.process?.transport?.argv));
+  assert.ok(Object.isFrozen(captured[0]?.output));
 });
 
 test("a bound A11 retest requires the same approval, successful spawn and explicit settled audit", async t => {
@@ -121,6 +126,7 @@ test("a bound A11 retest requires the same approval, successful spawn and explic
   assert.match(declined.message, /本次 Shell 工具调用 ID："original-call"/);
   const denial = observations.shift();
   assert.deepEqual(denial?.process, { started: false });
+  assert.equal(denial?.output, undefined);
   assert.equal(denial?.reviewedBy, "");
   assert.match(denial?.failure ?? "", /declined/);
 

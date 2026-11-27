@@ -40,17 +40,17 @@ import { acceptancePreparationEffectIdentity, acceptancePreparationEnabled, acce
   workspaceWasPrepared } from './acceptance-workspace.ts';
 import { a11DispositionProjection, a11ObservationValid, a11RecoveryClaimMatches, a11RecoveryEffectKey, a11RecoveryProof,
   a11ResumeModelKey, blockedRoutingEnabled, blockedRoutingProjection, blockedScopeEvent, blockedScopeReplyFactKey, blockedScopeReplyModelPrefix,
-  blockedScopeReplyRecord, blockedScopeReplyTextValid, cleanRetestObservation, currentVerificationPlan, implementationTestCommand, implementationTestMatches,
-  implementationWorkOrder, newBlockedScope, newBlockedScopeReply, newEvidenceAuditScope, readVerificationPlan, scopeGovernanceDigest,
+  blockedScopeReplyRecord, blockedScopeReplyTextValid, cleanRetestObservation, commandClaimMatches, currentVerificationPlan, implementationNodeFiles, implementationTestCommand, implementationTestMatches,
+  implementationWorkOrderMatches, newBlockedScope, newBlockedScopeReply, newEvidenceAuditScope, readVerificationPlan, scopeGovernanceDigest,
   unavailableVerification, verificationCapabilitiesValid } from './blocked-routing.ts';
 import { DocumentRevisionService, documentRevisionEnabled, documentRevisionOwner, documentRevisionProjection, effectiveRevisionEvidence,
   revisionParksNode } from './document-revision.ts';
 import { WorkflowStartActivation } from './activation.ts';
 import { capabilities, graphNeedsWrite, workflowTaskRoles } from './capabilities.ts';
-import { activeAssessmentRetry, admitCapability, applyGraph, assessmentDispositionProjection, assessmentRetryStep, auditCommandReceipt, capabilityEvidence, graphCardDigest, graphTaskId, implementationAggregate,
+import { acceptedImplementationCoverage, activeAssessmentRetry, admitCapability, applyGraph, assessmentDispositionProjection, assessmentRetryStep, auditCommandReceipt, capabilityEvidence, graphCardDigest, graphTaskId, implementationAggregate,
   evidenceAuditDeliveryPermit, evidenceAuditProjection, implementationChildren, implementationDispatchItems, implementationHead, implementationItems,
   implementationPreparationRepair, missingAuditEvidence, proposalRevisionContext, runtimeReportFromEvidence, sameAuditBasis,
-  standardReworkBasis, standardReworkBudget, standardReworkProjection } from './path-a.ts';
+  standardReworkBasis, standardReworkBudget, standardReworkProjection, validAuditCommandRecords } from './path-a.ts';
 import { graphDocumentRoots, graphImplementationPaths, requiresEffectResolution, takeEffect, settleEffect } from './effects.ts';
 import { acceptancePreparationArchitecture, admitFact, b2EvidenceDecisionProjection, currentProposalDecision, deliveryFor, evidenceRequirementsFromB1, scopeDecisionFor, storedFact } from './facts.ts';
 import { activeAction, applyStep, assessmentDispositionEnabled, decisionProvenanceMatches, equal, evidenceAuditConfiguration, factShape, fail, hashValid, liveEffect, oidValid, ok, project as baseProjection, proposalQuestionGroupsEnabled, safePath, sameInstance, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
@@ -59,32 +59,6 @@ import type { ActivityInput, ActivityOutcome } from './rules.ts';
 export type { ActivityInput, ActivityOutcome } from './rules.ts';
 export { parseDefinition } from './definition.ts';
 export { implementationTestCommand, implementationTestMatches, implementationTestRulesText, workOrderText as implementationWorkOrderText } from './blocked-routing.ts';
-
-function retestNodeFiles(argv: readonly string[]): string[] | undefined {
-  if (argv[1] === '--check' && argv.length !== 3) return;
-  const files: string[] = [];
-  let options = argv[1] === '--test';
-  const withValue = new Set(['--test-concurrency', '--test-name-pattern', '--test-skip-pattern', '--test-shard', '--test-timeout']);
-  for (let index = 2; index < argv.length; index++) {
-    const arg = argv[index]!;
-    if (options && arg === '--') {
-      options = false;
-      continue;
-    }
-    if (options && arg.startsWith('-')) {
-      const [flag, ...value] = arg.split('=');
-      if (arg === '--test-only') continue;
-      if (!withValue.has(flag!) || (value.length ? !value.join('=') : !argv[index + 1] || argv[index + 1]!.startsWith('-'))) return;
-      if (!value.length) index++;
-      continue;
-    }
-    const file = arg.replaceAll('\\', '/').replace(/^\.\//, '');
-    if (!safePath(file) || !file.split('/').every(part => /^[\p{L}\p{N}._@+ -]+$/u.test(part)
-      && !part.startsWith('-') && !/[. ]$/.test(part))) return;
-    files.push(file);
-  }
-  return files;
-}
 
 export async function verifyImplementationRetestInputs(projectRoot: string, candidateOid: string, paths: readonly string[],
   argv: readonly string[], standard?: DurableEvidenceRef): Promise<DurableResult<true>> {
@@ -95,9 +69,9 @@ export async function verifyImplementationRetestInputs(projectRoot: string, cand
     if (standard && digest(await readProjectFile(projectRoot, standard.path, MaxEvidenceBytes)) !== standard.sha256)
       return unusable('本轮原签发标准的实际字节已变化。');
     if (executable === 'node') {
-      const files = retestNodeFiles(argv);
+      const files = implementationNodeFiles(argv);
       const covered = (file: string) => paths.some(root => file === root || root.endsWith('/') && file.startsWith(root));
-      if (!files) return unusable('补测无法核对 Node 参数或字面路径；请使用当前签发的只读参数和项目内字面模块文件。');
+      if (!files) return unusable('补测无法核对 Node 参数或字面路径；请使用允许的只读参数和项目内具体模块文件。');
       const actualFile = async (file: string) => (await lstat(join(projectRoot, file))).isFile()
         && relative(projectRoot, await realpath(join(projectRoot, file))).replaceAll('\\', '/') === file;
       if (!files.length) {
@@ -105,7 +79,7 @@ export async function verifyImplementationRetestInputs(projectRoot: string, cand
         const recognized = tracked.filter(file => safePath(file)
           && /(?:^|\/)(?:test\/.*|test(?:[-_].*)?|[^/]+[.](?:test|spec))[.](?:[cm]?[jt]s)$/u.test(file));
         if (!recognized.some(covered) || recognized.some(file => !covered(file)))
-          return unusable('无法在整个候选的默认 Node 测试发现范围内隔离当前模块。请使用签发标准允许的实际模块测试文件。');
+          return unusable('无法在整个候选的默认 Node 测试发现范围内隔离当前模块。请选择获批范围内的实际模块测试文件。');
         files.push(...recognized);
       }
       if (!files.every(covered) || !await trackedFiles(projectRoot, candidateOid, files) || !(await Promise.all(files.map(actualFile))).every(Boolean))
@@ -1420,6 +1394,10 @@ export class DurableWorkflowService {
         if (!safePath(path) || !readable.some(root => path === root || root.endsWith('/') && path.startsWith(root))
           || !await trackedFiles(value.projectRoot, candidateOid, [path])) return invalid();
       }
+      if (observation.process && observation.argv[1] !== '--check') {
+        const checked = await verifyImplementationRetestInputs(value.projectRoot, candidateOid, child.workOrder.paths, observation.argv, child.workOrder.standard);
+        if (!checked.ok) return checked;
+      }
       if (!isCurrent()) return invalid();
       const { turnId, toolCallId, reviewedBy, argv, outcome, strictAudit } = observation;
       const bytes = Buffer.from(stableJson({ kind: 'implementation-self-test-observation', observation }), 'utf8');
@@ -1550,7 +1528,7 @@ export class DurableWorkflowService {
     const branch = value.baseline?.branch;
     const observation = input.observation;
     if (!child?.report || child.state !== 'reported' || !parent || !plan || !item || !child.workOrder || !child.baseOid || !branch
-      || child.baseOid !== implementationHead(value) || !equal(child.workOrder, implementationWorkOrder(value, item, child.task, plan))
+      || child.baseOid !== implementationHead(value) || !implementationWorkOrderMatches(value, item, child.task, plan, child.workOrder)
       || !equal(child.workOrder.paths, item.paths) || !sameTask(child.workOrder.task, child.task)
       || actions.length !== 1 || commit?.state !== 'succeeded' || expected?.head !== child.baseOid || expected.branch !== branch
       || typeof candidateOid !== 'string' || !oidValid(candidateOid)
@@ -1660,7 +1638,7 @@ export class DurableWorkflowService {
       const plan = currentVerificationPlan(this.#ledger, value);
       const item = implementationDispatchItems(this.#ledger, value).find(item => item.id === child?.workItemId && item.roleId === child.roleId);
       if (!child?.workOrder || !plan || !item || child.workOrder.digest !== disposition.workOrderDigest
-        || !equal(child.workOrder, implementationWorkOrder(value, item, child.task, plan)) || !equal(plan.standard, disposition.standard)
+        || !implementationWorkOrderMatches(value, item, child.task, plan, child.workOrder) || !equal(plan.standard, disposition.standard)
         || (await this.#a11StandardObservation(value, disposition.standard)).standardState !== 'verified') return this.#a11Unresolved();
       const authority = await this.#verifyImplementationAuthority(value);
       if (!authority.ok) return authority;
@@ -1791,21 +1769,25 @@ export class DurableWorkflowService {
       const task: DurableTaskBinding = { stage: b3 ? 'B3' : 'A11', stageAttempt: value.attempt, executionAttempt: 1,
         taskId, roleId: input.roleId, parentTaskId: input.parentTask.taskId };
       const refresh = activeAssessmentRetry(this.#ledger, value);
-      const sourceReceipts = this.#ledger.facts(ref.instanceId).flatMap(row => {
-        const entry = row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
-        return entry?.kind === 'implementation-self-test' && entry.receipt.executionEvidence
-          && entry.receipt.candidateOid === audit.basis.candidateOid
-          && audit.requirements.some(req => req.source === 'task-command' && equal(req.command, entry.receipt.argv))
-          && (refresh?.kind !== 'evidence' || !audit.requirements.some(req => refresh.requirements?.includes(req.id)
-            && req.source === 'task-command' && equal(req.command, entry.receipt.argv)))
-          ? [{ receiptId: row.fact.key, taskId: entry.receipt.task.taskId, argv: entry.receipt.argv }] : [];
-      });
+      const sourceReceipts = this.#implementationAuditReceipts(value, audit).filter(row =>
+        refresh?.kind !== 'evidence' || !refresh.requirements?.includes(row.requirementId));
       const workOrder = { basis: audit.basis, task, parentTask: input.parentTask, writePaths: [writePath],
         requirementIds: [...new Set(audit.requirements.map(requirement => requirement.id))], sourceReceipts,
         ...(audit.route ? { approvedArtifacts: audit.route.artifacts } : {}) };
       return this.#submitAuditEvent(value, key, { kind: 'evidence-collection-dispatched', workOrder },
         isCurrent, { task: input.parentTask, originId: input.originId });
     } catch { return forbidden(); }
+  }
+
+  #implementationAuditReceipts(value: StoredInstance, audit: DurableEvidenceAuditProjection) {
+    return (value.graph?.tasks ?? []).flatMap(child =>
+      acceptedImplementationCoverage(this.#ledger, value, child, audit.basis.candidateOid).flatMap(row => {
+        if (!equal(child.workOrder?.standard, audit.basis.standard)) return [];
+        return audit.requirements.filter(requirement => requirement.source === 'task-command' && requirement.capability === 'module-shell'
+          && requirement.id === row.requirement.id && (row.requirement.behavior === undefined || row.requirement.behavior === requirement.behavior))
+          .map(requirement => ({ receiptId: row.key, taskId: child.taskId, argv: row.receipt.argv, requirementId: requirement.id,
+            case: row.case, ...(requirement.behavior === undefined ? {} : { behavior: requirement.behavior }) }));
+      }));
   }
 
   async #auditMaterialCurrent(value: StoredInstance, basis: DurableEvidenceAuditProjection['basis']): Promise<boolean> {
@@ -1823,12 +1805,12 @@ export class DurableWorkflowService {
     try {
       if (!await this.#auditMaterialCurrent(value, audit.basis) || audit.missing.length
         || (audit.state !== 'ready' && audit.state !== 'audited')) throw new Error('audit not ready');
-      for (const record of audit.records) await this.#verifyAuditRecord(value, audit.basis, record);
+      for (const record of audit.records) await this.#verifyAuditRecord(value, audit.basis, record, audit.historicalCompletion === true);
       return ok(true);
     } catch { return fail('evidence-audit-lineage-drift', '当前候选、签发标准或已登记的实际原件无法复核。'); }
   }
 
-  async #verifyAuditRecord(value: StoredInstance, basis: DurableEvidenceAuditProjection['basis'], record: DurableEvidenceAuditRecord): Promise<void> {
+  async #verifyAuditRecord(value: StoredInstance, basis: DurableEvidenceAuditProjection['basis'], record: DurableEvidenceAuditRecord, historicalCompletion = false): Promise<void> {
     if (record.source === 'candidate-file') {
       if (!record.artifact || digest(await readCandidateBlob(value.projectRoot, basis.candidateOid, record.artifact.path, MaxEvidenceBytes))
         !== record.artifact.sha256) throw new Error('candidate artifact drift');
@@ -1844,7 +1826,8 @@ export class DurableWorkflowService {
     const ref = source?.kind === 'evidence-execution-recorded' && sameAuditBasis(source.basis, basis) && sameTask(record.sourceTask, source.task)
       ? source.receipt : source?.kind === 'implementation-self-test' && source.receipt.candidateOid === basis.candidateOid
       && sameTask(record.sourceTask, source.receipt.task) ? source.receipt.executionEvidence : undefined;
-    if (!ref) throw new Error('execution receipt missing');
+    if (!ref || !historicalCompletion && (!record.case || !record.collectionTask || !record.collectionReport)
+      || !auditCommandReceipt(this.#ledger, value, basis, record)) throw new Error('execution or report receipt missing');
     await this.#capture(value, ref);
   }
 
@@ -1878,11 +1861,18 @@ export class DurableWorkflowService {
     const invalid = () => fail('evidence-execution-unverified', '缺当前受控命令、实际批准、进程结算或写入核验。');
     if (!value || !audit || !sameTask(audit.collector, input.task) || !isCurrent() || observation.roleId !== input.task.roleId
       || relative(value.projectRoot, observation.cwd) || !validKey(observation.reviewedBy) || !validKey(observation.toolCallId)
-      || !implementationTestCommand(observation.argv) || !audit.requirements.some(req => req.source === 'task-command' && equal(req.command, observation.argv))
-      || !implementationTransportMatches(observation, true) || observation.strictAudit?.status !== 'passed' || !observation.writeAuditPassed
+      || !implementationTestCommand(observation.argv) || !audit.requirements.some(req => req.source === 'task-command' && req.capability === 'module-shell')
+      || !implementationTransportMatches(observation, true) || observation.strictAudit?.status !== 'passed' || !hashValid(observation.strictAudit.digest) || !observation.writeAuditPassed
       || !Number.isSafeInteger(observation.outcome.exitCode) || observation.outcome.signal || observation.outcome.error || observation.outcome.timedOut) return invalid();
     try {
-      if (!await this.#auditMaterialCurrent(value, audit.basis)) return invalid();
+      const requirements = audit.requirements.filter(req => req.source === 'task-command' && req.capability === 'module-shell');
+      const modulePaths = assessmentDispositionEnabled(value)
+        ? (value.graph?.writeSets ?? []).filter(set => set.roleId !== input.task.roleId && value.graph?.tasks.some(task =>
+          task.capability === 'operations-implementation' && task.task.stage === 'A11' && task.flowId === value.graph?.flowId
+          && task.roleId === set.roleId && task.workItemId && task.outcome === 'accepted' && task.workOrder)).flatMap(set => set.paths)
+        : [...implementationItems(value).flatMap(item => item.paths), ...requirements.flatMap(row => row.paths ?? [])];
+      if (!await this.#auditMaterialCurrent(value, audit.basis)
+        || !(await verifyImplementationRetestInputs(value.projectRoot, audit.basis.candidateOid, modulePaths, observation.argv)).ok) return invalid();
       const bytes = Buffer.from(stableJson(observation), 'utf8');
       const sha256 = digest(bytes);
       const receipt = { path: 'ans-evidence/' + sha256, sha256 };
@@ -1899,7 +1889,7 @@ export class DurableWorkflowService {
   }
 
   async #recordAuditArtifact(value: StoredInstance, audit: DurableEvidenceAuditProjection, input: DurableEvidenceCollectionArtifact,
-    at: string): Promise<DurableEvidenceAuditRecord | undefined> {
+    at: string, collector?: DurablePendingTask): Promise<DurableEvidenceAuditRecord | undefined> {
     const relevant = audit.requirements.filter(requirement => requirement.id === input.requirementId && requirement.source === input.source);
     if (!relevant.length || input.source === 'external-session') return;
     if (input.source === 'candidate-file' && relevant.some(req => req.paths?.includes(input.path)) && safePath(input.path)) {
@@ -1911,15 +1901,18 @@ export class DurableWorkflowService {
         source: 'candidate-file', sourceId, artifact, observedAt: at, outcome: 'recorded' };
     }
     if (input.source !== 'task-command' || !input.receiptId || !validKey(input.receiptId) || input.path !== ''
-      || !relevant.some(req => req.capability === 'module-shell')) return;
+      || typeof input.case !== 'string' || !validKey(input.case) || (input.behavior !== undefined && !validKey(input.behavior))) return;
+    const claim = { requirementId: input.requirementId, receiptId: input.receiptId, case: input.case, behavior: input.behavior };
+    const requirement = relevant.find(req => req.capability === 'module-shell' && commandClaimMatches(relevant, req, claim));
+    if (!requirement) return;
     const row = this.#ledger.fact(value.ref.instanceId, input.receiptId);
     const receipt = row?.receipt.state !== 'ignored' && row?.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
-    let sourceTask: DurableTaskBinding, observedAt: string, outcome: DurableEvidenceAuditRecord['outcome'], argv: readonly string[];
+    let sourceTask: DurableTaskBinding, observedAt: string;
     if (receipt?.kind === 'evidence-execution-recorded' && sameAuditBasis(receipt.basis, audit.basis)
-      && receipt.basis.generation === audit.basis.generation && sameTask(audit.collector, receipt.task)) {
+      && receipt.basis.generation === audit.basis.generation && sameTask(audit.collector, receipt.task)
+      && receipt.exitCode === 0 && !!collector?.report && sameTask(collector.task, receipt.task)) {
       await this.#capture(value, receipt.receipt);
-      ({ task: sourceTask, observedAt, argv } = receipt);
-      outcome = receipt.exitCode === 0 ? 'executed' : 'failed';
+      ({ task: sourceTask, observedAt } = receipt);
     } else if (receipt?.kind === 'implementation-self-test' && receipt.receipt.candidateOid === audit.basis.candidateOid
       && receipt.receipt.executionEvidence) {
       const refresh = activeAssessmentRetry(this.#ledger, value);
@@ -1931,12 +1924,13 @@ export class DurableWorkflowService {
       await this.#capture(value, receipt.receipt.executionEvidence);
       sourceTask = original.task;
       observedAt = report.at;
-      argv = receipt.receipt.argv;
-      outcome = 'executed';
     } else return;
-    if (!relevant.some(requirement => requirement.capability === 'module-shell' && equal(requirement.command, argv))) return;
-    const record: DurableEvidenceAuditRecord = { id: digest(stableJson([audit.basis, input.requirementId, input.receiptId])), requirementId: input.requirementId,
-      source: 'task-command', sourceId: input.receiptId, sourceTask, observedAt, outcome };
+    const record: DurableEvidenceAuditRecord = {
+      id: digest(stableJson([audit.basis, input.requirementId, requirement.behavior ?? null, input.receiptId, input.case])),
+      requirementId: input.requirementId, source: 'task-command', sourceId: input.receiptId, sourceTask, observedAt, outcome: 'executed',
+      case: input.case, ...(requirement.behavior === undefined ? {} : { behavior: requirement.behavior }),
+      ...(collector?.report ? { collectionTask: collector.task, collectionReport: collector.report.evidence } : {}),
+    };
     const commandReceipt = auditCommandReceipt(this.#ledger, value, audit.basis, record);
     return commandReceipt ? { ...record, commandReceipt } : undefined;
   }
@@ -1963,7 +1957,7 @@ export class DurableWorkflowService {
     if (input.artifacts.some(artifact => !reported.has(stableJson(artifact)))) return invalid();
     try {
       if (!await this.#auditMaterialCurrent(value, audit.basis)) return invalid();
-      const rows = await Promise.all(input.artifacts.map(artifact => this.#recordAuditArtifact(value, audit, artifact, report.at).catch(() => undefined)));
+      const rows = await Promise.all(input.artifacts.map(artifact => this.#recordAuditArtifact(value, audit, artifact, report.at, pending).catch(() => undefined)));
       const commits = audit.requirements.filter(requirement => requirement.source === 'candidate-commit').map(requirement => ({
         id: digest(stableJson([audit.basis, requirement.id, 'candidate-commit'])), requirementId: requirement.id,
         source: 'candidate-commit' as const, sourceId: audit.basis.candidateOid, observedAt: report.at, outcome: 'recorded' as const,
@@ -1980,10 +1974,10 @@ export class DurableWorkflowService {
             const sourceTask = record.source === 'task-command';
             if (refresh?.kind === 'evidence' && refresh.requirements?.includes(record.requirementId)) continue;
             const commandReceipt = sourceTask ? auditCommandReceipt(this.#ledger, value, audit.basis, record) : undefined;
-            if (sourceTask && (!commandReceipt || commandReceipt.exitCode !== 0 || !audit.requirements.some(requirement =>
-              requirement.id === record.requirementId && requirement.source === 'task-command' && equal(requirement.command, commandReceipt.argv)))) continue;
+            if (sourceTask && (!record.case || !commandReceipt || commandReceipt.exitCode !== 0 || !audit.requirements.some(requirement =>
+              requirement.id === record.requirementId && requirement.source === 'task-command' && requirement.behavior === record.behavior))) continue;
             if (records.some(current => current.requirementId === record.requirementId && current.source === record.source
-              && (sourceTask ? current.sourceId === record.sourceId && equal(current.commandReceipt?.argv, commandReceipt?.argv)
+              && (sourceTask ? current.sourceId === record.sourceId && current.case === record.case && current.behavior === record.behavior
                 : current.artifact?.path === record.artifact?.path))) continue;
             try {
               await this.#verifyAuditRecord(value, audit.basis, record);
@@ -1992,9 +1986,10 @@ export class DurableWorkflowService {
           }
         }
       }
-      const missing = missingAuditEvidence(audit.requirements, records, assessmentDispositionEnabled(value));
+      const covered = validAuditCommandRecords(records);
+      const missing = missingAuditEvidence(audit.requirements, covered);
       return this.#submitAuditEvent(value, key, { kind: 'evidence-collection-recorded', task: input.task, reportKey: pending.report.key,
-        basis: { ...audit.basis, generation: audit.basis.generation + 1 }, records, missing }, isCurrent);
+        basis: { ...audit.basis, generation: audit.basis.generation + 1 }, records: covered, missing }, isCurrent);
     } catch { return invalid(); }
   }
 
@@ -2054,15 +2049,18 @@ export class DurableWorkflowService {
       for (const requirement of audit.requirements.filter(item => missing.has(item.id))) {
         const proposed: DurableEvidenceCollectionArtifact[] = requirement.source === 'candidate-file' ? (requirement.paths ?? []).map(path => ({
           requirementId: requirement.id, path, source: 'candidate-file',
-        })) : requirement.source === 'task-command' ? currentFacts.flatMap(({ key, event }) => event.kind === 'implementation-self-test'
-          && equal(requirement.command, event.receipt.argv) ? [{ requirementId: requirement.id, path: '', source: 'task-command' as const, receiptId: key }] : []) : [];
+        })) : requirement.source === 'task-command' ? this.#implementationAuditReceipts(value, audit)
+          .filter(row => row.requirementId === requirement.id && row.behavior === requirement.behavior)
+          .map(({ requirementId, receiptId, case: name, behavior }) => ({
+            requirementId, path: '', source: 'task-command' as const, receiptId, case: name, ...(behavior === undefined ? {} : { behavior }),
+          })) : [];
         for (const artifact of proposed) {
           const record = await this.#recordAuditArtifact(value, audit, artifact, recorded.at).catch(() => undefined);
           if (record && record.outcome !== 'failed') { artifacts.push(artifact); verified.push(record); }
         }
       }
       const unique = [...new Map(artifacts.map(artifact => [stableJson(artifact), artifact])).values()];
-      const unresolved = missingAuditEvidence(audit.requirements, [...audit.records, ...verified], assessmentDispositionEnabled(value));
+      const unresolved = missingAuditEvidence(audit.requirements, [...audit.records, ...verified]);
       if (unique.length && !unresolved.length && !currentFacts.some(({ event }) => event.kind === 'evidence-audit-blocked'
         && sameAuditBasis(event.basis, audit.basis) && equal(event.scope.evidenceRoute?.artifacts, unique)
         && currentFacts.some(row => row.event.kind === 'blocked-scope-resumed' && row.event.evidenceAction === 'route'
@@ -2508,7 +2506,7 @@ export class DurableWorkflowService {
       const approved = currentProposalDecision(this.#ledger, value);
       if (approved && !this.#reviewMatchesProposal(bytes.bytes.toString('utf8'), approved)) return invalid();
       const planned = readVerificationPlan(input.document, bytes.bytes, task.flowId, task.verificationCapabilities,
-        implementationItems(value).filter(item => item.roleId !== task.roleId));
+        implementationItems(value).filter(item => item.roleId !== task.roleId), false, 'issue');
       const missing = planned.ok && unavailableVerification(planned.value);
       if (!missing || missing.capability !== input.capability) return invalid();
       const reason = '当前标准要求 ' + missing.capability + '，实际应用能力不可用。' + (missing.reason ?? '');
@@ -2799,7 +2797,7 @@ export class DurableWorkflowService {
     if (!observed.ok) return observed;
     const original = observed.value;
     const checked = original ? readVerificationPlan(original.ref, original.bytes, event.flowId, capabilities,
-      implementationItems(value).filter(item => item.roleId !== task.roleId), true)
+      implementationItems(value).filter(item => item.roleId !== task.roleId), true, 'issue')
       : fail('workflow-standard-original-missing', `当前正式回交未交付本次唯一预检文件 ${task.reviewWritePath}。请在新分配路径交付完整标准。`);
     const diagnostic = !checked.ok ? { code: checked.code, message: checked.message }
       : basis.proposal && original && !this.#reviewMatchesProposal(original.bytes.toString('utf8'), basis.proposal)
@@ -2970,7 +2968,7 @@ export class DurableWorkflowService {
         const standard = evidence.find(item => item.ref.path === assigned?.reviewWritePath);
         if (assigned?.verificationCapabilities && standard) {
           const plan = readVerificationPlan(standard.ref, standard.bytes, event.flowId, assigned.verificationCapabilities,
-            implementationItems(value).filter(item => item.roleId !== assigned.roleId), auditConfigured);
+            implementationItems(value).filter(item => item.roleId !== assigned.roleId), auditConfigured, 'issue');
           if (!plan.ok && input.outcome === 'accepted') return plan;
           const missing = plan.ok && unavailableVerification(plan.value);
           if (missing && !auditConfigured) {

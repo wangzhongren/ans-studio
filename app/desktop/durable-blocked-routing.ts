@@ -1,12 +1,11 @@
 import path from "node:path";
-import { stat } from "node:fs/promises";
 import { createTranslator } from "../../src/common/shared/i18n/index.ts";
 import type { RuntimeKind } from "../../src/common/shared/runtime-shared.ts";
 import { DURABLE_EVIDENCE_AUDIT_EXECUTOR } from "../../src/model/durable-workflow.ts";
 import type { DurableA11Disposition, DurableImplementationItem, DurablePendingTask, DurableProjection, DurableResult, DurableVerificationCapabilitySnapshot, DurableVerificationPlan, DurableVerificationPreflightFn } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputRequest, ImplementationSelfTestObservation } from "../../src/model/runtime.ts";
 import type { ImplementationRetestGuard } from "../../src/pipeline/orchestration/run-role.ts";
-import { implementationTestRulesText, verifyImplementationRetestInputs } from "../../src/pipeline/orchestration/durable-workflow.ts";
+import { implementationTestRulesText } from "../../src/pipeline/orchestration/durable-workflow.ts";
 import { BLOCKED_SCOPE_CARD_KIND, BLOCKED_SCOPE_REPLY_OPTION, durableDecisionProvenance, type ChiefDecisionExecutor, type DesktopCustomerInputFn } from "./customer-input.ts";
 import { a11ResumeKey, graphTurn, operationsTasks, preflightDesktopImplementationOwner, workflowTaskEffectMatches } from "./durable-workflow-a.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableHash, workspacePreparationSummary, type DesktopDurableWorkflow } from "./durable-workflow.ts";
@@ -22,19 +21,6 @@ export const A11_STOP_COMMAND = roleText.blocker.stopCommand;
 export const BLOCKED_SCOPE_REPLY_COMMAND = "/回复当前阻塞";
 const workflowDecisionT = createTranslator("zh-CN");
 
-async function unavailableA11RetestCommand(projectRoot: string, candidateOid: string, modulePaths: readonly string[],
-  requirements: DurableVerificationPlan["requirements"]): Promise<string | undefined> {
-  for (const { id, command } of requirements) {
-    if (!command) continue;
-    const result = await verifyImplementationRetestInputs(projectRoot, candidateOid, modulePaths, command);
-    if (!result.ok) return `${roleText.blocker.signedRetestRequirement[0]}${id}${roleText.blocker.signedRetestRequirement[1]}${result.message}`;
-    const entry = command[0]!;
-    if (path.isAbsolute(entry) && !(await stat(entry).catch(() => undefined))?.isFile()) {
-      return `${roleText.blocker.retestEntryUnavailable[0]}${id}${roleText.blocker.retestEntryUnavailable[1]}${entry}${roleText.blocker.retestEntryUnavailable[2]}`;
-    }
-  }
-}
-
 export async function preflightDesktopA11RetestDelivery(store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>,
   view: DurableProjection, disposition: DurableA11Disposition): Promise<string | undefined> {
   const checked = await store.readEvidence(view.projectRoot, disposition.standard.path);
@@ -46,7 +32,6 @@ export async function preflightDesktopA11RetestDelivery(store: Awaited<ReturnTyp
   const owner = operationsTasks(view).children.find(child => child.taskId === disposition.childTask.taskId
     && child.roleId === disposition.childTask.roleId && child.workOrder?.digest === disposition.workOrderDigest);
   if (!owner?.workOrder || !disposition.retest) return roleText.blocker.ownerAndOrderUnverified;
-  return unavailableA11RetestCommand(view.projectRoot, disposition.candidateOid, owner.workOrder.paths, disposition.retest.missingRequirements);
 }
 
 export async function reconcileDesktopA11Disposition(durable: DesktopDurableWorkflow, view: DurableProjection,
@@ -72,8 +57,7 @@ export async function reconcileDesktopA11Disposition(durable: DesktopDurableWork
       : prior.retest.pendingReportReview ? undefined
         : !isRuntimeKind(runtime) || runtime === "demo" || !deps.shellGate && (!deps.shellArming || !deps.shellOperatorChannel)
         ? roleText.blocker.governedShellUnassembled
-        : !deps.readDurableReports ? roleText.blocker.formalHandbackUnassembled
-          : await unavailableA11RetestCommand(projectRoot, prior.candidateOid, paths, prior.retest.missingRequirements);
+        : !deps.readDurableReports ? roleText.blocker.formalHandbackUnassembled : undefined;
     const observed = await store.observeA11Disposition(ref, prior.key,
       sameA11GitSnapshot(prior.observation, fresh) ? prior.observation : fresh, () => !!parked(), { unavailable });
     const active = parked();
@@ -264,7 +248,8 @@ export function verificationStandardPrompt(snapshot: DurableVerificationCapabili
 
 export function verificationAssessmentPrompt(plan: DurableVerificationPlan | undefined): string {
   if (!plan) return "";
-  const checks = plan.requirements.filter(item => item.stage === "A12b").map(item => `${item.id} ${item.capability}（${item.evidence.join("、")}）`);
+  const checks = plan.requirements.filter(item => item.stage === "A12b")
+    .map(item => `${item.id} ${item.capability}（${item.evidence.join("、")}）${item.behavior ? ` ${item.behavior}` : ""}`);
   return `${roleText.blocker.independentAcceptanceCriteriaInstruction[0]}${plan.standard.path}${roleText.blocker.independentAcceptanceCriteriaInstruction[1]}${plan.standard.sha256}${roleText.blocker.independentAcceptanceCriteriaInstruction[2]}${checks.join("；")}${roleText.blocker.independentAcceptanceCriteriaInstruction[3]}` +
     roleText.blocker.independentAcceptanceHandbackInstruction;
 }
@@ -369,9 +354,9 @@ export function desktopEvidenceCollectionCommandGuard(durable: DesktopDurableWor
     const context = toolCallId ? await getCurrent(turnId) : undefined;
     if (!context) return { mode: "denied" };
     const { live, order, audit, store, current } = context;
-    const requirements = audit.requirements.filter(row => order.requirementIds.includes(row.id) && row.capability === "module-shell" && row.source === "task-command" && row.command);
-    const approvedCommands = requirements.flatMap(row => row.command ? [row.command] : []);
-    if (!approvedCommands.length) return { mode: "denied" };
+    const requirements = audit.requirements.filter(row => order.requirementIds.includes(row.id)
+      && row.capability === "module-shell" && row.source === "task-command");
+    if (!requirements.length) return { mode: "denied" };
     const view = live.view;
     const modulePaths = view.assessmentDispositionEnabled
       ? (view.writeSets ?? []).filter(set => set.roleId !== order.task.roleId && view.pendingTasks?.some(task =>
@@ -383,7 +368,7 @@ export function desktopEvidenceCollectionCommandGuard(durable: DesktopDurableWor
     const workOrderDigest = durableHash(JSON.stringify(order));
     return { mode: "retest", key: `evidence-command:${order.task.taskId}:${order.basis.generation}`,
       workOrderDigest, candidateOid: order.basis.candidateOid, branch: order.basis.branch, standard: order.basis.standard,
-      modulePaths: [...new Set(modulePaths)], approvedCommands, isCurrent: current,
+      modulePaths: [...new Set(modulePaths)], isCurrent: current,
       observeGit: () => observeEvidenceCollectionGit(view, order.writePaths, store) };
   };
 }
@@ -428,7 +413,6 @@ export function desktopImplementationRetestGuard(durable: DesktopDurableWorkflow
     if (!child?.workOrder) return { mode: "denied" };
     return { mode: "retest", key: disposition.key, candidateOid: disposition.candidateOid, branch: disposition.branch,
       workOrderDigest: disposition.workOrderDigest, standard: disposition.standard,
-      approvedCommands: disposition.retest.missingRequirements.map(req => req.command),
       modulePaths: child.workOrder.paths, isCurrent, observeGit: () => observeA11Git(projectRoot) };
   };
 }

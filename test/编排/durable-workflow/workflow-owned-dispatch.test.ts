@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -34,7 +34,7 @@ async function approve(
 }
 
 for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclassified', 'evidence', 'rework', 'wrong-owner', 'scope', 'scope-revision',
-  'paired', 'paired-missing', 'paired-failed', 'paired-future', 'paired-candidate', 'paired-refresh'] as const) {
+  'historical-audited', 'historical-pending', 'paired', 'paired-missing', 'paired-failed', 'paired-future', 'paired-candidate', 'paired-refresh'] as const) {
   test(`preset A12b keeps a verified ${scenario} report and gates follow-up on the chief notification`, async t => {
     const { project, dataDir, cleanup } = await fixture(t);
     let service = new DurableWorkflowService(dataDir, process.cwd());
@@ -47,15 +47,24 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     const bytes = 'export const quit = true;\n';
     await mkdir(join(project, 'src'));
     await writeFile(join(project, file), bytes);
-    git(project, 'add', file);
+    const firstRunCase = 'cli exits';
+    const independentCase = 'cli process status';
+    const secondRunCase = 'core result';
+    const argv = ['node', '--test', 'src/cli.test.mjs'];
+    const secondArgv = ['node', '--test', 'src/core.test.mjs'];
+    await writeFile(join(project, argv[2]!), 'import test from "node:test";\n'
+      + 'test("cli exits", () => {});\n' + (scenario === 'paired-refresh' ? 'test("cli process status", () => {});\n' : ''));
+    await writeFile(join(project, secondArgv[2]!), 'import test from "node:test"; test("core result", () => {'
+      + (scenario === 'paired-failed' ? 'throw new Error("fixture failure");' : '') + '});');
+    git(project, 'add', file, argv[2]!, secondArgv[2]!);
     git(project, '-c', 'user.name=ANS test', '-c', 'user.email=ans-test@example.invalid', 'commit', '-m', 'Original owned CLI file');
     const candidateOid = git(project, 'rev-parse', 'HEAD');
-    const argv = ['node', '--test', 'test/cli.test.mjs'];
     const paired = scenario.startsWith('paired');
     const refreshPair = scenario === 'paired-refresh';
     const evidenceDisposition = scenario === 'evidence' || refreshPair;
-    const accepted = scenario === 'accepted' || scenario === 'paired';
-    const secondArgv = ['node', '--test', 'test/core.test.mjs'];
+    const historicalAudited = scenario === 'historical-audited';
+    const historical = historicalAudited || scenario === 'historical-pending';
+    const accepted = scenario === 'accepted' || scenario === 'paired' || historicalAudited;
     const criteriaText = '---\nverificationRequirements:\n  - {id: AC-1, stage: A12b, capability: module-shell, evidence: [command-receipt],'
       + ' source: task-command, behavior: Exit with stdin open, command: [node, --test, test/cli.test.mjs]}\n'
       + (refreshPair ? '  - {id: AC-2, stage: A12b, capability: module-shell, evidence: [command-receipt], source: task-command, behavior: Check CLI, command: [node, --test, test/cli.test.mjs]}\n' : '')
@@ -83,25 +92,35 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     const ops = binding('A11', 'convener', 'operations');
     const production = binding('A11', 'worker', 'original-worker', 'operations');
     const now = '2026-11-27T00:00:00.000Z';
-    const summary = 'ℹ tests 2\nℹ pass 2\nℹ fail 0';
-    if (paired) {
-      await mkdir(join(project, 'test'));
-      await writeFile(join(project, argv[2]!), 'import test from "node:test"; test("cli", () => {});');
-      await writeFile(join(project, secondArgv[2]!), 'import test from "node:test"; test("core", () => {'
-        + (scenario === 'paired-failed' ? 'throw new Error("fixture failure");' : '') + '});');
-    }
     const { NODE_TEST_CONTEXT: _testContext, ...subprocessEnv } = process.env;
     const testOptions = { cwd: project, encoding: 'utf8' as const, env: subprocessEnv };
     const second = paired ? spawnSync(process.execPath, secondArgv.slice(1), testOptions) : undefined;
     if (second) assert.equal(second.status, scenario === 'paired-failed' ? 1 : 0);
-    const raw = Buffer.from(stableJson({ argv: scenario === 'wrong-command' ? ['node', '--test', 'test/foreign.test.mjs'] : argv,
-      outcome: { exitCode: 0 }, turnId: 'collect', toolCallId: 'real-tool',
-      output: { stdout: paired ? execFileSync(process.execPath, argv.slice(1), testOptions)
-        : scenario === 'missing-summary' ? 'No result counts' : summary } }));
+    const result = spawnSync(process.execPath, argv.slice(1), testOptions);
+    assert.equal(result.status, 0);
+    const observation = (argv: readonly string[], toolCallId: string, exitCode: number, stdout: string, stderr: string) => ({
+      roleId: collector.roleId, cwd: project, argv, outcome: { exitCode }, turnId: 'collect', toolCallId,
+      reviewedBy: 'fixture-operator', writeAuditPassed: true, strictAudit: { status: 'passed', digest: digest('fixture collector audit') },
+      process: { started: true, transport: { kind: 'bundled-node', executable: process.execPath, argv: argv.slice(1) } },
+      output: { stdout, stderr, stdoutTruncated: false, stderrTruncated: false },
+    });
+    const raw = Buffer.from(stableJson(observation(scenario === 'wrong-command' ? ['node', '--test', 'test/foreign.test.mjs'] : argv,
+      'real-tool', 0, scenario === 'missing-summary' ? 'No result counts' : result.stdout, result.stderr)));
     const hash = digest(raw);
     const receipt = { path: 'ans-evidence/' + hash, sha256: hash };
     const sourceId = 'evidence-execution:' + collector.taskId + ':' + digest('real-tool');
     const secondId = 'evidence-execution:' + collector.taskId + ':' + digest('second-tool');
+    const collectionClaims = [{ requirementId: 'AC-1', receiptId: sourceId, case: firstRunCase, behavior: 'Exit with stdin open' },
+      ...(refreshPair ? [{ requirementId: 'AC-2', receiptId: sourceId, case: independentCase, behavior: 'Check CLI' }] : []),
+      ...(second && scenario !== 'paired-missing' ? [{ requirementId: refreshPair ? 'AC-2' : 'AC-1', receiptId: secondId,
+        case: secondRunCase, behavior: 'Check core' }] : [])];
+    const collectorOriginal = { version: 1, reportId: 'original-collection', status: 'completed', origin: 'submitted-report',
+      taskId: collector.taskId, summary: { text: 'Actual collector output' }, at: now,
+      source: { roleId: collector.roleId, runtime: 'claude', turnId: 'collect' },
+      evidence: collectionClaims.map(claim => ({ text: JSON.stringify({ ...claim, path: '', source: 'task-command' }) })) };
+    const collectionBytes = Buffer.from(stableJson({ report: collectorOriginal }));
+    const collectionHash = digest(collectionBytes);
+    const collectionReport = { path: 'ans-evidence/' + collectionHash, sha256: collectionHash };
     const runtimeReport = { version: 1, reportId: 'real-review-report', status: accepted ? 'completed' : 'blocked', origin: 'submitted-report',
       taskId: reviewer.taskId, summary: { text: 'Needs original evidence or a standards decision.' },
       evidence: [{ text: JSON.stringify({ requirementId: 'AC-1', evidenceIds: paired ? [digest(sourceId), digest(secondId)] : [digest(sourceId)] }) }],
@@ -110,7 +129,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     const ledger = new DurableLedger(dataDir);
     ledger.transaction(() => {
       const value = ledger.instance(ref.instanceId)!;
-      value.stepId = 'assess';
+      value.stepId = historicalAudited ? 'publish' : 'assess';
       value.entry = 14;
       value.baseline = { branch, oid: baselineOid };
       value.implementation = { kind: 'implementation-accepted', source: 'convener', stepId: 'implement', attempt: 1,
@@ -135,8 +154,10 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
         workOrder: { schema: 'implementation-work-order/v1', task: production, digest: digest('original work order'), workItemId: production.roleId,
           paths: ['src/'], standard, capabilitiesDigest: digest('original capabilities'), requirements: [], deferredChecks: [] } },
       { ...assigned(collector, 'implement'), capability: 'operations-implementation', state: 'accepted', outcome: 'accepted',
+        report: { key: 'original-collection', evidence: collectionReport },
         evidenceWorkOrder: { basis, task: collector, parentTask: ops, requirementIds: ['AC-1'], writePaths: ['docs/verification/game/evidence-owner/'] } },
-      { ...assigned(reviewer, 'assess'), capability: 'independent-assessment', state: 'pending',
+      { ...assigned(reviewer, 'assess'), capability: 'independent-assessment', state: historicalAudited ? 'accepted' : 'pending',
+        ...(historicalAudited ? { outcome: 'accepted' as const } : {}),
         reviewWritePath: reportDocument.path, evidenceAuditGeneration: 2 });
       const addFact = (key: string, input: DurableCapabilityEvent['input']) => {
         const stepId = 'implement';
@@ -146,20 +167,20 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
       addFact(sourceId, { kind: 'evidence-execution-recorded', task: collector, basis, receipt, turnId: 'collect', toolCallId: 'real-tool',
         argv, observedAt: now, exitCode: 0 });
       const record: DurableEvidenceAuditRecord = { id: digest(sourceId), requirementId: 'AC-1', source: 'task-command', sourceId,
-        sourceTask: collector, outcome: 'executed', observedAt: now };
+        sourceTask: collector, outcome: 'executed', observedAt: now,
+        ...(historical ? {} : { case: firstRunCase, behavior: 'Exit with stdin open', collectionTask: collector, collectionReport }) };
       const records = [record];
       if (second && scenario !== 'paired-missing') {
         const exitCode = second.status!;
-        const original = Buffer.from(stableJson({ argv: secondArgv, outcome: { exitCode }, turnId: 'collect', toolCallId: 'second-tool',
-          output: { stdout: second.stdout } }));
+        const original = Buffer.from(stableJson(observation(secondArgv, 'second-tool', exitCode, second.stdout, second.stderr)));
         const sha256 = digest(original);
         ledger.saveEvidence(ref.instanceId, sha256, original);
         addFact(secondId, { kind: 'evidence-execution-recorded', task: collector,
           basis: { ...basis, ...(scenario === 'paired-future' ? { generation: 3 } : {}), ...(scenario === 'paired-candidate' ? { candidateOid: baselineOid } : {}) },
           receipt: { path: 'ans-evidence/' + sha256, sha256 }, turnId: 'collect', toolCallId: 'second-tool', argv: secondArgv, observedAt: now, exitCode });
-        if (refreshPair) records.push({ ...record, id: digest('AC-2:' + sourceId), requirementId: 'AC-2' });
+        if (refreshPair) records.push({ ...record, id: digest('AC-2:' + sourceId), requirementId: 'AC-2', case: independentCase, behavior: 'Check CLI' });
         records.push({ ...record, id: digest(secondId), sourceId: secondId, requirementId: refreshPair ? 'AC-2' : 'AC-1',
-          outcome: exitCode === 0 ? 'executed' : 'failed' });
+          case: secondRunCase, behavior: 'Check core', outcome: exitCode === 0 ? 'executed' : 'failed' });
       }
       if (scenario === 'scope-revision') records.push({ id: digest('candidate-file'), requirementId: 'AC-1', source: 'candidate-file',
         sourceId: candidateOid + ':' + file, artifact: { path: file, sha256: digest(bytes) }, observedAt: now, outcome: 'recorded' });
@@ -183,6 +204,30 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
         ledger.saveEffect(ref.instanceId, { intent: { kind, key, task: reviewer, stepId: 'assess', attempt: 1, expected }, token,
           state: 'succeeded', result: { token, key, outcome: 'succeeded', evidence: 'Fixture effect', result: { turnId: 'review-turn' } } });
       }
+      const collectorKey = 'model:' + collector.taskId;
+      ledger.saveEffect(ref.instanceId, {
+        intent: { kind: 'model-send', key: collectorKey, task: collector, stepId: 'implement', attempt: 1, expected: { roleId: collector.roleId, runtime: 'claude' } },
+        token: 'collection-token', state: 'succeeded',
+        result: { key: collectorKey, token: 'collection-token', outcome: 'succeeded', result: { turnId: 'collect' }, evidence: 'Original collector turn' },
+      });
+      if (historicalAudited) {
+        const reportKey = 'report:' + runtimeReport.reportId;
+        const reportBytes = Buffer.from(stableJson({ report: runtimeReport }));
+        const reportSha = digest(reportBytes);
+        const evidence = { path: 'ans-evidence/' + reportSha, sha256: reportSha };
+        graph.tasks.find(task => task.taskId === reviewer.taskId)!.report = { key: reportKey, evidence };
+        const recordAuditFact = (key: string, source: DurableCapabilityEvent['source'], input: DurableCapabilityEvent['input']) => {
+          const event = { key, stepId: 'assess', attempt: 1, flowId: 'game', source, input };
+          ledger.saveFact(ref.instanceId, storedFact({ kind: 'capability-event', source: 'host', key, stepId: 'assess', attempt: 1, event },
+            { key, state: 'consumed' }));
+        };
+        recordAuditFact(reportKey, { roleId: reviewer.roleId, originId: 'review-turn', parentTaskId: reviewer.taskId },
+          { kind: 'task-report', task: reviewer, evidence, evidenceAuditGeneration: 2 });
+        recordAuditFact('historical-audit-closed', { roleId: 'host', originId: reviewer.taskId, parentTaskId: ref.instanceId },
+          { kind: 'task-closed', task: reviewer, outcome: 'accepted', reportKey, tipOid: candidateOid });
+        ledger.saveEvidence(ref.instanceId, reportSha, reportBytes);
+      }
+      ledger.saveEvidence(ref.instanceId, collectionHash, collectionBytes);
       ledger.saveEvidence(ref.instanceId, hash, raw);
       ledger.saveEvidence(ref.instanceId, standard.sha256, Buffer.from(criteriaText));
       ledger.save(value);
@@ -192,7 +237,20 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     const initial = service.lookup(ref)!;
     assert.equal(initial.assessmentDispositionEnabled, true);
     const audit = initial.evidenceAudit!;
+    if (historical) {
+      assert.equal(audit.state, historicalAudited ? 'audited' : 'collecting');
+      assert.equal(audit.historicalCompletion, historicalAudited ? true : undefined);
+      assert.equal((await service.verifyEvidenceAuditRelease(ref)).ok, historicalAudited);
+      return;
+    }
     if (scenario === 'wrong-command') {
+      assert.equal(audit.records[0]!.commandReceipt, undefined);
+      assert.equal(audit.state, 'collecting');
+      assert.equal(audit.missing[0]?.requirementId, 'AC-1');
+      assert.equal(service.evidenceAuditDispatchPermit(ref, reviewer).ok, false);
+      return;
+    }
+    if (scenario === 'missing-summary') {
       assert.equal(audit.records[0]!.commandReceipt, undefined);
       assert.equal(audit.state, 'collecting');
       assert.equal(audit.missing[0]?.requirementId, 'AC-1');
@@ -203,23 +261,16 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     assert.deepEqual({ argv: command.argv, exitCode: command.exitCode, candidateOid: command.candidateOid,
       generation: command.generation, executionGeneration: command.executionGeneration, receipt: command.receipt },
     { argv, exitCode: 0, candidateOid, generation: 2, executionGeneration: 1, receipt });
-    if (scenario === 'missing-summary') {
-      assert.equal(command.testSummary, undefined);
-      assert.equal(audit.state, 'collecting');
-      assert.equal(audit.missing[0]?.requirementId, 'AC-1');
-      assert.equal(service.evidenceAuditDispatchPermit(ref, reviewer).ok, false);
-      return;
-    }
     if (paired) {
-      assert.match(command.testSummary ?? '', /tests 1/);
+      assert.match(command.testSummary ?? '', refreshPair ? /tests 2/ : /tests 1/);
       if (!accepted && !refreshPair) {
         assert.equal(audit.state, 'collecting');
-        assert.deepEqual(audit.missing, [{ requirementId: 'AC-1', reason: `缺少命令 ${JSON.stringify(secondArgv)} 的有效执行回执。` }]);
+        assert.deepEqual(audit.missing, [{ requirementId: 'AC-1', reason: '缺少已签发行为「Check core」的实际通过用例及对应回执。' }]);
         assert.equal(service.evidenceAuditDispatchPermit(ref, reviewer).ok, false);
         return;
       }
       assert.deepEqual(audit.records.map(record => record.commandReceipt?.argv), refreshPair ? [argv, argv, secondArgv] : [argv, secondArgv]);
-    } else assert.equal(command.testSummary, summary);
+    } else assert.match(command.testSummary ?? '', /tests 1/);
     assert.equal(audit.state, 'ready');
     const reportKey = 'report:' + runtimeReport.reportId;
     const address = { ref, stepId: 'assess', entry: 14 };
@@ -327,7 +378,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
             outcome: { exitCode: run.status }, process: { started: true, transport: { kind: 'bundled-node', executable: process.execPath, argv: argv.slice(1) } },
             strictAudit: { status: 'passed', digest: digest('fixture audit') },
             output: { stdout: run.stdout, stderr: run.stderr, stdoutTruncated: false, stderrTruncated: false } } }, current));
-          const artifact = { requirementId: 'AC-1', path: '', source: 'task-command' as const, receiptId: fresh.key };
+          const artifact = { requirementId: 'AC-1', path: '', source: 'task-command' as const, receiptId: fresh.key, case: firstRunCase };
           const collectorReport = { ...runtimeReport, reportId: 'fresh-evidence', status: 'completed', taskId: order.task.taskId,
             source: { roleId: order.task.roleId, runtime: 'claude', turnId }, evidence: [{ text: JSON.stringify(artifact) }] };
           const evidence = unwrap(service.storeEvidence(ref, { report: collectorReport }));
@@ -592,8 +643,17 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
   const retesting = scenario.startsWith('retest');
   const prepRework = scenario === 'prep-rework';
   const defect = scenario === 'retest-defect' || scenario === 'retest-exhausted';
-  const workerFile = defect ? 'src/race/game.test.mjs' : 'src/race/game.ts';
-  const selfTestOp = defect ? '--test' : '--check';
+  const workerFile = 'src/race/game.test.mjs';
+  const selfTestOp = '--test';
+  const candidateCase = 'candidate timing reads src/race/game.test.mjs';
+  const claim = (receiptId: string, name: string) => JSON.stringify({ requirementId: 'AC-1', receiptId, case: name });
+  const { NODE_TEST_CONTEXT: _testContext, ...subprocessEnv } = process.env;
+  const run = (project: string, argv: readonly string[]) => {
+    const result = spawnSync(process.execPath, argv.slice(1), { cwd: project, encoding: 'utf8', env: subprocessEnv });
+    return { outcome: { exitCode: result.status! }, process: { started: true,
+      transport: { kind: 'bundled-node' as const, executable: process.execPath, argv: argv.slice(1) } },
+      output: { stdout: result.stdout, stderr: result.stderr, stdoutTruncated: false, stderrTruncated: false } };
+  };
   const { project, definitions, dataDir, cleanup } = await fixture(t);
   if (optedIn) await pinPathAV8(definitions);
   else await pinPathAV7(definitions);
@@ -606,8 +666,8 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
   const roleDocuments = await Promise.all(roleIds.map(role => Promise.all(['role-card.md', 'boundary.md', 'boundary.yaml']
     .map(name => write('角色卡/' + role + '/' + name, role + ' ' + name)))));
   const plan = await write('docs/scheduling/game-team-v1.md', 'Fixture approval and write sets.');
-  const criteriaText = optedIn ? `---\nverificationRequirements:\n  - {id: AC-1, stage: A11, capability: module-shell, workItemId: worker, evidence: [command-receipt], command: [node, ${selfTestOp}, ${workerFile}]}\n`
-    + (prepRework ? '  - {id: AC-1, stage: A11, capability: module-shell, workItemId: env-owner, evidence: [command-receipt], command: [node, --check, env/entry.mjs]}\n' : '')
+  const criteriaText = optedIn ? `---\nverificationRequirements:\n  - {id: AC-1, stage: A11, capability: module-shell, workItemId: worker, evidence: [command-receipt]${prepRework ? '' : `, command: [node, ${selfTestOp}, src/race/]`}}\n`
+    + (prepRework ? '  - {id: AC-1, stage: A11, capability: module-shell, workItemId: env-owner, evidence: [command-receipt], behavior: "Syntax check: env/entry.mjs"}\n' : '')
     + '  - {id: AC-1, stage: A12b, capability: workspace-browser, evidence: [browser-input, browser-screenshot]}\n---\n'
     + '```ans-criteria\nschema: ans-criteria/v1\nflowId: game\nversion: 1\nstatus: final\ncriteria:\n  - {id: AC-1, priority: P0, title: Drive the candidate}\n```\n'
     : 'Pre-approved independent criteria fixture.';
@@ -731,7 +791,7 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
     const settled = model(child, child.taskId, workerTurn);
     const contents = index === 1 && defect
       ? "import { test } from 'node:test'; import assert from 'node:assert/strict';\ntest('candidate timing', () => assert.equal(1, 2));\n"
-      : index === 1 && optedIn ? 'export const winner = 1;\n' : prepRework ? '<body onload="unsafe()">Blocked entry</body>\n' : 'Deliverable ' + index;
+      : index === 1 && optedIn ? `import test from 'node:test'; test(${JSON.stringify(candidateCase)}, () => {});\n` : prepRework ? '<body onload="unsafe()">Blocked entry</body>\n' : 'Deliverable ' + index;
     const originalWrite = prepRework && index === 0 ? unwrap(service.claimEffect(ref, {
       ...address, kind: 'task-write', key: 'file:original-entry', task: child.task,
       expected: { paths: [file], operation: 'write', contentSha256: digest(contents) },
@@ -762,26 +822,32 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
     git(project, '-c', 'user.name=ANS test', '-c', 'user.email=ans-test@example.invalid', 'commit', '-m', 'Scoped delivery ' + index, '-m', marker);
     const childOid = git(project, 'rev-parse', 'HEAD');
     unwrap(service.settleEffect(ref, { key, token: claimed.token, outcome: 'succeeded', evidence: 'Actual scoped Git commit', result: { oid: childOid, diffDigest } }));
+    let implementationEvidence: string[] = [];
     if (optedIn && index === 1 && !retesting) {
+      const testArgv = ['node', '--test', file];
+      const actual = run(project, testArgv);
+      assert.equal(actual.outcome.exitCode, 0);
       const observe = (argv: readonly string[], writeAuditPassed = true) => service.recordImplementationSelfTest(ref, { task: child.task,
         observation: { argv, roleId: child.roleId, toolCallId: 'self-check', turnId: workerTurn, cwd: project,
-          reviewedBy: 'actual-fixture-operator', outcome: { exitCode: 0 }, writeAuditPassed } }, current);
-      assert.equal((await observe(['node', '--check', file], false)).ok, false);
-      assert.equal((await observe(['node', '--check', 'env/assets.json'])).ok, false);
-      execFileSync(process.execPath, ['--check', file], { cwd: project });
-      unwrap(await observe(['node', '--check', file]));
+          reviewedBy: 'actual-fixture-operator', ...actual, writeAuditPassed } }, current);
+      assert.equal((await observe(testArgv, false)).ok, false);
+      assert.equal((await observe(['node', '--test', 'env/assets.json'])).ok, false);
+      unwrap(await observe(testArgv));
+      implementationEvidence = [claim('self-check', candidateCase)];
     }
     if (prepRework && index === 0) {
       const argv = ['node', '--check', 'env/entry.mjs'];
-      execFileSync(process.execPath, argv.slice(1), { cwd: project });
+      const actual = run(project, argv);
+      assert.equal(actual.outcome.exitCode, 0);
       unwrap(await service.recordImplementationSelfTest(ref, { task: child.task, observation: {
         argv, roleId: child.roleId, turnId: workerTurn, toolCallId: 'original-entry-test', cwd: project,
-        reviewedBy: 'fixture-operator', outcome: { exitCode: 0 }, writeAuditPassed: true,
+        reviewedBy: 'fixture-operator', writeAuditPassed: true, ...actual,
       } }, current));
+      implementationEvidence = [claim('original-entry-test', 'syntax:env/entry.mjs')];
     }
     settled();
     let reportKey = 'worker-report-' + index;
-    unwrap(await childReport(child, workerTurn, reportKey, 'Implementation ready'));
+    unwrap(await childReport(child, workerTurn, reportKey, 'Implementation ready', implementationEvidence));
     let reviewTurn = 'operations-wake-' + index;
     let settleReview = model(parent, 'a11-wake:' + child.taskId + ':report:' + reportKey, reviewTurn);
     if (retesting && index === 1) {
@@ -790,7 +856,7 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
         input: { kind: 'task-closed', task: child.task, reportKey: 'report:' + reportKey, outcome: 'accepted', tipOid: childOid } };
       const check = await service.submitCapability(ref, closeEvent, current);
       assert.equal(check.ok ? undefined : check.code, 'workflow-implementation-self-test-missing');
-      assert.deepEqual(check.ok ? undefined : check.missingImplementationTests?.map(row => row.command), [['node', selfTestOp, file]]);
+      assert.deepEqual(check.ok ? undefined : check.missingImplementationTests?.map(row => row.command), [['node', selfTestOp, 'src/race/']]);
       const observation: DurableA11GitObservation = { head: childOid, branch, indexDigest: digest(await readFile(join(project, '.git', 'index'))),
         stagedPaths: [], untrackedPaths: [], trackedDirty: false, reason: '实际候选、工作区和索引干净。', worktreeDigest: digest(childOid) };
       if (scenario === 'retest-wait') await write(criteria.path, 'Current standard drift');
@@ -907,13 +973,15 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
         assert.equal(service.lookup(ref)?.pendingTasks?.findLast(task => task.workItemId === 'worker')?.task.executionAttempt, 2);
         return;
       }
-      execFileSync(process.execPath, ['--check', file], { cwd: project });
-      const receipt = unwrap(await observe(actual));
-      assert.deepEqual(unwrap(await observe(actual)), receipt);
+      const passingRun = run(project, ['node', '--test', file]);
+      assert.equal(passingRun.outcome.exitCode, 0);
+      const observedRun = { ...actual, ...passingRun };
+      const receipt = unwrap(await observe(observedRun));
+      assert.deepEqual(unwrap(await observe(observedRun)), receipt);
       assert.equal((await childReport(child, workerTurn, 'late-old-retest', 'Old role replay.', [], 'completed', parked.key)).ok, false);
       reportKey = 'worker-retested';
       unwrap(await childReport(child, retestTurn, reportKey, 'Completed same candidate ' + childOid,
-        ['new-real-self-check'], 'completed', parked.key));
+        [claim('new-real-self-check', candidateCase)], 'completed', parked.key));
       reviewTurn = 'operations-retest-review';
       settleReview = model(parent, 'a11-wake:' + child.taskId + ':report:' + reportKey, reviewTurn);
       if (scenario === 'retest-wait') {
@@ -1151,12 +1219,14 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
     unwrap(service.settleEffect(ref, { key: commit.key, token: commit.token, outcome: 'succeeded',
       evidence: 'Fixture repair actual commit.', result: { oid: fixed, diffDigest: markers.diffDigest } }));
     const argv = ['node', '--check', 'env/entry.mjs'];
-    execFileSync(process.execPath, argv.slice(1), { cwd: project });
+    const actual = run(project, argv);
+    assert.equal(actual.outcome.exitCode, 0);
     unwrap(await service.recordImplementationSelfTest(ref, { task: repairChild.task, observation: {
       argv, roleId: repairChild.roleId, turnId: repairTurn, toolCallId: 'new-entry-self-test', cwd: project,
-      reviewedBy: 'fixture-operator', outcome: { exitCode: 0 }, writeAuditPassed: true,
+      reviewedBy: 'fixture-operator', writeAuditPassed: true, ...actual,
     } }, current));
-    unwrap(await childReport(repairChild, repairTurn, 'fixed-entry', 'New actual candidate and self-test'));
+    unwrap(await childReport(repairChild, repairTurn, 'fixed-entry', 'New actual candidate and self-test',
+      [claim('new-entry-self-test', 'syntax:env/entry.mjs')]));
     const finalTurn = 'convener-entry-fix-review';
     model(newParent, 'a11-wake:' + repairChild.taskId + ':report:fixed-entry', finalTurn)();
     unwrap(await service.submitCapability(ref, { ...repairAddress, key: 'close-entry-fix',

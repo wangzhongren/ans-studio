@@ -234,16 +234,6 @@
   },
   "blocker": {
     "stopCommand": "/停止本次工作流",
-    "signedRetestRequirement": [
-      "签发要求 ",
-      "：",
-      ""
-    ],
-    "retestEntryUnavailable": [
-      "签发要求 ",
-      " 的执行入口 ",
-      " 当前不可用。"
-    ],
     "signedCriteriaBytesUnverified": "送达前无法重新核验原签发标准的当前字节。",
     "candidateAndIndexUnverified": "送达前无法重新核验原候选及干净的实际 Git 索引和工作区。",
     "ownerAndOrderUnverified": "送达前无法核对当前补测工单和原属主。",
@@ -266,12 +256,12 @@
       "\n"
     ],
     "criteriaVerificationSchema": "正式标准保留唯一 final ans-criteria/v1 区块。在同文件 YAML 前置区写 verificationRequirements 数组。每项使用区块里的实际 id、stage（A11 或 A12b）、capability 和 evidence 数组。",
-    "criteriaPerRequirementRule": "每个条目至少一项要求，每个 P0 必须有 A12b 独立验收项。A11 项须用 workItemId 绑定实际批准的工作项；A12b 无 workItemId。需要绑定明确的模块自测命令时，可用 command 写字面 argv。",
+    "criteriaPerRequirementRule": "每个条目至少一项要求，每个 P0 必须有 A12b 独立验收项。在标准正文明确各项可观察行为。A11 项须用 workItemId 绑定实际批准的工作项，A12b 无 workItemId。标准只签业务行为、职责、证据来源与种类，可限定获批交付物路径。请省略 command、命令参数和测试文件清单。执行角色按实际工单选择适用的测试方式。",
     "approvedImplementationItems": [
       "本轮应用已核对的实施工作项：",
       "。"
     ],
-    "evidenceAuditRequirementRule": "每个 A12b 项还要写实际行为 behavior 和绑定来源 source。module-inspection 使用 candidate-file、evidence: [file] 和字面 paths；module-shell 使用 task-command、[command-receipt] 和准确 command；governed-commit 使用 candidate-commit、[git-commit]；approved-build 使用 task-command、[command-receipt, file]、准确 command 和预期产物 paths；external-execution 使用 external-session、[execution-session]。实际执行需求仍照实签发。取证由运营派原已批准角色，A12b 只读审计。\n",
+    "evidenceAuditRequirementRule": "每个 A12b 项还要写可观察行为 behavior 和绑定来源 source。module-inspection 使用 candidate-file、evidence: [file] 和交付物的字面 paths。module-shell 使用 task-command、[command-receipt]。governed-commit 使用 candidate-commit、[git-commit]。approved-build 使用 task-command、[command-receipt, file]，用 paths 指明获批预期产物。external-execution 使用 external-session、[execution-session]。A11 项也写清本工作项需要验证的行为。取证由运营派原已批准角色，A12b 只读审计。\n",
     "criteriaVerificationExample": "格式示例（替换为本标准的真实条目、行为及文件）：{id: AC-1, stage: A12b, capability: module-inspection, behavior: \"核对交付入口\", source: candidate-file, evidence: [file], paths: [src/main.js]}。",
     "frozenCriteriaLegacyEvidenceRule": "原冻结标准按原能力与证据类型核对；已退役能力只核对原账本事实。",
     "criteriaCompletionInstruction": "写完完整标准后提交 completed，evidence 列实际标准文件的裸相对路径，summary 说明要求、可用能力与限制。这里的 completed 只确认标准已编制，实际签发、实操与验收结论由后续各自核对。",
@@ -281,7 +271,7 @@
       "。实际核对 ",
       "。"
     ],
-    "independentAcceptanceHandbackInstruction": "请逐条报告当期实际结果，并引用当前候选已登记的实际物证。所有独立条目实际通过时，在正式报告 YAML 前置区以 verifiedCriteria 数组列出全部通过的实际条目 ID。",
+    "independentAcceptanceHandbackInstruction": "请逐条核对当前候选已登记的文件、Git 或执行证据。命令证据需核对真实回执中的实际通过测试名称及其对应的签发行为，说明通过结果和实际缺项。所有独立条目实际通过时，在正式报告 YAML 前置区以 verifiedCriteria 数组列出全部通过的实际条目 ID。",
     "decisionEvidenceChanged": "原标准、候选或工作流卡已变化。"
   },
   "dispatch": {
@@ -393,7 +383,7 @@
       "\n候选提交：",
       "。验收报告 YAML frontmatter 必须逐字记录 candidateOid，并以 outcome: accepted、outcome: rework 或 outcome: blocked 表达结论。"
     ],
-    "assessmentDispositionReportSchema": "\n命令证据按实际 argv、退出码、测试摘要、回执引用、候选与代次核对。取证角色可以在 A11 工单执行 A12b 签发的命令，实际来源阶段保留为 A11。按应用授予的文件路径写本轮正式报告。若本次不能通过，在报告 YAML 前置区写 disposition：缺证据用 {kind: evidence, requirements: [实际条目 ID]}；已证实的候选缺陷用 {kind: rework, paths: [实际文件路径]}；确需改已批准的验收标准或范围时用 {kind: scope, requirements: [实际条目 ID]}。在正式报告正文写实际观察和理由。未知原因如实写明，保留待处理。",
+    "assessmentDispositionReportSchema": "\n执行证据按实际 argv、退出结果、通过用例、覆盖声明、候选与代次核对。取证角色可以在 A11 工单按 A12b 签发的行为要求选择合规测试，实际来源阶段保留为 A11。按应用授予的文件路径写本轮正式报告。若本次不能通过，在报告 YAML 前置区写 disposition：缺证据用 {kind: evidence, requirements: [实际条目 ID]}；已证实的候选缺陷用 {kind: rework, paths: [实际文件路径]}；确需改已批准的验收标准或范围时用 {kind: scope, requirements: [实际条目 ID]}。在正式报告正文写实际观察和理由。未知原因如实写明，保留待处理。",
     "assessmentDispositionReportLabel": "A12b 质检回交",
     "assessmentDispositionActions": {
       "evidence": "回原取证角色补证。",
@@ -515,7 +505,7 @@
       " 的正式报告和本代证据，用 close_created_task accepted 收口。"
     ],
     "refreshAssessmentEvidence": "本轮仅补取 A12b 指出的证据，保留同一候选和正式标准。继续使用原批准的取证角色，核对回交和正式回执后收口。汇总 evidence 保留下列已接受工作项的原任务 ID 和提交 OID。",
-    "rerunAssessmentEvidence": "按当期签发命令实际补取质检指出的条目：",
+    "rerunAssessmentEvidence": "按当期签发的行为要求选择合规测试，为质检指出的条目补齐实际回执和通过用例：",
     "dispatchApprovedEvidenceCollector": [
       "",
       "派原批准取证角色 ",
@@ -548,12 +538,13 @@
       "本次批准换路的实际来源，请以原样 JSON 逐项引用：",
       "。"
     ],
+    "referenceImplementationExecution": "以下为同一候选实施回交中可引用的实际执行证据。逐项核对对应行为后，以该 JSON 登记到正式回交。",
     "evidenceOrderNoWriteScope": "本次无证据文件写域",
     "evidenceOrderWriteScope": [
       "取证写域 ",
       "。实际批准的前台命令回执由应用登记。不得修改候选、执行 Git 或签审计结论。"
     ],
-    "reportEvidenceCollection": "使用 submit_report 正式回交。evidence 逐项填写 JSON {\"requirementId\":\"条目\",\"path\":\"真实相对路径\",\"source\":\"candidate-file\"}。应用命令填 source:\"task-command\" 和工具返回的实际回执号 receiptId。回执无需文件时 path 为\"\"。缺项填写 {\"requirementId\":\"条目\",\"reason\":\"实际缺项\"}。",
+    "reportEvidenceCollection": "使用 submit_report 正式回交。文件证据继续逐项填写 JSON {\"requirementId\":\"条目\",\"path\":\"真实相对路径\",\"source\":\"candidate-file\"}，Git 证据沿原来源和候选规则。行为测试使用 {\"requirementId\":\"条目\",\"source\":\"task-command\",\"path\":\"\",\"receiptId\":\"应用真实回执号\",\"case\":\"实际通过的测试名称\"}。同一条目和来源有多项签发行为时，逐项写原 behavior 并使用可核对的通过用例。经批准的构建继续绑定实际执行和产物。缺项填写 {\"requirementId\":\"条目\",\"reason\":\"实际缺项\"}。",
     "reviewEvidenceTaskReport": [
       "",
       "\n请核对原取证任务 #",
@@ -615,9 +606,8 @@
     ],
     "repairImplementationWithinScope": "仅在当前应用工单的字面写域内解决该阻碍，保留原批准的脚本和资源约束，再按工单实际自测和正式回交。",
     "passingRetestReceipt": [
-      "",
+      "回执 ",
       "，工具调用 ",
-      "，命令 ",
       "，退出 0，写入审计通过"
     ],
     "resumeSameCandidateRetest": [
@@ -642,8 +632,9 @@
       "待补要求：\n",
       ""
     ],
-    "executeRetestsReadOnly": "在项目根使用原 run_shell 逐项执行适用自测。命令仍需原审批并通过本回合写入审计。只读查看，保留候选、Git 引用、索引及工作区。",
-    "reportActualRetests": "使用 submit_report 正式回交。在 evidence 中列出实际应用回执 ID 或工具调用 ID，在 summary 说明实际测试命令、候选、结果及限制。全部满足时回交 completed，遇到真实阻碍或测试失败时回交 blocked 并给出可核对依据。",
+    "executeRetestsReadOnly": "按工单行为自选合规测试，经原 run_shell 在项目根执行候选内属于批准模块的具体文件。实际命令仍须通过原审批、路径校验和写入审计。只读查看，保留候选、Git 引用、索引及工作区。",
+    "implementationTestCoverageEvidence": "使用 submit_report 正式回交。每个需要执行回执的条目在 evidence 放一行 JSON {\"requirementId\":\"验收项 ID\",\"receiptId\":\"应用执行回执 ID 或本回合实际工具调用 ID\",\"case\":\"回执输出中实际通过的测试名称\"}。同一条目有多项签发行为时填写原 behavior 并分别引用对应的通过用例。原文件和提交证据继续按工单列出。",
+    "reportActualRetests": "在 summary 说明实际候选、结果和限制。全部满足时回交 completed，遇到真实阻碍或测试失败时回交 blocked 并给出可核对依据。",
     "a11IndexReconciled": [
       "应用已核对工作项 ",
       " 的索引并恢复原 A11 任务 #",

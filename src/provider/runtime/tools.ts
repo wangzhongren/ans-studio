@@ -2061,7 +2061,7 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
               writeAuditPassed: strict ? processStarted && strictAudit?.status === "passed" : writeAuditPassed === true,
               ...(strictAudit ? { strictAudit: Object.freeze(strictAudit) } : {}),
               ...(failure ? { failure } : {}),
-              ...(strict && processStarted && foregroundOutcome ? { output: Object.freeze({
+              ...(processStarted && foregroundOutcome ? { output: Object.freeze({
                 stdout: foregroundOutcome.stdout, stderr: foregroundOutcome.stderr,
                 stdoutTruncated: foregroundOutcome.stdoutTruncated === true, stderrTruncated: foregroundOutcome.stderrTruncated === true,
               }) } : {}),

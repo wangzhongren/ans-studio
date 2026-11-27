@@ -131,7 +131,7 @@ export interface DurableEvidenceWorkOrder {
   parentTask: DurableTaskBinding;
   requirementIds: readonly string[];
   writePaths: readonly string[];
-  sourceReceipts?: readonly { receiptId: string; taskId: string; argv: readonly string[] }[];
+  sourceReceipts?: readonly { receiptId: string; taskId: string; argv: readonly string[]; requirementId?: string; case?: string; behavior?: string }[];
   approvedArtifacts?: readonly DurableEvidenceCollectionArtifact[];
 }
 
@@ -140,6 +140,8 @@ export interface DurableEvidenceCollectionArtifact {
   path: string;
   source: 'candidate-file' | 'task-command' | 'external-session';
   receiptId?: string;
+  case?: string;
+  behavior?: string;
 }
 
 export interface DurableEvidenceCollectionMissing {
@@ -175,6 +177,10 @@ export interface DurableEvidenceAuditRecord {
   source: 'candidate-file' | 'candidate-commit' | 'task-command';
   sourceId: string;
   sourceTask?: DurableTaskBinding;
+  case?: string;
+  behavior?: string;
+  collectionTask?: DurableTaskBinding;
+  collectionReport?: DurableEvidenceRef;
   observedAt: string;
   outcome: 'recorded' | 'executed' | 'failed';
   commandReceipt?: {
@@ -199,6 +205,7 @@ export interface DurableEvidenceAuditProjection {
   missing: readonly DurableEvidenceCollectionMissing[];
   writePaths: readonly string[];
   legacy?: true;
+  historicalCompletion?: true;
   route?: DurableEvidenceAuditRoute & { requestId: string; parentTask: DurableTaskBinding };
 }
 

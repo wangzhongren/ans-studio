@@ -620,21 +620,28 @@ export function readCollectionEvidence(references: readonly string[]): {
 } | undefined {
   const artifacts: DurableEvidenceCollectionArtifact[] = [];
   const missing: DurableEvidenceCollectionMissing[] = [];
+  const coverageText = (value: unknown): value is string =>
+    typeof value === "string" && !!value.trim() && value.length <= 256 && !/[\x00-\x1f]/.test(value);
   for (const reference of references) {
     let row: unknown;
     try { row = JSON.parse(reference); } catch { return undefined; }
     if (!row || typeof row !== "object" || Array.isArray(row)) return undefined;
     const fields = row as Record<string, unknown>;
-    const { requirementId, path, source, receiptId, reason } = fields;
+    const { requirementId, path, source, receiptId, reason, case: testCase, behavior } = fields;
     if (typeof requirementId !== "string" || !requirementId) return undefined;
     if (typeof reason === "string" && reason.trim() && Object.keys(fields).length === 2) {
       missing.push({ requirementId, reason });
       continue;
     }
+    const keys = source === "task-command" ? ["requirementId", "path", "source", "receiptId", "case", "behavior"]
+      : ["requirementId", "path", "source", "receiptId"];
     if (typeof path !== "string" || source !== "candidate-file" && source !== "task-command" && source !== "external-session"
       || receiptId !== undefined && typeof receiptId !== "string"
-      || Object.keys(fields).some(key => !["requirementId", "path", "source", "receiptId"].includes(key))) return undefined;
-    artifacts.push({ requirementId, path, source, ...(receiptId ? { receiptId } : {}) });
+      || testCase !== undefined && (!coverageText(testCase) || !receiptId)
+      || behavior !== undefined && (!coverageText(behavior) || testCase === undefined)
+      || Object.keys(fields).some(key => !keys.includes(key))) return undefined;
+    artifacts.push({ requirementId, path, source, ...(receiptId ? { receiptId } : {}),
+      ...(testCase !== undefined ? { case: testCase } : {}), ...(behavior !== undefined ? { behavior } : {}) });
   }
   return { artifacts, missing };
 }

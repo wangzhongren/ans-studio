@@ -120,7 +120,7 @@ function validateCriteriaRevision(ledger: DurableLedger, value: StoredInstance, 
   if (blockedRoutingEnabled(value) && standard.verificationCapabilities && !allowedSourceVersions) {
     const bytes = Buffer.from(content, 'utf8');
     const audit = value.definition.schema === 2 && !!value.definition.evidenceAudit;
-    const plan = readVerificationPlan({ path, sha256: digest(bytes) }, bytes, flowId, standard.verificationCapabilities, undefined, audit);
+    const plan = readVerificationPlan({ path, sha256: digest(bytes) }, bytes, flowId, standard.verificationCapabilities, undefined, audit, 'issue');
     if (!plan.ok || unavailableVerification(plan.value)) throw new Error('修订后的标准须明确实际可核验职责与证据。');
     const approved = currentProposalDecision(ledger, value);
     const header = markdownHeader(content)?.values;

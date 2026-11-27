@@ -522,7 +522,7 @@ export interface AdapterCapabilities {
 
 export type ImplementationRetestGuard = (context: { turnId: string; toolCallId: string }) => Promise<
   { mode: "ordinary" } | { mode: "denied" } | { mode: "retest"; key: string; candidateOid: string; branch: string;
-    workOrderDigest: string; standard: DurableEvidenceRef; modulePaths: readonly string[]; approvedCommands: readonly (readonly string[] | undefined)[];
+    workOrderDigest: string; standard: DurableEvidenceRef; modulePaths: readonly string[];
     isCurrent(): boolean; observeGit(): Promise<DurableA11GitObservation> }
 >;
 
@@ -2645,9 +2645,8 @@ export async function openRoleSession(
       return deny("同候选补测仅允许在原项目根使用前台命令。");
     if (matchReadonlyGit(req.argv)) return { mode: "ordinary" };
     if (!observeImplementationSelfTest) return deny("当前补测的应用回执或严格审计未装配。");
-    if (!implementationTestCommand(req.argv) || !context.approvedCommands.some(argv => argv === undefined
-      ? evidenceAuditAccess !== "collect" : argv.length === req.argv.length && argv.every((arg, index) => arg === req.argv[index]))) {
-      return deny("补测命令须匹配当前缺项的正式命令和字面 argv；可用独立只读工具核对候选。");
+    if (!implementationTestCommand(req.argv)) {
+      return deny("该前台命令不属于受治理的模块检查入口。可用独立只读工具核对候选。");
     }
     const verifyInputs = () => verifyImplementationRetestInputs(input.project.projectRoot, context.candidateOid, context.modulePaths, req.argv, context.standard);
     const checked = await verifyInputs();

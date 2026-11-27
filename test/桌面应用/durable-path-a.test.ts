@@ -8,10 +8,11 @@ import { stringify } from "yaml";
 import { createCustomerInputChannel, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS,
   type DurableCustomerAnswer, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../app/desktop/durable-document-revision.ts";
-import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, openWorkflowBlockedScopeReply, presentBlockedScopeCard,
-  verificationStandardPrompt } from "../../app/desktop/durable-blocked-routing.ts";
+import { readCollectionEvidence } from "../../app/desktop/durable-acceptance-workspace.ts";
+import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, openWorkflowBlockedScopeReply, preflightDesktopA11RetestDelivery, presentBlockedScopeCard,
+  verificationAssessmentPrompt, verificationStandardPrompt } from "../../app/desktop/durable-blocked-routing.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, DesktopDurableWorkflow, durableHash, durableTaskId, recordWorkflowNotice } from "../../app/desktop/durable-workflow.ts";
-import { closeDesktopGraphCard, evidenceRouteDelivery, nextOperationsDelivery, pendingDeliveryBlocksQueue, prepareDesktopGraphCard, requestOperationsChild,
+import { closeDesktopGraphCard, evidenceCollectionPrompt, evidenceRouteDelivery, nextOperationsDelivery, pendingDeliveryBlocksQueue, prepareDesktopGraphCard, requestOperationsChild,
   resumeDesktopGraphCard, workflowReviewProof } from "../../app/desktop/durable-workflow-a.ts";
 import type { SessionManagerDeps } from "../../app/desktop/session/contracts/deps.ts";
 import type { ActualDispatchSource, LiveSession } from "../../app/desktop/session/contracts/session-types.ts";
@@ -1264,15 +1265,16 @@ test("v10 same-candidate evidence retries retain the original approved productio
     return fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   const approvedTest = "src/engine.test.mjs";
+  const alternateTest = "src/smoke.test.mjs";
   const collectorTest = "docs/verification/dungeon/supplement.test.mjs";
   const reviewerTest = "docs/quality/reviewer.test.mjs";
-  for (const file of [approvedTest, collectorTest, reviewerTest]) {
+  for (const file of [approvedTest, alternateTest, collectorTest, reviewerTest]) {
     const full = path.join(root, file);
     await fs.mkdir(path.dirname(full), { recursive: true });
     await fs.writeFile(full, "import 'node:test';\n");
   }
   git(root, "init", "-b", "main");
-  git(root, "add", approvedTest, collectorTest, reviewerTest);
+  git(root, "add", approvedTest, alternateTest, collectorTest, reviewerTest);
   git(root, "-c", "user.name=ANS Test", "-c", "user.email=ans-test@example.invalid", "commit", "-m", "Evidence retry fixture");
   const candidateOid = git(root, "rev-parse", "HEAD");
   const ref = { projectId: "project", instanceId: "dw-evidence-retest", definitionId: "path-a", definitionVersion: 10,
@@ -1292,7 +1294,12 @@ test("v10 same-candidate evidence retries retain the original approved productio
       schema: "implementation-work-order/v1", digest: "d".repeat(64), capabilitiesDigest: "e".repeat(64), requirements: [], deferredChecks: [] } };
   const collecting: DurablePendingTask = { task: collector, taskId: collector.taskId, roleId: collector.roleId, stepId: "implement", attempt: 2,
     flowId: dispatch.flowId, capability: "operations-implementation", state: "pending", dispatch, evidenceWorkOrder: order };
-  const command = ["node", "--test", approvedTest];
+  const caption = evidenceCollectionPrompt({ ...collecting, evidenceWorkOrder: { ...order,
+    sourceReceipts: [{ receiptId: "actual-receipt", taskId: worker.taskId, requirementId: "AC-1",
+      case: "locks the opened route", behavior: "打开路线后锁定", argv: ["node", "--test", approvedTest] }] } });
+  assert.match(caption, /"receiptId":"actual-receipt","case":"locks the opened route","behavior":"打开路线后锁定"/);
+  assert.doesNotMatch(caption, /engine\.test\.mjs/);
+  const command = ["node", "--test", "src/"];
   let view: DurableProjection = { ref, schema: 2, projectRoot: root, definitionName: "Path A", stepId: "implement", stepName: "A11", attempt: 2,
     action: "operations-implementation", status: "waiting", engine: "healthy", pendingFacts: 0, metadata: { runtime: "claude" },
     flowId: dispatch.flowId, assessmentDispositionEnabled: true, implementationItems: [], pendingTasks: [accepted, collecting],
@@ -1300,7 +1307,7 @@ test("v10 same-candidate evidence retries retain the original approved productio
       { roleId: "independent-reviewer", paths: ["docs/quality/"] }],
     evidenceAudit: { basis, collector, state: "collecting", records: [], missing: [], writePaths: order.writePaths,
       requirements: [{ id: "AC-1", stage: "A12b", capability: "module-shell", source: "task-command", evidence: ["command-receipt"],
-        command, paths: [collectorTest, reviewerTest] }] } };
+        paths: [collectorTest, reviewerTest] }] } };
   const turnId = "evidence-turn";
   const intent = { key: `model:${collector.taskId}`, kind: "model-send", stepId: "implement", attempt: 2, task: collector };
   const lifetime = new AbortController();
@@ -1317,14 +1324,32 @@ test("v10 same-candidate evidence retries retain the original approved productio
     view = { ...view, implementationItems };
     const permit = await guard(invocation);
     if (permit.mode !== "retest") assert.fail("Expected current collector strict retest");
-    assert.deepEqual(permit.approvedCommands, [command]);
+    assert.equal("approvedCommands" in permit, false);
     assert.deepEqual(permit.modulePaths, ["src/"]);
-    assert.equal((await verifyImplementationRetestInputs(root, candidateOid, permit.modulePaths, command)).ok, true);
+    assert.equal((await verifyImplementationRetestInputs(root, candidateOid, permit.modulePaths, command)).ok, false);
+    assert.equal((await verifyImplementationRetestInputs(root, candidateOid, permit.modulePaths, ["node", "--test", approvedTest])).ok, true);
+    assert.equal((await verifyImplementationRetestInputs(root, candidateOid, permit.modulePaths, ["node", "--test", alternateTest])).ok, true);
     assert.equal((await verifyImplementationRetestInputs(root, candidateOid, permit.modulePaths, ["node", "--test", collectorTest])).ok, false);
     assert.equal((await verifyImplementationRetestInputs(root, candidateOid, permit.modulePaths, ["node", "--test", reviewerTest])).ok, false);
   }
   view = { ...view, evidenceAudit: { ...view.evidenceAudit!, basis: { ...basis, generation: basis.generation + 1 } } };
   assert.deepEqual(await guard(invocation), { mode: "denied" });
+});
+
+test("A12b collection accepts bounded case and behavior only for actual command evidence", () => {
+  const execution = { requirementId: "AC-1", source: "task-command", path: "", receiptId: "actual-receipt",
+    case: "locks the opened route", behavior: "打开路线后锁定" };
+  const file = { requirementId: "AC-2", source: "candidate-file", path: "src/main.mjs" };
+  const missing = { requirementId: "AC-3", reason: "现有输出缺少对应结果" };
+  const read = (rows: object[]) => readCollectionEvidence(rows.map(row => JSON.stringify(row)));
+  assert.deepEqual(read([execution, file, missing]), { artifacts: [execution, file], missing: [missing] });
+  const { case: _testCase, behavior: _behavior, ...legacy } = execution;
+  assert.deepEqual(read([legacy]), { artifacts: [legacy], missing: [] });
+  for (const invalid of [{ ...file, case: "伪证据" }, { ...missing, behavior: "不属于缺项" },
+    { ...execution, case: "x".repeat(257) }, { ...execution, case: "测试\n名称" },
+    { ...execution, case: undefined }, { ...execution, receiptId: "" }, { ...execution, extra: true }]) {
+    assert.equal(read([invalid]), undefined);
+  }
 });
 
 test("A11 keeps one write lane and resumes the same operations parent from child facts", async () => {
@@ -1448,12 +1473,13 @@ test("A11 delivers the approved work order and admits retest observations only f
     capability: "operations-implementation", state: "pending", dispatch: { actor: "application", flowId, text: "Current parent" } };
   const raw = "优先用可用的真实浏览器预览和公开键盘 W/S/A/D/P，从新局同一 session ID 真实驾驶 CP1→CP2→CP3→FINISH 三圈；分阶段保存 0/3、1/3、2/3、3/3 的截图、实际按下/松开及 P 停/续操作记录，报告可复现的短路线。";
   const paths = ["test/race-qa/"];
-  const expectedCommand = ["node", "--test", "test/race-qa/rules.test.js"];
+  const oldCommand = ["node", "--test", "test/race-qa/original.test.js"];
+  const expectedCommand = ["node", "--test", "test/race-qa/alternate.test.js"];
   const child: DurablePendingTask = { ...parent, task: childTask, taskId: childTask.taskId, roleId, baseOid: "b".repeat(40),
     workItemId: roleId, modulePaths: paths, dispatch: { actor: "application", flowId, text: raw },
     workOrder: { schema: "implementation-work-order/v1", digest: "c".repeat(64), task: childTask, workItemId: roleId, paths,
       standard: { path: "docs/quality/racing-criteria-v1.md", sha256: "d".repeat(64) }, capabilitiesDigest: "e".repeat(64),
-      requirements: [{ id: "AC-2", stage: "A11", capability: "module-shell", evidence: ["command-receipt"], workItemId: roleId, command: expectedCommand }],
+      requirements: [{ id: "AC-2", stage: "A11", capability: "module-shell", evidence: ["command-receipt"], workItemId: roleId, command: oldCommand, behavior: "接受合法路线" }],
       deferredChecks: [{ id: "AC-4", stage: "A12b", capability: "workspace-browser", evidence: ["browser-input", "browser-screenshot"] }] } };
   let live: DurableProjection = { ref, schema: 2, projectRoot, stepId, attempt: 2, flowId, pendingTasks: [parent, child], status: "waiting", engine: "healthy",
     pendingFacts: 0, definitionName: "Path A", stepName: "A11", metadata: { runtime: "claude" }, action: "operations-implementation",
@@ -1482,7 +1508,8 @@ test("A11 delivers the approved work order and admits retest observations only f
   const outgoing = nextOperationsDelivery(store, live, false);
   assert.equal(outgoing?.task.taskId, childTask.taskId);
   assert.match(outgoing.text, /工单 SHA-256/);
-  assert.match(outgoing.text, /node[\s\S]*rules\.test\.js/);
+  assert.match(outgoing.text, /AC-2[\s\S]*接受合法路线[\s\S]*"requirementId"[\s\S]*"receiptId"[\s\S]*"case"/);
+  assert.doesNotMatch(outgoing.text, /original\.test\.js/);
   assert.match(outgoing.text, /git commit[\s\S]*模块自测继续经原 run_shell/);
   assert.doesNotMatch(outgoing.text, /只运行前述受限 Git 命令/);
   assert.match(outgoing.text, /运营按签发标准派工取证，A12b 审计 AC-4/);
@@ -1541,7 +1568,8 @@ test("A11 delivers the approved work order and admits retest observations only f
   assert.equal(observations, 1);
   const wake = nextOperationsDelivery(store, live, false);
   assert.equal(wake?.wake?.key, "a11-resume:retest");
-  assert.match(wake.text, /AC-2[\s\S]*node[\s\S]*rules\.test\.js/);
+  assert.match(wake.text, /AC-2[\s\S]*接受合法路线[\s\S]*"requirementId"[\s\S]*"receiptId"[\s\S]*"case"/);
+  assert.doesNotMatch(wake.text, /original\.test\.js/);
   assert.doesNotMatch(wake.text, /git add|git commit|落实实际产物/);
   assert.equal(pendingDeliveryBlocksQueue(live, wake.wake.key, { queued: true }), false);
   assert.equal(pendingDeliveryBlocksQueue(live, wake.wake.key, { queued: false }), true);
@@ -1554,7 +1582,8 @@ test("A11 delivers the approved work order and admits retest observations only f
     token: acknowledged.token, state: "succeeded", result: acknowledged } as DurableEffectRecord;
   const strict = await guard(context);
   assert.equal(strict.mode, "retest");
-  assert.deepEqual(strict.approvedCommands, [expectedCommand]);
+  assert.equal("approvedCommands" in strict, false);
+  assert.deepEqual(strict.modulePaths, paths);
   await observe({ ...facts, writeAuditPassed: false, reviewedBy: "", outcome: { ...facts.outcome, exitCode: 1 } });
   assert.equal(observations, 2);
   assert.deepEqual(await guard({ ...context, turnId: "original-worker" }), { mode: "denied" });
@@ -1590,11 +1619,70 @@ test("A12a preflight only advertises current allowed capabilities and verified i
   assert.equal(active.status.find(item => item.capability === "external-execution")?.status, "unavailable");
   assert.equal(active.status.find(item => item.capability === "approved-build")?.status, "unavailable");
   assert.ok(active.status.every(item => !item.capability.startsWith("workspace-")));
-  assert.match(verificationStandardPrompt(active), /只读审计/);
+  const standardPrompt = verificationStandardPrompt(active);
+  assert.match(standardPrompt, /省略 command、命令参数和测试文件清单/);
+  assert.match(standardPrompt, /module-shell 使用 task-command、\[command-receipt\]/);
+  assert.match(standardPrompt, /只读审计/);
+  const auditPrompt = verificationAssessmentPrompt({ standard: { path: input.path, sha256: "d".repeat(64) }, capabilities: active,
+    capabilitiesDigest: "e".repeat(64), requirements: [
+      { id: "AC-1", stage: "A12b", capability: "module-shell", source: "task-command", evidence: ["command-receipt"],
+        behavior: "开始合法路线", command: ["node", "--test", "legacy.test.js"] },
+      { id: "AC-1", stage: "A12b", capability: "module-shell", source: "task-command", evidence: ["command-receipt"],
+        behavior: "拒绝跨路线" },
+    ] });
+  assert.match(auditPrompt, /开始合法路线[\s\S]*拒绝跨路线[\s\S]*实际通过测试名称/);
+  assert.doesNotMatch(auditPrompt, /legacy\.test\.js/);
   const reassessed = unwrap(await desktopVerificationPreflight(deps, "claude")({ ...input, stage: "A12b", path: "docs/quality/racing-report-v1.md" }));
   assert.equal(reassessed.stage, "A12b");
   assert.equal(reassessed.status.find(item => item.capability === "workspace-browser")?.status, "unavailable");
   assert.equal((await desktopVerificationPreflight(deps, "claude")({ ...input, roleId: "other" })).ok, false);
+});
+
+test("sending a historical A11 retest preserves candidate and criteria checks without validating its old directory command", async t => {
+  const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "ans-a11-history-preflight-"));
+  t.after(() => fs.rm(projectRoot, { recursive: true, force: true }));
+  const criteriaPath = "docs/quality/criteria.md";
+  const branch = "ans/task/history";
+  const historicText = "command: [node, --test, src/]\n";
+  await fs.mkdir(path.join(projectRoot, "docs/quality"), { recursive: true });
+  await fs.mkdir(path.join(projectRoot, "src"));
+  await fs.writeFile(path.join(projectRoot, criteriaPath), historicText);
+  await fs.writeFile(path.join(projectRoot, "src/check.test.mjs"), "import 'node:test';\n");
+  await fs.writeFile(path.join(projectRoot, ".gitignore"), ".ans/\n");
+  git(projectRoot, "init", "-b", branch);
+  git(projectRoot, "config", "core.autocrlf", "false");
+  git(projectRoot, "add", criteriaPath, "src/check.test.mjs", ".gitignore");
+  git(projectRoot, "-c", "user.name=ANS Test", "-c", "user.email=ans-test@example.invalid", "commit", "-m", "Frozen work order");
+  const candidateOid = git(projectRoot, "rev-parse", "HEAD");
+  const ref = { projectId: "project", instanceId: "history", definitionId: "path-a", definitionVersion: 11,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const parentTask: DurableTaskBinding = { taskId: "operator", roleId: "convener", parentTaskId: ref.instanceId, stage: "A11",
+    stageAttempt: 1, executionAttempt: 1 };
+  const childTask = { ...parentTask, taskId: "author", roleId: "engine", parentTaskId: parentTask.taskId };
+  const dispatch = { actor: "application" as const, flowId: "racing", text: "Original task" };
+  const standard = { path: criteriaPath, sha256: durableHash(historicText) };
+  const requirements = [{ id: "AC-1", stage: "A11", capability: "module-shell", evidence: ["command-receipt"],
+    command: ["node", "--test", "src/"] }] as const;
+  const parent: DurablePendingTask = { task: parentTask, taskId: parentTask.taskId, roleId: parentTask.roleId, stepId: "implementation",
+    attempt: 1, flowId: dispatch.flowId, capability: "operations-implementation", state: "pending", dispatch };
+  const order = { schema: "implementation-work-order/v1" as const, digest: "b".repeat(64), task: childTask,
+    workItemId: "engine", paths: ["src/"], standard, capabilitiesDigest: "c".repeat(64), requirements, deferredChecks: [] };
+  const child: DurablePendingTask = { ...parent, task: childTask, taskId: childTask.taskId, roleId: childTask.roleId,
+    workItemId: "engine", workOrder: order, modulePaths: order.paths };
+  const disposition: NonNullable<DurableProjection["a11Disposition"]> = { state: "resumed", key: "old-retest", entry: 1, generation: 2,
+    childTask, parentTask, workOrderDigest: order.digest, standard, standardState: "verified", candidateOid, baseOid: candidateOid,
+    branch, commitEffectKey: "original-commit", childReport: { key: "report", evidence: { path: "report", sha256: "a".repeat(64) } },
+    governanceDigest: "d".repeat(64), observation: { stagedPaths: [], trackedDirty: false, reason: "clean" }, retest: { missingRequirements: requirements } };
+  const view: DurableProjection = { ref, schema: 2, projectRoot, action: "operations-implementation", stepName: "A11", stepId: parent.stepId,
+    attempt: 1, status: "waiting", engine: "healthy", definitionName: "Path A", flowId: parent.flowId,
+    pendingFacts: 0, metadata: {}, a11Disposition: disposition, pendingTasks: [parent, child] };
+  const store = { readEvidence: async (root: string, file: string) => ({ ok: true, value: { path: file,
+    sha256: durableHash(await fs.readFile(path.join(root, file), "utf8")) } }) } as unknown as Awaited<ReturnType<DesktopDurableWorkflow["store"]>>;
+  assert.equal(await preflightDesktopA11RetestDelivery(store, view, disposition), undefined);
+  assert.match(await preflightDesktopA11RetestDelivery(store, { ...view, pendingTasks: [parent] }, disposition) ?? "", /原属主/);
+  assert.match(await preflightDesktopA11RetestDelivery(store, view, { ...disposition, candidateOid: "0".repeat(40) }) ?? "", /原候选/);
+  await fs.writeFile(path.join(projectRoot, criteriaPath), historicText + "\n");
+  assert.match(await preflightDesktopA11RetestDelivery(store, view, disposition) ?? "", /标准的当前字节/);
 });
 
 test("R15 scope card persists its current allowed choice and refuses drifting evidence", async () => {

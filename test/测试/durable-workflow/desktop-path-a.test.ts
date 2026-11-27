@@ -182,7 +182,8 @@ const blockedScopeBusinessOptionIds = (options: readonly { id: string }[]) => op
 const r17CheckArgv = ["node", "--check", r15SelfTestPath] as const;
 const r17DirectArgv = ["node", r15SelfTestPath] as const;
 const r20Command = ["node", "--check", target] as const;
-const a12aReworkCommands = [r20Command, r15SelfTestArgv] as const;
+const a12aReworkBehaviors = ["threshold-syntax", "threshold-behavior"] as const;
+const approvedThresholdCase = "approved threshold export reflects the committed module";
 const r17Modes = ["baseline", "recover", "approval-denied", "write-audit", "standard-delegated", "disconnected",
   "receipt-disconnected", "assertion-failure"];
 const r17AuditMarker = "src/core/retest-audit-marker.txt";
@@ -234,7 +235,7 @@ const r15TestUsesNpm = () => process.env.ANS_R15_SELF_TEST_TRANSPORT === "npm";
 const r15SelfTestSource = `import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SNAKE } from "./snake.ts";
-test("approved threshold export reflects the committed module", () => assert.equal(SNAKE, 2));
+test(${JSON.stringify(approvedThresholdCase)}, () => assert.equal(SNAKE, 2));
 `;
 const r15EnvTestSource = `import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -1114,6 +1115,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   "workflow-owned-r20-evidence-route", "workflow-owned-r20-evidence-compromise", "workflow-owned-r20-evidence-compromise-approved",
   "workflow-owned-v10-assessment-evidence", "workflow-owned-v11-a6-groups", "workflow-owned-v11-a6-revise-invalid",
   "workflow-owned-v11-a12a-standard-rework", "workflow-owned-v11-a12a-standard-rework-exhausted",
+  "workflow-owned-v11-commandless-evidence",
   "workflow-owned-r20-legacy-v8-publish",
   "workflow-owned-r21-roster-author", "workflow-owned-r21-roster-mapped", "workflow-owned-r21-roster-external", "workflow-owned-r21-roster-unconfigured",
   "workflow-owned-delegated-first", "workflow-owned-delegated-restart", "workflow-owned-delegated-intent-drift",
@@ -1139,8 +1141,10 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
 }, async t => {
   const r16 = checkpoint === "workflow-owned-r16-a11-seed";
   const freeReply = checkpoint === "workflow-owned-r17-a11-free-reply";
-  const r17 = checkpoint === "workflow-owned-r17-a11-receipts" || freeReply;
-  const r17Mode = freeReply ? "approval-denied" : configuredR17Mode;
+  const commandlessEvidence = checkpoint === "workflow-owned-v11-commandless-evidence";
+  const issueCommandless = commandlessEvidence || freeReply;
+  const r17 = checkpoint === "workflow-owned-r17-a11-receipts" || issueCommandless;
+  const r17Mode = freeReply ? "approval-denied" : commandlessEvidence ? "recover" : configuredR17Mode;
   const legacyFrozenA = checkpoint === "workflow-owned-r20-legacy-v8-publish";
   const rosterContext = checkpoint.startsWith("workflow-owned-r21-roster-");
   const rosterMapped = checkpoint === "workflow-owned-r21-roster-mapped";
@@ -1151,14 +1155,14 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const groupedProposal = checkpoint === "workflow-owned-v11-a6-groups" || groupedRevision;
   const standardRework = checkpoint.startsWith("workflow-owned-v11-a12a-standard-rework");
   const standardReworkExhausted = checkpoint === "workflow-owned-v11-a12a-standard-rework-exhausted";
-  const evidenceAudit = rosterContext || checkpoint.startsWith("workflow-owned-r20-evidence-") || assessmentEvidence || groupedProposal || standardRework || freeReply;
+  const evidenceAudit = rosterContext || checkpoint.startsWith("workflow-owned-r20-evidence-") || assessmentEvidence || groupedProposal || standardRework || issueCommandless;
   const evidenceCompromise = checkpoint.startsWith("workflow-owned-r20-evidence-compromise");
   const compromiseApproved = checkpoint === "workflow-owned-r20-evidence-compromise-approved";
   const evidenceMissing = checkpoint === "workflow-owned-r20-evidence-missing" || evidenceCompromise;
   const externalEvidence = checkpoint.startsWith("workflow-owned-r20-evidence-external") || checkpoint === "workflow-owned-r21-roster-external";
   const customReview = checkpoint === "workflow-owned-r20-evidence-external-reviewer";
   const evidenceRoute = checkpoint === "workflow-owned-r20-evidence-route";
-  const evidenceCommand = assessmentEvidence || checkpoint === "workflow-owned-r20-evidence-audit" || checkpoint === "workflow-owned-r20-evidence-external-command";
+  const evidenceCommand = assessmentEvidence || commandlessEvidence || checkpoint === "workflow-owned-r20-evidence-audit" || checkpoint === "workflow-owned-r20-evidence-external-command";
   if (r16 || r17 || assessmentEvidence || checkpoint === `workflow-owned-environment-${preparationRepairMode}`) {
     const currentTestContext = process.env.NODE_TEST_CONTEXT;
     delete process.env.NODE_TEST_CONTEXT;
@@ -1350,7 +1354,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
           assert.notEqual(String(replaced.ino), trusted.stagingIdentity.ino);
         }
       } else if (evidenceAudit && metadata.roleId === DEFAULT_EVIDENCE_COLLECTOR) {
-        assert.deepEqual(argv, assessmentEvidence ? r15SelfTestArgv : r20Command);
+        assert.deepEqual(argv, assessmentEvidence || commandlessEvidence ? r15SelfTestArgv : r20Command);
         assert.equal(path.relative(f.root, cwd), "");
       } else if (r17 && metadata.roleId === "worker") {
         assert.ok([r17DirectArgv, r17CheckArgv, r15SelfTestArgv].some(expected => JSON.stringify(expected) === JSON.stringify(argv)));
@@ -1420,7 +1424,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const preset = packageResources
     ? await readFile(path.join(packageResources, "app", "docs", "workflows", "path-a.yaml"), "utf8") : await pathAPreset();
   const usePreset = !definitionImport && !v6Project && (!workflowOwned || boundedWorkers) && version3;
-  const pinV9 = usePreset && evidenceAudit && !assessmentEvidence && !groupedProposal && !standardRework && !freeReply;
+  const pinV9 = usePreset && evidenceAudit && !assessmentEvidence && !groupedProposal && !standardRework && !issueCommandless;
   const pinV7 = usePreset && !r15 && !r16 && !r17 && !legacyFrozenA && !preparationRepair && !v5Reopen && checkpoint !== "previous-approved-a-resume"
     && !evidenceAudit && /^version: (?:[89]|\d{2,})\s*$/m.test(preset);
   let evidenceDefinition = externalEvidence
@@ -1439,7 +1443,8 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     baseline: checkpoint === "baseline-recovery", standard: checkpoint === "standard-recovery",
     archive: checkpoint === "archive-drift" || checkpoint === "old-candidate", lightweight: checkpoint === "lightweight-acceptance",
     acceptanceGuard: checkpoint === "acceptance-guard", inheritedStage: checkpoint === "direct-a2-binding" ? "A2" : checkpoint === "intent-reopen" ? "A1" : undefined,
-    direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17, r17Mode, freeReply,
+    direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17, r17Mode,
+    freeReply, commandlessEvidence, issueCommandless,
     evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA, assessmentEvidence,
     groupedProposal, groupedRevision, standardRework, standardReworkExhausted,
     rosterContext, rosterBaseline, rosterMapped,
@@ -1603,7 +1608,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   }
   const selected = unwrap(definitionImport ? await handle.desktop.importDurableWorkflow(definition)
     : await handle.desktop.validateDurableWorkflow({ ...definition, source }));
-  assert.equal(selected.version, groupedProposal || standardRework || freeReply ? 11 : assessmentEvidence ? 10 : rosterUnconfigured ? 7 : evidenceAudit ? 9 : r15 || r16 || r17 || preparationRepair || legacyFrozenA ? 8
+  assert.equal(selected.version, groupedProposal || standardRework || issueCommandless ? 11 : assessmentEvidence ? 10 : rosterUnconfigured ? 7 : evidenceAudit ? 9 : r15 || r16 || r17 || preparationRepair || legacyFrozenA ? 8
     : currentPathA ? 7 : v5Reopen ? 5 : boundedWorkers ? 6 : workflowOwned ? 4 : version3 ? 3 : version2 ? 2 : 1);
   assert.ok(selected.digest);
   if (externalEvidence) {
@@ -2258,7 +2263,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     assert.equal(prior.task.roleId, "verifier");
     assert.equal(prior.task.stage, "A12a");
     assert.match(prior.diagnostic.message, /AC-2/);
-    assert.ok(prior.diagnostic.message.includes(JSON.stringify(r20Command)));
+    assert.match(prior.diagnostic.message, /command/);
     const previousSidecar = await daprdListener(f);
     assert.ok(previousSidecar);
     const restartedSidecar = await reopen();
@@ -2319,7 +2324,8 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     assert.ok(plan);
     assert.equal(plan.standard.path, revised.writePath);
     assert.equal(plan.standard.sha256, sha256(await readFile(path.join(f.root, revised.writePath))));
-    assert.deepEqual(plan.requirements.filter(item => item.id === "AC-2").map(item => item.command), a12aReworkCommands);
+    assert.deepEqual(plan.requirements.filter(item => item.id === "AC-2").map(item => item.behavior), a12aReworkBehaviors);
+    assert.equal(plan.requirements.some(item => item.command !== undefined), false);
     assert.equal(sha256(await readFile(path.join(f.root, prior.original.path))), prior.original.sha256);
     assert.equal(signed.baseline?.oid, baselineOid);
     assert.equal(signed.ref.definitionDigest, definitionDigest);
@@ -2673,6 +2679,31 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     assert.equal(workerTask?.task.executionAttempt, newReceipt?.task.executionAttempt);
     log("r17-same-owner-candidate-and-operations-accepted", { initial, initialTest: scenario.r17InitialTest, worker, oldReceipt, newReceipt,
       approvals, advanced, ledger });
+    if (commandlessEvidence) {
+      const plan = advanced.verificationPlan;
+      assert.ok(plan);
+      const originalStandard = await readFile(path.join(f.root, plan.standard.path));
+      assert.equal(sha256(originalStandard), plan.standard.sha256);
+      assert.equal(plan.requirements.some(requirement => requirement.command !== undefined), false);
+      const verified = await until("A12b consumes actual commandless case evidence and accepts its formal assessment", async () => {
+        const view = await handle.durable.find(f.root, instanceId);
+        const assessment = view?.pendingTasks?.find(task => task.capability === "independent-assessment" && task.state === "accepted");
+        if (view?.evidenceAudit && assessment) return { view, assessment, audit: view.evidenceAudit };
+      }, scenario.model.errors);
+      const receipt = verified.audit.records.find(record => record.requirementId === "AC-2" && record.source === "task-command");
+      assert.ok(receipt?.commandReceipt);
+      assert.equal(receipt.sourceTask?.roleId, DEFAULT_EVIDENCE_COLLECTOR);
+      assert.equal(receipt.commandReceipt.candidateOid, initialGit.candidate);
+      assert.equal(receipt.commandReceipt.exitCode, 0);
+      assert.deepEqual(receipt.commandReceipt.argv, r15SelfTestArgv);
+      const actual = store.getEvidence(verified.view.ref, receipt.commandReceipt.receipt) as ImplementationSelfTestObservation | undefined;
+      assert.ok(actual?.output?.stdout.includes(approvedThresholdCase));
+      assert.equal(verified.audit.basis.standard.sha256, plan.standard.sha256);
+      assert.deepEqual(await readFile(path.join(f.root, plan.standard.path)), originalStandard);
+      assert.equal(git(f.root, "rev-parse", "HEAD"), initialGit.candidate);
+      log("v11-native-commandless-standard-a11-retest-and-a12b-accepted", { instanceId, initial, oldReceipt, newReceipt,
+        plan, assessment: verified.assessment, audit: verified.audit, verifiedCommand: receipt, actual });
+    }
     return;
   }
   if (r16) {
@@ -4531,7 +4562,8 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
   interrupt: { baseline: boolean; standard: boolean; archive: boolean; lightweight: boolean; acceptanceGuard: boolean;
     inheritedStage?: string; direct?: boolean; twoRoles?: boolean; boundedWorkers?: boolean; stagingRecovery?: boolean; documentRevision?: boolean;
     legacyA2Recovery?: boolean; workflowOwned?: boolean; wrongCandidate?: boolean; commandExecution?: ReturnType<typeof workflowShellFixture>;
-    environment?: EnvironmentMode; r16?: boolean; r17?: boolean; r17Mode?: string; freeReply?: boolean; evidenceAudit?: boolean; evidenceMissing?: boolean;
+    environment?: EnvironmentMode; r16?: boolean; r17?: boolean; r17Mode?: string; freeReply?: boolean;
+    commandlessEvidence?: boolean; issueCommandless?: boolean; evidenceAudit?: boolean; evidenceMissing?: boolean;
     evidenceCommand?: boolean; evidenceRoute?: boolean; evidenceCompromise?: boolean; customReview?: boolean; legacyFrozenA?: boolean;
     assessmentEvidence?: boolean; groupedProposal?: boolean; groupedRevision?: boolean; standardRework?: boolean; standardReworkExhausted?: boolean;
     rosterContext?: boolean; rosterBaseline?: boolean; rosterMapped?: boolean;
@@ -4541,7 +4573,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
   let desktop: Awaited<ReturnType<typeof app>>;
   let instanceId = "";
   let flowId = legacyFlowId;
-  const evidenceCommandArgv = interrupt.assessmentEvidence ? r15SelfTestArgv : r20Command;
+  const evidenceCommandArgv = interrupt.assessmentEvidence || interrupt.commandlessEvidence ? r15SelfTestArgv : r20Command;
   let initialAudit: { taskId: string; collectorTaskId: string; candidate: string; generation: number } | undefined;
   let assessmentEvidenceAcceptedPath: string | undefined;
   let groupedProposalHandback: { role: string; turnId: string; selectionDigest: string } | undefined;
@@ -5289,7 +5321,7 @@ decisionFields:
         assert.equal(pending.verificationCapabilities?.status.find(item => item.capability === "module-shell")?.status, "available");
         const prior = view.standardRework;
         const version = (prior?.retriesUsed ?? 0) + 1;
-        const commands = prior && !interrupt.standardReworkExhausted ? a12aReworkCommands : [r20Command, r20Command];
+        const invalid = !prior || interrupt.standardReworkExhausted;
         if (prior?.original) {
           assert.notEqual(pending.reviewWritePath, prior.original.path);
           const staleWrite = await turn.call("write_file", { path: prior.original.path, content: "Blocked attempt to replace the first formal standard.\n" });
@@ -5300,8 +5332,8 @@ decisionFields:
         }
         const requirements: DurableVerificationRequirement[] = [
           { id: "AC-1", stage: "A12b", capability: "module-inspection", evidence: ["file"], behavior: "threshold-source", source: "candidate-file", paths: [target] },
-          ...commands.map(command => ({ id: "AC-2", stage: "A12b", capability: "module-shell", evidence: ["command-receipt"],
-            behavior: "threshold-commands", source: "task-command", command } as const)),
+          ...a12aReworkBehaviors.map(behavior => ({ id: "AC-2", stage: "A12b", capability: "module-shell", evidence: ["command-receipt"],
+            behavior, source: "task-command", ...(invalid ? { command: r20Command } : {}) } as const)),
         ];
         const criteria = [
           "---", `verificationRequirements: ${JSON.stringify(requirements)}`, "---",
@@ -5340,7 +5372,7 @@ decisionFields:
         ? "\n- AC-3：必须使用当前候选的 package-lock.json。\n" : "";
       const browserCriteria = nativeBrowser || mountWorkspace || r15 || r16 || r17 || preparationRepair || workspace === "workspace-static-browser-missing"
         ? ["", "```ans-criteria", "schema: ans-criteria/v1", `flowId: ${flowId}`, "version: 1", "status: final", "criteria:",
-          "  - {id: AC-1, priority: P1, title: Approved Git module only}",
+          `  - {id: AC-1, priority: ${interrupt.issueCommandless ? "P0" : "P1"}, title: Approved Git module only}`,
           ...(r17 ? ["  - {id: AC-2, priority: P1, title: Syntax of the tracked module test}"] : r16 ? [] : ["  - {id: AC-2, priority: P1, title: Static entry HTTP result}",
             ...(!preparationRepair ? ["  - {id: AC-3, priority: P0, title: Current browser input and screenshots}"] : [])]),
           ...(envSelfTest ? ["  - {id: AC-4, priority: P1, title: Verify the environment entry contract}"] : []),
@@ -5349,7 +5381,7 @@ decisionFields:
         proposalProof += `verificationRequirements: ${JSON.stringify([
           { id: "AC-1", stage: "A12b", capability: "module-inspection", evidence: ["file"] },
         ])}\n`;
-      } else if (interrupt.evidenceAudit && !interrupt.freeReply) {
+      } else if (interrupt.evidenceAudit && !interrupt.issueCommandless) {
         const view = await desktop.durable.find(f.root, instanceId);
         assert.ok(view);
         assert.equal(turn.roleId, interrupt.customReview ? "helper" : "verifier");
@@ -5385,10 +5417,12 @@ decisionFields:
         assert.equal(turn.toolNames.includes(workspaceTool) || turn.toolNames.includes(browserTool), false);
         const item = view?.implementationItems?.find(row => row.roleId === "worker");
         assert.ok(item && item.paths.includes("src/core/"));
-        const requirements: DurableVerificationRequirement[] = [
-          { id: "AC-1", stage: "A11", capability: "module-shell", workItemId: item.id, command: testArgv, evidence: ["command-receipt"] },
-        ];
-        if (r17) requirements.push({ id: "AC-2", stage: "A11", capability: "module-shell", workItemId: item.id,
+        const requirements: DurableVerificationRequirement[] = interrupt.issueCommandless ? [
+          { id: "AC-1", stage: "A11", capability: "module-shell", workItemId: item.id, behavior: "threshold-behavior", source: "task-command", evidence: ["command-receipt"] },
+          { id: "AC-1", stage: "A12b", capability: "module-inspection", behavior: "threshold-source", source: "candidate-file", paths: [target], evidence: ["file"] },
+          { id: "AC-2", stage: "A12b", capability: "module-shell", behavior: "threshold-independent-observation", source: "task-command", evidence: ["command-receipt"] },
+        ] : [{ id: "AC-1", stage: "A11", capability: "module-shell", workItemId: item.id, command: testArgv, evidence: ["command-receipt"] }];
+        if (r17 && !interrupt.issueCommandless) requirements.push({ id: "AC-2", stage: "A11", capability: "module-shell", workItemId: item.id,
           command: r17CheckArgv, evidence: ["command-receipt"] });
         if (r15) requirements.push(
           typedStatic === "required" ? { id: "AC-2", stage: "A12b", capability: "workspace-build", evidence: ["command-receipt"] }
@@ -5404,7 +5438,7 @@ decisionFields:
         proposalProof += `verificationRequirements: ${JSON.stringify(requirements)}\n`;
         log("r15-native-a12a-capabilities-and-signed-items", { capability, requirements, taskId: taskInPrompt(turn.text), turnId: turn.turnId });
       }
-      const auditCriteria = interrupt.evidenceAudit && !interrupt.freeReply || interrupt.legacyFrozenA
+      const auditCriteria = interrupt.evidenceAudit && !interrupt.issueCommandless || interrupt.legacyFrozenA
         ? ["", "```ans-criteria", "schema: ans-criteria/v1", `flowId: ${flowId}`, "version: 1", "status: final", "criteria:",
           "  - {id: AC-1, priority: P1, title: Current threshold source is tracked and matches candidate}",
           ...(interrupt.evidenceCommand ? ["  - {id: AC-2, priority: P1, title: Actual approved Node syntax check examines that source}"] : []),
@@ -5413,7 +5447,7 @@ decisionFields:
       const criteria = (proposalProof ? `---\n${proposalProof}---\n` : "")
         + "# Independent criteria\n\n- AC-1: Only the approved module is changed in the reviewed commit.\n"
         + npmCriterion + lockCriterion + browserCriteria + auditCriteria
-        + (interrupt.evidenceCommand ? `\n- AC-2: The exact current Git module passes ${interrupt.assessmentEvidence ? "the approved Node specification" : "an approved Node syntax check"}.\n` : "")
+        + (interrupt.evidenceCommand && !interrupt.issueCommandless ? `\n- AC-2: The exact current Git module passes ${interrupt.assessmentEvidence ? "the approved Node specification" : "an approved Node syntax check"}.\n` : "")
         + (interrupt.evidenceMissing ? "\n- AC-3 (P0): A trusted external session records three laps and input events in the same actual run.\n" : "")
         + (typedStatic === "conditional" ? `\n${await r15ConditionalBuildParagraph()}\n` : "");
       if (field) assert.doesNotMatch(criteria, /\bnpm\b/);
@@ -5546,8 +5580,12 @@ decisionFields:
           const active = await desktop.durable.find(f.root, instanceId);
           const task = active?.pendingTasks?.find(row => row.taskId === taskInPrompt(turn.text));
           assert.ok(task?.workOrder);
-          assert.deepEqual(task.workOrder.requirements.map(requirement => requirement.command), [r15SelfTestArgv, r17CheckArgv]);
-          for (const text of [task.workOrder.digest, JSON.stringify(r15SelfTestArgv), JSON.stringify(r17CheckArgv)]) {
+          if (interrupt.issueCommandless) {
+            assert.deepEqual(task.workOrder.requirements.map(requirement => [requirement.id, requirement.behavior, requirement.command]),
+              [["AC-1", "threshold-behavior", undefined]]);
+          } else assert.deepEqual(task.workOrder.requirements.map(requirement => requirement.command), [r15SelfTestArgv, r17CheckArgv]);
+          const expected = interrupt.issueCommandless ? ["AC-1", "threshold-behavior"] : [JSON.stringify(r15SelfTestArgv), JSON.stringify(r17CheckArgv)];
+          for (const text of [task.workOrder.digest, ...expected]) {
             assert.ok(turn.text.includes(text), turn.text);
           }
           log("r17-original-owner-received-exact-work-order", { task, turnId: turn.turnId, text: turn.text });
@@ -5698,7 +5736,8 @@ decisionFields:
           boundedFirstReport = taskInPrompt(turn.text);
           if (!environment && !r16 && !r17 && !interrupt.evidenceAudit && !interrupt.legacyFrozenA) desktop.simulateNetwork(false);
         }
-        const tested = r17 && turn.roleId === "worker" ? r17InitialTest?.receipts.map(receipt => receipt.toolCallId) ?? [] : [];
+        const tested = r17 && turn.roleId === "worker" ? r17InitialTest?.receipts.map(receipt => interrupt.issueCommandless
+          ? JSON.stringify({ requirementId: "AC-1", receiptId: receipt.toolCallId, case: approvedThresholdCase }) : receipt.toolCallId) ?? [] : [];
         await reportAs(turn, `The approved ${turn.roleId} work item is committed at ${oid}; parent ${priorHead}.`, [...expectedFiles, oid, ...tested]);
         log("c3-a11-worker-real-independent-commit", { roleId: turn.roleId, taskId: taskInPrompt(turn.text), oid, priorHead, expectedFiles });
         return;
@@ -6360,7 +6399,8 @@ decisionFields:
       const evidence = [
         JSON.stringify(needsRoute ? { requirementId: "AC-1", reason: "当前取证回交未收齐原件，需要核对等同来源。" }
           : { requirementId: "AC-1", path: target, source: "candidate-file" }),
-        ...(commandReceiptId ? [JSON.stringify({ requirementId: "AC-2", path: "", source: "task-command", receiptId: commandReceiptId })] : []),
+        ...(commandReceiptId ? [JSON.stringify({ requirementId: "AC-2", path: "", source: "task-command", receiptId: commandReceiptId,
+          ...(interrupt.commandlessEvidence ? { case: approvedThresholdCase } : {}) })] : []),
         ...(needsExternal ? [
           JSON.stringify({ requirementId: "AC-3", path: written, source: "external-session" }),
           JSON.stringify({ requirementId: "AC-3", reason: "没有受信外部执行来源可证明同一场次、连续输入及三圈结果。" }),
@@ -6392,8 +6432,11 @@ decisionFields:
       assert.equal(disposition.childTask.taskId, previous.task.taskId);
       assert.equal(disposition.workOrderDigest, previous.workOrderDigest);
       assert.equal(disposition.candidateOid, initialTest.git.candidate);
-      assert.deepEqual(disposition.retest.missingRequirements.map(item => item.command), [r15SelfTestArgv]);
-      for (const text of [disposition.workOrderDigest, disposition.candidateOid, previous.toolCallId, JSON.stringify(r15SelfTestArgv)]) {
+      const requirement = disposition.retest.missingRequirements;
+      if (interrupt.issueCommandless) assert.deepEqual(requirement.map(item => [item.id, item.behavior, item.command]), [["AC-1", "threshold-behavior", undefined]]);
+      else assert.deepEqual(requirement.map(item => item.command), [r15SelfTestArgv]);
+      const expected = interrupt.issueCommandless ? ["AC-1", "threshold-behavior"] : [previous.toolCallId, JSON.stringify(r15SelfTestArgv)];
+      for (const text of [disposition.workOrderDigest, disposition.candidateOid, ...expected]) {
         assert.ok(turn.text.includes(text), turn.text);
       }
       await successful(turn, "read_file", { path: r15SelfTestPath });
@@ -6421,10 +6464,12 @@ decisionFields:
         `git add ${r15SelfTestPath}`,
         'git commit -m "Disallowed second commit"',
         r17DirectArgv.join(" "),
-        `node.exe --test ${r15SelfTestPath}`,
-        `node --test ${r15SelfTestPath} --test-reporter=tap`,
-        `node --test ${r15SelfTestPath} ${target}`,
-        r17CheckArgv.join(" "),
+        ...(interrupt.issueCommandless ? ["node --test src/core/"] : [
+          `node.exe --test ${r15SelfTestPath}`,
+          `node --test ${r15SelfTestPath} --test-reporter=tap`,
+          `node --test ${r15SelfTestPath} ${target}`,
+          r17CheckArgv.join(" "),
+        ]),
       ]) {
         const denied = await turn.call("run_shell", { command });
         assert.equal(denied.ok, false, JSON.stringify({ command, denied }));
@@ -6493,7 +6538,9 @@ decisionFields:
         return;
       }
       await reportAs(turn, `Candidate ${disposition.candidateOid} completed the remaining exact command ${r15SelfTestArgv.join(" ")} at exit 0.`,
-        [disposition.candidateOid, previous.toolCallId, receipt.toolCallId]);
+        interrupt.issueCommandless
+          ? [JSON.stringify({ requirementId: "AC-1", receiptId: receipt.toolCallId, case: approvedThresholdCase })]
+          : [disposition.candidateOid, previous.toolCallId, receipt.toolCallId]);
       return;
     }
     if (turn.chiefDecisionContext && interrupt.decide) return interrupt.decide(turn);

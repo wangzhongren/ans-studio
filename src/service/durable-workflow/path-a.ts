@@ -5,7 +5,7 @@ import type {
   DurableVerificationRequirement,
   DurableInstanceRef, DurablePendingTask, DurableResult, DurableStandardRework, DurableTaskBinding,
 } from '../../model/durable-workflow.ts';
-import type { ImplementationSelfTestObservation, RuntimeReportSnapshotV1 } from '../../model/runtime.ts';
+import type { RuntimeReportSnapshotV1 } from '../../model/runtime.ts';
 import type { DurableLedger, StoredFact, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { digest, stableJson } from '../../provider/durable-workflow/public.ts';
 import { INTENT_DECISION_REQUIREMENTS_AUTHORING, proposalDecisionAnswers, proposalDecisionChoiceId, proposalDecisionValuesValid } from '../../common/编排/workflow-preconditions.ts';
@@ -16,7 +16,8 @@ import { acceptancePreparationEffectIdentity, acceptancePreparationEnabled, acce
   acceptancePreparationReworkStep, acceptanceWorkspaceProjection, isPreparationBlocker } from './acceptance-workspace.ts';
 import { a11DispositionProjection, a11OperationsWakeModelKey, a11RecoveryEffectKey, a11ResumeModelKey, blockedRoutingEnabled, blockedRoutingProjection,
   blockedScopeReplyFactKey, blockedScopeReplyModelPrefix, citesImplementationTest, currentVerificationPlan, implementationTestMatches,
-  implementationTestRulesText, implementationTestsSatisfied, implementationWorkOrder, missingImplementationTests, newBlockedScopeReply,
+  commandCaseSourcesOverlap, commandEvidenceClaim, implementationCoverage, implementationTestRulesText, implementationWorkOrder, missingImplementationTests, newBlockedScopeReply,
+  observedCommandCase, readCommandObservation, verificationBehaviorGroups,
   scopeGovernanceDigest, verificationCapabilitiesValid, workOrderText } from './blocked-routing.ts';
 import { requiresEffectResolution } from './effects.ts';
 import { b2EvidenceDecisionProjection, currentProposalDecision, proposalDecisionTaskText, storedFact } from './facts.ts';
@@ -130,10 +131,32 @@ function retestMissing(ledger: DurableLedger, instance: StoredInstance, child: D
     || resume.result?.result?.turnId !== report.source.turnId || report.origin !== 'submitted-report'
     || report.status !== 'completed' || !citesImplementationTest(reportText(report), disposition.candidateOid))
     return child.workOrder?.requirements.filter(req => req.capability === 'module-shell') ?? [];
-  const references = reportText(report);
   return missingImplementationTests(ledger, instance, child, disposition.candidateOid, [
-    { turnId: original.source.turnId, reportText: references },
-    { turnId: report.source.turnId, retestKey: disposition.key, reportText: references },
+    { report: original }, { report, retestKey: disposition.key },
+  ]);
+}
+
+/** A12b may cite only case coverage attached to the accepted operator work item. */
+export function acceptedImplementationCoverage(ledger: DurableLedger, value: StoredInstance, child: DurablePendingTask, candidateOid: string) {
+  if (child.outcome !== 'accepted' || child.commitOid !== candidateOid || !child.workOrder || !child.report) return [];
+  const accepted = runtimeReportFromEvidence(ledger, value, child.report.evidence);
+  if (!accepted) return [];
+  const resume = ledger.facts(value.ref.instanceId).findLast(row => {
+    if (row.receipt.state === 'ignored' || row.fact.kind !== 'capability-event'
+      || row.fact.event.stepId !== child.stepId || row.fact.event.attempt !== child.attempt
+      || row.fact.event.input.kind !== 'a11-disposition-resumed') return false;
+    const item = row.fact.event.input.disposition;
+    const send = ledger.effect(value.ref.instanceId, a11ResumeModelKey(item.key));
+    return sameTask(item.childTask, child.task) && item.candidateOid === candidateOid && item.workOrderDigest === child.workOrder?.digest
+      && send?.state === 'succeeded' && send.result?.result?.turnId === accepted.source.turnId;
+  });
+  const item = resume?.fact.kind === 'capability-event' && resume.fact.event.input.kind === 'a11-disposition-resumed'
+    ? resume.fact.event.input.disposition : undefined;
+  if (!item) return implementationCoverage(ledger, value, child, candidateOid, [{ report: accepted }]);
+  const original = runtimeReportFromEvidence(ledger, value, item.childReport.evidence);
+  return implementationCoverage(ledger, value, child, candidateOid, [
+    ...(original ? [{ report: original }] : []),
+    { report: accepted, ...(item.retest ? { retestKey: item.key } : {}) },
   ]);
 }
 
@@ -345,40 +368,70 @@ export function auditCommandReceipt(ledger: DurableLedger, value: StoredInstance
   const receipt = 'receipt' in command ? command.receipt : command.executionEvidence;
   if (!receipt || receipt.path !== 'ans-evidence/' + receipt.sha256
     || record.outcome !== (command.exitCode === 0 ? 'executed' : 'failed')) return;
-  const bytes = ledger.evidence(value.ref.instanceId, receipt.sha256);
-  if (!bytes || digest(bytes) !== receipt.sha256) return;
-  try {
-    const original = JSON.parse(bytes.toString('utf8')) as ImplementationSelfTestObservation | { observation: ImplementationSelfTestObservation };
-    const observed = 'observation' in original ? original.observation : original;
-    if (!equal(command.argv, observed.argv) || command.exitCode !== observed.outcome.exitCode
-      || command.turnId !== observed.turnId || command.toolCallId !== observed.toolCallId) return;
-    const counts = observed.output?.stdout?.split(/\r?\n/)
-      .flatMap(line => /^(?:#|ℹ)\s+(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms) (\d+(?:\.\d+)?)\s*$/u.exec(line)?.[0] ?? [])
-      .slice(-8);
-    const testSummary = counts && ['tests', 'pass', 'fail'].every(name => counts.some(line => line.includes(' ' + name + ' ')))
-      ? counts.join('\n') : undefined;
-    return { argv: command.argv, exitCode: command.exitCode, candidateOid: basis.candidateOid,
-      generation: basis.generation, receipt, ...('basis' in command ? { executionGeneration: command.basis.generation } : {}),
-      ...(testSummary ? { testSummary } : {}) };
-  } catch { return; }
+  const observed = readCommandObservation(ledger, value, receipt);
+  if (!observed || !equal(command.argv, observed.argv) || command.exitCode !== observed.outcome.exitCode
+    || command.turnId !== observed.turnId || command.toolCallId !== observed.toolCallId || observed.roleId !== record.sourceTask?.roleId) return;
+  if (record.case) {
+    if (!observedCommandCase(observed, { behavior: record.behavior }, record.case)) return;
+    if (input?.kind === 'evidence-execution-recorded') {
+      const collector = value.graph?.tasks.find(task => sameTask(task.task, input.task));
+      if (observed.strictAudit?.status !== 'passed' || !hashValid(observed.strictAudit.digest)
+        || collector?.evidenceWorkOrder?.basis.generation !== input.basis.generation
+        || !sameAuditBasis(collector.evidenceWorkOrder.basis, basis)) return;
+    }
+    if (input?.kind === 'implementation-self-test') {
+      const owner = value.graph?.tasks.find(task => sameTask(task.task, input.receipt.task)
+        && equal(task.workOrder?.standard, basis.standard));
+      if (!owner || !acceptedImplementationCoverage(ledger, value, owner, basis.candidateOid).some(row =>
+        row.key === record.sourceId && row.requirement.id === record.requirementId && row.case === record.case
+        && (row.requirement.behavior === undefined || row.requirement.behavior === record.behavior))) return;
+    }
+    if (record.collectionReport || record.collectionTask) {
+      const collector = value.graph?.tasks.find(task => sameTask(record.collectionTask, task.task));
+      if (!collector?.evidenceWorkOrder || !record.collectionReport || !equal(collector.report?.evidence, record.collectionReport)
+        || !sameAuditBasis(collector.evidenceWorkOrder.basis, basis) || collector.evidenceWorkOrder.basis.generation > basis.generation
+        || input?.kind === 'evidence-execution-recorded' && !sameTask(collector.task, input.task)) return;
+      const report = runtimeReportFromEvidence(ledger, value, record.collectionReport);
+      const send = ledger.effect(value.ref.instanceId, 'model:' + collector.taskId);
+      if (report?.origin !== 'submitted-report' || report.taskId !== collector.taskId || report.source.roleId !== collector.roleId
+        || send?.state !== 'succeeded' || send.result?.result?.turnId !== report.source.turnId
+        || input?.kind === 'evidence-execution-recorded' && report.source.turnId !== input.turnId
+        || !(report.evidence ?? []).some(evidence => {
+          const claim = commandEvidenceClaim(evidence.text) as (ReturnType<typeof commandEvidenceClaim> & { source?: string; path?: string });
+          return claim?.source === 'task-command' && claim.path === '' && claim.requirementId === record.requirementId
+            && claim.receiptId === record.sourceId && claim.case === record.case
+            && (claim.behavior === undefined || claim.behavior === record.behavior);
+        })) return;
+    }
+  }
+  const counts = observed.output?.stdout?.split(/\r?\n/)
+    .flatMap(line => /^(?:#|ℹ)\s+(tests|suites|pass|fail|cancelled|skipped|todo|duration_ms) (\d+(?:\.\d+)?)\s*$/u.exec(line)?.[0] ?? [])
+    .slice(-8);
+  const testSummary = counts && ['tests', 'pass', 'fail'].every(name => counts.some(line => line.includes(' ' + name + ' ')))
+    ? counts.join('\n') : undefined;
+  return { argv: command.argv, exitCode: command.exitCode, candidateOid: basis.candidateOid,
+    generation: basis.generation, receipt, ...('basis' in command ? { executionGeneration: command.basis.generation } : {}),
+    ...(testSummary ? { testSummary } : {}) };
 }
 
-export function missingAuditEvidence(requirements: readonly DurableVerificationRequirement[], records: readonly DurableEvidenceAuditRecord[],
-  requireCommandReceipt = false): DurableEvidenceCollectionMissing[] {
+export function validAuditCommandRecords(records: readonly DurableEvidenceAuditRecord[]): DurableEvidenceAuditRecord[] {
+  const commands = records.filter(record => record.source === 'task-command' && record.case && record.commandReceipt?.exitCode === 0);
+  return records.filter(record => record.source !== 'task-command' || !!record.case && record.commandReceipt?.exitCode === 0
+    && !commands.some(other => record.case === other.case && (record.requirementId !== other.requirementId || record.behavior !== other.behavior)
+      && (record.sourceId === other.sourceId || commandCaseSourcesOverlap(record.commandReceipt!.argv, other.commandReceipt!.argv))));
+}
+
+export function missingAuditEvidence(requirements: readonly DurableVerificationRequirement[], records: readonly DurableEvidenceAuditRecord[]): DurableEvidenceCollectionMissing[] {
   const missing = new Map<string, Set<string>>();
-  for (const requirement of requirements) {
-    const checkCommand = requireCommandReceipt || requirement.capability === 'module-shell'
-      && requirements.some(other => other !== requirement && other.id === requirement.id && other.capability === 'module-shell');
-    const rows = records.filter(row => row.requirementId === requirement.id && row.source === requirement.source
-      && (row.source !== 'task-command' || !checkCommand
-        || row.outcome === 'executed' && row.commandReceipt?.exitCode === 0 && equal(requirement.command, row.commandReceipt.argv)
-        && (!requireCommandReceipt || !/^node(?:\.(?:cmd|exe|ps1))?$/i.test(row.commandReceipt.argv[0]?.split(/[\\/]/).at(-1) ?? '')
-          || row.commandReceipt.argv[1] !== '--test' || !!row.commandReceipt.testSummary)));
+  const usable = validAuditCommandRecords(records);
+  for (const requirement of verificationBehaviorGroups(requirements)) {
+    const rows = usable.filter(row => row.requirementId === requirement.id && row.source === requirement.source
+      && (row.source !== 'task-command' || row.outcome === 'executed' && requirement.behavior === row.behavior));
     const artifact = !requirement.paths?.length || requirement.paths.every(path => rows.some(row => row.artifact?.path === path));
     if (rows.length && artifact) continue;
     const reason = requirement.source === 'external-session' ? '当前批准执行通道没有可核实的同候选外部会话来源。'
       : requirement.capability === 'approved-build' ? '当前构建通道缺同一次批准进程所产生的前后原件摘要及获批产物绑定。'
-      : requirement.source === 'task-command' && requirement.command ? `缺少命令 ${JSON.stringify(requirement.command)} 的有效执行回执。`
+      : requirement.source === 'task-command' ? `缺少已签发行为「${requirement.behavior ?? requirement.id}」的实际通过用例及对应回执。`
       : '缺少当前签发项所需的可核验证据。';
     const reasons = missing.get(requirement.id) ?? new Set<string>();
     reasons.add(reason);
@@ -425,7 +478,7 @@ export function evidenceAuditProjection(ledger: DurableLedger, value: StoredInst
     || !['operations-implementation', 'independent-assessment', 'archive-acceptance', 'customer-publish'].includes(action ?? '')) return;
   const basis = { candidateOid: candidate, branch: value.baseline.branch, standard: plan.standard,
     approvalDigest: scopeGovernanceDigest(value), generation: 1 };
-  return projectAuditCollection(ledger, value, basis, plan.requirements.filter(item => item.stage === 'A12b'), configuration.collectorRoleId, facts, false);
+  return projectAuditCollection(ledger, value, basis, verificationBehaviorGroups(plan.requirements.filter(item => item.stage === 'A12b')), configuration.collectorRoleId, facts, false);
 }
 
 function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, basis: DurableEvidenceAuditBasis, requirements: readonly DurableVerificationRequirement[],
@@ -456,17 +509,47 @@ function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, ba
     const commandReceipt = auditCommandReceipt(ledger, value, { ...basis, generation }, record);
     return commandReceipt ? { ...record, commandReceipt } : record;
   });
-  const missing = missingAuditEvidence(requirements, records, assessmentDispositionEnabled(value));
   const blocker = facts.findLast(event => event.kind === 'evidence-audit-blocked' && !event.legacy
     && event.scope.origin.entry === value.entry && sameAuditBasis(event.basis, basis) && event.basis.generation === generation);
-  const auditor = value.graph?.tasks.findLast(task => task.attempt === value.attempt && task.capability === 'independent-assessment');
+  const auditor = value.graph?.tasks.findLast(task => task.capability === 'independent-assessment'
+    && (activeAction(value) === 'independent-assessment' ? task.stepId === value.stepId && task.attempt === value.attempt
+      : task.evidenceAuditGeneration === generation && task.outcome === 'accepted'));
+  const hasHistoricalCommands = records.some(record => record.source === 'task-command' && !record.case);
+  const historicalCompletion = latest && collector?.outcome === 'accepted' && hasHistoricalCommands
+    && historicalAuditCompletion(ledger, value, { ...basis, generation }, requirements, records, auditor);
+  const missing = historicalCompletion ? [] : missingAuditEvidence(requirements, records);
   const ready = collector?.outcome === 'accepted' && !missing.length && !!latest;
   const completed = ready && (auditor?.outcome === 'accepted' || completedLegacyB3);
   return { basis: { ...basis, generation }, requirements, collectorRoleId,
     state: completed ? 'audited' : ready ? 'ready' : blocker ? 'blocked' : 'collecting',
+    ...(historicalCompletion ? { historicalCompletion: true as const } : {}),
     ...(!collector && resumed?.scope.evidenceRoute ? { route: { ...resumed.scope.evidenceRoute,
       requestId: resumed.scope.binding.requestId, parentTask: resumed.scope.origin.task } } : {}),
     collector: collector?.task, auditTask: auditor?.task, records, missing, writePaths: collector?.evidenceWorkOrder?.writePaths ?? [] };
+}
+
+function historicalAuditCompletion(ledger: DurableLedger, value: StoredInstance, basis: DurableEvidenceAuditBasis,
+  requirements: readonly DurableVerificationRequirement[], records: readonly DurableEvidenceAuditRecord[], auditor: DurablePendingTask | undefined): boolean {
+  if (!auditor?.report || auditor.outcome !== 'accepted' || auditor.evidenceAuditGeneration !== basis.generation
+    || !['archive-acceptance', 'customer-publish'].includes(activeAction(value) ?? '')
+    || records.some(record => record.source === 'task-command' && record.commandReceipt?.exitCode !== 0)
+    || missingAuditEvidence(requirements.filter(requirement => requirement.source !== 'task-command'), records).length) return false;
+  const id = value.ref.instanceId;
+  const report = runtimeReportFromEvidence(ledger, value, auditor.report.evidence);
+  const row = ledger.fact(id, auditor.report.key);
+  const event = row?.fact.kind === 'capability-event' && row.fact.event;
+  const send = ledger.effect(id, 'model:' + auditor.taskId);
+  return !!report && report.origin === 'submitted-report' && report.status === 'completed' && report.taskId === auditor.taskId
+    && report.source.roleId === auditor.roleId && auditReportCovers(report, { requirements, records })
+    && !!event && row?.receipt.state === 'consumed' && event.input.kind === 'task-report'
+    && sameTask(event.input.task, auditor.task) && event.input.evidenceAuditGeneration === basis.generation
+    && equal(event.input.evidence, auditor.report.evidence) && event.source.originId === report.source.turnId
+    && send?.state === 'succeeded' && send.result?.result?.turnId === report.source.turnId
+    && send.intent.expected?.evidenceAuditGeneration === String(basis.generation)
+    && ledger.facts(id).some(close => close.receipt.state === 'consumed' && close.fact.kind === 'capability-event'
+      && close.fact.event.input.kind === 'task-closed' && sameTask(close.fact.event.input.task, auditor.task)
+      && close.fact.event.input.outcome === 'accepted' && close.fact.event.input.reportKey === auditor.report!.key
+      && close.fact.event.input.tipOid === basis.candidateOid);
 }
 
 export function evidenceAuditDeliveryPermit(ledger: DurableLedger, value: StoredInstance, task: DurableTaskBinding): DurableResult<{ generation?: number }> {
@@ -481,7 +564,7 @@ export function evidenceAuditDeliveryPermit(ledger: DurableLedger, value: Stored
     ? ok({ generation: audit.basis.generation }) : fail('evidence-audit-dispatch-held', '审计派发等待当前候选的正式取证及运营收口。');
 }
 
-function auditReportCovers(report: RuntimeReportSnapshotV1, audit: DurableEvidenceAuditProjection): boolean {
+function auditReportCovers(report: RuntimeReportSnapshotV1, audit: Pick<DurableEvidenceAuditProjection, 'requirements' | 'records'>): boolean {
   if (report.status !== 'completed') return true;
   if (audit.records.some(record => record.outcome === 'failed')) return false;
   const expected = [...new Set(audit.requirements.map(req => req.id))].sort();
@@ -547,6 +630,18 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
   const resumedParentOperation = (operation: string) => {
     if (!currentResume) return true;
     const children = implementationChildren(instance);
+    const collector = evidenceAuditProjection(ledger, instance)?.collector;
+    const collection = state.tasks.find(task => sameTask(collector, task.task) && task.stepId === stepId && task.attempt === attempt
+      && sameTask(task.evidenceWorkOrder?.parentTask, implementationParent?.task!));
+    if (collection?.report && facts().some(row => {
+      const input = row.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
+      if (!input || input.kind !== 'evidence-collection-recorded' && input.kind !== 'evidence-collection-closed'
+        || !sameTask(input.task, collection.task) || input.reportKey !== collection.report?.key) return false;
+      return input.kind === 'evidence-collection-recorded' && collection.state === 'reported'
+        ? operation === a11OperationsWakeModelKey(collection)
+        : input.kind === 'evidence-collection-closed' && collection.outcome === input.outcome
+          && operation === 'model:a11-progress:' + collection.taskId + ':' + row.fact.key;
+    })) return true;
     const resumedIndex = children.findIndex(child => sameTask(child.task, currentResume.childTask));
     return resumedIndex >= 0 && children.slice(resumedIndex).some(child =>
       child.report && operation === a11OperationsWakeModelKey(child, currentResume)
@@ -631,7 +726,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       state.tasks.push({ capability: b3 ? 'b3-implement-and-accept' : 'operations-implementation', stepId, attempt, flowId, taskId: order.task.taskId,
         roleId: order.task.roleId, task: order.task, state: 'pending', bindingKey: key, evidenceWorkOrder: order,
         dispatch: { actor: 'application', flowId, runtime: instance.metadata.runtime,
-          text: '应用验收取证工单。按真实来源提交原件引用和明确缺项。\n' + JSON.stringify({ ...order, requirements: audit.requirements }) } });
+          text: '应用验收取证工单。按真实来源提交原件引用和明确缺项。\n' + JSON.stringify({ ...order, requirements: audit.requirements.map(({ command: _historicalCommand, ...requirement }) => requirement) }) } });
       break;
     }
     case 'evidence-execution-recorded': {
@@ -785,8 +880,8 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       if (verification) {
         bound.dispatch = { ...bound.dispatch, text: bound.dispatch.text + '\n本次 A12a 的应用实际验收能力：'
           + JSON.stringify(input.verificationCapabilities) + (configuration
-            ? '\n签发 final ans-criteria，文件 YAML 前置区写 verificationRequirements。A11 保留获批 workItemId；A12b 每条写 id、stage、capability、evidence、behavior、source。静态候选文件用 module-inspection + [file] + candidate-file 与 paths；提交用 governed-commit + [git-commit] + candidate-commit；命令观察用 module-shell + [command-receipt] + task-command 与准确 command；实际构建用 approved-build + [command-receipt,file] + task-command、command、paths；真实外部实跑用 external-execution + [execution-session] + external-session。无法核证来源时保留真实标准和缺项。质检仅审计。'
-            : '\n签发 final ans-criteria。文件 YAML 前置区写 verificationRequirements 数组，覆盖每个实际条目的 id，给出 stage（A11 或 A12b）、capability、evidence 数组。A11 项填写实际 workItemId；模块运行需要 command-receipt，可指定工作项中的准确命令 argv。每个 P0 都需要 A12b 的独立检查实际职责。核对旧冻结所需证据已实际存在。') };
+            ? '\n签发 final ans-criteria，文件 YAML 前置区写 verificationRequirements。A11 保留获批 workItemId，逐条说明可观察的 behavior 及 source；A12b 每条写 id、stage、capability、evidence、behavior、source。静态候选文件用 module-inspection + [file] + candidate-file 与 paths；提交用 governed-commit + [git-commit] + candidate-commit；执行观察用 module-shell + [command-receipt] + task-command；构建用 approved-build + [command-receipt,file] + task-command 和获批产物 paths；真实外部实跑用 external-execution + [execution-session] + external-session。命令由执行角色在原审批下选择，标准省略 command。质检逐项审计签发行为和实际证据。'
+            : '\n签发 final ans-criteria。文件 YAML 前置区写 verificationRequirements 数组，覆盖每个实际条目的 id，给出 stage（A11 或 A12b）、capability、evidence 数组。A11 项填写实际 workItemId；模块运行需要 command-receipt，命令由执行角色选择，标准省略 command。每个 P0 都需要 A12b 的独立检查实际职责。核对旧冻结所需证据已实际存在。') };
       } else if (step.action === 'independent-assessment' && configuration) {
         const audit = evidenceAuditProjection(ledger, instance);
         if (!audit || audit.state !== 'ready') return fail('evidence-audit-dispatch-held', '独立审计需已收口的同候选实际证据。');
@@ -795,7 +890,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
           + JSON.stringify({ basis: audit.basis, requirements: audit.requirements, records: audit.records })
           + '\n按每项实际来源和限制出具结论。规范报告写 verifiedCriteria；submit_report 的 evidence 逐条列 JSON {"requirementId":"AC-1","evidenceIds":["实际证据 ID"]}。运行、预览和取证写入不属于该任务。'
           + (assessmentDispositionEnabled(instance)
-            ? '\n命令记录的 commandReceipt 是应用从原始回执核验的 argv、exitCode、候选、代次和测试摘要。来源任务的 A11 标签保留实际取证时点；它与签发项所需的 A12b 独立审计职责不同。按记录的 requirements 和实际回执判断。'
+            ? '\n命令记录的 commandReceipt 是应用从原始回执核验的 argv、exitCode、候选、代次和测试摘要。核对逐项 case、签发 behavior、正式回交与原始执行。来源任务的 A11 标签保留实际取证时点；它与签发项所需的 A12b 独立审计职责不同。按记录的 requirements 和实际回执判断。'
               + '\n受阻报告写当期 candidateOid、outcome: blocked，并在 YAML 前置区写 disposition。缺证据使用 {kind: evidence, requirements: [签发项 ID]}。确认发现候选缺陷时使用 {kind: rework, paths: [已核定的候选路径]}，正文写实际证据及复现。确需改变已批准的标准或范围时使用 {kind: scope, requirements: [受影响的签发项 ID]}，写明原因、提议及影响。未核实类别时保持报告，等待幕僚复核。'
             : '') };
       } else if (step.action === 'independent-assessment' && blockedRoutingEnabled(instance)) {
@@ -1312,12 +1407,12 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         const inherited = !currentResume?.retest && originalReport && input.tipOid === currentResume?.candidateOid && binding.workOrder?.digest === currentResume.workOrderDigest
           && commit?.intent.key === currentResume.commitEffectKey && report?.source.turnId === resumedModel?.result?.result?.turnId
           && report?.source.turnId !== originalReport.source.turnId
-          && implementationTestsSatisfied(ledger, instance, binding, originalReport.source.turnId, input.tipOid);
+          && !missingImplementationTests(ledger, instance, binding, input.tipOid, [{ report: originalReport }]).length;
         if ((blockedRoutingEnabled(instance) || evidenceAuditConfiguration(instance)) && input.outcome === 'accepted') {
           if (!binding.workOrder || !input.tipOid || !report || report.taskId !== binding.taskId
             || report.source.roleId !== binding.roleId) return fail('workflow-implementation-child-unverified', '正式回交未匹配当前工单和原属主。');
           const missing = currentResume?.retest && resumedChild ? retestMissing(ledger, instance, binding, currentResume, report)
-            : inherited ? [] : missingImplementationTests(ledger, instance, binding, input.tipOid, [{ turnId: report.source.turnId }]);
+            : inherited ? [] : missingImplementationTests(ledger, instance, binding, input.tipOid, [{ report }]);
           if (missing.length) return { ok: false, code: 'workflow-implementation-self-test-missing', missingImplementationTests: missing,
             message: '当前提交缺获批工单要求的实际模块自测。应用按当前工单和候选核对同属主补测。\n' + implementationTestRulesText(missing) };
         }

@@ -235,11 +235,17 @@ export function evidenceRouteDelivery(view: DurableProjection) {
 export function evidenceCollectionPrompt(task: DurablePendingTask): string {
   const evidence = task.evidenceWorkOrder;
   if (!evidence) return "";
+  const availableExecutions = evidence.sourceReceipts?.flatMap(({ receiptId, requirementId, case: testCase, behavior }) => {
+    if (!requirementId || !testCase) return [];
+    return [{ requirementId, source: "task-command", path: "", receiptId, case: testCase, ...(behavior ? { behavior } : {}) }];
+  });
   return [
     task.dispatch.text,
     `${roleText.pathA.evidenceOrderCandidate[0]}${task.taskId}${roleText.pathA.evidenceOrderCandidate[1]}${evidence.basis.candidateOid}${roleText.pathA.evidenceOrderCandidate[2]}${evidence.basis.branch}${roleText.pathA.evidenceOrderCandidate[3]}${evidence.basis.generation}${roleText.pathA.evidenceOrderCandidate[4]}`,
     `${roleText.pathA.evidenceOrderCriteria[0]}${evidence.basis.standard.path}${roleText.pathA.evidenceOrderCriteria[1]}${evidence.basis.standard.sha256}${roleText.pathA.evidenceOrderCriteria[2]}${evidence.requirementIds.join("、")}${roleText.pathA.evidenceOrderCriteria[3]}`,
     ...(evidence.approvedArtifacts?.length ? [`${roleText.pathA.referenceApprovedEvidenceSource[0]}${JSON.stringify(evidence.approvedArtifacts)}${roleText.pathA.referenceApprovedEvidenceSource[1]}`] : []),
+    ...(availableExecutions?.length ? [roleText.pathA.referenceImplementationExecution,
+      ...availableExecutions.map(receipt => JSON.stringify(receipt))] : []),
     `${roleText.pathA.evidenceOrderWriteScope[0]}${evidence.writePaths.join("、") || roleText.pathA.evidenceOrderNoWriteScope}${roleText.pathA.evidenceOrderWriteScope[1]}`,
     roleText.pathA.reportEvidenceCollection,
   ].join("\n");
@@ -331,6 +337,7 @@ function implementationWorkOrderPrompt(task: DurablePendingTask): string | undef
     || order.task.parentTaskId !== task.task.parentTaskId || JSON.stringify([...order.paths].sort()) !== JSON.stringify([...(task.modulePaths ?? [])].sort())) return;
   const deferred = order.deferredChecks.map(item => item.id).join("、");
   return [`${roleText.pathA.activeImplementationOrder[0]}${order.workItemId}${roleText.pathA.activeImplementationOrder[1]}${order.digest}${roleText.pathA.activeImplementationOrder[2]}`, implementationWorkOrderText(order),
+    order.requirements.some(requirement => requirement.evidence.includes("command-receipt")) ? roleText.pathA.implementationTestCoverageEvidence : "",
     deferred ? `${roleText.pathA.coordinateEvidenceCollection[0]}${deferred}${roleText.pathA.coordinateEvidenceCollection[1]}` : ""].filter(Boolean).join("\n");
 }
 
@@ -378,7 +385,7 @@ export function nextOperationsDelivery(
         if (row.receipt.state === "ignored" || input.kind !== "implementation-self-test" || input.receipt.task.taskId !== active.taskId
           || input.receipt.candidateOid !== resumed.candidateOid || input.receipt.workOrderDigest !== resumed.workOrderDigest
           || resumed.retest && input.receipt.turnId !== original?.handback?.turnId) return [];
-        return [`${input.receipt.executionDigest}${roleText.pathA.passingRetestReceipt[1]}${input.receipt.toolCallId}${roleText.pathA.passingRetestReceipt[2]}${JSON.stringify(input.receipt.argv)}${roleText.pathA.passingRetestReceipt[3]}`];
+        return [`${roleText.pathA.passingRetestReceipt[0]}${row.receipt.key}${roleText.pathA.passingRetestReceipt[1]}${input.receipt.toolCallId}${roleText.pathA.passingRetestReceipt[2]}`];
       });
       if (resumed.retest) return { task: active, wake: { key: a11ResumeKey(resumed.key), sourceRoleId: "application" }, text: [
         `${roleText.pathA.resumeSameCandidateRetest[0]}${active.roleId}${roleText.pathA.resumeSameCandidateRetest[1]}${active.workItemId}${roleText.pathA.resumeSameCandidateRetest[2]}${active.taskId}${roleText.pathA.resumeSameCandidateRetest[3]}${resumed.candidateOid}${roleText.pathA.resumeSameCandidateRetest[4]}`,
@@ -386,6 +393,7 @@ export function nextOperationsDelivery(
         receipts.length ? `${roleText.pathA.previousSameCandidateRetestReceipts[0]}${receipts.join("\n")}` : roleText.pathA.noPreviousSameCandidateRetestReceipts,
         `${roleText.pathA.missingRetestRequirements[0]}${implementationTestRulesText(resumed.retest.missingRequirements)}`,
         roleText.pathA.executeRetestsReadOnly,
+        roleText.pathA.implementationTestCoverageEvidence,
         roleText.pathA.reportActualRetests,
       ].join("\n") };
       const observed = resumed.observation.untrackedPaths?.filter(file => resumed.recovery?.paths.includes(file)) ?? [];

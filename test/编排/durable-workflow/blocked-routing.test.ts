@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { lstat, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,7 +9,7 @@ import type { DurableCapabilityEvent, DurableResult, DurableTaskBinding, Durable
 import type { ProjectConfig } from '../../../src/model/role.ts';
 import { preflightDurableImplementationOwner } from '../../../src/pipeline/orchestration/run-role.ts';
 import { DurableLedger, digest } from '../../../src/provider/durable-workflow/public.ts';
-import { readVerificationPlan } from '../../../src/service/durable-workflow/blocked-routing.ts';
+import { commandCaseSourcesOverlap, implementationWorkOrder, implementationWorkOrderMatches, observedCommandCase, readVerificationPlan } from '../../../src/service/durable-workflow/blocked-routing.ts';
 import { DurableWorkflowService, parseDefinition, verifyImplementationRetestInputs } from '../../../src/service/durable-workflow/public.ts';
 import { blockedReplyEffect, fixture, git, pathAV8Source, pinPathAV8 } from './fixture.ts';
 
@@ -68,12 +69,12 @@ test('v11 admits the exact non-production evidence scope and refuses legacy or f
   assert.equal(readVerificationPlan(refFor(auditStandard), Buffer.from(auditStandard), 'tool', snapshot, [], true).ok, true);
 });
 
-test('evidence audit preserves distinct complete argv in the same signed requirement group', () => {
+test('historical standards preserve argv and new signing accepts distinct behaviors without argv', () => {
   const snapshot: DurableVerificationCapabilitySnapshot = { stage: 'A12a', status: DURABLE_EVIDENCE_AUDIT_CAPABILITIES.map(capability => ({ capability, status: 'available' })) };
-  const parse = (rows: readonly object[]) => {
+  const parse = (rows: readonly object[], mode: 'signed-history' | 'issue' = 'signed-history') => {
     const text = '---\nverificationRequirements:\n' + rows.map(row => '  - ' + JSON.stringify(row)).join('\n') + '\n---\n'
       + standard.slice(standard.indexOf('```ans-criteria'));
-    return readVerificationPlan(refFor(text), Buffer.from(text), 'tool', snapshot, [{ id: 'core', roleId: 'owner', paths: ['src/'] }], true);
+    return readVerificationPlan(refFor(text), Buffer.from(text), 'tool', snapshot, [{ id: 'core', roleId: 'owner', paths: ['src/'] }], true, mode);
   };
   const base = { id: 'AC-1', capability: 'module-shell', evidence: ['command-receipt'] };
   const first = ['node', '--test', 'src/core/', 'src/cli/'];
@@ -90,8 +91,66 @@ test('evidence audit preserves distinct complete argv in the same signed require
     [{ ...audit, command: ['node', 'src/cli/main.js', '--seed', 'abc'] }]]) {
     assert.equal(parse(rows).ok, false);
   }
+  const { command: _oldModuleCommand, ...moduleWithoutCommand } = module;
+  const { command: _oldAuditCommand, ...auditWithoutCommand } = audit;
+  const issued = unwrap(parse([moduleWithoutCommand, auditWithoutCommand, { ...auditWithoutCommand, behavior: 'Another case' }], 'issue'));
+  assert.deepEqual(issued.requirements.map(row => [row.behavior, row.source]), [
+    ['Use the actual page', 'task-command'], ['Actual test result', 'task-command'], ['Another case', 'task-command'],
+  ]);
+  assert.ok(issued.requirements.every(row => !Object.hasOwn(row, 'command')));
+  const historicalFileStandard = unwrap(parse([moduleWithoutCommand, {
+    id: 'AC-1', stage: 'A12b', capability: 'module-inspection', evidence: ['file'], source: 'candidate-file',
+    behavior: 'Inspect signed output', paths: ['src/result.js'],
+  }]));
+  const instance = { ref: { projectId: 'project', instanceId: 'instance', definitionId: 'path-a', definitionVersion: 11,
+    definitionDigest: digest('definition'), executor: 'workflow', activityContract: 1 } };
+  const item = { id: 'core', roleId: 'owner', paths: ['src/'] };
+  const task: DurableTaskBinding = { stage: 'A11', stageAttempt: 1, executionAttempt: 1, taskId: 'worker', roleId: 'owner', parentTaskId: 'operations' };
+  const previousProjection = { ...historicalFileStandard, requirements: historicalFileStandard.requirements.map(row => {
+    if (row.stage === 'A12b') return row;
+    const { behavior: _inferred, source: _source, ...previous } = row;
+    return previous;
+  }) };
+  const historicalOrder = implementationWorkOrder(instance, item, task, previousProjection);
+  const rawOrder = JSON.stringify(historicalOrder);
+  assert.notEqual(implementationWorkOrder(instance, item, task, historicalFileStandard).digest, historicalOrder.digest);
+  assert.equal(implementationWorkOrderMatches(instance, item, task, historicalFileStandard, historicalOrder), true);
+  assert.equal(JSON.stringify(historicalOrder), rawOrder);
+  assert.equal(implementationWorkOrderMatches(instance, item, task, historicalFileStandard, { ...historicalOrder, digest: digest('wrong') }), false);
+  const rejected = parse([module, auditWithoutCommand], 'issue');
+  assert.match(rejected.ok ? '' : rejected.message, /AC-1 A11.*command/);
   const illegal = parse([{ ...audit, command: ['node', 'src/cli/main.js', '--seed', 'abc'] }]);
   assert.match(illegal.ok ? '' : illegal.message, /AC-1 A12b.*\["node","src\/cli\/main\.js","--seed","abc"\]/);
+});
+
+test('trusted Node output identifies actual cases, rejects fabricated successes, and separates disjoint inputs', async t => {
+  const { project } = await fixture(t);
+  const file = 'cases.test.mjs';
+  const { NODE_TEST_CONTEXT: _testContext, ...env } = process.env;
+  const name = 'reads src/core/index.js';
+  const run = async (outputLine: string, reporter: 'spec' | 'tap') => {
+    await writeFile(join(project, file), 'import test from "node:test";\n'
+      + 'test("suite", async t => { await t.test(' + JSON.stringify(name) + ', () => { ' + outputLine + ' }); });\n'
+      + 'test("skipped", { skip: true }, () => {});\n');
+    const argv = ['node', '--test', file];
+    const stdout = execFileSync(process.execPath, ['--test', '--test-reporter=' + reporter, file], { cwd: project, env, encoding: 'utf8' });
+    return { argv, cwd: project, roleId: 'worker', turnId: 'turn', toolCallId: 'call', reviewedBy: 'operator',
+      outcome: { exitCode: 0 }, writeAuditPassed: true,
+      process: { started: true, transport: { kind: 'bundled-node' as const, executable: process.execPath, argv: argv.slice(1) } },
+      output: { stdout, stderr: '', stdoutTruncated: false, stderrTruncated: false } };
+  };
+  for (const reporter of ['spec', 'tap'] as const) {
+    const verified = await run('', reporter);
+    assert.equal(observedCommandCase(verified, {}, name), true);
+    assert.equal(observedCommandCase(verified, {}, 'skipped'), false);
+    assert.equal(observedCommandCase({ ...verified, output: { ...verified.output, stdoutTruncated: true } }, {}, name), false);
+    const invented = await run('console.log("✔ invented (0.9999ms)");', reporter);
+    assert.equal(observedCommandCase(invented, {}, 'invented'), false);
+    assert.equal(observedCommandCase(invented, {}, name), reporter === 'tap');
+  }
+  assert.equal(commandCaseSourcesOverlap(['node', '--test', 'a.test.mjs'], ['node', '--test', 'b.test.mjs']), false);
+  assert.equal(commandCaseSourcesOverlap(['node', '--test', '--test-name-pattern', 'x', './a.test.mjs'], ['node', '--test', 'a.test.mjs']), true);
+  assert.equal(commandCaseSourcesOverlap(['npm', 'test'], ['node', '--test', 'a.test.mjs']), true);
 });
 
 test('strict A11 Node inputs use all actual tracked module paths and read-only options', async t => {

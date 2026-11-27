@@ -6,6 +6,7 @@ import type { DurableA11Disposition, DurableA11GitObservation, DurableAcceptance
   DurableBlockedScopeReply, DurableBlockedScopeReplyInput, DurableCapabilityEvent, DurableDecisionBinding, DurablePendingTask, DurableResult, DurableTaskBinding, DurableVerificationCapability, DurableVerificationCapabilitySnapshot,
   DurableVerificationPlan, DurableVerificationRequirement } from '../../model/durable-workflow.ts';
 import { digest, stableJson } from '../../provider/durable-workflow/public.ts';
+import type { ImplementationSelfTestObservation, RuntimeReportSnapshotV1 } from '../../model/runtime.ts';
 import type { DurableLedger, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { acceptancePreparationObservation, acceptancePreparationReworkStep, isPreparationBlocker } from './acceptance-workspace.ts';
 import { activeAction, assessmentDispositionEnabled, decisionProvenanceMatches, equal, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
@@ -43,22 +44,64 @@ export function implementationTestCommand(argv: readonly string[]): boolean {
   return op === 'test' || !!name && ['run', 'run-script'].includes(op ?? '') && /^(?:test|lint|typecheck|check|build)(?:[-:_][a-zA-Z0-9._:-]+)?$/.test(name);
 }
 
-export function implementationTestMatches(requirement: DurableVerificationRequirement, argv: readonly string[]): boolean {
-  return requirement.capability === 'module-shell' && implementationTestCommand(argv)
-    && (!requirement.command || equal(requirement.command, argv));
+export function implementationNodeFiles(argv: readonly string[]): string[] | undefined {
+  if (argv[1] === '--check' && argv.length !== 3) return;
+  const files: string[] = [];
+  let options = argv[1] === '--test';
+  const withValue = new Set(['--test-concurrency', '--test-name-pattern', '--test-skip-pattern', '--test-shard', '--test-timeout']);
+  for (let index = 2; index < argv.length; index++) {
+    const arg = argv[index]!;
+    if (options && arg === '--') {
+      options = false;
+      continue;
+    }
+    if (options && arg.startsWith('-')) {
+      const [flag, ...value] = arg.split('=');
+      if (arg === '--test-only') continue;
+      if (!withValue.has(flag!) || (value.length ? !value.join('=') : !argv[index + 1] || argv[index + 1]!.startsWith('-'))) return;
+      if (!value.length) index++;
+      continue;
+    }
+    const file = arg.replaceAll('\\', '/').replace(/^\.\//, '');
+    if (!safePath(file) || !file.split('/').every(part => /^[\p{L}\p{N}._@+ -]+$/u.test(part)
+      && !part.startsWith('-') && !/[. ]$/.test(part))) return;
+    files.push(file);
+  }
+  return files;
 }
 
-function testRuleText(requirement: DurableVerificationRequirement): string {
-  return requirement.command
-    ? `${requirement.id} 的签发命令是 ${JSON.stringify(requirement.command)}。原审批和回执逐项核对完整字面 argv。`
-    : `${requirement.id} 可使用 node --test <实际模块测试文件>（例如 node --test test/gameplay-dev/race.test.mjs）。`
-      + ' node 直接运行脚本没有应用回执资格。node --check <模块文件> 只检查语法，文件须在获批范围内且受候选 Git 跟踪。'
-      + ' npm、pnpm、yarn、bun 的 test，或 run/run-script 的 test、lint、typecheck、check、build 及现有分隔后缀形式可作为候选。'
-      + '包脚本必须实际存在，补测时不得生成输出、缓存或其他工作区写入。';
+function commandInputFiles(argv: readonly string[]): string[] {
+  const executable = basename(argv[0]?.replaceAll('\\', '/') ?? '').toLowerCase().replace(/\.(?:cmd|exe|ps1)$/, '');
+  return executable === 'node' && (argv[1] === '--test' || argv[1] === '--check') ? implementationNodeFiles(argv) ?? [] : [];
+}
+
+/** A generic runner may have executed any file in its allowed scope. */
+export function commandCaseSourcesOverlap(first: readonly string[], second: readonly string[]): boolean {
+  const firstFiles = commandInputFiles(first);
+  const secondFiles = commandInputFiles(second);
+  return !firstFiles.length || !secondFiles.length || firstFiles.some(file => secondFiles.includes(file));
+}
+
+export function implementationTestMatches(requirement: DurableVerificationRequirement, argv: readonly string[]): boolean {
+  return requirement.capability === 'module-shell' && implementationTestCommand(argv);
+}
+
+const behaviorKey = (requirement: DurableVerificationRequirement) => stableJson([
+  requirement.id, requirement.stage, requirement.workItemId ?? null, requirement.capability, requirement.source ?? null,
+  requirement.behavior ?? null, requirement.paths ?? [],
+]);
+
+export function verificationBehaviorGroups(requirements: readonly DurableVerificationRequirement[]): DurableVerificationRequirement[] {
+  return [...new Map(requirements.map(requirement => [behaviorKey(requirement), requirement])).values()];
 }
 
 export function implementationTestRulesText(requirements: readonly DurableVerificationRequirement[]): string {
-  return requirements.filter(req => req.capability === 'module-shell').map(testRuleText).join('\n');
+  const tests = verificationBehaviorGroups(requirements.filter(req => req.capability === 'module-shell'));
+  return tests.length ? tests.map(req => [req.id, req.behavior].filter(Boolean).join(' ')).join('\n')
+    + '\n选择获批模块内受候选 Git 跟踪的实际测试文件，在原项目根使用前台 run_shell，并通过原运行审批和写审计。'
+    + '例如 node --test <实际模块测试文件>。node --check 仅可核对明确签发的语法要求，case 使用 syntax:<实际文件路径>。'
+    + ' 正式 submit_report.evidence 每行用 JSON 写 requirementId、receiptId 和 case，case 填真实通过的测试名称。'
+    + ' 同一验收项有多个签发行为时，另写原 behavior 并逐项选择不同的实际观察。' : '';
 }
 
 export function citesImplementationTest(text: string, token: string): boolean {
@@ -67,7 +110,8 @@ export function citesImplementationTest(text: string, token: string): boolean {
 }
 
 export function readVerificationPlan(document: DurableEvidenceRef, bytes: Buffer, flowId: string,
-  capabilities: DurableVerificationCapabilitySnapshot, items?: readonly DurableImplementationItem[], evidenceAudit = false): DurableResult<DurableVerificationPlan> {
+  capabilities: DurableVerificationCapabilitySnapshot, items?: readonly DurableImplementationItem[], evidenceAudit = false,
+  mode: 'signed-history' | 'issue' = 'signed-history'): DurableResult<DurableVerificationPlan> {
   const invalid = (reason: string) => fail('verification-plan-invalid', reason);
   const known = evidenceAudit ? DURABLE_EVIDENCE_AUDIT_CAPABILITIES : DURABLE_VERIFICATION_CAPABILITIES;
   if (!verificationCapabilitiesValid(capabilities, evidenceAudit) || digest(bytes) !== document.sha256) return invalid('当前验收能力快照或标准摘要无效。');
@@ -79,31 +123,43 @@ export function readVerificationPlan(document: DurableEvidenceRef, bytes: Buffer
   try {
     const yaml = header && parseDocument(header[1]!, { uniqueKeys: true });
     if (yaml?.errors.length) return invalid('标准 YAML 前置区无法解析。请修订 verificationRequirements 所在的前置区。');
-    if (yaml) raw = yaml.toJS({ maxAliasCount: 0 })?.verificationRequirements;
+    if (yaml) {
+      const frontMatter = yaml.toJS({ maxAliasCount: 0 });
+      if (mode === 'issue' && frontMatter && Object.hasOwn(frontMatter, 'command'))
+        return invalid('正式标准不能签发 command。请保留业务行为、证据来源和种类，命令由执行角色选择。');
+      raw = frontMatter?.verificationRequirements;
+    }
   } catch { return invalid('标准 YAML 前置区无法核对。请修订 verificationRequirements 所在的前置区。'); }
   if (!Array.isArray(raw) || !raw.length || raw.length > 96) return invalid('标准须写入每项 verificationRequirements。');
   const requirements: DurableVerificationRequirement[] = [];
+  const legacyCommands = mode === 'signed-history' && raw.some(row => row && typeof row === 'object' && Object.hasOwn(row, 'command'));
   for (const row of raw) {
     if (!row || typeof row !== 'object' || Array.isArray(row) || Object.keys(row).some(key => !['id', 'stage', 'capability', 'evidence', 'workItemId', 'command',
-      ...(evidenceAudit ? ['behavior', 'source', 'paths'] : [])].includes(key))
+      ...(evidenceAudit ? ['behavior', 'source', 'paths'] : row.stage === 'A11' ? ['behavior'] : [])].includes(key))
       || (row.stage !== 'A11' && row.stage !== 'A12b') || !known.some(item => item === row.capability)) return invalid('标准缺少有效的阶段与能力，新合同不得引用退役工作区执行。');
     const capability: DurableVerificationCapability = row.capability;
+    if (mode === 'issue' && Object.hasOwn(row, 'command'))
+      return invalid(`verificationRequirements 中 ${row.id} ${row.stage} 含旧 command 字段。请改为实际行为和证据要求，由执行角色选择命令。`);
     if (row.command !== undefined && (!['module-shell', 'approved-build'].includes(capability) || !implementationTestCommand(row.command))) {
       const id = typeof row.id === 'string' ? row.id.slice(0, 80) : '未知条目';
       const argv = JSON.stringify(row.command).slice(0, 1400);
       return invalid(`verificationRequirements 中 ${id} ${row.stage} 的命令 ${argv} 不符合受治理的命令入口。`
         + '可用 node --test <测试文件>，并在测试内部验证业务命令及其预期退出结果。');
     }
-    if (!criteria.doc.criteria.some(item => item.id === row.id) || !Array.isArray(row.evidence) || !row.evidence.length
+    const criterion = criteria.doc.criteria.find(item => item.id === row.id);
+    if (!criterion || !Array.isArray(row.evidence) || !row.evidence.length
       || !equal([...row.evidence].sort(), [...requiredEvidence[capability]].sort())
       || (row.stage === 'A11' ? deferred(row.capability) || typeof row.workItemId !== 'string' || !validKey(row.workItemId)
         || items !== undefined && !items.some(item => item.id === row.workItemId)
         : row.workItemId !== undefined || !evidenceAudit && (row.capability === 'module-shell' || row.capability === 'governed-commit'))) {
       return invalid('标准条目的阶段、能力、证据类型或实施归属不匹配。');
     }
+    const currentImplementation = evidenceAudit && row.stage === 'A11' && !legacyCommands;
+    const behavior = currentImplementation ? row.behavior ?? criterion.title : row.behavior;
+    const source = currentImplementation ? row.source ?? auditSources[capability as keyof typeof auditSources] : row.source;
     const sameGroup = requirements.filter(prior => prior.id === row.id && prior.stage === row.stage
       && prior.capability === capability && prior.workItemId === row.workItemId);
-    if (sameGroup.length) {
+    if (sameGroup.length && (row.command !== undefined || sameGroup.some(prior => prior.command))) {
       if (!evidenceAudit || capability !== 'module-shell') return invalid('标准含重复的阶段能力与证据要求。');
       if (!row.command || sameGroup.some(prior => !prior.command)) {
         return invalid(`verificationRequirements 中 ${row.id} ${row.stage} 的同组 module-shell 要求须逐条写明字面 command。`);
@@ -113,13 +169,24 @@ export function readVerificationPlan(document: DurableEvidenceRef, bytes: Buffer
       }
     }
     if (evidenceAudit && row.stage === 'A12b' && (!validKey(row.behavior) || row.source !== auditSources[row.capability as keyof typeof auditSources]
-      || (row.capability === 'module-shell' || row.capability === 'approved-build') && !row.command
       || (row.capability === 'module-inspection' || row.capability === 'approved-build') && !row.paths
       || row.paths !== undefined && (!Array.isArray(row.paths) || !row.paths.length || row.paths.length > 24
         || !row.paths.every(safePath) || new Set(row.paths).size !== row.paths.length))) {
-      return invalid('独立审计项须明确实际行为、允许的来源和对应字面文件或受控命令。');
+      return invalid('独立审计项须明确实际行为、允许的来源及需核对的交付文件。');
+    }
+    if (mode === 'issue' && row.stage === 'A11' && ((currentImplementation || row.behavior !== undefined) && !validKey(behavior)
+      || row.source !== undefined && row.source !== auditSources[capability as keyof typeof auditSources] || row.paths !== undefined)) {
+      return invalid('A11 项须使用实际业务行为、对应能力的证据来源和已批准工作项。');
+    }
+    if (sameGroup.length && row.command === undefined && !sameGroup.some(prior => prior.command)
+      && sameGroup.some(prior => prior.behavior === behavior && prior.source === source)) {
+      return invalid('标准含重复的阶段、能力、证据来源与业务行为。');
     }
     requirements.push({ id: row.id, stage: row.stage, capability: row.capability, evidence: [...row.evidence],
+      ...(row.stage === 'A11' && !legacyCommands ? {
+        ...(behavior === undefined ? {} : { behavior }),
+        ...(source === undefined ? {} : { source }),
+      } : {}),
       ...(row.stage === 'A12b' && evidenceAudit ? { behavior: row.behavior, source: row.source, ...(row.paths ? { paths: row.paths } : {}) } : {}),
       ...(row.workItemId === undefined ? {} : { workItemId: row.workItemId }), ...(row.command === undefined ? {} : { command: [...row.command] }) });
   }
@@ -144,7 +211,7 @@ export function unavailableVerification(plan: DurableVerificationPlan) {
   return plan.capabilities.status.find(row => row.status === 'unavailable' && plan.requirements.some(req => req.capability === row.capability));
 }
 
-export function implementationWorkOrder(value: StoredInstance, item: DurableImplementationItem, task: DurableTaskBinding,
+export function implementationWorkOrder(value: Pick<StoredInstance, 'ref'>, item: DurableImplementationItem, task: DurableTaskBinding,
   plan: DurableVerificationPlan): DurableImplementationWorkOrder {
   const requirements = plan.requirements.filter(row => row.stage === 'A11' && row.workItemId === item.id);
   if (!requirements.length) {
@@ -155,37 +222,164 @@ export function implementationWorkOrder(value: StoredInstance, item: DurableImpl
   return { ...order, digest: digest(stableJson([value.ref, order])) };
 }
 
+export function implementationWorkOrderMatches(value: Pick<StoredInstance, 'ref'>, item: DurableImplementationItem, task: DurableTaskBinding,
+  plan: DurableVerificationPlan, original: DurableImplementationWorkOrder): boolean {
+  if (equal(original, implementationWorkOrder(value, item, task, plan))) return true;
+  // Older A11 work orders carried neither behavior nor source, even when the signed document supplied these fields.
+  const historical = { ...plan, requirements: plan.requirements.map(requirement => {
+    if (requirement.stage !== 'A11') return requirement;
+    const { behavior: _behavior, source: _source, ...row } = requirement;
+    return row;
+  }) };
+  return equal(original, implementationWorkOrder(value, item, task, historical));
+}
+
 export function workOrderText(order: DurableImplementationWorkOrder): string {
   const checks = implementationTestRulesText(order.requirements);
   const semantics = checks
     ? '先在批准范围内完成实现并提交，随后在干净的已提交候选上通过原 run_shell 审批执行。命中语法后仍需核对项目文件、实际执行器和写审计。\n' + checks
     : '按获批职责做相称的模块自查，核对本模块文件、内容和说明，完成实际提交。';
-  return '应用生成的本轮实施工单（已批准工作项及正式验收依据）：\n' + JSON.stringify(order)
+  const { requirements, deferredChecks, ...identity } = order;
+  const display = (items: readonly DurableVerificationRequirement[]) => verificationBehaviorGroups(items)
+    .map(({ command: _historicalCommand, ...requirement }) => requirement);
+  return '应用生成的本轮实施工单（已批准工作项及正式验收依据）：\n' + JSON.stringify({ ...identity, requirements: display(requirements), deferredChecks: display(deferredChecks) })
     + '\n按已批准产品意图、提案和工作项实施本模块。' + semantics
     + '唯一提交完成后不可再次暂存。正式回交应列实际提交、自测的应用回执引用（工具调用或回执 ID）、结果及限制。'
-    + '应用已保存实际自测，无需另写自测回执。项目级执行由经批准的执行方完成，取证工单登记实际来源，独立质检审计证据。';
+    + '应用保存实际执行原件，正式报告须逐项提供可复核观察。项目级执行由经批准的执行方完成，取证工单登记实际来源，独立质检审计证据。';
+}
+
+export type CommandEvidenceClaim = { requirementId: string; receiptId: string; case: string; behavior?: string };
+
+export function commandEvidenceClaim(text: string): CommandEvidenceClaim | undefined {
+  try {
+    const row = JSON.parse(text) as CommandEvidenceClaim;
+    if (row && validKey(row.requirementId) && validKey(row.receiptId) && validKey(row.case)
+      && (row.behavior === undefined || validKey(row.behavior))) return row;
+  } catch { /* Other structured or ordinary report evidence is allowed. */ }
+}
+
+export function commandClaimMatches(requirements: readonly DurableVerificationRequirement[], requirement: DurableVerificationRequirement,
+  claim: CommandEvidenceClaim): boolean {
+  if (claim.requirementId !== requirement.id) return false;
+  const group = verificationBehaviorGroups(requirements.filter(other => other.id === requirement.id
+    && other.capability === requirement.capability && other.source === requirement.source));
+  return claim.behavior === undefined ? group.length === 1 : claim.behavior === requirement.behavior;
+}
+
+export function readCommandObservation(ledger: DurableLedger, value: StoredInstance, ref: DurableEvidenceRef): ImplementationSelfTestObservation | undefined {
+  if (ref.path !== 'ans-evidence/' + ref.sha256) return;
+  const bytes = ledger.evidence(value.ref.instanceId, ref.sha256);
+  if (!bytes || digest(bytes) !== ref.sha256) return;
+  try {
+    const original = JSON.parse(bytes.toString('utf8')) as ImplementationSelfTestObservation
+      | { kind: 'implementation-self-test-observation'; observation: ImplementationSelfTestObservation };
+    const observation = 'observation' in original ? original.kind === 'implementation-self-test-observation' ? original.observation : undefined : original;
+    if (!observation || !Array.isArray(observation.argv) || !observation.outcome || typeof observation.outcome !== 'object') return;
+    return observation;
+  } catch { return; }
+}
+
+export function observedCommandCase(observation: ImplementationSelfTestObservation, requirement: Pick<DurableVerificationRequirement, 'behavior'>,
+  name: string): boolean {
+  const output = observation.output;
+  if (!output || typeof output.stdout !== 'string' || typeof output.stderr !== 'string'
+    || output.stdoutTruncated !== false || output.stderrTruncated !== false || !observation.process?.started
+    || !observation.process.transport || !observation.writeAuditPassed || !validKey(observation.reviewedBy)
+    || observation.outcome.exitCode !== 0 || observation.outcome.signal || observation.outcome.error
+    || observation.outcome.timedOut || observation.failure) return false;
+  const executable = basename(observation.argv[0]?.replaceAll('\\', '/') ?? '').toLowerCase().replace(/\.(?:cmd|exe|ps1)$/, '');
+  if (executable === 'node' && observation.argv[1] === '--check') {
+    const file = observation.argv[2]?.replaceAll('\\', '/').replace(/^\.\//, '');
+    return !!requirement.behavior && /^(?:syntax(?: check)?(?:\s*[:：]|\s+of\b|$)|语法检查(?:\s*[:：]|\s|$))/iu.test(requirement.behavior)
+      && observation.argv.length === 3 && safePath(file) && name === 'syntax:' + file
+      && !output.stdout.trim() && !output.stderr.trim();
+  }
+  const lines = output.stdout.trimEnd().split(/\r?\n/);
+  const tap = lines.includes('TAP version 13');
+  const summaryRow = tap ? /^# (tests|suites|pass|fail|cancelled|skipped|todo|duration_ms) (\d+(?:\.\d+)?)\s*$/u
+    : /^ℹ (tests|suites|pass|fail|cancelled|skipped|todo|duration_ms) (\d+(?:\.\d+)?)\s*$/u;
+  const summaryFields = ['tests', 'suites', 'pass', 'fail', 'cancelled', 'skipped', 'todo', 'duration_ms'];
+  const resultLines = lines.slice(0, -summaryFields.length);
+  const summary = lines.slice(-summaryFields.length).map(line => summaryRow.exec(line));
+  if (!summaryFields.every((field, index) => summary[index]?.[1] === field) || resultLines.some(line => summaryRow.test(line))) return false;
+  const [tests, suites, passed, failed, cancelled, skipped, todo] = summary.map(match => Number(match?.[2]));
+  if (![tests, suites, passed, failed, cancelled, skipped, todo].every(Number.isSafeInteger)
+    || tests !== passed! + skipped! + todo! || !passed || failed !== 0 || cancelled !== 0) return false;
+  // File wrappers, suite summaries, skip/todo directives and duplicate names cannot identify a passed case.
+  if (commandInputFiles(observation.argv).includes(name.replaceAll('\\', '/').replace(/^\.\//, ''))) return false;
+  if (/^(?:[a-z]:)?(?:[./\\\w@+-]+[/\\])*[.\w@+-]+\.[cm]?[jt]s$/i.test(name)) return false;
+  if (tap) {
+    const pending = new Map<number, { name: string; suite: boolean }>();
+    let matches = 0;
+    for (const line of resultLines) {
+      const start = /^(\s*)# Subtest: (.+)$/u.exec(line);
+      if (start) {
+        const depth = start[1]!.length;
+        for (const [parent, test] of pending) if (parent < depth) test.suite = true;
+        pending.set(depth, { name: start[2]!, suite: false });
+      }
+      const result = /^(\s*)ok \d+ - (.+)$/u.exec(line);
+      if (!result) continue;
+      const depth = result[1]!.length;
+      const test = pending.get(depth);
+      pending.delete(depth);
+      if (test?.name === name && !test.suite && result[2] === name) matches++;
+    }
+    return matches === 1;
+  }
+  const passes = resultLines.flatMap(line => {
+    const match = /^(\s*)✔ (.+) \(\d+(?:\.\d+)?ms\)\s*$/u.exec(line);
+    return match ? [{ indentation: match[1]!, name: match[2]! }] : [];
+  });
+  if (passes.length !== passed + suites!) return false;
+  return passes.filter(row => row.name === name && !resultLines.includes(row.indentation + '▶ ' + row.name)).length === 1;
+}
+
+type SelfTestReport = { report: RuntimeReportSnapshotV1; retestKey?: string };
+
+export function implementationCoverage(ledger: DurableLedger, value: StoredInstance, child: DurablePendingTask, candidateOid: string,
+  reports: readonly SelfTestReport[]) {
+  const order = child.workOrder;
+  if (!order) return [];
+  const requirements = verificationBehaviorGroups(order.requirements.filter(req => req.capability === 'module-shell'));
+  const facts = ledger.facts(value.ref.instanceId).flatMap(row => {
+    if (row.receipt.state === 'ignored' || row.fact.kind !== 'capability-event' || row.fact.event.input.kind !== 'implementation-self-test'
+      || row.fact.event.stepId !== child.stepId || row.fact.event.attempt !== child.attempt) return [];
+    const { receipt } = row.fact.event.input;
+    return sameTask(receipt.task, child.task) && receipt.workOrderDigest === order.digest && receipt.candidateOid === candidateOid
+      && receipt.executionEvidence?.sha256 === receipt.executionDigest
+      && (!receipt.retest || receipt.retest.standardSha256 === order.standard.sha256) ? [{ key: row.fact.key, receipt }] : [];
+  });
+  const claimed = reports.flatMap(({ report, retestKey }) => {
+    if (report.origin !== 'submitted-report' || report.status !== 'completed' || report.taskId !== child.taskId
+      || report.source.roleId !== child.roleId) return [];
+    return (report.evidence ?? []).flatMap(evidence => {
+      const claim = commandEvidenceClaim(evidence.text);
+      if (!claim) return [];
+      const requirement = requirements.find(req => commandClaimMatches(requirements, req, claim));
+      if (!requirement) return [];
+      const match = facts.filter(({ key, receipt }) => receipt.turnId === report.source.turnId && receipt.retest?.key === retestKey
+        && (claim.receiptId === key || claim.receiptId === receipt.toolCallId));
+      if (match.length !== 1) return [];
+      const [{ key, receipt }] = match;
+      const observed = readCommandObservation(ledger, value, receipt.executionEvidence!);
+      if (!observed || observed.roleId !== child.roleId || observed.turnId !== receipt.turnId || observed.toolCallId !== receipt.toolCallId
+        || observed.reviewedBy !== receipt.reviewedBy || !equal(observed.argv, receipt.argv) || receipt.retest
+        && (observed.strictAudit?.status !== 'passed' || observed.strictAudit.digest !== receipt.retest.auditDigest)
+        || !observedCommandCase(observed, requirement, claim.case)) return [];
+      return [{ key, receipt, requirement, case: claim.case }];
+    });
+  });
+  return claimed.filter(row => !claimed.some(other => row.case === other.case
+    && behaviorKey(row.requirement) !== behaviorKey(other.requirement)
+    && (row.key === other.key || commandCaseSourcesOverlap(row.receipt.argv, other.receipt.argv))));
 }
 
 export function missingImplementationTests(ledger: DurableLedger, value: StoredInstance, child: DurablePendingTask, candidateOid: string,
-  turns: readonly { turnId: string; retestKey?: string; reportText?: string }[]): DurableVerificationRequirement[] {
-  const order = child.workOrder;
-  if (!order) return [];
-  return order.requirements.filter(requirement => requirement.capability === 'module-shell' &&
-    !ledger.facts(value.ref.instanceId).some(row => {
-      if (row.receipt.state === 'ignored' || row.fact.kind !== 'capability-event' || row.fact.event.input.kind !== 'implementation-self-test'
-        || row.fact.event.stepId !== child.stepId || row.fact.event.attempt !== child.attempt) return false;
-      const { receipt } = row.fact.event.input;
-      return sameTask(receipt.task, child.task) && receipt.workOrderDigest === order.digest && receipt.candidateOid === candidateOid
-        && implementationTestMatches(requirement, receipt.argv) && turns.some(turn => turn.turnId === receipt.turnId
-          && turn.retestKey === receipt.retest?.key
-          && (!receipt.retest || receipt.retest.standardSha256 === order.standard.sha256)
-          && (turn.reportText === undefined || [receipt.toolCallId, receipt.executionDigest, row.fact.key].some(token => citesImplementationTest(turn.reportText!, token))));
-    }));
-}
-
-export function implementationTestsSatisfied(ledger: DurableLedger, value: StoredInstance, child: DurablePendingTask,
-  turnId: string, candidateOid: string): boolean {
-  return !!child.workOrder && missingImplementationTests(ledger, value, child, candidateOid, [{ turnId }]).length === 0;
+  reports: readonly SelfTestReport[]): DurableVerificationRequirement[] {
+  const covered = new Set(implementationCoverage(ledger, value, child, candidateOid, reports).map(row => behaviorKey(row.requirement)));
+  return verificationBehaviorGroups(child.workOrder?.requirements.filter(req => req.capability === 'module-shell') ?? [])
+    .filter(requirement => !covered.has(behaviorKey(requirement)));
 }
 
 export function cleanRetestObservation(disposition: Pick<DurableA11Disposition, 'candidateOid' | 'branch'>,
