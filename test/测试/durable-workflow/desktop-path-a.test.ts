@@ -3687,7 +3687,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       : commandExecution ? [target, workflowShellScript, packageManifest, environmentEntry]
       : environment ? [target, packageManifest, environmentEntry, ...(environmentLocked ? [packageLock] : []),
         ...workspacePaths, ...(r15 && !r15Scope ? [r15SelfTestPath, ...(r15RosterNative() ? [r15EnvTestPath] : [])] : [])]
-      : boundedWorkers ? [target, "env/local.json", environmentEntry] : [target]).sort());
+      : boundedWorkers ? [target, "env/local.json", environmentEntry, ...(assessmentEvidence ? [r15SelfTestPath] : [])] : [target]).sort());
   if (stagingRecovery) {
     assert.equal(git(f.root, "show", `main:${packageLock}`), (await readFile(path.join(f.root, packageLock), "utf8")).trim());
   }
