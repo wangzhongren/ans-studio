@@ -238,6 +238,8 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
     submitCapability: service.submitCapability.bind(service), listCapabilityEvents: service.listCapabilityEvents.bind(service),
     recordAcceptanceEnvironmentMissing: service.recordAcceptanceEnvironmentMissing.bind(service),
     recordAcceptancePreparation: service.recordAcceptancePreparation.bind(service),
+    recordAssessmentDisposition: service.recordAssessmentDisposition.bind(service),
+    acknowledgeAssessmentDisposition: service.acknowledgeAssessmentDisposition.bind(service),
     evidenceAuditAccess: service.evidenceAuditAccess.bind(service),
     decideB2EvidenceScope: service.decideB2EvidenceScope.bind(service),
     evidenceAuditDispatchPermit: service.evidenceAuditDispatchPermit.bind(service),

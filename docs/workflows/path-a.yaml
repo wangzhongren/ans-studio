@@ -1,6 +1,6 @@
 schema: 2
 id: path-a
-version: 9
+version: 10
 evidenceAudit:
   version: 1
   collectorRoleId: acceptance-evidence-collector

@@ -7,7 +7,7 @@ import { parseDocument } from 'yaml';
 import { DURABLE_ACTIVITY_CONTRACT, DURABLE_EXECUTOR, DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR,
   DURABLE_EVIDENCE_AUDIT_EXECUTOR, DURABLE_EVIDENCE_AUDIT_ACTIVITY_CONTRACT } from '../../model/durable-workflow.ts';
 import type {
-  DurableAcceptanceDispatchPermit, DurableAcceptancePreparationInput, DurableAcceptancePreparationObservation,
+  DurableAcceptanceDispatchPermit, DurableAssessmentDisposition, DurableAcceptancePreparationInput, DurableAcceptancePreparationObservation,
   DurableAcceptancePreparationPath, DurableAcceptancePreparationRework, DurableAcceptancePreparationResult,
   DurableCloseEvidenceCollectionInput, DurableDispatchEvidenceCollectionInput, DurableEvidenceAuditProjection, DurableEvidenceAuditRecord,
   DurableB2EvidenceDecision, DurableEvidenceBlockerInput, DurableEvidenceCollectionArtifact, DurableRecordEvidenceCollectionInput,
@@ -45,12 +45,12 @@ import { DocumentRevisionService, documentRevisionEnabled, documentRevisionOwner
   revisionParksNode } from './document-revision.ts';
 import { WorkflowStartActivation } from './activation.ts';
 import { capabilities, graphNeedsWrite, workflowTaskRoles } from './capabilities.ts';
-import { admitCapability, applyGraph, capabilityEvidence, graphCardDigest, graphTaskId, implementationAggregate,
+import { activeAssessmentRetry, admitCapability, applyGraph, assessmentDispositionProjection, assessmentRetryStep, auditCommandReceipt, capabilityEvidence, graphCardDigest, graphTaskId, implementationAggregate,
   evidenceAuditDeliveryPermit, evidenceAuditProjection, implementationChildren, implementationDispatchItems, implementationHead, implementationItems,
   implementationPreparationRepair, missingAuditEvidence, runtimeReportFromEvidence, sameAuditBasis } from './path-a.ts';
 import { graphDocumentRoots, graphImplementationPaths, requiresEffectResolution, takeEffect, settleEffect } from './effects.ts';
 import { acceptancePreparationArchitecture, admitFact, b2EvidenceDecisionProjection, currentProposalDecision, deliveryFor, evidenceRequirementsFromB1, scopeDecisionFor, storedFact } from './facts.ts';
-import { activeAction, applyStep, decisionProvenanceMatches, equal, evidenceAuditConfiguration, factShape, fail, hashValid, liveEffect, oidValid, ok, project as baseProjection, safePath, sameInstance, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
+import { activeAction, applyStep, assessmentDispositionEnabled, decisionProvenanceMatches, equal, evidenceAuditConfiguration, factShape, fail, hashValid, liveEffect, oidValid, ok, project as baseProjection, safePath, sameInstance, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 import type { ActivityInput, ActivityOutcome } from './rules.ts';
 
 export type { ActivityInput, ActivityOutcome } from './rules.ts';
@@ -214,6 +214,9 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
   const blockedRouting = blockedRoutingProjection(ledger, value);
   const a11Disposition = routing ? a11DispositionProjection(ledger, value) : undefined;
   const implementationRepair = implementationPreparationRepair(ledger, value);
+  const assessmentDisposition = assessmentDispositionProjection(ledger, value);
+  const assessmentWait = activeAction(value) === 'independent-assessment' && assessmentDisposition?.task.stageAttempt === value.attempt
+    ? '质检报告已登记，等候幕僚及实际处置。' : undefined;
   const audit = evidenceAuditProjection(ledger, value);
   const b2Evidence = b2EvidenceDecisionProjection(ledger, value);
   const verificationPlan = routing ? currentVerificationPlan(ledger, value) : undefined;
@@ -235,10 +238,13 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
     ...(a11Disposition ? { a11Disposition } : {}),
     ...(implementationRepair ? { implementationRepair } : {}),
     ...(auditConfiguration ? { evidenceAuditEnabled: true as const, evidenceCollectorRoleId: auditConfiguration.collectorRoleId } : {}),
+    ...(assessmentDispositionEnabled(value) ? { assessmentDispositionEnabled: true as const,
+      assessmentDisposition } : {}),
     ...(audit ? { evidenceAudit: audit } : {}),
     ...(b2Evidence ? { b2EvidenceDecision: b2Evidence } : {}),
     ...(documentRevisionEnabled(value) ? { documentRevisionEnabled: true, documentRevision: revision } : {}),
     ...(revisionWait ? { waitingFor: revisionWait } : {}),
+    ...(assessmentWait ? { waitingFor: assessmentWait } : {}),
     ...(revision?.blockedReason ? { blockedReason: revision.blockedReason } : {}),
     flowId: value.graph?.flowId, pendingTasks: value.graph?.tasks, writeSets: value.graph?.writeSets,
     acceptanceArchive: value.graph?.acceptanceArchive,
@@ -1029,6 +1035,23 @@ export class DurableWorkflowService {
       const descriptor = capabilities[action];
       const selected = value.definition.steps[stepId]!;
       const selector = 'action' in selected ? selected.role ?? (descriptor.independent ? 'verifier' : workflowTaskRoles[action]) : undefined;
+      const review = activeAssessmentRetry(this.#ledger, value);
+      const parent = value.graph.tasks.find(task => task.capability === 'operations-implementation' && task.stepId === stepId
+        && task.attempt === attempt && !task.workItemId && task.roleId === 'convener');
+      if (review?.kind === 'scope' && review.scopeRevision && parent) {
+        const audit = evidenceAuditProjection(this.#ledger, value);
+        const previous = this.#ledger.facts(ref.instanceId).some(row => row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event'
+          && row.fact.event.input.kind === 'evidence-audit-blocked' && row.fact.event.input.assessmentDispositionKey === review.key);
+        if (!previous && audit?.missing.length && sameAuditBasis(audit.basis, review.basis)
+          && equal(await this.#assessmentScopeRevision(value, audit, review.scopeRevision.requirementIds), review.scopeRevision)) {
+          const scope = newEvidenceAuditScope(value, parent.task, audit.basis, review.reason, { evidenceCompromise: review.scopeRevision });
+          const receipt = await this.#submitAuditEvent(value, 'evidence-audit-blocked:' + scope.evidenceAuditKey, {
+            kind: 'evidence-audit-blocked', basis: audit.basis, task: parent.task, scope, missing: audit.missing,
+            assessmentDispositionKey: review.key,
+          }, isCurrent);
+          return receipt.ok ? finish() : receipt;
+        }
+      }
       if (!selector || !descriptor.stage || ['product-prepare-direct', 'author-intent-direct'].includes(action)
         || value.graph.tasks.some(task => task.stepId === stepId && task.attempt === attempt)) return finish();
       let roleId: string = selector;
@@ -1070,7 +1093,8 @@ export class DurableWorkflowService {
         const roles = await this.#verifyImplementationAuthority(value);
         if (!roles.ok) return roles;
         const currentTip = implementationHead(value);
-        if (!items.length || !currentTip || !value.graph.proofs['standard-open'] || !value.graph.proofs.appointed
+        if ((!items.length && review?.kind !== 'evidence' && review?.kind !== 'scope')
+          || !currentTip || !value.graph.proofs['standard-open'] || !value.graph.proofs.appointed
           || !value.graph.proofs['team-plan']) return fail('workflow-implementation-not-open', '实施缺少获批工作项、任命、基线或已通过的验收标准。');
         const head = await this.#verifyImplementationGit(value, currentTip);
         if (!head.ok) return head;
@@ -1731,11 +1755,14 @@ export class DurableWorkflowService {
       if (!await this.#auditMaterialCurrent(value, audit.basis)) return forbidden();
       const task: DurableTaskBinding = { stage: b3 ? 'B3' : 'A11', stageAttempt: value.attempt, executionAttempt: 1,
         taskId, roleId: input.roleId, parentTaskId: input.parentTask.taskId };
+      const refresh = activeAssessmentRetry(this.#ledger, value);
       const sourceReceipts = this.#ledger.facts(ref.instanceId).flatMap(row => {
         const entry = row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
         return entry?.kind === 'implementation-self-test' && entry.receipt.executionEvidence
           && entry.receipt.candidateOid === audit.basis.candidateOid
           && audit.requirements.some(req => req.source === 'task-command' && equal(req.command, entry.receipt.argv))
+          && (refresh?.kind !== 'evidence' || !audit.requirements.some(req => refresh.requirements?.includes(req.id)
+            && req.source === 'task-command' && equal(req.command, entry.receipt.argv)))
           ? [{ receiptId: row.fact.key, taskId: entry.receipt.task.taskId, argv: entry.receipt.argv }] : [];
       });
       const workOrder = { basis: audit.basis, task, parentTask: input.parentTask, writePaths: [writePath],
@@ -1860,6 +1887,8 @@ export class DurableWorkflowService {
       outcome = receipt.exitCode === 0 ? 'executed' : 'failed';
     } else if (receipt?.kind === 'implementation-self-test' && receipt.receipt.candidateOid === audit.basis.candidateOid
       && receipt.receipt.executionEvidence) {
+      const refresh = activeAssessmentRetry(this.#ledger, value);
+      if (refresh?.kind === 'evidence' && refresh.requirements?.includes(input.requirementId)) return;
       const original = value.graph?.tasks.find(task => sameTask(task.task, receipt.receipt.task) && task.outcome === 'accepted'
         && task.workOrder?.digest === receipt.receipt.workOrderDigest && equal(task.workOrder.standard, audit.basis.standard));
       const report = original?.report && runtimeReportFromEvidence(this.#ledger, value, original.report.evidence);
@@ -1871,8 +1900,10 @@ export class DurableWorkflowService {
       outcome = 'executed';
     } else return;
     if (!relevant.some(requirement => requirement.capability === 'module-shell' && equal(requirement.command, argv))) return;
-    return { id: digest(stableJson([audit.basis, input.requirementId, input.receiptId])), requirementId: input.requirementId,
+    const record: DurableEvidenceAuditRecord = { id: digest(stableJson([audit.basis, input.requirementId, input.receiptId])), requirementId: input.requirementId,
       source: 'task-command', sourceId: input.receiptId, sourceTask, observedAt, outcome };
+    const commandReceipt = auditCommandReceipt(this.#ledger, value, audit.basis, record);
+    return commandReceipt ? { ...record, commandReceipt } : record;
   }
 
   async recordEvidenceCollection(ref: DurableInstanceRef, input: DurableRecordEvidenceCollectionInput,
@@ -1916,7 +1947,7 @@ export class DurableWorkflowService {
           }
         }
       }
-      const missing = missingAuditEvidence(audit.requirements, records);
+      const missing = missingAuditEvidence(audit.requirements, records, assessmentDispositionEnabled(value));
       return this.#submitAuditEvent(value, key, { kind: 'evidence-collection-recorded', task: input.task, reportKey: pending.report.key,
         basis: { ...audit.basis, generation: audit.basis.generation + 1 }, records, missing }, isCurrent);
     } catch { return invalid(); }
@@ -1960,6 +1991,11 @@ export class DurableWorkflowService {
   }
 
   async #evidenceBlockerActions(value: StoredInstance, audit: DurableEvidenceAuditProjection): Promise<Pick<DurableBlockedRoutingProjection, 'evidenceRoute' | 'evidenceCompromise'>> {
+    const review = activeAssessmentRetry(this.#ledger, value);
+    if (review?.kind === 'scope' && review.scopeRevision && sameAuditBasis(review.basis, audit.basis)) {
+      const revision = await this.#assessmentScopeRevision(value, audit, review.scopeRevision.requirementIds);
+      return equal(revision, review.scopeRevision) ? { evidenceCompromise: review.scopeRevision } : {};
+    }
     const collector = value.graph?.tasks.find(task => audit.collector && sameTask(task.task, audit.collector));
     if (!audit.collectorRoleId || !collector?.report || audit.legacy) return {};
     const missing = new Set(audit.missing.map(item => item.requirementId));
@@ -1981,7 +2017,7 @@ export class DurableWorkflowService {
         }
       }
       const unique = [...new Map(artifacts.map(artifact => [stableJson(artifact), artifact])).values()];
-      const unresolved = missingAuditEvidence(audit.requirements, [...audit.records, ...verified]);
+      const unresolved = missingAuditEvidence(audit.requirements, [...audit.records, ...verified], assessmentDispositionEnabled(value));
       if (unique.length && !unresolved.length && !currentFacts.some(({ event }) => event.kind === 'evidence-audit-blocked'
         && sameAuditBasis(event.basis, audit.basis) && equal(event.scope.evidenceRoute?.artifacts, unique)
         && currentFacts.some(row => row.event.kind === 'blocked-scope-resumed' && row.event.evidenceAction === 'route'
@@ -2005,6 +2041,22 @@ export class DurableWorkflowService {
       }
       return { evidenceCompromise: { requirementIds: unresolved.map(item => item.requirementId), paths: [...compromisePaths] } };
     } catch { return {}; }
+  }
+
+  async #assessmentScopeRevision(value: StoredInstance, audit: DurableEvidenceAuditProjection,
+    requirementIds: readonly string[]): Promise<DurableAssessmentDisposition['scopeRevision']> {
+    const targets = requirementIds.map(id => audit.requirements.filter(row => row.id === id).flatMap(row => row.paths ?? []));
+    if (!requirementIds.length || targets.some(paths => !paths.length) || !value.graph?.flowId
+      || documentRevisionOwner(audit.basis.standard.path, value.graph.flowId, value.graph.expectedRoles ?? [])?.kind !== 'criteria') return;
+    try {
+      if (!await this.#auditMaterialCurrent(value, audit.basis)) return;
+      const paths = [...new Set(targets.flat())].sort();
+      for (const path of paths) {
+        const bytes = await readCandidateBlob(value.projectRoot, audit.basis.candidateOid, path, MaxEvidenceBytes);
+        await this.#capture(value, { path, sha256: digest(bytes) });
+      }
+      return { requirementIds, paths };
+    } catch { return; }
   }
 
   async prepareEvidenceAudit(ref: DurableInstanceRef,
@@ -2140,12 +2192,18 @@ export class DurableWorkflowService {
       || result.stage !== 'entry' || result.code !== 'static-entry-rejected' || result.candidate.state !== 'verified'
       || !result.paths?.length || result.paths.some(path => path.state !== 'present'
         || /^(?:docs\/(?:product|intents|proposals|contracts|scheduling|quality|acceptance|verification)\/)/.test(path.path))) return;
-    const candidate = input.basis.candidateOid;
+    if (this.#ledger.effects(value.ref.instanceId).some(effect => (effect.intent.kind === 'model-send' || effect.intent.kind === 'dispatch')
+      && sameTask(effect.intent.task, input.basis.assessmentTask) && effect.state !== 'not-started')) return;
+    return this.#originalAssessmentOwnerRepair(value, input.basis.candidateOid, input.basis.branch, input.basis.criteria,
+      result.paths.map(path => path.path), result.reason);
+  }
+
+  async #originalAssessmentOwnerRepair(value: StoredInstance, candidate: string, branch: string, criteria: DurableEvidenceRef,
+    paths: readonly string[], reason: string): Promise<DurableAcceptancePreparationRework | undefined> {
     const prior = value.graph?.tasks.findLast(task => task.capability === 'operations-implementation' && task.state === 'accepted'
       && task.aggregate?.tipOid === candidate);
     if (!prior?.aggregate || !value.implementation) return;
     const items = implementationItems(value);
-    const paths = result.paths.map(path => path.path);
     const slot = (path: string, scope: readonly string[]) => scope.some(root => path === root || root.endsWith('/') && path.startsWith(root));
     const owners = paths.map(path => items.filter(item => slot(path, item.paths)));
     const item = owners[0]?.[0];
@@ -2154,7 +2212,7 @@ export class DurableWorkflowService {
     const child = previous && value.graph?.tasks.find(task => task.taskId === previous.taskId && task.report?.key === previous.reportKey
       && task.workItemId === item.id && task.roleId === item.roleId && task.state === 'accepted' && task.commitOid === previous.commitOid);
     const order = child?.workOrder;
-    if (!child || !order || !sameTask(child.task, order.task) || !equal(order.standard, input.basis.criteria)
+    if (!child || !order || !sameTask(child.task, order.task) || !equal(order.standard, criteria)
       || !paths.every(path => slot(path, order.paths))) return;
     const closed = this.#ledger.facts(value.ref.instanceId).some(row => row.receipt.state === 'consumed' && row.fact.kind === 'capability-event'
       && row.fact.event.input.kind === 'task-closed' && row.fact.event.input.outcome === 'accepted'
@@ -2162,11 +2220,9 @@ export class DurableWorkflowService {
       && row.fact.event.input.tipOid === previous.commitOid);
     if (!closed || !(await this.#verifyImplementationAuthority(value)).ok) return;
     const effects = this.#ledger.effects(value.ref.instanceId);
-    if (effects.some(effect => (effect.intent.kind === 'model-send' || effect.intent.kind === 'dispatch')
-      && sameTask(effect.intent.task, input.basis.assessmentTask) && effect.state !== 'not-started')) return;
     const commit = effects.find(effect => effect.intent.kind === 'task-commit' && effect.state === 'succeeded'
       && sameTask(effect.intent.task, child.task) && effect.result?.result?.oid === child.commitOid
-      && effect.intent.expected?.branch === input.basis.branch && effect.intent.expected.head === child.baseOid);
+      && effect.intent.expected?.branch === branch && effect.intent.expected.head === child.baseOid);
     if (!commit) return;
     const writeEffectKeys: string[] = [];
     for (const path of paths) {
@@ -2182,7 +2238,7 @@ export class DurableWorkflowService {
       writeEffectKeys.push(write.intent.key);
     }
     return { sourceCandidateOid: candidate, ownerTask: child.task, workItemId: item.id, workOrderDigest: order.digest, paths, writeEffectKeys,
-      inherited: prior.aggregate.entries.filter(entry => entry.workItemId !== item.id), reason: result.reason };
+      inherited: prior.aggregate.entries.filter(entry => entry.workItemId !== item.id), reason };
   }
 
   async recordAcceptancePreparation(ref: DurableInstanceRef, input: DurableAcceptancePreparationInput,
@@ -2262,6 +2318,92 @@ export class DurableWorkflowService {
       return fail('workflow-blocked-scope-stale', '当前准备阻塞不在已选等待状态。');
     if (observation.confirmation && !scope.decision) return ok(observation);
     return this.#saveAcceptancePreparation(value, { ...observation, generation: observation.generation + 1, confirmation: 'stop' }, isCurrent);
+  }
+
+  async recordAssessmentDisposition(ref: DurableInstanceRef,
+    input: { task: DurableTaskBinding; reportKey: string; reportDocument: DurableEvidenceRef },
+    isCurrent: () => boolean): Promise<DurableResult<DurableAssessmentDisposition>> {
+    const value = this.#find(ref);
+    const invalid = () => fail('assessment-disposition-unverified', '未核对当期质检任务、报告写入回执及候选。');
+    if (!value || !assessmentDispositionEnabled(value) || !isCurrent()) return invalid();
+    const prior = assessmentDispositionProjection(this.#ledger, value);
+    if (prior && sameTask(prior.task, input.task)) return prior.reportKey === input.reportKey
+      && equal(prior.reportDocument, input.reportDocument) ? ok(prior) : invalid();
+    if (activeAction(value) !== 'independent-assessment' || !this.#scopeCurrent(value, value, isCurrent)) return invalid();
+    const task = value.graph?.tasks.find(row => sameTask(row.task, input.task));
+    const audit = evidenceAuditProjection(this.#ledger, value);
+    if (!task?.report || task.state !== 'reported' || task.capability !== 'independent-assessment'
+      || task.stepId !== value.stepId || task.attempt !== value.attempt || task.report.key !== input.reportKey
+      || task.reviewWritePath !== input.reportDocument.path || !audit || !sameTask(audit.auditTask, task.task)) return invalid();
+    const report = runtimeReportFromEvidence(this.#ledger, value, task.report.evidence);
+    const model = this.#ledger.effect(ref.instanceId, 'model:' + task.taskId);
+    if (report?.status !== 'blocked' || report.origin !== 'submitted-report' || model?.state !== 'succeeded'
+      || report.source.turnId !== model.result?.result?.turnId
+      || model.intent.expected?.evidenceAuditGeneration !== String(audit.basis.generation)
+      || !this.#ledger.effects(ref.instanceId).some(effect => effect.intent.kind === 'task-write' && effect.state === 'succeeded'
+        && sameTask(effect.intent.task, task.task) && equal(effect.intent.expected?.paths, [input.reportDocument.path])
+        && effect.intent.expected?.contentSha256 === input.reportDocument.sha256)) return invalid();
+    try {
+      const document = await this.#capture(value, input.reportDocument);
+      const content = document.bytes.toString('utf8');
+      const header = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
+      const parsed = header && parseDocument(header[1]!, { uniqueKeys: true });
+      const verdict = parsed && !parsed.errors.length ? parsed.toJS({ maxAliasCount: 0 }) : undefined;
+      const decision = currentProposalDecision(this.#ledger, value);
+      if (!verdict || !['blocked', 'rework'].includes(verdict.outcome) || verdict.candidateOid !== audit.basis.candidateOid
+        || decision && !this.#reviewMatchesProposal(content, decision)) return invalid();
+      const key = digest(stableJson([ref, value.entry, input, audit.basis]));
+      const reason = report.summary.text.replace(/\s+/g, ' ').trim().slice(0, 800);
+      const details: DurableAssessmentDisposition = { ...input, basis: audit.basis, key, kind: 'unclassified', reason };
+      const requested = verdict.disposition;
+      const retry = assessmentRetryStep(value);
+      if (requested && await this.#auditMaterialCurrent(value, audit.basis).catch(() => false)) {
+        const requirements = Array.isArray(requested.requirements) && requested.requirements.length
+          && requested.requirements.length <= 96 && requested.requirements.every((id: unknown) => typeof id === 'string' && validKey(id)
+            && audit.requirements.some(item => item.id === id)) ? [...new Set<string>(requested.requirements)] : undefined;
+        const canRetry = retry && (value.visits[retry.id] ?? 0) < retry.maxVisits;
+        const inherited = value.graph?.tasks.findLast(row => row.state === 'accepted' && row.capability === 'operations-implementation'
+          && row.aggregate?.tipOid === audit.basis.candidateOid)?.aggregate?.entries;
+        if (requested.kind === 'evidence' && requirements && canRetry && audit.collector && inherited?.length
+          && audit.requirements.filter(item => requirements.includes(item.id)).every(item => item.source !== 'external-session'
+            && item.capability !== 'approved-build')) {
+          Object.assign(details, { kind: 'evidence', requirements, inherited });
+        } else if (requested.kind === 'rework' && canRetry && Array.isArray(requested.paths) && requested.paths.length
+          && requested.paths.length <= 24 && requested.paths.every((path: unknown) => typeof path === 'string' && safePath(path)
+            && !/^docs\/(?:product|intents|proposals|contracts|scheduling|quality|acceptance|verification)\//.test(path))) {
+          const paths = [...new Set<string>(requested.paths)];
+          const rework = await this.#originalAssessmentOwnerRepair(value, audit.basis.candidateOid, audit.basis.branch,
+            audit.basis.standard, paths, reason);
+          if (rework) Object.assign(details, { kind: 'rework', rework });
+        } else if (requested.kind === 'scope' && requirements) {
+          Object.assign(details, { kind: 'scope', requirements });
+          const operations = retry && value.definition.steps[retry.implementId];
+          if (canRetry && inherited?.length && operations && 'documentRevision' in operations && operations.documentRevision === true) {
+            const scopeRevision = await this.#assessmentScopeRevision(value, audit, requirements);
+            if (scopeRevision) Object.assign(details, { scopeRevision, inherited });
+          }
+        }
+      }
+      const saved = await this.#submitScope(value, 'assessment-disposition-recorded:' + key,
+        { kind: 'assessment-disposition-recorded', disposition: details }, isCurrent);
+      return !saved.ok ? saved : saved.value.state === 'ignored' ? invalid() : ok(details);
+    } catch { return invalid(); }
+  }
+
+  async acknowledgeAssessmentDisposition(ref: DurableInstanceRef, dispositionKey: string,
+    isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
+    const value = this.#find(ref);
+    const item = value && assessmentDispositionProjection(this.#ledger, value);
+    const invalid = () => fail('assessment-disposition-stale', '当前质检处置与实际幕僚通知回执不一致。');
+    if (!value || !item || item.key !== dispositionKey || !isCurrent()) return invalid();
+    const key = 'assessment-disposition-notified:' + item.key;
+    const prior = this.#ledger.fact(ref.instanceId, key);
+    if (prior && prior.receipt.state !== 'ignored') return ok(prior.receipt);
+    if (activeAction(value) !== 'independent-assessment' || item.task.stageAttempt !== value.attempt) return invalid();
+    try {
+      await this.#capture(value, item.reportDocument);
+      return this.#submitScope(value, key, { kind: 'assessment-disposition-notified', dispositionKey }, isCurrent);
+    } catch { return invalid(); }
   }
 
   #submitScope(value: StoredInstance, key: string, input: DurableCapabilityEvent['input'], isCurrent: () => boolean) {
@@ -2536,8 +2678,12 @@ export class DurableWorkflowService {
         && (input.kind === 'task-report' || input.kind === 'task-closed')) {
         const audit = evidenceAuditProjection(ledger, value);
         if (!audit) return fail('evidence-audit-dispatch-held', '正式审计缺当期收口证据。');
-        const checked = await this.#verifyCurrentAudit(value, audit);
-        if (!checked.ok) return checked;
+        const reported = assessmentDispositionEnabled(value) && input.kind === 'task-report'
+          ? runtimeReportFromEvidence(ledger, value, input.evidence) : undefined;
+        if (reported?.origin !== 'submitted-report' || reported.status !== 'blocked') {
+          const checked = await this.#verifyCurrentAudit(value, audit);
+          if (!checked.ok) return checked;
+        }
       }
       if (activeAction(value) === 'confirm-intent' &&
         (event.input.kind === 'card-prepared' || event.input.kind === 'card-decided' && event.input.decision === 'approve')) {

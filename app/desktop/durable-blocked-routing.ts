@@ -529,6 +529,12 @@ export async function presentBlockedScopeCard(input: {
   const { durable, view, chief, customer, executeDecision, isRegistered } = input;
   const scope = view.blockedRouting;
   if (scope?.kind !== "scope-change" || scope.decision || !isRegistered()) return;
+  const review = view.assessmentDisposition;
+  const assessment = review?.kind === "scope" && (review.task.taskId === scope.origin.task.taskId
+    || view.action === "operations-implementation" && view.attempt === review.task.stageAttempt + 1
+      && scope.evidenceCompromise && review.scopeRevision && scope.candidateOid === review.basis.candidateOid
+      && scope.document.path === review.basis.standard.path && scope.document.sha256 === review.basis.standard.sha256) ? review : undefined;
+  if (assessment && !assessment.notified) return;
   const disposition = scope.a11DispositionKey && view.a11Disposition?.key === scope.a11DispositionKey ? view.a11Disposition : undefined;
   const preparation = scope.a12bPrepareKey && view.acceptanceWorkspace?.preparation?.prepareKey === scope.a12bPrepareKey
     ? view.acceptanceWorkspace.preparation : undefined;
@@ -560,10 +566,19 @@ export async function presentBlockedScopeCard(input: {
       const liveScope = live?.blockedRouting;
       return live?.status === "waiting" && live.engine === "healthy" && live.stepId === view.stepId && live.attempt === view.attempt
         && liveScope?.kind === "scope-change" && !liveScope.decision && liveScope.binding.requestId === requestId
-        && liveScope.binding.digest === digest && liveScope.binding.generation === generation && liveScope.governanceDigest === scope.governanceDigest;
+        && liveScope.binding.digest === digest && liveScope.binding.generation === generation && liveScope.governanceDigest === scope.governanceDigest
+        && (!assessment || live.assessmentDisposition?.key === assessment.key && live.assessmentDisposition.notified === true);
     };
     const materialsCurrent = async () => {
       if (!current()) return false;
+      if (assessment) {
+        const [standard, report] = await Promise.all([
+          store.readEvidence(projectRoot, scope.document.path),
+          store.readEvidence(projectRoot, assessment.reportDocument.path),
+        ]);
+        return standard.ok && standard.value.sha256 === scope.document.sha256
+          && report.ok && report.value.sha256 === assessment.reportDocument.sha256 && current();
+      }
       if (scope.evidenceAuditKey) return current();
       if (disposition) {
         const fresh = await observeA11Git(projectRoot, disposition.recovery?.paths);
@@ -590,7 +605,8 @@ export async function presentBlockedScopeCard(input: {
     const preview = (t: MainTranslate) => {
       const basis = t("main.durableWorkflow.blocker.decisionBasis", {
         step: view.stepName, attempt: view.attempt, path: scope.document.path, sha256: scope.document.sha256,
-      }) + (scope.candidateOid ? t("main.durableWorkflow.blocker.candidateCommit", { candidate: scope.candidateOid }) : "");
+      }) + (scope.candidateOid ? t("main.durableWorkflow.blocker.candidateCommit", { candidate: scope.candidateOid }) : "")
+        + (assessment ? `\n${roleText.dispatch.assessmentDispositionReportLabel} ${assessment.reportDocument.path} (${assessment.reportDocument.sha256})\n` : "");
       if (disposition) return basis + [
         t("main.durableWorkflow.blocker.a11BlockedWorkItem", {
           workItem: item?.workItemId ?? disposition.childTask.taskId, roleId: disposition.childTask.roleId, branch: disposition.branch,
@@ -629,7 +645,8 @@ export async function presentBlockedScopeCard(input: {
         }, ...args),
         prepare: async () => {
           if (!await materialsCurrent()) throw new Error(roleText.blocker.decisionEvidenceChanged);
-          return { baseDigest: digest, isCurrent: materialsCurrent, evidenceRefs: [{ ...scope.document, snapshotId: digest }],
+          const documents = assessment ? [scope.document, assessment.reportDocument] : [scope.document];
+          return { baseDigest: digest, isCurrent: materialsCurrent, evidenceRefs: documents.map(file => ({ ...file, snapshotId: digest })),
             context: JSON.stringify({ reason: scope.reason, origin: scope.origin, preview: preview(workflowDecisionT), options: scope.options }) };
         },
       } : undefined },

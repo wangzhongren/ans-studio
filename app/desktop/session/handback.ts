@@ -719,7 +719,9 @@ export class Handback {
     }
     if (parentResult?.ok && parentResult.value.state === "ignored") return false;
     const state = await this.readTasks(projectRoot);
-    if (view.workflowOwnedDispatch && !directProduct && !operations?.workItemId && !recovery && report.status !== "completed") {
+    const assessmentDisposition = view.assessmentDispositionEnabled && review?.capability === "independent-assessment"
+      && report.origin === "submitted-report" && artifacts.length === 1 && report.status === "blocked";
+    if (view.workflowOwnedDispatch && !directProduct && !operations?.workItemId && !recovery && !assessmentDisposition && report.status !== "completed") {
       const chief = this.chiefTaskRoleIdOf(projectRoot);
       if (chief) {
         const summary = `${bound.task.stage} 工作流回交需要幕僚处理（工作流 ${ref.instanceId}，#${taskId}）。${handback.summary}`;
@@ -764,6 +766,13 @@ export class Handback {
       if (!mirrored.ok) return false;
     }
     const saved = parentResult ?? await submit();
+    if (assessmentDisposition && !saved.ok) {
+      const chief = this.chiefTaskRoleIdOf(projectRoot);
+      const summary = `A12b 质检报告待核对（工作流 ${ref.instanceId}，#${taskId}）。${saved.message}`;
+      if (chief && await recordWorkflowNotice(projectRoot, chief, { ref: `assessment-handback:${report.reportId}`, summary, taskId }) === "recorded") {
+        this.emitDeliveryNote(projectRoot, report.source.runtime, chief, report.source.roleId, summary);
+      }
+    }
     if (order && collection && saved.ok && saved.value.state !== "ignored") {
       const collected = await store.recordEvidenceCollection(ref, { task: order.task, generation: order.basis.generation,
         reportKey: saved.value.key, ...collection }, currentEvidenceTurn);

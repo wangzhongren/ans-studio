@@ -4,7 +4,7 @@ import type { ChiefDecisionExecutor } from "../../customer-input.ts";
 import { renderWorkReportPrompt, type TaskHandback } from "../../../../src/common/编排/handback.ts";
 import type { WorkflowStage } from "../../../../src/model/runtime.ts";
 import type { RuntimeKind } from "../../../../src/common/shared/runtime-shared.ts";
-import type { DurableDispatchDetails, DurableEvidenceRef, DurableProjection, DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
+import type { DurableAssessmentDisposition, DurableDispatchDetails, DurableEvidenceRef, DurableProjection, DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice, workspacePreparationSummary } from "../../durable-workflow.ts";
 import { closeDesktopGraphCard, closeWorkflowTask, evidenceOperatorInstructions, graphCardProfile, graphImplementationTip, graphTaskProfile, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../durable-document-revision.ts";
@@ -53,6 +53,7 @@ export class FixedWorkflowStageDispatch {
   private readonly queueDurablePrompt: StageDispatchRoute["queueDurablePrompt"];
   private readonly materializeDurableTask: StageDispatchRoute["materializeDurableTask"];
   private readonly reconcilingA11Dispositions = new Set<string>();
+  private readonly assessmentNotices = new Map<string, Promise<void>>();
 
   readonly sync = {
     syncGraphTasks: this.syncGraphTasks.bind(this),
@@ -241,6 +242,10 @@ export class FixedWorkflowStageDispatch {
   private async syncBlockedScope(view: DurableProjection, chief: string, convener: string): Promise<boolean> {
     const durable = this.deps.durableWorkflow!;
     const { projectRoot, ref } = view;
+    if (view.assessmentDisposition && !view.assessmentDisposition.notified) {
+      await this.deliverAssessmentDisposition(view, chief, view.assessmentDisposition);
+      return true;
+    }
     if (view.b2EvidenceDecision && !view.b2EvidenceDecision.decision) {
       const customer = this.deps.customerInput;
       const selection = this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
@@ -250,9 +255,10 @@ export class FixedWorkflowStageDispatch {
       return true;
     }
     const scope = view.blockedRouting;
-    if (!scope || scope.decision) closeBlockedScopeCard(durable, projectRoot);
+    if (!scope || scope.decision || !scope.options.length) closeBlockedScopeCard(durable, projectRoot);
     if (!scope) return false;
     if (scope.a12bPrepareKey || scope.evidenceAuditKey) await this.noteWorkflowException(view, chief, scope.binding.requestId, workspacePreparationSummary(view) ?? scope.reason, scope.origin.task.taskId);
+    if (!scope.options.length) return true;
     const registration = this.deps.getRegisteredProjectLifecycle?.(projectRoot);
     const isRegistered = () => !!registration && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === registration.selectionId;
     if (!scope.decision) {
@@ -288,13 +294,43 @@ export class FixedWorkflowStageDispatch {
       if (sent?.state === "succeeded") {
         await this.noteWorkflowException(view, chief, "workflow-scope-revision-request-missing", mainT("main.durableWorkflow.dispatch.documentRevisionRequestMissing"), parent.taskId);
       } else if (!sent || sent.state === "not-started") {
-        await this.queueDurablePrompt(view, parent.roleId, "application",
-          `${roleText.dispatch.documentRevisionOperatorInstruction[0]}${scope.document.path}${roleText.dispatch.documentRevisionOperatorInstruction[1]}${scope.document.sha256}${roleText.dispatch.documentRevisionOperatorInstruction[2]}${parent.taskId}${roleText.dispatch.documentRevisionOperatorInstruction[3]}${scope.evidenceCompromise
-            ? `${roleText.dispatch.evidenceCompromiseReissueInstruction[0]}${scope.evidenceCompromise.requirementIds.join("、")}${roleText.dispatch.evidenceCompromiseReissueInstruction[1]}${scope.evidenceCompromise.paths.join("、")}${roleText.dispatch.evidenceCompromiseReissueInstruction[2]}` : ""}`,
-          runtime, wake, undefined, parent.task, parent.taskId);
+        const text = `${roleText.dispatch.documentRevisionOperatorInstruction[0]}${scope.document.path}${roleText.dispatch.documentRevisionOperatorInstruction[1]}${scope.document.sha256}${roleText.dispatch.documentRevisionOperatorInstruction[2]}${parent.taskId}${roleText.dispatch.documentRevisionOperatorInstruction[3]}${scope.evidenceCompromise
+          ? `${roleText.dispatch.evidenceCompromiseReissueInstruction[0]}${scope.evidenceCompromise.requirementIds.join("、")}${roleText.dispatch.evidenceCompromiseReissueInstruction[1]}${scope.evidenceCompromise.paths.join("、")}${roleText.dispatch.evidenceCompromiseReissueInstruction[2]}` : ""}`;
+        const review = view.assessmentDisposition;
+        if (review?.kind === "scope" && review.scopeRevision && view.attempt === review.task.stageAttempt + 1) {
+          await this.materializeDurableTask(view, { taskId: parent.taskId, sourceRoleId: "application", roleId: parent.roleId, stage: "A11",
+            binding: parent.task, details: { ...parent.dispatch, text }, sideEffect: "read-only", operationKey: wake });
+        } else await this.queueDurablePrompt(view, parent.roleId, "application", text, runtime, wake, undefined, parent.task, parent.taskId);
       }
     }
     return true;
+  }
+
+  private async deliverAssessmentDisposition(view: DurableProjection, chief: string, disposition: DurableAssessmentDisposition): Promise<void> {
+    const { reportDocument, basis, kind, task, reason } = disposition;
+    const ref = `assessment-disposition:${disposition.key}`;
+    const noticeKey = JSON.stringify([view.projectRoot, chief, ref]);
+    const active = this.assessmentNotices.get(noticeKey);
+    if (active) return active;
+    const summary = `${roleText.dispatch.assessmentDispositionReportLabel} ${reportDocument.path} (${reportDocument.sha256})\n`
+      + `${basis.candidateOid} · #${basis.generation} · ${roleText.dispatch.assessmentDispositionActions[kind]} ${shortenText(reason, 300)}`;
+    const durable = this.deps.durableWorkflow!;
+    const writing = recordWorkflowNotice(view.projectRoot, chief, { ref, summary, taskId: task.taskId }).then(async notice => {
+      if (notice === "recorded") this.emitDeliveryNote(view.projectRoot, this.durableRuntime(view), chief, task.roleId, summary);
+      if (notice === "failed") return;
+      const store = await durable.store();
+      const current = () => {
+        const live = store.lookup(view.ref);
+        return live?.status === "waiting" && live.engine === "healthy" && live.stepId === view.stepId && live.attempt === view.attempt
+          && live.assessmentDisposition?.key === disposition.key && !live.assessmentDisposition.notified;
+      };
+      if (!current()) return;
+      const saved = await store.acknowledgeAssessmentDisposition(view.ref, disposition.key, current);
+      if (saved.ok) durable.activate();
+      else await this.noteWorkflowException(view, chief, saved.code, saved.message, task.taskId);
+    }).finally(() => this.assessmentNotices.delete(noticeKey));
+    this.assessmentNotices.set(noticeKey, writing);
+    return writing;
   }
 
   private async syncDocumentRevision(view: DurableProjection, chief: string, convener: string): Promise<boolean> {
@@ -342,9 +378,12 @@ export class FixedWorkflowStageDispatch {
         const key = `a11-revision-resume:${revision.id}`;
         const sent = store.listEffects(view.ref, "model-send").find(effect => effect.intent.key === `model:${key}`);
         if (sent?.state === "succeeded") return false;
+        const review = view.assessmentDisposition;
+        const resumed = review?.kind === "scope" && review.scopeRevision ? nextOperationsDelivery(store, view, false) : undefined;
         await this.queueDurablePrompt(view, convener, "application",
           `${roleText.dispatch.documentRevisionOperationsResumed[0]}${revision.path}${roleText.dispatch.documentRevisionOperationsResumed[1]}${parent.taskId}${roleText.dispatch.documentRevisionOperationsResumed[2]}` +
-          `${roleText.dispatch.verifyNewGovernanceEvidenceInstruction[0]}${view.evidenceAudit?.state === "collecting" ? evidenceOperatorInstructions(view) : ""}`, runtime, key, undefined, parent.task, parent.taskId);
+          `${roleText.dispatch.verifyNewGovernanceEvidenceInstruction[0]}${resumed?.task.taskId === parent.taskId ? resumed.text
+            : view.evidenceAudit?.state === "collecting" ? evidenceOperatorInstructions(view) : ""}`, runtime, key, undefined, parent.task, parent.taskId);
         break;
       }
     }
@@ -354,6 +393,9 @@ export class FixedWorkflowStageDispatch {
   private async syncWorkflowGraphTasks(view: DurableProjection, chief: string, convener: string): Promise<void> {
     if (view.action === "operations-environment-recovery") return this.syncEnvironmentRecovery(view);
     if (view.action === "operations-implementation") {
+      const review = view.assessmentDisposition;
+      const scopeRevision = review?.kind === "scope" && !!review.scopeRevision && view.attempt === review.task.stageAttempt + 1;
+      if (scopeRevision && view.documentRevision?.status !== "resumed") return;
       const runtime = this.durableRuntime(view);
       const incomplete = view.blockedRoutingEnabled && operationsTasks(view).children.find(task => task.state === "pending" && !task.workOrder && !task.evidenceWorkOrder);
       if (incomplete) {
@@ -363,6 +405,7 @@ export class FixedWorkflowStageDispatch {
       const next = nextOperationsDelivery(await this.deps.durableWorkflow!.store(), view, this.sessions.get(this.sessionKey(view.projectRoot, convener, runtime))?.busy ?? false);
       if (!next) return;
       const { task, text, wake } = next;
+      if (scopeRevision && task.taskId === view.documentRevision?.origin.taskId && !wake) return;
       if (view.blockedRoutingEnabled && task.workOrder) {
         const owner = await preflightDesktopImplementationOwner(view.projectRoot, task.roleId, task.workOrder.paths, this.deps);
         if (!owner.ok) {
@@ -395,7 +438,8 @@ export class FixedWorkflowStageDispatch {
         await this.noteWorkflowException(view, chief, "workflow-assessment-candidate-missing", mainT("main.durableWorkflow.dispatch.independentReviewCandidateMissing"), pending.taskId);
         return;
       }
-      const candidate = stage === "A12b" ? `${roleText.dispatch.independentReviewReportSchema[0]}${candidateOid}${roleText.dispatch.independentReviewReportSchema[1]}` : "";
+      const candidate = stage === "A12b" ? `${roleText.dispatch.independentReviewReportSchema[0]}${candidateOid}${roleText.dispatch.independentReviewReportSchema[1]}`
+        + (view.assessmentDispositionEnabled ? roleText.dispatch.assessmentDispositionReportSchema : "") : "";
       const verified = pending.verificationCapabilities ?? view.verificationCapabilities;
       if (stage === "A12a" && view.blockedRoutingEnabled && !verified) {
         await this.noteWorkflowException(view, chief, "workflow-verification-capabilities-missing", mainT("main.durableWorkflow.dispatch.independentReviewCapabilitiesMissing"), pending.taskId);
@@ -412,6 +456,7 @@ export class FixedWorkflowStageDispatch {
       return;
     }
     if (pending.state !== "reported" || !pending.report || !["A5", "A8", "A11", "A12a", "A12b"].includes(stage)) return;
+    if (view.assessmentDisposition?.task.taskId === pending.taskId && view.assessmentDisposition.reportKey === pending.report.key) return;
     const snapshot = store.getEvidence(view.ref, pending.report.evidence) as { handback?: TaskHandback; artifacts?: DurableEvidenceRef[] } | undefined;
     const report = snapshot?.handback;
     if (!report?.turnId || this.sessions.get(this.sessionKey(view.projectRoot, pending.roleId, this.durableRuntime(view)))?.busy) return;
@@ -433,9 +478,23 @@ export class FixedWorkflowStageDispatch {
       if (proof.ok) ({ documents, outcome, tipOid } = proof.value);
       else {
         await this.noteWorkflowException(view, chief, proof.code, proof.message, pending.taskId);
+        if (stage === "A12b" && view.assessmentDispositionEnabled) return;
         outcome = "rejected";
         documents = undefined;
       }
+    }
+    if (stage === "A12b" && view.assessmentDispositionEnabled && outcome !== "accepted" && documents?.[0]) {
+      const isCurrent = () => {
+        const live = store.lookup(view.ref);
+        return live?.status === "waiting" && live.engine === "healthy" && live.stepId === view.stepId && live.attempt === view.attempt
+          && live.evidenceAudit?.basis.generation === view.evidenceAudit?.basis.generation
+          && live.pendingTasks?.some(task => task.taskId === pending.taskId && task.report?.key === pending.report?.key) === true;
+      };
+      const saved = await store.recordAssessmentDisposition(view.ref,
+        { task: pending.task, reportKey: pending.report.key, reportDocument: documents[0] }, isCurrent);
+      if (saved.ok) this.deps.durableWorkflow!.activate();
+      else await this.noteWorkflowException(view, chief, saved.code, saved.message, pending.taskId);
+      return;
     }
     if (stage === "A12b" && outcome === "accepted" && !view.evidenceAuditEnabled) {
       const verified = await confirmAcceptanceEnvironmentAssessment(store, view, pending, report.turnId);
@@ -479,7 +538,8 @@ export class FixedWorkflowStageDispatch {
       const decisionProofRejected = (stage === "A12a" || stage === "A12b") && saved.code === "workflow-review-proposal-decision-mismatch";
       const browserProofRejected = stage === "A12b" && saved.code === "acceptance-workspace-browser-proof-required";
       const verificationProofRejected = stage === "A12b" && saved.code === "verification-assessment-proof-required";
-      if (outcome === "accepted" && (saved.code === "workflow-required-roles-incomplete" || staticProofRejected || decisionProofRejected || browserProofRejected || verificationProofRejected)) {
+      if (outcome === "accepted" && !(stage === "A12b" && view.assessmentDispositionEnabled)
+        && (saved.code === "workflow-required-roles-incomplete" || staticProofRejected || decisionProofRejected || browserProofRejected || verificationProofRejected)) {
         const rejected = await closeWorkflowTask(durable, view, pending, "rejected");
         if (!rejected.ok) await this.noteWorkflowException(view, chief, rejected.code, rejected.message, pending.taskId);
       }

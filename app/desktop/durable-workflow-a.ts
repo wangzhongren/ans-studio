@@ -359,9 +359,13 @@ export function nextOperationsDelivery(
 ): { task: DurablePendingTask; text: string; wake?: { key: string; sourceRoleId: string } } | undefined {
   const { parent, children } = operationsTasks(view);
   if (!parent || parent.state !== "pending") return undefined;
+  const assessment = view.assessmentDisposition;
+  const evidenceRefresh = assessment?.notified && view.attempt === assessment.task.stageAttempt + 1
+    && (assessment.kind === "evidence" || assessment.kind === "scope" && assessment.scopeRevision) ? assessment : undefined;
+  const refreshItems = evidenceRefresh ? `\n${roleText.pathA.rerunAssessmentEvidence}${evidenceRefresh.requirements?.join("、") ?? ""}。` : "";
   const active = children.find(child => child.state === "pending");
   if (active) {
-    if (active.evidenceWorkOrder) return { task: active, text: evidenceCollectionPrompt(active) };
+    if (active.evidenceWorkOrder) return { task: active, text: evidenceCollectionPrompt(active) + refreshItems };
     const work = view.blockedRoutingEnabled ? implementationWorkOrderPrompt(active) : active.dispatch.text;
     if (work === undefined) return undefined;
     const resumed = view.a11Disposition;
@@ -409,7 +413,9 @@ export function nextOperationsDelivery(
     return `${roleText.pathA.operationsWorkItemRow[0]}${item.id}${roleText.pathA.operationsWorkItemRow[1]}${item.roleId}${roleText.pathA.operationsWorkItemRow[2]}${item.paths.join("、")}${roleText.pathA.operationsWorkItemRow[3]}${child?.state ?? roleText.pathA.awaitingDispatch}${child ? `${roleText.pathA.operationsWorkItemBinding[0]}${child.taskId}${roleText.pathA.operationsWorkItemBinding[1]}${child.commitOid ?? recordedTip ?? roleText.pathA.awaitingCommitVerification}` : ""}`;
   }).join("\n");
   const repair = view.implementationRepair;
-  const instructions = roleText.pathA.dispatchEachApprovedWorkItem +
+  const instructions = evidenceRefresh ? [roleText.pathA.refreshAssessmentEvidence, refreshItems,
+    ...(evidenceRefresh.inherited ?? []).map(entry => `${roleText.pathA.retainAcceptedImplementation[0]}${entry.workItemId}${roleText.pathA.retainAcceptedImplementation[1]}${entry.taskId}${roleText.pathA.retainAcceptedImplementation[2]}${entry.commitOid}${roleText.pathA.retainAcceptedImplementation[3]}`)].join("\n")
+    : roleText.pathA.dispatchEachApprovedWorkItem +
     roleText.pathA.closeReportedImplementation +
     (repair ? "" : roleText.pathA.reworkAttemptRequirement) +
     roleText.pathA.completeAllImplementationItems +

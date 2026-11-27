@@ -393,6 +393,14 @@
       "\n候选提交：",
       "。验收报告 YAML frontmatter 必须逐字记录 candidateOid，并以 outcome: accepted、outcome: rework 或 outcome: blocked 表达结论。"
     ],
+    "assessmentDispositionReportSchema": "\n命令证据按实际 argv、退出码、测试摘要、回执引用、候选与代次核对。取证角色可以在 A11 工单执行 A12b 签发的命令，实际来源阶段保留为 A11。按应用授予的文件路径写本轮正式报告。若本次不能通过，在报告 YAML 前置区写 disposition：缺证据用 {kind: evidence, requirements: [实际条目 ID]}；已证实的候选缺陷用 {kind: rework, paths: [实际文件路径]}；确需改已批准的验收标准或范围时用 {kind: scope, requirements: [实际条目 ID]}。在正式报告正文写实际观察和理由。未知原因如实写明，保留待处理。",
+    "assessmentDispositionReportLabel": "A12b 质检回交",
+    "assessmentDispositionActions": {
+      "evidence": "回原取证角色补证。",
+      "rework": "由运营安排已批准的原属主返工。",
+      "scope": "等待验收标准或范围的正式决定。",
+      "unclassified": "已挂起，待核对处置依据。"
+    },
     "preflightEvidenceWritePath": [
       "\n本次唯一预检通过的证据文件：",
       ""
@@ -506,6 +514,8 @@
       "核对当前取证任务 #",
       " 的正式报告和本代证据，用 close_created_task accepted 收口。"
     ],
+    "refreshAssessmentEvidence": "本轮仅补取 A12b 指出的证据，保留同一候选和正式标准。继续使用原批准的取证角色，核对回交和正式回执后收口。汇总 evidence 保留下列已接受工作项的原任务 ID 和提交 OID。",
+    "rerunAssessmentEvidence": "按当期签发命令实际补取质检指出的条目：",
     "dispatchApprovedEvidenceCollector": [
       "",
       "派原批准取证角色 ",

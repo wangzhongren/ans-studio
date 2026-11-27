@@ -18,6 +18,9 @@ export const workflowOwnsDispatch = (value: StoredInstance): boolean =>
   value.definition.schema === 2 && value.metadata.workflowOwnedDispatch === 'true';
 export const evidenceAuditConfiguration = (value: StoredInstance) =>
   value.definition.schema === 2 && workflowOwnsDispatch(value) ? value.definition.evidenceAudit : undefined;
+export const assessmentDispositionEnabled = (value: StoredInstance): boolean =>
+  value.definitionSource === 'preset' && value.definition.id === 'path-a' && value.definition.version >= 10
+    && !!evidenceAuditConfiguration(value);
 
 export function decisionProvenanceMatches(source: unknown, provenance: DurableDecisionProvenance | undefined, binding: DurableDecisionBinding): boolean {
   if (source === 'customer') return provenance === undefined || equal(provenance, { source });

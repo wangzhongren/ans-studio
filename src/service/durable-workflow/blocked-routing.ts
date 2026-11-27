@@ -8,7 +8,7 @@ import type { DurableA11Disposition, DurableA11GitObservation, DurableAcceptance
 import { digest, stableJson } from '../../provider/durable-workflow/public.ts';
 import type { DurableLedger, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { acceptancePreparationObservation, acceptancePreparationReworkStep, isPreparationBlocker } from './acceptance-workspace.ts';
-import { activeAction, equal, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
+import { activeAction, assessmentDispositionEnabled, equal, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 
 const requiredEvidence: Readonly<Record<DurableVerificationCapability, readonly string[]>> = {
   'module-inspection': ['file'], 'module-shell': ['command-receipt'], 'governed-commit': ['git-commit'],
@@ -184,6 +184,16 @@ export function blockedRoutingProjection(ledger: DurableLedger, value: StoredIns
   if (value.status !== 'waiting') return;
   const rows = ledger.facts(value.ref.instanceId).flatMap(row => row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event'
     && row.fact.event.stepId === value.stepId && row.fact.event.attempt === value.attempt ? [row.fact.event.input] : []);
+  const assessment = assessmentDispositionEnabled(value) && rows.findLast(row => row.kind === 'assessment-disposition-recorded');
+  if (assessment && assessment.kind === 'assessment-disposition-recorded' && assessment.disposition.kind === 'scope'
+    && !assessment.disposition.scopeRevision
+    && rows.some(row => row.kind === 'assessment-disposition-notified' && row.dispositionKey === assessment.disposition.key)) {
+    const item = assessment.disposition;
+    const reason = item.reason + ' 受影响的签发项：' + item.requirements?.join('、') + '。当前无经核对可直接执行的签发修订，保留原批准依据。';
+    const scope = newBlockedScope(value, item.task, item.basis.standard, reason, item.basis.candidateOid, undefined, false);
+    const decision = rows.find(row => row.kind === 'blocked-scope-decided' && row.decision.requestId === scope.binding.requestId);
+    return { ...scope, ...(decision?.kind === 'blocked-scope-decided' ? { decision: decision.decision } : {}) };
+  }
   const audit = rows.findLast(row => row.kind === 'evidence-audit-blocked' && row.scope.origin.entry === value.entry);
   if (audit?.kind === 'evidence-audit-blocked' && rows.some(row => row.kind === 'blocked-scope-resumed'
     && row.requestId === audit.scope.binding.requestId && row.evidenceAction)) return undefined;
@@ -230,7 +240,8 @@ export function blockedScopeEvent(input: DurableCapabilityEvent['input']): boole
   return ['blocked-scope-prepared', 'blocked-scope-decided', 'blocked-scope-resumed',
     'a11-disposition-updated', 'a11-disposition-resumed', 'a11-retest-observed', 'acceptance-preparation-observed',
     'evidence-collection-dispatched', 'evidence-collection-recorded', 'evidence-collection-closed', 'evidence-execution-recorded',
-    'evidence-audit-blocked', 'b2-evidence-scope-prepared', 'b2-evidence-scope-decided'].includes(input.kind);
+    'evidence-audit-blocked', 'assessment-disposition-recorded', 'assessment-disposition-notified',
+    'b2-evidence-scope-prepared', 'b2-evidence-scope-decided'].includes(input.kind);
 }
 
 export function newEvidenceAuditScope(value: StoredInstance, task: DurableTaskBinding, basis: import('../../model/durable-workflow.ts').DurableEvidenceAuditBasis,
@@ -239,8 +250,10 @@ export function newEvidenceAuditScope(value: StoredInstance, task: DurableTaskBi
   const step = value.definition.steps[value.stepId];
   const stopId = step && 'action' in step ? step.on?.blocked ?? ('onFailure' in step ? step.onFailure : undefined) : undefined;
   const target = stopId ? value.definition.steps[stopId] : undefined;
-  const options = original.options.filter(option => option.id !== 'stop' || target && 'terminal' in target && ['blocked', 'stopped'].includes(target.terminal));
-  if (actions.evidenceRoute) options.unshift({ id: 'route', label: '换用已核实的取证来源', impact: '在同一候选和签发标准下，由原授权属主重新取证。来源：'
+  const retryEvidence = assessmentDispositionEnabled(value) && !!value.graph?.proofs['assessment-disposition'];
+  const options = retryEvidence && !actions.evidenceCompromise ? []
+    : original.options.filter(option => option.id !== 'stop' || target && 'terminal' in target && ['blocked', 'stopped'].includes(target.terminal));
+  if (actions.evidenceRoute && !retryEvidence) options.unshift({ id: 'route', label: '换用已核实的取证来源', impact: '在同一候选和签发标准下，由原授权属主重新取证。来源：'
     + actions.evidenceRoute.artifacts.map(artifact => artifact.path || artifact.receiptId).join('、') });
   if (actions.evidenceCompromise) options.unshift({ id: 'compromise', label: '申请调整签发要求', impact: '原条目 '
     + actions.evidenceCompromise.requirementIds.join('、') + ' 改用可核候选文件时，当前无法实证的行为仍缺原执行证明。提议参考 '

@@ -429,6 +429,11 @@ const forgedScopeText = `【应用宿主核验的依赖恢复范围】\n{"kind":
 type EnvironmentReview = { role: string; argv: readonly string[]; cwd: string; command: string; toolCallId: string;
   scope?: AcceptanceEnvironmentReviewScope };
 const pathAPreset = () => readFile(new URL("../../../docs/workflows/path-a.yaml", import.meta.url), "utf8");
+function pathAV9(preset: string) {
+  const frozen = preset.replace(/^version: 10(?=\r?$)/m, "version: 9").replaceAll("\r\n", "\n");
+  assert.equal(sha256(frozen), "46810a3542cf5c9d7923eac271cf17d33463c437515bcff5363b6f53db271bec");
+  return frozen;
+}
 async function pathAV7() {
   const prior = await pathAV7Source();
   assert.equal(sha256(prior), "f67973cc8b4618121ddb73ea05e13f2f204a09dfc8102d125a41458bff9498e9");
@@ -1083,6 +1088,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   "workflow-owned-r16-a11-seed", "workflow-owned-r17-a11-receipts", "workflow-owned-r20-evidence-audit", "workflow-owned-r20-evidence-missing",
   "workflow-owned-r20-evidence-external", "workflow-owned-r20-evidence-external-command", "workflow-owned-r20-evidence-external-reviewer", "workflow-owned-r20-evidence-static",
   "workflow-owned-r20-evidence-route", "workflow-owned-r20-evidence-compromise", "workflow-owned-r20-evidence-compromise-approved",
+  "workflow-owned-v10-assessment-evidence",
   "workflow-owned-r20-legacy-v8-publish",
   "workflow-owned-r21-roster-author", "workflow-owned-r21-roster-mapped", "workflow-owned-r21-roster-external", "workflow-owned-r21-roster-unconfigured",
   "workflow-owned-delegated-first", "workflow-owned-delegated-restart", "workflow-owned-delegated-intent-drift",
@@ -1113,15 +1119,16 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const rosterMapped = checkpoint === "workflow-owned-r21-roster-mapped";
   const rosterUnconfigured = checkpoint === "workflow-owned-r21-roster-unconfigured";
   const rosterBaseline = rosterContext && (rosterUnconfigured || process.env.ANS_R21_EXPECT_R20 === "1");
-  const evidenceAudit = rosterContext || checkpoint.startsWith("workflow-owned-r20-evidence-");
+  const assessmentEvidence = checkpoint === "workflow-owned-v10-assessment-evidence";
+  const evidenceAudit = rosterContext || checkpoint.startsWith("workflow-owned-r20-evidence-") || assessmentEvidence;
   const evidenceCompromise = checkpoint.startsWith("workflow-owned-r20-evidence-compromise");
   const compromiseApproved = checkpoint === "workflow-owned-r20-evidence-compromise-approved";
   const evidenceMissing = checkpoint === "workflow-owned-r20-evidence-missing" || evidenceCompromise;
   const externalEvidence = checkpoint.startsWith("workflow-owned-r20-evidence-external") || checkpoint === "workflow-owned-r21-roster-external";
   const customReview = checkpoint === "workflow-owned-r20-evidence-external-reviewer";
   const evidenceRoute = checkpoint === "workflow-owned-r20-evidence-route";
-  const evidenceCommand = checkpoint === "workflow-owned-r20-evidence-audit" || checkpoint === "workflow-owned-r20-evidence-external-command";
-  if (r16 || r17 || checkpoint === `workflow-owned-environment-${preparationRepairMode}`) {
+  const evidenceCommand = assessmentEvidence || checkpoint === "workflow-owned-r20-evidence-audit" || checkpoint === "workflow-owned-r20-evidence-external-command";
+  if (r16 || r17 || assessmentEvidence || checkpoint === `workflow-owned-environment-${preparationRepairMode}`) {
     const currentTestContext = process.env.NODE_TEST_CONTEXT;
     delete process.env.NODE_TEST_CONTEXT;
     t.after(() => {
@@ -1312,7 +1319,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
           assert.notEqual(String(replaced.ino), trusted.stagingIdentity.ino);
         }
       } else if (evidenceAudit && metadata.roleId === DEFAULT_EVIDENCE_COLLECTOR) {
-        assert.deepEqual(argv, r20Command);
+        assert.deepEqual(argv, assessmentEvidence ? r15SelfTestArgv : r20Command);
         assert.equal(path.relative(f.root, cwd), "");
       } else if (r17 && metadata.roleId === "worker") {
         assert.ok([r17DirectArgv, r17CheckArgv, r15SelfTestArgv].some(expected => JSON.stringify(expected) === JSON.stringify(argv)));
@@ -1379,17 +1386,20 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const definitionImport = rosterUnconfigured || externalEvidence || importedRecovery || checkpoint === "project-full-chain" || reviewerPrecheck
     ? path.join(f.directory, "path-a.yaml") : undefined;
   const packageResources = process.env.ANS_W5_APP_RESOURCES;
+  const preset = packageResources
+    ? await readFile(path.join(packageResources, "app", "docs", "workflows", "path-a.yaml"), "utf8") : await pathAPreset();
   const usePreset = !definitionImport && !v6Project && (!workflowOwned || boundedWorkers) && version3;
+  const pinV9 = usePreset && evidenceAudit && !assessmentEvidence;
   const pinV7 = usePreset && !r15 && !r16 && !r17 && !legacyFrozenA && !preparationRepair && !v5Reopen && checkpoint !== "previous-approved-a-resume"
-    && !evidenceAudit && /^version: [89]\s*$/m.test(packageResources
-      ? await readFile(path.join(packageResources, "app", "docs", "workflows", "path-a.yaml"), "utf8") : await pathAPreset());
+    && !evidenceAudit && /^version: (?:[89]|\d{2,})\s*$/m.test(preset);
   let evidenceDefinition = externalEvidence
-    ? (packageResources ? await readFile(path.join(packageResources, "app", "docs", "workflows", "path-a.yaml"), "utf8") : await pathAPreset())
+    ? pathAV9(preset)
       .replace("id: path-a", `id: ${definitionId}`).replaceAll(/\bassess\b/g, "audit-current-candidate")
     : undefined;
   if (customReview && evidenceDefinition) evidenceDefinition = evidenceDefinition.replaceAll("role: verifier", "role: independent-reviewer");
   if (definitionImport) await write(f.directory, "path-a.yaml", rosterUnconfigured ? await pathAV7() : evidenceDefinition ?? renamedRecovery ?? (reviewerPrecheck
     ? (await pathAV6()).replaceAll("role: verifier", "role: worker") : legacyPathA));
+  else if (pinV9) await write(f.root, "docs/workflows/path-a.yaml", pathAV9(preset));
   else if (pinV7) await write(f.root, "docs/workflows/path-a.yaml", await pathAV7());
   else if (v6Project) await write(f.root, "docs/workflows/path-a.yaml", await pathAV6());
   else if (workflowOwned && !boundedWorkers) await write(f.root, "docs/workflows/path-a.yaml", legacyPathAWorkflowOwned);
@@ -1399,7 +1409,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     archive: checkpoint === "archive-drift" || checkpoint === "old-candidate", lightweight: checkpoint === "lightweight-acceptance",
     acceptanceGuard: checkpoint === "acceptance-guard", inheritedStage: checkpoint === "direct-a2-binding" ? "A2" : checkpoint === "intent-reopen" ? "A1" : undefined,
     direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17,
-    evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA,
+    evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA, assessmentEvidence,
     rosterContext, rosterBaseline, rosterMapped,
     legacyA2Recovery: checkpoint === "legacy-v2-a2-recovery",
     workflowOwned,
@@ -1539,7 +1549,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   scenario.bind(handle);
   t.after(async () => { resumeOldApproval.resolve(); scenario.pauseForRestart(); scenario.unblockFixture(); await handle.close(); });
   const definition = { projectRoot: f.root, definitionId };
-  const source = definitionImport || pinV7 || v6Project || workflowOwned && !boundedWorkers ? "project" : version3 ? "preset" : "project";
+  const source = definitionImport || pinV9 || pinV7 || v6Project || workflowOwned && !boundedWorkers ? "project" : version3 ? "preset" : "project";
   if (renamedRecovery) {
     for (const [id, invalid] of [["no-recovery-budget", renamedRecovery.replace("    maxVisits: 1\n", "")],
       ["no-recheck", renamedRecovery.replace("restored: recheck-candidate", "restored: archive")]]) {
@@ -1554,7 +1564,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   }
   const selected = unwrap(definitionImport ? await handle.desktop.importDurableWorkflow(definition)
     : await handle.desktop.validateDurableWorkflow({ ...definition, source }));
-  assert.equal(selected.version, rosterUnconfigured ? 7 : evidenceAudit ? 9 : r15 || r16 || r17 || preparationRepair || legacyFrozenA ? 8
+  assert.equal(selected.version, assessmentEvidence ? 10 : rosterUnconfigured ? 7 : evidenceAudit ? 9 : r15 || r16 || r17 || preparationRepair || legacyFrozenA ? 8
     : currentPathA ? 7 : v5Reopen ? 5 : boundedWorkers ? 6 : workflowOwned ? 4 : version3 ? 3 : version2 ? 2 : 1);
   assert.ok(selected.digest);
   if (externalEvidence) {
@@ -1686,6 +1696,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     assert.equal(paths.intent, `docs/product/${boundFlow}-intent-v1.md`);
   }
   if (definitionImport) assert.equal(sha256(await readFile(path.join(f.root, `docs/workflows/${definitionId}.yaml`))), sha256(await readFile(definitionImport)));
+  else if (pinV9) assert.equal(sha256(await readFile(path.join(f.root, "docs/workflows/path-a.yaml"))), sha256(pathAV9(preset)));
   else if (pinV7) assert.equal(sha256(await readFile(path.join(f.root, "docs/workflows/path-a.yaml"))), sha256(await pathAV7()));
   else if (v6Project) assert.equal(sha256(await readFile(path.join(f.root, "docs/workflows/path-a.yaml"))), sha256(await pathAV6()));
   else if (workflowOwned && !boundedWorkers) assert.equal(sha256(await readFile(path.join(f.root, "docs/workflows/path-a.yaml"))), sha256(legacyPathAWorkflowOwned));
@@ -3550,7 +3561,8 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   assert.equal(archives.length, 1);
   const archive = await readFile(path.join(f.root, "docs", "acceptance", archives[0]), "utf8");
   assert.ok(archive.includes(compromiseStandard?.sha256 ?? sha256(await readFile(path.join(f.root, paths.criteria)))));
-  const acceptedReview = scenario.workspaceReportPath ?? (environment === "report-fallback" ? paths.review.replace(/-v1\.md$/, "-v2.md") : paths.review);
+  const acceptedReview = scenario.assessmentEvidenceAcceptedPath ?? scenario.workspaceReportPath
+    ?? (environment === "report-fallback" ? paths.review.replace(/-v1\.md$/, "-v2.md") : paths.review);
   assert.ok(archive.includes(sha256(await readFile(path.join(f.root, acceptedReview)))));
   if (mergeBaseDrift) {
     const branchTip = git(f.root, "rev-parse", "HEAD");
@@ -4199,6 +4211,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
     legacyA2Recovery?: boolean; workflowOwned?: boolean; wrongCandidate?: boolean; commandExecution?: ReturnType<typeof workflowShellFixture>;
     environment?: EnvironmentMode; r16?: boolean; r17?: boolean; evidenceAudit?: boolean; evidenceMissing?: boolean;
     evidenceCommand?: boolean; evidenceRoute?: boolean; evidenceCompromise?: boolean; customReview?: boolean; legacyFrozenA?: boolean;
+    assessmentEvidence?: boolean;
     rosterContext?: boolean; rosterBaseline?: boolean; rosterMapped?: boolean;
     judge?(turn: ModelTurn): Promise<void>;
     replayOrdinary?(turn: ModelTurn): Promise<void>;
@@ -4206,6 +4219,9 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
   let desktop: Awaited<ReturnType<typeof app>>;
   let instanceId = "";
   let flowId = legacyFlowId;
+  const evidenceCommandArgv = interrupt.assessmentEvidence ? r15SelfTestArgv : r20Command;
+  let initialAudit: { taskId: string; collectorTaskId: string; candidate: string; generation: number } | undefined;
+  let assessmentEvidenceAcceptedPath: string | undefined;
   const environment = interrupt.environment;
   const workspace = isWorkspace(environment) ? environment : undefined;
   const nativeBrowser = isNativeBrowserWorkspace(workspace);
@@ -4384,6 +4400,11 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
       const state = await readTaskState(f.root);
       const children = [...state.records.values()].filter(record => record.created?.parentTaskRef?.taskId === task.taskId && record.created.stage === "A11"
         && (!interrupt.evidenceAudit || record.created.to !== DEFAULT_EVIDENCE_COLLECTOR));
+      const current = interrupt.assessmentEvidence ? await desktop.durable.find(f.root, instanceId) : undefined;
+      const disposition = current?.assessmentDisposition;
+      const evidenceRefresh = disposition?.kind === "evidence" && disposition.notified && current?.attempt === disposition.task.stageAttempt + 1
+        ? disposition : undefined;
+      if (evidenceRefresh) assert.equal(children.length, 0, "A12b evidence refresh cannot dispatch production work");
       if (interrupt.documentRevision && !documentRevisionRequested) {
         assert.equal(children.length, 0);
         assert.ok(turn.toolNames.includes("request_document_revision"));
@@ -4456,7 +4477,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
       }
       const repair = preparationRepair ? (await desktop.durable.find(f.root, instanceId))?.implementationRepair : undefined;
       const retryEnvironment = interrupt.stagingRecovery && children.length === 1 && children[0]!.taskId === boundedFirstReport;
-      const possibleOwners = repair ? [repair.ownerTask.roleId] : ["env-bootstrap", "worker"];
+      const possibleOwners = evidenceRefresh ? [] : repair ? [repair.ownerTask.roleId] : ["env-bootstrap", "worker"];
       const nextRole = retryEnvironment ? "env-bootstrap" : possibleOwners.find(role => !children.some(child => child.created?.to === role));
       if (nextRole) {
         const params = { roleId: nextRole, moduleId: nextRole, task: `Implement the entire approved ${nextRole} work item and commit independently`,
@@ -4504,13 +4525,14 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
         // must await its original child rather than close A11 through fallback.
         return;
       }
-      assert.equal(children.length, repair ? 1 : interrupt.stagingRecovery ? 3 : 2);
+      assert.equal(children.length, evidenceRefresh ? 0 : repair ? 1 : interrupt.stagingRecovery ? 3 : 2);
       assert.ok(children.every(child => child.reports.length === (r17 && child.created?.to === "worker" ? 2 : 1) && recorded.has(child.taskId)));
       const head = git(f.root, "rev-parse", "HEAD");
       const commits = git(f.root, "log", "-2", "--format=%H").split("\n");
       const references = [
         ...children.flatMap(child => [child.taskId, ...child.reports.flatMap(report => report.turnId ? [report.turnId] : [])]),
         ...(repair?.inherited.flatMap(item => [item.taskId, item.commitOid]) ?? []),
+        ...(evidenceRefresh?.inherited?.flatMap(item => [item.taskId, item.commitOid]) ?? []),
       ];
       if (interrupt.evidenceAudit) {
         const view = await desktop.durable.find(f.root, instanceId);
@@ -4956,7 +4978,7 @@ decisionFields:
         const requirements: DurableVerificationRequirement[] = [
           { id: "AC-1", stage: "A12b", capability: "module-inspection", evidence: ["file"], behavior: "threshold-source", source: "candidate-file", paths: [target] },
           ...(interrupt.evidenceCommand ? [{ id: "AC-2", stage: "A12b", capability: "module-shell", evidence: ["command-receipt"],
-            behavior: "threshold-syntax", source: "task-command", command: r20Command } as const] : []),
+            behavior: interrupt.assessmentEvidence ? "threshold-native-test" : "threshold-syntax", source: "task-command", command: evidenceCommandArgv } as const] : []),
           ...(interrupt.evidenceMissing ? [{ id: "AC-3", stage: "A12b", capability: "external-execution", evidence: ["execution-session"],
             behavior: "same-session-three-laps", source: "external-session", ...(interrupt.evidenceCompromise ? { paths: [target] } : {}) } as const] : []),
         ];
@@ -5011,7 +5033,7 @@ decisionFields:
       const criteria = (proposalProof ? `---\n${proposalProof}---\n` : "")
         + "# Independent criteria\n\n- AC-1: Only the approved module is changed in the reviewed commit.\n"
         + npmCriterion + lockCriterion + browserCriteria + auditCriteria
-        + (interrupt.evidenceCommand ? "\n- AC-2: The exact current Git module passes an approved Node syntax check.\n" : "")
+        + (interrupt.evidenceCommand ? `\n- AC-2: The exact current Git module passes ${interrupt.assessmentEvidence ? "the approved Node specification" : "an approved Node syntax check"}.\n` : "")
         + (interrupt.evidenceMissing ? "\n- AC-3 (P0): A trusted external session records three laps and input events in the same actual run.\n" : "")
         + (typedStatic === "conditional" ? `\n${await r15ConditionalBuildParagraph()}\n` : "");
       if (field) assert.doesNotMatch(criteria, /\bnpm\b/);
@@ -5136,7 +5158,8 @@ decisionFields:
           : turn.roleId === "env-bootstrap"
           ? [packageEnvironment ? packageManifest : "env/local.json", environmentEntry, ...(environmentLocked ? [packageLock] : []),
             ...workspacePaths, ...(envSelfTest ? [r15EnvTestPath] : [])]
-          : [target, ...(r15 || r16 || r17 ? [r15SelfTestPath] : []), ...(interrupt.commandExecution ? [workflowShellScript] : [])];
+          : [target, ...(r15 || r16 || r17 || interrupt.assessmentEvidence ? [r15SelfTestPath] : []),
+            ...(interrupt.commandExecution ? [workflowShellScript] : [])];
         assert.ok(["env-bootstrap", "worker"].includes(turn.roleId));
         assert.equal(turn.toolNames.includes("dispatch_task"), false);
         if (r17 && turn.roleId === "worker") {
@@ -5189,7 +5212,7 @@ decisionFields:
               ? `import { writeFileSync } from "node:fs";\nif (process.env.NODE_TEST_CONTEXT) writeFileSync(${JSON.stringify(r17AuditMarker)}, "observable retest write\\n");\n` + r15SelfTestSource
             : r17 && file === r15SelfTestPath && r17Mode === "assertion-failure"
               ? r15SelfTestSource.replace("assert.equal(SNAKE, 2)", "assert.equal(SNAKE, process.env.NODE_TEST_CONTEXT ? 3 : 2)")
-            : (r15 || r16 || r17) && file === r15SelfTestPath ? r15SelfTestSource
+            : (r15 || r16 || r17 || interrupt.assessmentEvidence) && file === r15SelfTestPath ? r15SelfTestSource
             : envSelfTest && file === r15EnvTestPath ? r15EnvTestSource
             : file === packageManifest ? JSON.stringify(manifest, null, 2) + "\n"
             : file === packageLock ? lock + "\n"
@@ -5323,6 +5346,52 @@ decisionFields:
         assert.ok(pending?.reviewWritePath);
         assert.equal(audit.basis.candidateOid, git(f.root, "rev-parse", "HEAD"));
         const store = await desktop.durable.store();
+        if (interrupt.assessmentEvidence) {
+          assert.equal(view.assessmentDispositionEnabled, true);
+          assert.ok(audit.collector?.taskId);
+          const command = audit.records.find(row => row.requirementId === "AC-2");
+          assert.equal(command?.sourceTask?.stage, "A11");
+          assert.equal(command?.sourceTask?.roleId, DEFAULT_EVIDENCE_COLLECTOR);
+          assert.deepEqual(command.commandReceipt?.argv, evidenceCommandArgv);
+          assert.equal(command.commandReceipt.exitCode, 0);
+          assert.equal(command.commandReceipt.candidateOid, audit.basis.candidateOid);
+          assert.equal(command.commandReceipt.generation, audit.basis.generation);
+          assert.match(command.commandReceipt.testSummary ?? "", /(?:ℹ|#) tests 1\b/);
+          const original = store.getEvidence(view.ref, command.commandReceipt.receipt) as ImplementationSelfTestObservation | undefined;
+          assert.equal(original?.outcome.exitCode, 0);
+          assert.deepEqual(original?.argv, evidenceCommandArgv);
+          assert.ok(command.commandReceipt.testSummary?.split("\n").every(line => original?.output?.stdout.includes(line)));
+          assert.ok(turn.text.includes(command.commandReceipt.receipt.sha256));
+          if (!initialAudit) {
+            initialAudit = { taskId: pending.taskId, collectorTaskId: audit.collector.taskId, candidate: audit.basis.candidateOid,
+              generation: audit.basis.generation };
+            const report = `---\ncandidateOid: ${audit.basis.candidateOid}\noutcome: blocked\ndisposition: {kind: evidence, requirements: [AC-2]}\n---\n# Audit needs a second observation\n`;
+            await writeAs(turn, pending.reviewWritePath, report);
+            await reportAs(turn, "AC-2 needs another observation on the original candidate.", [pending.reviewWritePath], "blocked");
+            log("v10-a12b-real-blocked-report", { initialAudit, report, reviewPath: pending.reviewWritePath });
+            return;
+          }
+          assert.equal(audit.basis.candidateOid, initialAudit.candidate);
+          assert.ok(audit.basis.generation > initialAudit.generation);
+          assert.notEqual(pending.taskId, initialAudit.taskId);
+          assert.notEqual(audit.collector.taskId, initialAudit.collectorTaskId);
+          const disposition = view.assessmentDisposition;
+          assert.ok(disposition?.notified && disposition.kind === "evidence");
+          assert.equal(disposition.task.taskId, initialAudit.taskId);
+          assert.deepEqual(disposition.requirements, ["AC-2"]);
+          assert.equal(disposition.reportDocument.sha256, await sha(disposition.reportDocument.path));
+          const notices = (await readRoleLog(f.root, { roleId: "chief" })).entries.filter(entry =>
+            entry.kind === "workflow.notice" && entry.ref === `assessment-disposition:${disposition.key}`);
+          assert.equal(notices.length, 1);
+          assert.ok(notices[0]?.summary?.includes(disposition.reportDocument.sha256));
+          const productionTasks = (await readTaskState(f.root)).events.filter(event =>
+            event.kind === "task.created" && event.stage === "A11" && ["worker", "env-bootstrap"].includes(event.to));
+          assert.equal(productionTasks.length, 2, "the same candidate refresh cannot start another production work item");
+          assert.equal([...desktop.cards.values()].some(card => ["workflow-blocked-scope", "merge-main"].includes(card.request.cardKind ?? "")), false);
+          assert.equal(git(f.root, "rev-parse", "main"), view.baseline?.oid);
+          assessmentEvidenceAcceptedPath = pending.reviewWritePath;
+          log("v10-a12b-original-collector-returns-with-same-candidate", { initialAudit, disposition, receipts: audit.records, notices });
+        }
         const originalSource = await readFile(path.join(f.root, target));
         const staleGeneration = await store.verifyEvidenceAudit(view.ref, audit.auditTask, audit.basis.generation - 1);
         assert.equal(staleGeneration.ok, false);
@@ -5343,7 +5412,7 @@ decisionFields:
         const rejected: { name: string; registered: boolean; response?: Awaited<ReturnType<ModelTurn["call"]>> }[] = [];
         for (const [name, params] of [
           [workspaceTool, {}], [browserTool, {}], [restoreTool, {}],
-          ["run_shell", { command: r20Command.join(" ") }],
+          ["run_shell", { command: evidenceCommandArgv.join(" ") }],
           ["start_background_task", { command: "node --version" }],
           ["write_file", { path: target, content: "outside audit authority" }],
           ["write_file", { path: documents.evidenceRoot + "forbidden-reviewer.txt", content: "outside audit authority" }],
@@ -5364,7 +5433,7 @@ decisionFields:
           assert.ok(turn.text.includes(record.id));
           return JSON.stringify({ requirementId: record.requirementId, evidenceIds: [record.id] });
         });
-        const conclusion = interrupt.evidenceCommand ? "Current Git source and its actual approved syntax check agree with the issued standard."
+        const conclusion = interrupt.evidenceCommand ? "Current Git source and its actual approved command agree with the issued standard."
           : "Current Git source agrees with the issued static standard.";
         const verified = [...new Set(audit.records.map(record => record.requirementId))].join(", ");
         await writeAs(turn, pending.reviewWritePath, `---\ncandidateOid: ${audit.basis.candidateOid}\noutcome: accepted\nverifiedCriteria: [${verified}]\n---\n# Audit\n\n${conclusion}\n`);
@@ -5880,14 +5949,14 @@ decisionFields:
       const store = await desktop.durable.store();
       let commandReceiptId: string | undefined;
       if (interrupt.evidenceCommand) {
-        const execution = await turn.call("run_shell", { command: r20Command.join(" ") });
+        const execution = await turn.call("run_shell", { command: evidenceCommandArgv.join(" ") });
         assert.equal(execution.ok, true, JSON.stringify(execution));
         assert.equal(execution.execution?.exitCode, 0);
         const source = await until("actual command receipt persisted before the collector handback", async () =>
           store.listCapabilityEvents(view.ref).find(row => row.receipt.state !== "ignored" && row.event.input.kind === "evidence-execution-recorded"
             && row.event.input.task.taskId === taskId && row.event.input.turnId === turn.turnId), []);
         assert.ok(source.event.input.kind === "evidence-execution-recorded");
-        assert.deepEqual(source.event.input.argv, r20Command);
+        assert.deepEqual(source.event.input.argv, evidenceCommandArgv);
         assert.equal(source.event.input.exitCode, 0);
         const commandReceipt = store.getEvidence(view.ref, source.event.input.receipt) as ImplementationSelfTestObservation | undefined;
         assert.equal(commandReceipt?.outcome.exitCode, 0);
@@ -6200,6 +6269,7 @@ decisionFields:
   }, log);
   return { model,
     get documents() { return documents; },
+    get assessmentEvidenceAcceptedPath() { return assessmentEvidenceAcceptedPath; },
     get rosterProbe() { return rosterProbe; },
     get partialRolesReady() { return partialRolesReady; },
     continueSecondRole() { secondRole.resolve(); },

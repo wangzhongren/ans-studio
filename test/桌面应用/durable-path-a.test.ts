@@ -16,6 +16,7 @@ import { evidenceRouteDelivery, nextOperationsDelivery, pendingDeliveryBlocksQue
 import type { SessionManagerDeps } from "../../app/desktop/session/contracts/deps.ts";
 import type { ActualDispatchSource, LiveSession } from "../../app/desktop/session/contracts/session-types.ts";
 import { FixedWorkflowRoute, type FixedWorkflowRefs } from "../../app/desktop/session/fixed-workflow/route.ts";
+import { FixedWorkflowStageDispatch } from "../../app/desktop/session/fixed-workflow/stage-dispatch.ts";
 import { Handback, type HandbackPorts, type HandbackRefs } from "../../app/desktop/session/handback.ts";
 import { createDesktopTaskGitShellPort, createDurableGraphBaselineGitPort, durableBaselineOrigin, observeA11Git, recoverA11Index,
   verifyDurableGraphBaseline, type A11IndexExpectation, type ClaimDurableTaskGit } from "../../app/desktop/workflow-git.ts";
@@ -24,7 +25,7 @@ import { appendTaskEvent, readTaskState, taskEvent } from "../../src/common/编�
 import { appendWorkflowEvent } from "../../src/common/编排/workflow-service.ts";
 import type { TaskHandback } from "../../src/common/编排/handback.ts";
 import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, type DurableCapabilityEvent, type DurableEffectRecord,
-  type DurableEvidenceRef, type DurablePendingTask, type DurableProjection, type DurableResult, type DurableTaskBinding } from "../../src/model/durable-workflow.ts";
+  type DurableAssessmentDisposition, type DurableEvidenceRef, type DurablePendingTask, type DurableProjection, type DurableResult, type DurableTaskBinding } from "../../src/model/durable-workflow.ts";
 import type { RuntimeReportSnapshotV1, WorkflowEvent } from "../../src/model/runtime.ts";
 
 function unwrap<T>(result: DurableResult<T>): T {
@@ -946,6 +947,108 @@ test("A12a binds the actual settled criteria write independently of report wordi
   });
 });
 
+test("A12b routes an exact blocked report before any close and gives the chief one durable handback", async t => {
+  const temporary = await fs.realpath(os.tmpdir());
+  const root = await fs.mkdtemp(path.join(temporary, "ans-assessment-report-"));
+  t.after(() => {
+    assert.equal(path.dirname(root), temporary);
+    return fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  const ref = { projectId: "project", instanceId: "dw-assessment", definitionId: "path-a", definitionVersion: 10,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const task: DurableTaskBinding = { taskId: "dw-review", roleId: "verifier", stage: "A12b", stageAttempt: 1,
+    executionAttempt: 1, parentTaskId: ref.instanceId };
+  const producer = { ...task, taskId: "dw-implementation", roleId: "convener", stage: "A11" } as const;
+  const candidateOid = "b".repeat(40);
+  const standard = { path: "docs/quality/dungeon-criteria-v1.md", sha256: "c".repeat(64) };
+  const basis = { candidateOid, standard, generation: 2, branch: "ans/task/dw-assessment", approvalDigest: "d".repeat(64) };
+  const file = "docs/quality/dungeon-report-v1.md";
+  const text = `---\ncandidateOid: ${candidateOid}\noutcome: blocked\ndisposition: {kind: evidence, requirements: [AC-4]}\n---\nMissing AC-4 evidence.\n`;
+  const absolute = path.join(root, file);
+  await fs.mkdir(path.dirname(absolute), { recursive: true });
+  await fs.writeFile(absolute, text);
+  const reportDocument = { path: file, sha256: durableHash(text) };
+  const reportEvidence = { path: `ans-evidence/${"e".repeat(64)}`, sha256: "e".repeat(64) };
+  const handback: TaskHandback = { roleId: task.roleId, taskId: task.taskId, status: "blocked", summary: "AC-4 lacks its receipt.",
+    evidence: [], at: new Date().toISOString(), turnId: "bound-turn", runtime: "claude", origin: "submitted-report" };
+  const pending: DurablePendingTask = { task, taskId: task.taskId, roleId: task.roleId, stepId: "assess", attempt: 1, flowId: "dungeon",
+    capability: "independent-assessment", state: "reported", reviewWritePath: file,
+    dispatch: { actor: "application", flowId: "dungeon", text: "Audit" }, report: { key: "report:verified", evidence: reportEvidence } };
+  const view: DurableProjection = { ref, schema: 2, projectRoot: root, stepId: "assess", attempt: 1, flowId: "dungeon",
+    definitionName: "Path A", stepName: "A12b", action: "independent-assessment", pendingFacts: 0, metadata: { runtime: "claude" },
+    status: "waiting", engine: "healthy", evidenceAuditEnabled: true, assessmentDispositionEnabled: true, workflowOwnedDispatch: true,
+    pendingTasks: [pending], evidenceAudit: { basis, state: "ready", requirements: [], records: [], missing: [], writePaths: [] },
+    implementation: { kind: "implementation-accepted", source: "convener", key: "implemented", stepId: "implement", attempt: 1,
+      task: producer, reportKey: "report:operations", operatorReport: reportEvidence } };
+  const disposition: DurableAssessmentDisposition = { key: "bound-disposition", kind: "evidence", task,
+    reportKey: pending.report!.key, reportDocument, basis, reason: handback.summary, requirements: ["AC-4"] };
+  let live = view;
+  let recorded = 0;
+  let acknowledged = 0;
+  const UI: string[] = [];
+  const store = {
+    lookup: () => live, listCapabilityEvents: () => [],
+    listEffects: (_ref: typeof ref, kind: string) => kind === "task-commit"
+      ? [{ state: "succeeded", intent: { task: producer }, result: { result: { oid: candidateOid } } }]
+      : [{ state: "succeeded", intent: { key: `model:${task.taskId}` }, result: { result: { turnId: handback.turnId } } }],
+    readEvidence: async (_root: string, filePath: string) => ({ ok: true, value: { path: filePath, sha256: durableHash(await fs.readFile(absolute, "utf8")) } }),
+    getEvidence: () => ({ handback, artifacts: [reportDocument] }),
+    submitCapability: () => assert.fail("A blocked A12b report cannot close the review"),
+    recordAssessmentDisposition: async (refInput: typeof ref, input: unknown, current: () => boolean) => {
+      assert.deepEqual(refInput, ref);
+      assert.deepEqual(input, { task, reportKey: pending.report!.key, reportDocument });
+      assert.equal(current(), true);
+      live = { ...view, assessmentDisposition: disposition };
+      recorded++;
+      return { ok: true };
+    },
+    acknowledgeAssessmentDisposition: async (refInput: typeof ref, key: string, current: () => boolean) => {
+      assert.deepEqual(refInput, ref);
+      assert.equal(key, disposition.key);
+      assert.equal(current(), true);
+      const log = await readRoleLog(root, { roleId: "chief" });
+      assert.deepEqual(log.entries.map(entry => entry.ref), ["assessment-disposition:bound-disposition"]);
+      live = { ...live, assessmentDisposition: { ...disposition, notified: true } };
+      acknowledged++;
+      return { ok: true };
+    },
+  };
+  const stage = new FixedWorkflowStageDispatch({ sessions: new Map(), evidence: {} as never }, { durableDecisionExecutor: () => undefined },
+    { durableWorkflow: { store: async () => store, activate() {} } } as unknown as SessionManagerDeps, {
+      durableRuntime: () => "claude", emitDeliveryNote: (_root, _runtime, roleId, _fallback, summary) => {
+        assert.equal(roleId, "chief");
+        UI.push(summary);
+      },
+      queueDurablePrompt: async () => assert.fail("An ordinary model turn cannot carry this report"),
+      materializeDurableTask: async () => assert.fail("The auditor should not be redispatched while handling its report"),
+    });
+  await stage.sync.syncGraphTasks(view, "chief", "convener");
+  assert.equal(recorded, 1);
+  await stage.sync.syncGraphTasks(live, "chief", "convener");
+  assert.equal(recorded, 1);
+  const unacknowledged = live;
+  assert.deepEqual(await Promise.all([stage.sync.syncBlockedScope(unacknowledged, "chief", "convener"),
+    stage.sync.syncBlockedScope(unacknowledged, "chief", "convener")]), [true, true]);
+  assert.equal(acknowledged, 1);
+  assert.equal(UI.length, 1);
+  assert.ok(UI[0]!.includes(reportDocument.sha256) && UI[0]!.includes(file) && UI[0]!.includes(candidateOid));
+  assert.equal(await stage.sync.syncBlockedScope(live, "chief", "convener"), false);
+  assert.equal(UI.length, 1);
+  const parentTask = { ...producer, taskId: "dw-proof-operator", stageAttempt: 2 };
+  const operator: DurablePendingTask = { ...pending, task: parentTask, taskId: parentTask.taskId, roleId: parentTask.roleId,
+    stepId: "implement", attempt: 2, state: "pending", capability: "operations-implementation", report: undefined };
+  const retry: DurableProjection = { ...live, stepId: "implement", action: "operations-implementation", attempt: 2,
+    pendingTasks: [operator], implementationItems: [],
+    assessmentDisposition: { ...disposition, notified: true, inherited: [
+      { workItemId: "terminal-entry", taskId: "dw-terminal", reportKey: "report:terminal", commitOid: candidateOid },
+    ] } };
+  const operations = nextOperationsDelivery(store as unknown as Awaited<ReturnType<DesktopDurableWorkflow["store"]>>, retry, false);
+  assert.equal(operations?.task.taskId, parentTask.taskId);
+  assert.match(operations?.text ?? "", /仅补取 A12b[\s\S]*AC-4[\s\S]*dw-terminal/);
+  assert.ok(operations?.text.includes(candidateOid));
+  assert.doesNotMatch(operations?.text ?? "", /每次使用 dispatch_task 派一项/);
+});
+
 test("A11 keeps one write lane and resumes the same operations parent from child facts", async () => {
   const ref = { projectId: "project", instanceId: "dw-operations", definitionId: "path-a", definitionVersion: 5,
     definitionDigest: "b".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
@@ -1260,6 +1363,83 @@ test("R15 scope card persists its current allowed choice and refuses drifting ev
   assert.equal(activate, 1);
   registered = false;
   closeBlockedScopeCard(durable, projectRoot);
+});
+
+test("A12b scope choice waits for its report and opens only the approved A11 governance revision", async t => {
+  const ref = { projectId: "project", instanceId: "dw-assessment-scope", definitionId: "path-a", definitionVersion: 10,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const temporary = await fs.realpath(os.tmpdir());
+  const root = await fs.mkdtemp(path.join(temporary, "ans-assessment-scope-"));
+  t.after(() => {
+    assert.equal(path.dirname(root), temporary);
+    return fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  const task: DurableTaskBinding = { taskId: "review-a12b", roleId: "verifier", stage: "A12b", stageAttempt: 1,
+    executionAttempt: 1, parentTaskId: ref.instanceId };
+  const parentTask: DurableTaskBinding = { ...task, taskId: "scope-operations", roleId: "convener", stage: "A11", stageAttempt: 2 };
+  const parent: DurablePendingTask = { task: parentTask, taskId: parentTask.taskId, roleId: parentTask.roleId, stepId: "implement",
+    attempt: 2, flowId: "dungeon", capability: "operations-implementation", state: "pending",
+    dispatch: { actor: "application", flowId: "dungeon", text: "Coordinate" } };
+  const candidateOid = "b".repeat(40);
+  const standard = { path: "docs/quality/dungeon-criteria-v1.md", sha256: "c".repeat(64) };
+  const reportDocument = { path: "docs/quality/dungeon-report-v1.md", sha256: "d".repeat(64) };
+  const revision = { requirementIds: ["AC-4"], paths: ["src/terminal.ts"] };
+  const assessment: DurableAssessmentDisposition = { key: "assessment-report", kind: "scope", task, reportKey: "review-report",
+    reportDocument, reason: "The scope must be updated for AC-4.", requirements: ["AC-4"],
+    scopeRevision: revision, basis: { candidateOid, standard, branch: "ans/task/dungeon", approvalDigest: "e".repeat(64), generation: 2 } };
+  const scope: NonNullable<DurableProjection["blockedRouting"]> = { kind: "scope-change",
+    binding: { requestId: "current-scope", digest: "f".repeat(64), generation: 2 },
+    origin: { stepId: "implement", entry: 5, attempt: 2, task: parentTask }, document: standard, candidateOid, governanceDigest: "e".repeat(64),
+    reason: assessment.reason, evidenceAuditKey: "scope-evidence", evidenceCompromise: revision,
+    options: [{ id: "compromise", label: "Revise", impact: "Request a change to the approved scope" }] };
+  let live: DurableProjection = { ref, schema: 2, projectRoot: root, stepId: "implement", attempt: 2, flowId: "dungeon", action: "operations-implementation",
+    definitionName: "Path A", stepName: "A11", pendingFacts: 0, metadata: {}, status: "waiting", engine: "healthy",
+    workflowOwnedDispatch: true, blockedRoutingEnabled: true, blockedRouting: scope, assessmentDispositionEnabled: true, assessmentDisposition: assessment,
+    pendingTasks: [parent], implementationItems: [],
+    evidenceAudit: { basis: assessment.basis, requirements: [], state: "blocked", records: [], missing: [], writePaths: [] } };
+  let reportHash = reportDocument.sha256;
+  let saved = 0;
+  const durable = { store: async () => ({ lookup: () => live,
+    listCapabilityEvents: () => [], listEffects: () => [],
+    readEvidence: async (_root: string, file: string) => ({ ok: true, value: file === reportDocument.path ? { ...reportDocument, sha256: reportHash } : standard }),
+    decideBlockedScopeChange: async (_ref: typeof ref, decision: NonNullable<typeof scope.decision>) => {
+      live = { ...live, blockedRouting: { ...scope, decision } };
+      saved++;
+      return { ok: true };
+    },
+  }), activate() {} } as unknown as DesktopDurableWorkflow;
+  const pending: OperatorRequestPayload[] = [];
+  const channel = createCustomerInputChannel({ operatorId: "local-customer", presenter: card => { pending.push(card); } });
+  const open = () => presentBlockedScopeCard({ durable, view: live, chief: "chief", customer: channel.customerInput, isRegistered: () => true });
+  const dispatched: Array<{ taskId: string; operation?: string }> = [];
+  const stage = new FixedWorkflowStageDispatch({ sessions: new Map(), evidence: {} as never }, { durableDecisionExecutor: () => undefined },
+    { durableWorkflow: durable, getRegisteredProjectLifecycle: () => ({ selectionId: "dungeon-project" }) } as unknown as SessionManagerDeps, {
+      durableRuntime: () => "claude", emitDeliveryNote: () => {},
+      queueDurablePrompt: async () => assert.fail("The new operations parent first needs its application task record"),
+      materializeDurableTask: async (_view, input) => { dispatched.push({ taskId: input.taskId, operation: input.operationKey }); },
+    });
+  try {
+    await open();
+    assert.equal(pending.length, 0);
+    live = { ...live, assessmentDisposition: { ...assessment, notified: true } };
+    await stage.sync.syncGraphTasks({ ...live, blockedRouting: undefined }, "chief", "convener");
+    assert.deepEqual(dispatched, []);
+    await open();
+    assert.equal(pending.length, 1);
+    const request = pending[0]!;
+    assert.ok(request.request.preview?.includes(reportDocument.path) && request.request.preview.includes(reportDocument.sha256));
+    const choose = () => channel.respondDurable({ id: request.id, decision: { kind: "choice", selected: ["compromise"] } }, () => true);
+    reportHash = "0".repeat(64);
+    assert.equal((await choose())?.ok, false);
+    assert.equal(saved, 0);
+    reportHash = reportDocument.sha256;
+    assert.equal((await choose())?.ok, true);
+    assert.equal(saved, 1);
+    assert.equal(await stage.sync.syncBlockedScope(live, "chief", "convener"), true);
+    assert.deepEqual(dispatched, [{ taskId: parentTask.taskId, operation: `a11-scope-revise:${scope.binding.requestId}` }]);
+  } finally {
+    closeBlockedScopeCard(durable, root);
+  }
 });
 
 test("evidence disposition renders only the verified continuation and binds its original operating task", async () => {

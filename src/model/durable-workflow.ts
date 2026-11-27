@@ -177,6 +177,15 @@ export interface DurableEvidenceAuditRecord {
   sourceTask?: DurableTaskBinding;
   observedAt: string;
   outcome: 'recorded' | 'executed' | 'failed';
+  commandReceipt?: {
+    argv: readonly string[];
+    exitCode: number;
+    candidateOid: string;
+    generation: number;
+    executionGeneration?: number;
+    receipt: DurableEvidenceRef;
+    testSummary?: string;
+  };
 }
 
 export interface DurableEvidenceAuditProjection {
@@ -191,6 +200,21 @@ export interface DurableEvidenceAuditProjection {
   writePaths: readonly string[];
   legacy?: true;
   route?: DurableEvidenceAuditRoute & { requestId: string; parentTask: DurableTaskBinding };
+}
+
+export interface DurableAssessmentDisposition {
+  key: string;
+  kind: 'evidence' | 'rework' | 'scope' | 'unclassified';
+  task: DurableTaskBinding;
+  reportKey: string;
+  reportDocument: DurableEvidenceRef;
+  basis: DurableEvidenceAuditBasis;
+  reason: string;
+  requirements?: readonly string[];
+  rework?: DurableAcceptancePreparationRework;
+  inherited?: DurableImplementationAggregate['entries'];
+  scopeRevision?: { requirementIds: readonly string[]; paths: readonly string[] };
+  notified?: true;
 }
 
 export interface DurableDispatchEvidenceCollectionInput {
@@ -561,7 +585,9 @@ export type DurableCapabilityInput =
   | { kind: 'evidence-collection-closed'; task: DurableTaskBinding; parentTask: DurableTaskBinding; reportKey: string;
       outcome: 'accepted' | 'rework' | 'rejected'; basis: DurableEvidenceAuditBasis }
   | { kind: 'evidence-audit-blocked'; basis: DurableEvidenceAuditBasis; task: DurableTaskBinding; scope: DurableBlockedRoutingProjection;
-    missing: readonly DurableEvidenceCollectionMissing[]; legacy?: true; observation?: true }
+    missing: readonly DurableEvidenceCollectionMissing[]; legacy?: true; observation?: true; assessmentDispositionKey?: string }
+  | { kind: 'assessment-disposition-recorded'; disposition: DurableAssessmentDisposition }
+  | { kind: 'assessment-disposition-notified'; dispositionKey: string }
   | { kind: 'b2-evidence-scope-prepared'; request: DurableB2EvidenceDecision }
   | { kind: 'b2-evidence-scope-decided'; request: DurableB2EvidenceDecision }
   | { kind: 'a11-disposition-updated'; disposition: DurableA11Disposition }
@@ -810,6 +836,8 @@ export interface DurableProjection {
   implementationRepair?: DurableAcceptancePreparationRework;
   evidenceAudit?: DurableEvidenceAuditProjection;
   evidenceAuditEnabled?: true;
+  assessmentDispositionEnabled?: true;
+  assessmentDisposition?: DurableAssessmentDisposition;
   evidenceCollectorRoleId?: string;
   b2EvidenceDecision?: DurableB2EvidenceDecision;
   acceptanceEnvironment?: DurableAcceptanceEnvironmentProjection;
