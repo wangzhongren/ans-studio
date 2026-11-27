@@ -33,7 +33,8 @@ async function approve(
   return started.instanceRef;
 }
 
-for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclassified', 'evidence', 'rework', 'wrong-owner', 'scope', 'scope-revision'] as const) {
+for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclassified', 'evidence', 'rework', 'wrong-owner', 'scope', 'scope-revision',
+  'paired', 'paired-missing', 'paired-failed', 'paired-future', 'paired-candidate', 'paired-refresh'] as const) {
   test(`preset A12b keeps a verified ${scenario} report and gates follow-up on the chief notification`, async t => {
     const { project, dataDir, cleanup } = await fixture(t);
     let service = new DurableWorkflowService(dataDir, process.cwd());
@@ -50,18 +51,26 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     git(project, '-c', 'user.name=ANS test', '-c', 'user.email=ans-test@example.invalid', 'commit', '-m', 'Original owned CLI file');
     const candidateOid = git(project, 'rev-parse', 'HEAD');
     const argv = ['node', '--test', 'test/cli.test.mjs'];
+    const paired = scenario.startsWith('paired');
+    const refreshPair = scenario === 'paired-refresh';
+    const evidenceDisposition = scenario === 'evidence' || refreshPair;
+    const accepted = scenario === 'accepted' || scenario === 'paired';
+    const secondArgv = ['node', '--test', 'test/core.test.mjs'];
     const criteriaText = '---\nverificationRequirements:\n  - {id: AC-1, stage: A12b, capability: module-shell, evidence: [command-receipt],'
       + ' source: task-command, behavior: Exit with stdin open, command: [node, --test, test/cli.test.mjs]}\n'
+      + (refreshPair ? '  - {id: AC-2, stage: A12b, capability: module-shell, evidence: [command-receipt], source: task-command, behavior: Check CLI, command: [node, --test, test/cli.test.mjs]}\n' : '')
+      + (paired ? `  - {id: ${refreshPair ? 'AC-2' : 'AC-1'}, stage: A12b, capability: module-shell, evidence: [command-receipt], source: task-command, behavior: Check core, command: [node, --test, test/core.test.mjs]}\n` : '')
       + (scenario === 'scope-revision' ? `  - {id: AC-1, stage: A12b, capability: module-inspection, evidence: [file], source: candidate-file, behavior: Check exact CLI file, paths: [${file}]}\n` : '')
       + '---\n'
       + '```ans-criteria\nschema: ans-criteria/v1\nflowId: game\nversion: 1\nstatus: final\ncriteria:\n'
-      + '  - {id: AC-1, priority: P0, title: Real process exits}\n```\n';
+      + '  - {id: AC-1, priority: P0, title: Real process exits}\n'
+      + (refreshPair ? '  - {id: AC-2, priority: P0, title: Both module tests pass}\n' : '') + '```\n';
     const quality = 'docs/quality/';
     const standard = { path: quality + 'game-criteria-v1.md', sha256: digest(criteriaText) };
-    const type = scenario === 'accepted' ? 'verifiedCriteria: [AC-1]\n' : scenario === 'unclassified' ? '' : scenario === 'rework' || scenario === 'wrong-owner'
+    const type = accepted ? 'verifiedCriteria: [AC-1]\n' : scenario === 'unclassified' ? '' : scenario === 'rework' || scenario === 'wrong-owner'
       ? `disposition: {kind: rework, paths: [${scenario === 'rework' ? file : 'docs/workflows/path-b.yaml'}]}\n`
-      : `disposition: {kind: ${scenario === 'scope-revision' ? 'scope' : scenario}, requirements: [AC-1]}\n`;
-    const reportText = `---\ncandidateOid: ${candidateOid}\noutcome: ${scenario === 'accepted' ? 'accepted' : 'blocked'}\n${type}---\nActual observed result.\n`;
+      : `disposition: {kind: ${scenario === 'scope-revision' ? 'scope' : evidenceDisposition ? 'evidence' : scenario}, requirements: [AC-1]}\n`;
+    const reportText = `---\ncandidateOid: ${candidateOid}\noutcome: ${accepted ? 'accepted' : 'blocked'}\n${type}---\nActual observed result.\n`;
     const reportDocument = { path: quality + 'game-report-v1.md', sha256: digest(reportText) };
     await mkdir(join(project, quality), { recursive: true });
     await writeFile(join(project, standard.path), criteriaText);
@@ -75,15 +84,27 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     const production = binding('A11', 'worker', 'original-worker', 'operations');
     const now = '2026-11-27T00:00:00.000Z';
     const summary = 'ℹ tests 2\nℹ pass 2\nℹ fail 0';
+    if (paired) {
+      await mkdir(join(project, 'test'));
+      await writeFile(join(project, argv[2]!), 'import test from "node:test"; test("cli", () => {});');
+      await writeFile(join(project, secondArgv[2]!), 'import test from "node:test"; test("core", () => {'
+        + (scenario === 'paired-failed' ? 'throw new Error("fixture failure");' : '') + '});');
+    }
+    const { NODE_TEST_CONTEXT: _testContext, ...subprocessEnv } = process.env;
+    const testOptions = { cwd: project, encoding: 'utf8' as const, env: subprocessEnv };
+    const second = paired ? spawnSync(process.execPath, secondArgv.slice(1), testOptions) : undefined;
+    if (second) assert.equal(second.status, scenario === 'paired-failed' ? 1 : 0);
     const raw = Buffer.from(stableJson({ argv: scenario === 'wrong-command' ? ['node', '--test', 'test/foreign.test.mjs'] : argv,
       outcome: { exitCode: 0 }, turnId: 'collect', toolCallId: 'real-tool',
-      output: { stdout: scenario === 'missing-summary' ? 'No result counts' : summary } }));
+      output: { stdout: paired ? execFileSync(process.execPath, argv.slice(1), testOptions)
+        : scenario === 'missing-summary' ? 'No result counts' : summary } }));
     const hash = digest(raw);
     const receipt = { path: 'ans-evidence/' + hash, sha256: hash };
     const sourceId = 'evidence-execution:' + collector.taskId + ':' + digest('real-tool');
-    const runtimeReport = { version: 1, reportId: 'real-review-report', status: scenario === 'accepted' ? 'completed' : 'blocked', origin: 'submitted-report',
+    const secondId = 'evidence-execution:' + collector.taskId + ':' + digest('second-tool');
+    const runtimeReport = { version: 1, reportId: 'real-review-report', status: accepted ? 'completed' : 'blocked', origin: 'submitted-report',
       taskId: reviewer.taskId, summary: { text: 'Needs original evidence or a standards decision.' },
-      evidence: [{ text: JSON.stringify({ requirementId: 'AC-1', evidenceIds: [digest(sourceId)] }) }],
+      evidence: [{ text: JSON.stringify({ requirementId: 'AC-1', evidenceIds: paired ? [digest(sourceId), digest(secondId)] : [digest(sourceId)] }) }],
       source: { roleId: 'verifier', runtime: 'claude', turnId: 'review-turn' }, at: now };
     service.close();
     const ledger = new DurableLedger(dataDir);
@@ -127,6 +148,19 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
       const record: DurableEvidenceAuditRecord = { id: digest(sourceId), requirementId: 'AC-1', source: 'task-command', sourceId,
         sourceTask: collector, outcome: 'executed', observedAt: now };
       const records = [record];
+      if (second && scenario !== 'paired-missing') {
+        const exitCode = second.status!;
+        const original = Buffer.from(stableJson({ argv: secondArgv, outcome: { exitCode }, turnId: 'collect', toolCallId: 'second-tool',
+          output: { stdout: second.stdout } }));
+        const sha256 = digest(original);
+        ledger.saveEvidence(ref.instanceId, sha256, original);
+        addFact(secondId, { kind: 'evidence-execution-recorded', task: collector,
+          basis: { ...basis, ...(scenario === 'paired-future' ? { generation: 3 } : {}), ...(scenario === 'paired-candidate' ? { candidateOid: baselineOid } : {}) },
+          receipt: { path: 'ans-evidence/' + sha256, sha256 }, turnId: 'collect', toolCallId: 'second-tool', argv: secondArgv, observedAt: now, exitCode });
+        if (refreshPair) records.push({ ...record, id: digest('AC-2:' + sourceId), requirementId: 'AC-2' });
+        records.push({ ...record, id: digest(secondId), sourceId: secondId, requirementId: refreshPair ? 'AC-2' : 'AC-1',
+          outcome: exitCode === 0 ? 'executed' : 'failed' });
+      }
       if (scenario === 'scope-revision') records.push({ id: digest('candidate-file'), requirementId: 'AC-1', source: 'candidate-file',
         sourceId: candidateOid + ':' + file, artifact: { path: file, sha256: digest(bytes) }, observedAt: now, outcome: 'recorded' });
       addFact('registered-evidence', { kind: 'evidence-collection-recorded', task: collector, basis: { ...basis, generation: 2 },
@@ -176,15 +210,32 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
       assert.equal(service.evidenceAuditDispatchPermit(ref, reviewer).ok, false);
       return;
     }
-    assert.equal(command.testSummary, summary);
+    if (paired) {
+      assert.match(command.testSummary ?? '', /tests 1/);
+      if (!accepted && !refreshPair) {
+        assert.equal(audit.state, 'collecting');
+        assert.deepEqual(audit.missing, [{ requirementId: 'AC-1', reason: `缺少命令 ${JSON.stringify(secondArgv)} 的有效执行回执。` }]);
+        assert.equal(service.evidenceAuditDispatchPermit(ref, reviewer).ok, false);
+        return;
+      }
+      assert.deepEqual(audit.records.map(record => record.commandReceipt?.argv), refreshPair ? [argv, argv, secondArgv] : [argv, secondArgv]);
+    } else assert.equal(command.testSummary, summary);
     assert.equal(audit.state, 'ready');
     const reportKey = 'report:' + runtimeReport.reportId;
     const address = { ref, stepId: 'assess', entry: 14 };
+    if (paired && accepted) {
+      const evidence = unwrap(service.storeEvidence(ref, { report: { ...runtimeReport,
+        evidence: [{ text: JSON.stringify({ requirementId: 'AC-1', evidenceIds: [digest(sourceId)] }) }] } }));
+      const partial = await service.submitCapability(ref, { stepId: 'assess', attempt: 1, flowId: 'game', key: reportKey,
+        source: { roleId: reviewer.roleId, originId: 'review-turn', parentTaskId: reviewer.taskId },
+        input: { kind: 'task-report', task: reviewer, evidence, evidenceAuditGeneration: 2 } }, current);
+      assert.equal(partial.ok ? undefined : partial.code, 'evidence-audit-verdict-invalid');
+    }
     const evidence = unwrap(service.storeEvidence(ref, { report: runtimeReport }));
     unwrap(await service.submitCapability(ref, { stepId: 'assess', attempt: 1, flowId: 'game', key: reportKey,
       source: { roleId: reviewer.roleId, originId: 'review-turn', parentTaskId: reviewer.taskId },
       input: { kind: 'task-report', task: reviewer, evidence, evidenceAuditGeneration: 2 } }, current));
-    if (scenario === 'accepted') {
+    if (accepted) {
       unwrap(await service.submitCapability(ref, { stepId: 'assess', attempt: 1, flowId: 'game', key: 'audit-accepted',
         source: { roleId: 'host', originId: reviewer.taskId, parentTaskId: ref.instanceId },
         input: { kind: 'task-closed', task: reviewer, reportKey, outcome: 'accepted', tipOid: candidateOid, documents: [reportDocument] } }));
@@ -196,7 +247,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     const input = { task: reviewer, reportKey, reportDocument };
     assert.equal((await service.recordAssessmentDisposition(ref, { ...input, reportDocument: { ...reportDocument, sha256: '0'.repeat(64) } }, current)).ok, false);
     const disposition = unwrap(await service.recordAssessmentDisposition(ref, input, current));
-    assert.equal(disposition.kind, scenario === 'scope-revision' ? 'scope' : scenario === 'wrong-owner' ? 'unclassified' : scenario);
+    assert.equal(disposition.kind, scenario === 'scope-revision' ? 'scope' : scenario === 'wrong-owner' ? 'unclassified' : evidenceDisposition ? 'evidence' : scenario);
     assert.deepEqual(unwrap(await service.recordAssessmentDisposition(ref, input, current)), disposition);
     assert.deepEqual(service.apply({ ...address, turn: 0 }), { entry: 14 });
     assert.equal(service.lookup(ref)?.blockedRouting, undefined);
@@ -205,7 +256,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     assert.deepEqual(service.lookup(ref)?.assessmentDisposition, disposition);
     const notified = unwrap(await service.acknowledgeAssessmentDisposition(ref, disposition.key, current));
     assert.deepEqual(unwrap(await service.acknowledgeAssessmentDisposition(ref, disposition.key, current)), notified);
-    if (scenario === 'evidence' || scenario === 'rework' || scenario === 'scope-revision') {
+    if (evidenceDisposition || scenario === 'rework' || scenario === 'scope-revision') {
       const retry = service.apply({ ...address, turn: 1 });
       assert.equal(retry.next, 'revise-implementation');
       assert.equal(service.apply({ ref, stepId: retry.next!, entry: retry.entry, turn: 0 }).next, 'implement');
@@ -223,7 +274,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
         assert.equal(recovering.evidenceAudit?.basis.generation, 3);
         assert.equal(recovering.assessmentDisposition?.inherited?.[0]?.taskId, production.taskId);
       }
-      if (scenario === 'evidence') {
+      if (evidenceDisposition) {
         const prepared = unwrap(await service.prepareWorkflowDispatch(ref));
         const parent = prepared.pendingTasks!.find(task => task.roleId === 'convener' && task.stepId === 'implement'
           && task.attempt === recovering.attempt && task.state === 'pending')!;
@@ -245,6 +296,38 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
         assert.deepEqual(order?.parentTask, parent.task);
         assert.deepEqual(unwrap(await service.dispatchEvidenceCollection(ref, dispatch, current)), sent);
         assert.equal((await service.dispatchEvidenceCollection(ref, { ...dispatch, requestId: 'duplicate-different-key' }, current)).ok, false);
+        if (refreshPair) {
+          assert.ok(order);
+          const address = { stepId: parent.stepId, attempt: parent.attempt };
+          const key = 'model:' + order.task.taskId;
+          const turnId = 'fresh-evidence-turn';
+          const delivery = unwrap(service.claimEffect(ref, { ...address, key, kind: 'model-send', task: order.task,
+            expected: { roleId: order.task.roleId, runtime: 'claude' } }));
+          unwrap(service.settleEffect(ref, { key, token: delivery.token, outcome: 'succeeded', evidence: 'Actual fixture collector turn', result: { turnId } }));
+          const run = spawnSync(process.execPath, argv.slice(1), testOptions);
+          assert.equal(run.status, 0);
+          const fresh = unwrap(await service.recordEvidenceExecution(ref, { task: order.task, observation: { roleId: order.task.roleId,
+            toolCallId: 'refresh-cli', turnId, cwd: project, argv, reviewedBy: 'fixture-operator', writeAuditPassed: true,
+            outcome: { exitCode: run.status }, process: { started: true, transport: { kind: 'bundled-node', executable: process.execPath, argv: argv.slice(1) } },
+            strictAudit: { status: 'passed', digest: digest('fixture audit') },
+            output: { stdout: run.stdout, stderr: run.stderr, stdoutTruncated: false, stderrTruncated: false } } }, current));
+          const artifact = { requirementId: 'AC-1', path: '', source: 'task-command' as const, receiptId: fresh.key };
+          const collectorReport = { ...runtimeReport, reportId: 'fresh-evidence', status: 'completed', taskId: order.task.taskId,
+            source: { roleId: order.task.roleId, runtime: 'claude', turnId }, evidence: [{ text: JSON.stringify(artifact) }] };
+          const evidence = unwrap(service.storeEvidence(ref, { report: collectorReport }));
+          unwrap(await service.submitCapability(ref, { ...address, key: 'report:' + collectorReport.reportId, flowId: 'game',
+            source: { roleId: order.task.roleId, originId: turnId, parentTaskId: order.task.taskId },
+            input: { kind: 'task-report', task: order.task, evidence } }, current));
+          const collection = { task: order.task, generation: order.basis.generation, artifacts: [artifact] };
+          const saved = unwrap(await service.recordEvidenceCollection(ref, collection, current));
+          assert.deepEqual(unwrap(await service.recordEvidenceCollection(ref, collection, current)), saved);
+          service.close();
+          service = new DurableWorkflowService(dataDir, process.cwd());
+          const after = service.lookup(ref)?.evidenceAudit;
+          assert.deepEqual(after?.missing, []);
+          assert.deepEqual(after?.records.map(record => [record.requirementId, record.sourceId, record.commandReceipt?.argv]),
+            [['AC-1', fresh.key, argv], ['AC-2', sourceId, argv], ['AC-2', secondId, secondArgv]]);
+        }
       }
       if (scenario === 'scope-revision') {
         assert.deepEqual(recovering.assessmentDisposition?.scopeRevision, { requirementIds: ['AC-1'], paths: [file] });

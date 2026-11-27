@@ -68,6 +68,32 @@ test('v11 admits the exact non-production evidence scope and refuses legacy or f
   assert.equal(readVerificationPlan(refFor(auditStandard), Buffer.from(auditStandard), 'tool', snapshot, [], true).ok, true);
 });
 
+test('evidence audit preserves distinct complete argv in the same signed requirement group', () => {
+  const snapshot: DurableVerificationCapabilitySnapshot = { stage: 'A12a', status: DURABLE_EVIDENCE_AUDIT_CAPABILITIES.map(capability => ({ capability, status: 'available' })) };
+  const parse = (rows: readonly object[]) => {
+    const text = '---\nverificationRequirements:\n' + rows.map(row => '  - ' + JSON.stringify(row)).join('\n') + '\n---\n'
+      + standard.slice(standard.indexOf('```ans-criteria'));
+    return readVerificationPlan(refFor(text), Buffer.from(text), 'tool', snapshot, [{ id: 'core', roleId: 'owner', paths: ['src/'] }], true);
+  };
+  const base = { id: 'AC-1', capability: 'module-shell', evidence: ['command-receipt'] };
+  const first = ['node', '--test', 'src/core/', 'src/cli/'];
+  const second = ['node', '--test', 'src/cli/', 'src/core/'];
+  const audit = { ...base, stage: 'A12b', source: 'task-command', behavior: 'Actual test result', command: first };
+  const module = { ...base, stage: 'A11', workItemId: 'core', command: first };
+  assert.deepEqual(unwrap(parse([module, { ...module, command: second }, audit, { ...audit, command: second }]))
+    .requirements.map(row => row.command), [first, second, first, second]);
+  assert.equal(parse([{ ...module, command: undefined }, audit]).ok, true);
+  for (const rows of [[audit, { ...audit, behavior: 'Different description, same command' }],
+    [module, { ...module, command: undefined }, audit], [{ ...module, command: undefined }, module, audit],
+    [audit, { ...audit, command: undefined }], [{ ...audit, workItemId: 'core' }],
+    [{ ...module, workItemId: 'foreign' }, audit], [module], [{ ...audit, stage: 'A13' }],
+    [{ ...audit, command: ['node', 'src/cli/main.js', '--seed', 'abc'] }]]) {
+    assert.equal(parse(rows).ok, false);
+  }
+  const illegal = parse([{ ...audit, command: ['node', 'src/cli/main.js', '--seed', 'abc'] }]);
+  assert.match(illegal.ok ? '' : illegal.message, /AC-1 A12b.*\["node","src\/cli\/main\.js","--seed","abc"\]/);
+});
+
 test('strict A11 Node inputs use all actual tracked module paths and read-only options', async t => {
   const { project } = await fixture(t);
   for (const file of ['test/race/first.test.mjs', 'test/race/second.test.mjs', 'elsewhere/other.test.mjs']) {

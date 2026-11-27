@@ -4,9 +4,9 @@ import type { ChiefDecisionExecutor } from "../../customer-input.ts";
 import { renderWorkReportPrompt, type TaskHandback } from "../../../../src/common/编排/handback.ts";
 import type { WorkflowStage } from "../../../../src/model/runtime.ts";
 import type { RuntimeKind } from "../../../../src/common/shared/runtime-shared.ts";
-import type { DurableAssessmentDisposition, DurableDispatchDetails, DurableEvidenceRef, DurableProjection, DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
+import type { DurableAssessmentDisposition, DurableDispatchDetails, DurableEvidenceRef, DurablePendingTask, DurableProjection, DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice, workspacePreparationSummary } from "../../durable-workflow.ts";
-import { closeDesktopGraphCard, closeWorkflowTask, evidenceOperatorInstructions, graphCardProfile, graphImplementationTip, graphTaskProfile, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty } from "../../durable-workflow-a.ts";
+import { closeDesktopGraphCard, closeWorkflowTask, evidenceOperatorInstructions, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../durable-document-revision.ts";
 import { closeBlockedScopeCard, desktopVerificationPreflight, holdDesktopUnavailableAssessment, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
 import { acceptanceEnvironmentTask, confirmAcceptanceEnvironmentAssessment, recoveryWakeKey } from "../../durable-acceptance-environment.ts";
@@ -53,6 +53,7 @@ export class FixedWorkflowStageDispatch {
   private readonly queueDurablePrompt: StageDispatchRoute["queueDurablePrompt"];
   private readonly materializeDurableTask: StageDispatchRoute["materializeDurableTask"];
   private readonly reconcilingA11Dispositions = new Set<string>();
+  private readonly closingStandards = new Set<string>();
   private readonly assessmentNotices = new Map<string, Promise<void>>();
 
   readonly sync = {
@@ -390,7 +391,33 @@ export class FixedWorkflowStageDispatch {
     return true;
   }
 
+  private async closeReportedStandard(view: DurableProjection, chief: string, pending: DurablePendingTask,
+    reportKey: string, documents?: readonly DurableEvidenceRef[]): Promise<void> {
+    const durable = this.deps.durableWorkflow!;
+    const key = JSON.stringify([view.projectRoot, view.ref.instanceId, pending.taskId, reportKey]);
+    if (this.closingStandards.has(key)) return;
+    this.closingStandards.add(key);
+    try {
+      const saved = await closeWorkflowTask(durable, view, pending, "accepted", documents);
+      if (!saved.ok) return this.noteWorkflowException(view, chief, saved.code, saved.message, pending.taskId);
+      if (saved.value.state === "ignored") return;
+      durable.activate();
+      const rework = (await durable.store()).lookup(view.ref)?.standardRework;
+      if (rework?.exhausted && rework.task.taskId === pending.taskId && rework.reportKey === reportKey) {
+        const original = rework.original ? rework.original.path + " SHA-256 " + rework.original.sha256 : rework.expectedPath + "（缺失）";
+        const summary = "A12a 已用完 " + rework.retriesUsed + " 次自动返工。原回交 " + reportKey + "。标准 " + original + "。" + rework.diagnostic.message;
+        await this.noteWorkflowException(view, chief, rework.diagnostic.code, summary, pending.taskId);
+      }
+    } finally {
+      this.closingStandards.delete(key);
+    }
+  }
+
   private async syncWorkflowGraphTasks(view: DurableProjection, chief: string, convener: string): Promise<void> {
+    if (view.action === "independent-standard" && view.standardRework) {
+      const rework = view.standardRework;
+      await mirrorStandardWorkflowClosure(view, rework.task, rework.exhausted ? "rejected" : "rework");
+    }
     if (view.action === "operations-environment-recovery") return this.syncEnvironmentRecovery(view);
     if (view.action === "operations-implementation") {
       const review = view.assessmentDisposition;
@@ -462,6 +489,10 @@ export class FixedWorkflowStageDispatch {
     if (!report?.turnId || this.sessions.get(this.sessionKey(view.projectRoot, pending.roleId, this.durableRuntime(view)))?.busy) return;
     const effect = store.listEffects(view.ref, "model-send").find(row => row.intent.key === `model:${pending.taskId}`);
     if (effect?.state !== "succeeded" || report.turnId !== effect.result?.result?.turnId) return;
+    if (stage === "A12a" && view.standardReworkEnabled && report.status === "completed") {
+      if (report.origin === "submitted-report") await this.closeReportedStandard(view, chief, pending, pending.report.key, snapshot?.artifacts);
+      return;
+    }
     if (stage === "A12b") {
       const frozen = await closeDesktopAcceptanceWorkspace(store, view, pending.taskId);
       if (!frozen.ok) {

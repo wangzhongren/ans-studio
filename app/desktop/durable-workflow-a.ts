@@ -515,6 +515,26 @@ export async function workflowReviewProof(
   return graphFailure("workflow-review-candidate-unverified", roleText.pathA.acceptanceHandbackMismatch);
 }
 
+const standardClosureMirrors = new Map<string, Promise<void>>();
+
+export async function mirrorStandardWorkflowClosure(view: DurableProjection, task: DurableTaskBinding, outcome: TaskClosedOutcome): Promise<void> {
+  const { taskId } = task;
+  const key = JSON.stringify([view.projectRoot, view.ref.instanceId, taskId]);
+  const pending = standardClosureMirrors.get(key);
+  if (pending) return pending;
+  const mirror = (async () => {
+    const current = (await readTaskState(view.projectRoot)).records.get(taskId);
+    const created = current?.created;
+    if (!created || current.closed || created.workflowId !== view.ref.instanceId || created.flowId !== view.flowId
+      || created.to !== task.roleId || created.stage !== "A12a") return;
+    await appendTaskEvent(view.projectRoot, taskEvent("task.closed", {
+      taskId, by: created.from === "chief" ? "chief" : "convener", outcome, note: roleText.pathA.closeFromTrustedHandback,
+    }));
+  })();
+  standardClosureMirrors.set(key, mirror);
+  try { await mirror; } finally { standardClosureMirrors.delete(key); }
+}
+
 export async function closeWorkflowTask(durable: DesktopDurableWorkflow, view: DurableProjection, pending: DurablePendingTask,
   outcome: TaskClosedOutcome, documents?: readonly DurableEvidenceRef[], tipOid?: string) {
   if (!pending.report) return graphFailure("close-report-missing", roleText.pathA.actualRoleReportMissing);
@@ -526,7 +546,16 @@ export async function closeWorkflowTask(durable: DesktopDurableWorkflow, view: D
     input: { kind: "task-closed", task: pending.task, reportKey: pending.report.key, outcome,
       ...(documents?.length ? { documents: [...documents] } : {}), ...(tipOid ? { tipOid } : {}) },
   });
-  if (saved.ok && saved.value.state !== "ignored" && !(await readTaskState(view.projectRoot)).records.get(pending.taskId)?.closed) {
+  if (!saved.ok || saved.value.state === "ignored") return saved;
+  if (view.standardReworkEnabled && pending.task.stage === "A12a" && outcome === "accepted") {
+    let rework = store.lookup(view.ref)?.standardRework;
+    if (rework?.task.taskId !== pending.taskId || rework.reportKey !== pending.report.key) {
+      const recorded = store.listCapabilityEvents(view.ref).find(row => row.event.key === key)?.event.input;
+      rework = recorded?.kind === "standard-rework-recorded" ? recorded.rework : undefined;
+    }
+    const settledOutcome = rework?.exhausted ? "rejected" : rework ? "rework" : outcome;
+    await mirrorStandardWorkflowClosure(view, pending.task, settledOutcome);
+  } else if (!(await readTaskState(view.projectRoot)).records.get(pending.taskId)?.closed) {
     await appendTaskEvent(view.projectRoot, taskEvent("task.closed", {
       taskId: pending.taskId, by: "convener", outcome, eventId: key, note: roleText.pathA.closeFromTrustedHandback,
     }));

@@ -78,8 +78,9 @@ export function readVerificationPlan(document: DurableEvidenceRef, bytes: Buffer
   let raw: unknown;
   try {
     const yaml = header && parseDocument(header[1]!, { uniqueKeys: true });
-    if (yaml && !yaml.errors.length) raw = yaml.toJS({ maxAliasCount: 0 })?.verificationRequirements;
-  } catch { return invalid('能力要求的 YAML 前置字段无法核对。'); }
+    if (yaml?.errors.length) return invalid('标准 YAML 前置区无法解析。请修订 verificationRequirements 所在的前置区。');
+    if (yaml) raw = yaml.toJS({ maxAliasCount: 0 })?.verificationRequirements;
+  } catch { return invalid('标准 YAML 前置区无法核对。请修订 verificationRequirements 所在的前置区。'); }
   if (!Array.isArray(raw) || !raw.length || raw.length > 96) return invalid('标准须写入每项 verificationRequirements。');
   const requirements: DurableVerificationRequirement[] = [];
   for (const row of raw) {
@@ -87,16 +88,30 @@ export function readVerificationPlan(document: DurableEvidenceRef, bytes: Buffer
       ...(evidenceAudit ? ['behavior', 'source', 'paths'] : [])].includes(key))
       || (row.stage !== 'A11' && row.stage !== 'A12b') || !known.some(item => item === row.capability)) return invalid('标准缺少有效的阶段与能力，新合同不得引用退役工作区执行。');
     const capability: DurableVerificationCapability = row.capability;
+    if (row.command !== undefined && (!['module-shell', 'approved-build'].includes(capability) || !implementationTestCommand(row.command))) {
+      const id = typeof row.id === 'string' ? row.id.slice(0, 80) : '未知条目';
+      const argv = JSON.stringify(row.command).slice(0, 1400);
+      return invalid(`verificationRequirements 中 ${id} ${row.stage} 的命令 ${argv} 不符合受治理的命令入口。`
+        + '可用 node --test <测试文件>，并在测试内部验证业务命令及其预期退出结果。');
+    }
     if (!criteria.doc.criteria.some(item => item.id === row.id) || !Array.isArray(row.evidence) || !row.evidence.length
       || !equal([...row.evidence].sort(), [...requiredEvidence[capability]].sort())
       || (row.stage === 'A11' ? deferred(row.capability) || typeof row.workItemId !== 'string' || !validKey(row.workItemId)
         || items !== undefined && !items.some(item => item.id === row.workItemId)
-        : row.workItemId !== undefined || !evidenceAudit && (row.capability === 'module-shell' || row.capability === 'governed-commit'))
-      || row.command !== undefined && (!['module-shell', 'approved-build'].includes(row.capability) || !implementationTestCommand(row.command))) {
+        : row.workItemId !== undefined || !evidenceAudit && (row.capability === 'module-shell' || row.capability === 'governed-commit'))) {
       return invalid('标准条目的阶段、能力、证据类型或实施归属不匹配。');
     }
-    if (requirements.some(prior => prior.id === row.id && prior.stage === row.stage && prior.capability === row.capability
-      && prior.workItemId === row.workItemId)) return invalid('标准含重复的阶段能力与证据要求。');
+    const sameGroup = requirements.filter(prior => prior.id === row.id && prior.stage === row.stage
+      && prior.capability === capability && prior.workItemId === row.workItemId);
+    if (sameGroup.length) {
+      if (!evidenceAudit || capability !== 'module-shell') return invalid('标准含重复的阶段能力与证据要求。');
+      if (!row.command || sameGroup.some(prior => !prior.command)) {
+        return invalid(`verificationRequirements 中 ${row.id} ${row.stage} 的同组 module-shell 要求须逐条写明字面 command。`);
+      }
+      if (sameGroup.some(prior => equal(prior.command, row.command))) {
+        return invalid(`verificationRequirements 中 ${row.id} ${row.stage} 重复声明命令 ${JSON.stringify(row.command)}。`);
+      }
+    }
     if (evidenceAudit && row.stage === 'A12b' && (!validKey(row.behavior) || row.source !== auditSources[row.capability as keyof typeof auditSources]
       || (row.capability === 'module-shell' || row.capability === 'approved-build') && !row.command
       || (row.capability === 'module-inspection' || row.capability === 'approved-build') && !row.paths

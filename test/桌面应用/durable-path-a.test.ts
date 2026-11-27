@@ -27,7 +27,7 @@ import { appendWorkflowEvent } from "../../src/common/编排/workflow-service.ts
 import { verifyImplementationRetestInputs } from "../../src/pipeline/orchestration/durable-workflow.ts";
 import type { TaskHandback } from "../../src/common/编排/handback.ts";
 import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, type DurableCapabilityEvent, type DurableEffectRecord,
-  type DurableAssessmentDisposition, type DurableEvidenceRef, type DurableEvidenceWorkOrder, type DurablePendingTask, type DurableProjection,
+  type DurableAssessmentDisposition, type DurableEvidenceRef, type DurableEvidenceWorkOrder, type DurablePendingTask, type DurableProjection, type DurableStandardRework,
   type DurableResult, type DurableTaskBinding } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputRequest, RuntimeReportSnapshotV1, WorkflowEvent } from "../../src/model/runtime.ts";
 
@@ -1028,6 +1028,130 @@ test("A12a binds the actual settled criteria write independently of report wordi
       assert.equal((await workflowReviewProof(typed, view, "A12a", flowId, captured[0]!.handback, captured[0]!.artifacts)).ok, false);
     }
   });
+});
+
+test("v11 hands the formal A12a close to Service and mirrors its settled outcome", async context => {
+  for (const mode of ["accepted", "rework", "missing", "restarted", "exhausted", "drift", "other-turn", "not-formal"] as const) {
+    await context.test(mode, async t => {
+      const temporary = await fs.realpath(os.tmpdir());
+      const root = await fs.mkdtemp(path.join(temporary, "ans-a12a-rework-"));
+      t.after(() => {
+        assert.equal(path.dirname(root), temporary);
+        return fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      });
+      const ref = { projectId: "project", instanceId: "dw-standard", definitionId: "path-a", definitionVersion: 11,
+        definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+      const task: DurableTaskBinding = { taskId: "dw-review", roleId: "verifier", stage: "A12a", stageAttempt: 1, executionAttempt: 1,
+        parentTaskId: ref.instanceId };
+      const file = "docs/quality/dungeon-criteria-v1.md";
+      const revisionPath = "docs/quality/dungeon-criteria-v2.md";
+      const original = { path: file, sha256: "b".repeat(64) };
+      const evidence = { path: "ans-evidence/" + "c".repeat(64), sha256: "c".repeat(64) };
+      const capabilities = { stage: "A12a", status: [] } as const;
+      const pending: DurablePendingTask = { task, taskId: task.taskId, roleId: task.roleId, stepId: "open-standard", attempt: 1,
+        flowId: "dungeon", capability: "independent-standard", state: "reported", reviewWritePath: file,
+        dispatch: { actor: "application", flowId: "dungeon", text: "Prepare the criteria." }, report: { key: "report:standard", evidence } };
+      const view: DurableProjection = { ref, schema: 2, projectRoot: root, stepId: pending.stepId, attempt: 1, flowId: pending.flowId,
+        definitionName: "Path A", stepName: "A12a", action: "independent-standard", pendingFacts: 0, metadata: { runtime: "claude" },
+        status: "waiting", engine: "healthy", workflowOwnedDispatch: true, standardReworkEnabled: true, pendingTasks: [pending] };
+      assert.ok((await appendTaskEvent(root, taskEvent("task.created", { from: "convener", to: task.roleId, taskId: task.taskId,
+        workflowId: ref.instanceId, flowId: pending.flowId, stage: "A12a", text: pending.dispatch.text,
+        idempotencyKey: "durable-task:" + task.taskId, sideEffect: "docs" }))).ok);
+      const handback: TaskHandback = { roleId: task.roleId, taskId: task.taskId, status: "completed", summary: "Formal criteria report.",
+        evidence: [], at: new Date().toISOString(), turnId: "actual-turn", runtime: "claude", origin: mode === "not-formal" ? undefined : "submitted-report" };
+      const rework: DurableStandardRework = {
+        task, reportKey: pending.report!.key, report: evidence, turnId: handback.turnId!, stepId: pending.stepId, entry: 1,
+        expectedPath: file, ...(mode === "missing" ? { missingOriginal: true } : { original }),
+        diagnostic: { code: "verification-plan-invalid", message: "AC-17 uses a command outside the signed form." },
+        basis: { definitionDigest: ref.definitionDigest, governanceDigest: "d".repeat(64), baseline: { branch: "main", oid: "e".repeat(40) },
+          teamPlanKey: "confirmed-team", roster: evidence },
+        capabilities, capabilitiesDigest: "f".repeat(64), retriesUsed: mode === "exhausted" ? 2 : 1, exhausted: mode === "exhausted",
+      };
+      const attempted: DurableCapabilityEvent[] = [];
+      const sent: string[] = [];
+      const notifications: string[] = [];
+      const artifacts = mode === "missing" ? [] : [original];
+      let activations = 0;
+      let live = view;
+      let closeHasSettled = false;
+      const store = {
+        lookup: () => live,
+        getEvidence: () => ({ handback, artifacts }),
+        readEvidence: () => assert.fail("The v11 A12a adapter must leave file proof and classification to Service"),
+        listCapabilityEvents: () => [],
+        listEffects: () => [{ state: "succeeded", intent: { key: "model:" + task.taskId },
+          result: { result: { turnId: mode === "other-turn" ? "stale-turn" : handback.turnId } } }],
+        submitCapability: async (candidate: typeof ref, event: DurableCapabilityEvent) => {
+          assert.deepEqual(candidate, ref);
+          if (closeHasSettled) return { ok: true, value: { key: event.key, state: "ignored" } };
+          attempted.push(event);
+          assert.deepEqual(event, { key: "workflow-close:" + task.taskId + ":" + pending.report!.key, stepId: pending.stepId, attempt: 1,
+            flowId: pending.flowId, source: { roleId: "host", originId: task.taskId, parentTaskId: ref.instanceId },
+            input: { kind: "task-closed", task, reportKey: pending.report!.key, outcome: "accepted",
+              ...(artifacts.length ? { documents: artifacts } : {}) } });
+          if (mode === "drift") return { ok: false, code: "workflow-standard-authority-drift", message: "The signed materials drifted." };
+          closeHasSettled = true;
+          if (mode === "rework" || mode === "missing" || mode === "exhausted") {
+            live = { ...view, standardRework: rework, ...(mode === "exhausted" ? { status: "blocked" } : {}) };
+          }
+          return { ok: true, value: { key: event.key, state: "pending" } };
+        },
+      };
+      const createStage = () => new FixedWorkflowStageDispatch(
+        { sessions: new Map(), evidence: {} as never }, { durableDecisionExecutor: () => undefined },
+        { durableWorkflow: { store: async () => store, activate() { activations++; } } } as unknown as SessionManagerDeps, {
+          durableRuntime: () => "claude",
+          emitDeliveryNote: (_root, _runtime, roleId, _fallback, summary) => { assert.equal(roleId, "chief"); notifications.push(summary); },
+          queueDurablePrompt: async () => assert.fail("A12a uses its original materialized workflow task"),
+          materializeDurableTask: async (_view, input) => {
+            assert.equal(input.roleId, task.roleId);
+            assert.equal(input.stage, "A12a");
+            assert.equal(input.taskId, "dw-revision");
+            sent.push(input.details.text);
+          },
+        });
+      const retry: DurablePendingTask = { ...pending, task: { ...task, taskId: "dw-revision", stageAttempt: 2 }, taskId: "dw-revision",
+        report: undefined, state: "pending", attempt: 2, reviewWritePath: revisionPath,
+        dispatch: { ...pending.dispatch, text: rework.diagnostic.message } };
+      if (mode === "restarted") {
+        live = { ...view, attempt: 2, pendingTasks: [retry], standardRework: rework };
+        await createStage().sync.syncGraphTasks(live, "chief", "convener");
+        assert.equal((await readTaskState(root)).records.get(task.taskId)?.closed?.outcome, "rework");
+        assert.equal(sent.length, 1);
+        assert.ok(sent[0]!.includes(revisionPath) && sent[0]!.includes(rework.diagnostic.message));
+        assert.equal(attempted.length, 0);
+        return;
+      }
+      const adapter = createStage();
+      await Promise.all([adapter.sync.syncGraphTasks(view, "chief", "convener"), adapter.sync.syncGraphTasks(view, "chief", "convener")]);
+      const state = await readTaskState(root);
+      assert.equal(state.errors.length, 0);
+      const outcome = state.records.get(task.taskId)?.closed?.outcome;
+      if (mode === "other-turn" || mode === "not-formal") {
+        assert.equal(attempted.length, 0);
+        assert.equal(activations, 0);
+        assert.equal(outcome, undefined);
+        return;
+      }
+      assert.equal(attempted.length, 1);
+      if (mode === "drift") {
+        assert.equal(outcome, undefined);
+        assert.equal(activations, 0);
+        assert.equal(notifications.length, 1);
+        assert.match(notifications[0]!, /signed materials drifted/);
+        return;
+      }
+      assert.equal(activations, 1);
+      assert.equal(outcome, mode === "rework" || mode === "missing" ? "rework" : mode === "exhausted" ? "rejected" : "accepted");
+      if (mode === "exhausted") {
+        assert.equal(notifications.length, 1);
+        assert.ok(notifications[0]!.includes(rework.diagnostic.message) && notifications[0]!.includes(file) && notifications[0]!.includes(original.sha256));
+      } else assert.deepEqual(notifications, []);
+      await createStage().sync.syncGraphTasks(view, "chief", "convener");
+      assert.equal(attempted.length, 1);
+      assert.equal(activations, 1);
+    });
+  }
 });
 
 test("A12b routes an exact blocked report before any close and gives the chief one durable handback", async t => {

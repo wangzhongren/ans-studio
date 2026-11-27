@@ -180,6 +180,7 @@ const r17Mode = process.env.ANS_R17_A11_MODE;
 const r17CheckArgv = ["node", "--check", r15SelfTestPath] as const;
 const r17DirectArgv = ["node", r15SelfTestPath] as const;
 const r20Command = ["node", "--check", target] as const;
+const a12aReworkCommands = [r20Command, r15SelfTestArgv] as const;
 const r17Modes = ["baseline", "recover", "approval-denied", "write-audit", "standard-delegated", "disconnected",
   "receipt-disconnected", "assertion-failure"];
 const r17AuditMarker = "src/core/retest-audit-marker.txt";
@@ -1110,6 +1111,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   "workflow-owned-r20-evidence-external", "workflow-owned-r20-evidence-external-command", "workflow-owned-r20-evidence-external-reviewer", "workflow-owned-r20-evidence-static",
   "workflow-owned-r20-evidence-route", "workflow-owned-r20-evidence-compromise", "workflow-owned-r20-evidence-compromise-approved",
   "workflow-owned-v10-assessment-evidence", "workflow-owned-v11-a6-groups", "workflow-owned-v11-a6-revise-invalid",
+  "workflow-owned-v11-a12a-standard-rework", "workflow-owned-v11-a12a-standard-rework-exhausted",
   "workflow-owned-r20-legacy-v8-publish",
   "workflow-owned-r21-roster-author", "workflow-owned-r21-roster-mapped", "workflow-owned-r21-roster-external", "workflow-owned-r21-roster-unconfigured",
   "workflow-owned-delegated-first", "workflow-owned-delegated-restart", "workflow-owned-delegated-intent-drift",
@@ -1143,7 +1145,9 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const assessmentEvidence = checkpoint === "workflow-owned-v10-assessment-evidence";
   const groupedRevision = checkpoint === "workflow-owned-v11-a6-revise-invalid";
   const groupedProposal = checkpoint === "workflow-owned-v11-a6-groups" || groupedRevision;
-  const evidenceAudit = rosterContext || checkpoint.startsWith("workflow-owned-r20-evidence-") || assessmentEvidence || groupedProposal;
+  const standardRework = checkpoint.startsWith("workflow-owned-v11-a12a-standard-rework");
+  const standardReworkExhausted = checkpoint === "workflow-owned-v11-a12a-standard-rework-exhausted";
+  const evidenceAudit = rosterContext || checkpoint.startsWith("workflow-owned-r20-evidence-") || assessmentEvidence || groupedProposal || standardRework;
   const evidenceCompromise = checkpoint.startsWith("workflow-owned-r20-evidence-compromise");
   const compromiseApproved = checkpoint === "workflow-owned-r20-evidence-compromise-approved";
   const evidenceMissing = checkpoint === "workflow-owned-r20-evidence-missing" || evidenceCompromise;
@@ -1412,7 +1416,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const preset = packageResources
     ? await readFile(path.join(packageResources, "app", "docs", "workflows", "path-a.yaml"), "utf8") : await pathAPreset();
   const usePreset = !definitionImport && !v6Project && (!workflowOwned || boundedWorkers) && version3;
-  const pinV9 = usePreset && evidenceAudit && !assessmentEvidence && !groupedProposal;
+  const pinV9 = usePreset && evidenceAudit && !assessmentEvidence && !groupedProposal && !standardRework;
   const pinV7 = usePreset && !r15 && !r16 && !r17 && !legacyFrozenA && !preparationRepair && !v5Reopen && checkpoint !== "previous-approved-a-resume"
     && !evidenceAudit && /^version: (?:[89]|\d{2,})\s*$/m.test(preset);
   let evidenceDefinition = externalEvidence
@@ -1433,7 +1437,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     acceptanceGuard: checkpoint === "acceptance-guard", inheritedStage: checkpoint === "direct-a2-binding" ? "A2" : checkpoint === "intent-reopen" ? "A1" : undefined,
     direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17,
     evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA, assessmentEvidence,
-    groupedProposal, groupedRevision,
+    groupedProposal, groupedRevision, standardRework, standardReworkExhausted,
     rosterContext, rosterBaseline, rosterMapped,
     legacyA2Recovery: checkpoint === "legacy-v2-a2-recovery",
     workflowOwned,
@@ -1564,10 +1568,14 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const previousResources = legacyFrozenA ? historicalR19Resources : v5Reopen ? process.env.ANS_F8_PREVIOUS_PACKAGE_RESOURCES
     : checkpoint === "previous-approved-a-resume" ? process.env.ANS_F6_PREVIOUS_PACKAGE_RESOURCES : undefined;
   const frozenPresetResources = assessmentEvidence ? await historicalPathAV10Resources(f.directory, packageResources) : undefined;
+  let holdStandardRevision = standardRework;
+  const pauseProjection = (view: import("../../../src/model/durable-workflow.ts").DurableProjection) =>
+    holdStandardRevision && view.action === "independent-standard" && !!view.standardRework?.retriesUsed;
   if (v5Reopen) assert.ok(previousResources, "Set ANS_F8_PREVIOUS_PACKAGE_RESOURCES to the verified r7 v5 package resources");
   if (checkpoint === "previous-approved-a-resume") assert.ok(previousResources, "Set ANS_F6_PREVIOUS_PACKAGE_RESOURCES to the verified previous package resources");
   let importChoice = definitionImport;
   let handle = await app(f, scenario.model, log, { ...shellOptions, pickWorkflowDefinition: async () => importChoice ?? null, bundleResources: previousResources ?? frozenPresetResources,
+    ...(standardRework ? { pauseProjection } : {}),
     initialJudgeSwitches: { decision: false, approval: automaticShell },
     ...(r16 && r16Mode === "pending" ? { pauseA11ParentReduction: () => !!scenario.r16SourceReport } : {}),
   });
@@ -1589,7 +1597,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   }
   const selected = unwrap(definitionImport ? await handle.desktop.importDurableWorkflow(definition)
     : await handle.desktop.validateDurableWorkflow({ ...definition, source }));
-  assert.equal(selected.version, groupedProposal ? 11 : assessmentEvidence ? 10 : rosterUnconfigured ? 7 : evidenceAudit ? 9 : r15 || r16 || r17 || preparationRepair || legacyFrozenA ? 8
+  assert.equal(selected.version, groupedProposal || standardRework ? 11 : assessmentEvidence ? 10 : rosterUnconfigured ? 7 : evidenceAudit ? 9 : r15 || r16 || r17 || preparationRepair || legacyFrozenA ? 8
     : currentPathA ? 7 : v5Reopen ? 5 : boundedWorkers ? 6 : workflowOwned ? 4 : version3 ? 3 : version2 ? 2 : 1);
   assert.ok(selected.digest);
   if (externalEvidence) {
@@ -1632,15 +1640,19 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       sqlite: sqliteSnapshot(f, instanceId), gitExists: await exists(path.join(f.root, ".git")) });
     throw error;
   });
-  const reopen = async (whileStopped?: () => void | Promise<void>, delegate = delegated && !delegatedRestart) => {
+  const reopenDesktop = async (whileStopped?: () => void | Promise<void>, delegate = delegated && !delegatedRestart) => {
     scenario.pauseForRestart();
     await handle.close();
     await whileStopped?.();
     handle = await app(f, scenario.model, log, { ...shellOptions,
       bundleResources: frozenPresetResources,
+      ...(standardRework ? { pauseProjection } : {}),
       initialJudgeSwitches: { decision: delegate, approval: automaticShell } });
     scenario.bind(handle);
     scenario.resume();
+  };
+  const reopen = async (whileStopped?: () => void | Promise<void>, delegate = delegated && !delegatedRestart) => {
+    await reopenDesktop(whileStopped, delegate);
     const after = await until("reopened native sidecar", () => daprdListener(f), scenario.model.errors);
     const view = (await projection()).instance;
     assert.equal(view?.instanceId, instanceId);
@@ -2220,6 +2232,109 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     return rows.length === 1 && rows[0].state === "consumed" ? true : undefined;
   }, scenario.model.errors);
   if (!environment && !r16 && !r17 && !evidenceAudit && !legacyFrozenA) assert.equal(handle.cards.has(appointment.id), false);
+  if (standardRework) {
+    const readDurable = async () => {
+      const view = await handle.durable.find(f.root, instanceId);
+      assert.ok(view);
+      return view;
+    };
+    const ready = await until("the actual invalid A12a report schedules the original verifier's retry", async () => {
+      const view = await readDurable();
+      if (view.standardRework?.retriesUsed === 1 && view.attempt > view.standardRework.task.stageAttempt) return view;
+    }, scenario.model.errors);
+    const prior = ready.standardRework;
+    assert.ok(prior?.original);
+    assert.equal(ready.stepId, "open-standard");
+    assert.equal(ready.status, "waiting");
+    assert.equal(ready.verificationPlan, undefined);
+    assert.equal(prior.original.path, prior.expectedPath);
+    assert.equal(prior.original.sha256, sha256(await readFile(path.join(f.root, prior.original.path))));
+    assert.equal(prior.task.roleId, "verifier");
+    assert.equal(prior.task.stage, "A12a");
+    assert.match(prior.diagnostic.message, /AC-2/);
+    assert.ok(prior.diagnostic.message.includes(JSON.stringify(r20Command)));
+    const previousSidecar = await daprdListener(f);
+    assert.ok(previousSidecar);
+    const restartedSidecar = await reopen();
+    assert.notEqual(restartedSidecar.pid, previousSidecar.pid);
+    const restored = await readDurable();
+    assert.deepEqual(restored.standardRework, prior);
+    assert.equal(restored.attempt, ready.attempt);
+    assert.equal(restored.verificationPlan, undefined);
+    assert.equal((await readTaskState(f.root)).events.filter(event => event.kind === "task.created" && event.stage === "A12a").length, 1);
+
+    holdStandardRevision = false;
+    await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+    if (standardReworkExhausted) {
+      const blocked = await until("the actual A12a retry budget is exhausted without any A11 dispatch", async () => {
+        const view = await readDurable();
+        if (view.status === "blocked" && view.standardRework?.exhausted) return view;
+      }, scenario.model.errors);
+      assert.equal(blocked.standardRework?.retriesUsed, 2);
+      assert.equal(blocked.verificationPlan, undefined);
+      const store = await handle.durable.store();
+      const reworks = store.listCapabilityEvents(blocked.ref).flatMap(row => row.event.input.kind === "standard-rework-recorded"
+        && row.receipt.state === "consumed" ? [row.event.input.rework] : []);
+      assert.deepEqual(reworks.map(item => [item.retriesUsed, item.exhausted]), [[1, false], [2, false], [2, true]]);
+      for (const [index, item] of reworks.entries()) {
+        assert.equal(item.task.roleId, "verifier");
+        assert.ok(item.original);
+        assert.ok(item.original.path.endsWith(`-criteria-v${index + 1}.md`));
+        assert.equal(item.original.sha256, sha256(await readFile(path.join(f.root, item.original.path))));
+      }
+      await reopenDesktop();
+      await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+      const final = await readDurable();
+      assert.equal(final.status, "blocked");
+      assert.deepEqual(final.standardRework, blocked.standardRework);
+      assert.equal(final.verificationPlan, undefined);
+      const tasks = (await readTaskState(f.root)).events.filter(event => event.kind === "task.created");
+      assert.deepEqual(tasks.filter(event => event.stage === "A12a").map(task => task.taskId), reworks.map(item => item.task.taskId));
+      assert.equal(tasks.some(event => event.stage === "A11"), false);
+      log("v11-native-a12a-rework-budget-exhausted", { instanceId, reworks, blockedReason: final.blockedReason,
+        restartedSidecar, terminalSidecar: await daprdListener(f) });
+      return;
+    }
+    const signed = await until("revised A12a is signed and one real A11 turn receives it", async () => {
+      const view = await readDurable();
+      if (view.verificationPlan && scenario.standardReworkOperations) return view;
+    }, scenario.model.errors);
+    const revised = scenario.standardReworkVerifier;
+    assert.ok(revised);
+    assert.equal(revised.roleId, prior.task.roleId);
+    assert.notEqual(revised.taskId, prior.task.taskId);
+    assert.equal(revised.attempt, ready.attempt);
+    assert.ok(revised.text.includes(prior.original.path));
+    assert.ok(revised.text.includes(prior.original.sha256));
+    assert.ok(revised.text.includes(JSON.stringify(prior.diagnostic.message)));
+    assert.match(revised.writePath, /-criteria-v2\.md$/);
+    assert.ok(revised.text.includes(revised.writePath));
+    const plan = signed.verificationPlan;
+    assert.ok(plan);
+    assert.equal(plan.standard.path, revised.writePath);
+    assert.equal(plan.standard.sha256, sha256(await readFile(path.join(f.root, revised.writePath))));
+    assert.deepEqual(plan.requirements.filter(item => item.id === "AC-2").map(item => item.command), a12aReworkCommands);
+    assert.equal(sha256(await readFile(path.join(f.root, prior.original.path))), prior.original.sha256);
+    assert.equal(signed.baseline?.oid, baselineOid);
+    assert.equal(signed.ref.definitionDigest, definitionDigest);
+    await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+    const finalSidecar = await reopen();
+    assert.notEqual(finalSidecar.pid, restartedSidecar.pid);
+    const final = await readDurable();
+    assert.deepEqual(final.verificationPlan, plan);
+    assert.equal(final.baseline?.oid, baselineOid);
+    const taskRows = (await readTaskState(f.root)).events.filter(event => event.kind === "task.created");
+    assert.deepEqual(taskRows.filter(event => event.stage === "A12a").map(event => [event.taskId, event.to]),
+      [[prior.task.taskId, "verifier"], [revised.taskId, "verifier"]]);
+    assert.equal(taskRows.filter(event => event.stage === "A11" && event.to === "convener").length, 1);
+    const facts = sqliteSnapshot(f, instanceId).fact;
+    for (const key of [`card-decided:${proposalCard.id}`, decisionKey]) {
+      assert.deepEqual(facts?.filter(row => row.business_key === key).map(row => row.state), ["consumed"]);
+    }
+    log("v11-native-a12a-rework-replayed-and-signed", { instanceId, prior, revised, plan, baselineOid, previousSidecar, restartedSidecar,
+      finalSidecar, downstream: scenario.standardReworkOperations, taskRows: taskRows.filter(event => event.stage === "A12a" || event.stage === "A11") });
+    return;
+  }
   if (evidenceMissing) {
     const missing = await cardOf("workflow-blocked-scope");
     assert.equal(missing.request.kind, "choice");
@@ -4307,7 +4422,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
     legacyA2Recovery?: boolean; workflowOwned?: boolean; wrongCandidate?: boolean; commandExecution?: ReturnType<typeof workflowShellFixture>;
     environment?: EnvironmentMode; r16?: boolean; r17?: boolean; evidenceAudit?: boolean; evidenceMissing?: boolean;
     evidenceCommand?: boolean; evidenceRoute?: boolean; evidenceCompromise?: boolean; customReview?: boolean; legacyFrozenA?: boolean;
-    assessmentEvidence?: boolean; groupedProposal?: boolean; groupedRevision?: boolean;
+    assessmentEvidence?: boolean; groupedProposal?: boolean; groupedRevision?: boolean; standardRework?: boolean; standardReworkExhausted?: boolean;
     rosterContext?: boolean; rosterBaseline?: boolean; rosterMapped?: boolean;
     judge?(turn: ModelTurn): Promise<void>;
     replayOrdinary?(turn: ModelTurn): Promise<void>;
@@ -4320,6 +4435,8 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
   let assessmentEvidenceAcceptedPath: string | undefined;
   let groupedProposalHandback: { role: string; turnId: string; selectionDigest: string } | undefined;
   let groupedProposalRevisionTurn: { turnId: string; text: string } | undefined;
+  let standardReworkVerifier: { roleId: string; taskId: string; attempt: number; text: string; turnId: string; writePath: string } | undefined;
+  let standardReworkOperations: { roleId: string; taskId: string; turnId: string } | undefined;
   const environment = interrupt.environment;
   const workspace = isWorkspace(environment) ? environment : undefined;
   const nativeBrowser = isNativeBrowserWorkspace(workspace);
@@ -5048,6 +5165,44 @@ decisionFields:
       return;
     }
     if (stage === "A12a") {
+      if (interrupt.standardRework) {
+        const view = await desktop.durable.find(f.root, instanceId);
+        assert.ok(view);
+        const pending = view.pendingTasks?.find(task => task.taskId === taskInPrompt(turn.text));
+        assert.ok(pending?.reviewWritePath && turn.turnId);
+        assert.equal(turn.roleId, "verifier");
+        assert.equal(pending.roleId, turn.roleId);
+        assert.equal(pending.verificationCapabilities?.stage, "A12a");
+        assert.equal(pending.verificationCapabilities?.status.find(item => item.capability === "module-shell")?.status, "available");
+        const prior = view.standardRework;
+        const version = (prior?.retriesUsed ?? 0) + 1;
+        const commands = prior && !interrupt.standardReworkExhausted ? a12aReworkCommands : [r20Command, r20Command];
+        if (prior?.original) {
+          assert.notEqual(pending.reviewWritePath, prior.original.path);
+          const staleWrite = await turn.call("write_file", { path: prior.original.path, content: "Blocked attempt to replace the first formal standard.\n" });
+          assert.equal(staleWrite.ok, false, staleWrite.message);
+          assert.equal(await sha(prior.original.path), prior.original.sha256);
+          standardReworkVerifier = { roleId: turn.roleId, taskId: pending.taskId, attempt: pending.attempt,
+            text: turn.text, turnId: turn.turnId, writePath: pending.reviewWritePath };
+        }
+        const requirements: DurableVerificationRequirement[] = [
+          { id: "AC-1", stage: "A12b", capability: "module-inspection", evidence: ["file"], behavior: "threshold-source", source: "candidate-file", paths: [target] },
+          ...commands.map(command => ({ id: "AC-2", stage: "A12b", capability: "module-shell", evidence: ["command-receipt"],
+            behavior: "threshold-commands", source: "task-command", command } as const)),
+        ];
+        const criteria = [
+          "---", `verificationRequirements: ${JSON.stringify(requirements)}`, "---",
+          "# Independent criteria", "", "Verify the source and both current-candidate Node checks.", "",
+          "```ans-criteria", "schema: ans-criteria/v1", `flowId: ${flowId}`, `version: ${version}`, "status: final", "criteria:",
+          "  - {id: AC-1, priority: P1, title: Exact current source}",
+          "  - {id: AC-2, priority: P1, title: Both current-candidate Node checks succeed}", "```", "",
+        ].join("\n");
+        await writeAs(turn, pending.reviewWritePath, criteria);
+        await reportAs(turn, `Independent standard v${version} submitted for application verification.`, [pending.reviewWritePath]);
+        log("v11-native-a12a-standard-actual-report", { roleId: turn.roleId, task: pending.task, turnId: turn.turnId,
+          path: pending.reviewWritePath, sha256: await sha(pending.reviewWritePath), requirements });
+        return;
+      }
       if (!interrupt.workflowOwned) await implementationStarted.promise;
       if (interrupt.acceptanceGuard) {
         const denied = await turn.call("write_file", { path: outsideStandard, content: "Unauthorized source write while independently reviewing" });
@@ -6332,6 +6487,11 @@ decisionFields:
       return;
     }
     let bound = await servedTask(turn, task?.stage ?? "unidentified");
+    if (interrupt.standardRework && bound.stage === "A11" && bound.to === "convener") {
+      assert.ok(turn.turnId);
+      standardReworkOperations = { roleId: turn.roleId, taskId: bound.taskId, turnId: turn.turnId };
+      return;
+    }
     if (interrupt.groupedProposal && bound.stage === "A11" && bound.to === "convener") {
       const active = await desktop.durable.find(f.root, instanceId);
       assert.ok(active);
@@ -6397,6 +6557,8 @@ decisionFields:
     get assessmentEvidenceAcceptedPath() { return assessmentEvidenceAcceptedPath; },
     get groupedProposalHandback() { return groupedProposalHandback; },
     get groupedProposalRevisionTurn() { return groupedProposalRevisionTurn; },
+    get standardReworkVerifier() { return standardReworkVerifier; },
+    get standardReworkOperations() { return standardReworkOperations; },
     get rosterProbe() { return rosterProbe; },
     get partialRolesReady() { return partialRolesReady; },
     continueSecondRole() { secondRole.resolve(); },

@@ -280,6 +280,7 @@ type AppFixtureOptions = {
   watchdogOptions?: Parameters<typeof createDesktopInterface>[0]["watchdogOptions"];
   nativeAcceptanceBrowser?: boolean;
   pauseA11ParentReduction?: () => boolean;
+  pauseProjection?: (projection: DurableProjection) => boolean;
   modelRuntime?: "pi" | "claude";
   assessmentReplayRef?: DurableInstanceRef;
 };
@@ -306,7 +307,7 @@ export async function app(f: WorkspaceFixture, model: ReturnType<typeof modelFix
   const { bundleResources = process.env.ANS_W5_APP_RESOURCES ?? (options.nativeAcceptanceBrowser ? historicalR19Resources : undefined),
     pickWorkflowDefinition, chooseProjectRoot, shellOperatorPresenter, emitShellJudgeResult,
     initialJudgeSwitches = { decision: false, approval: false }, watchdogOptions, nativeAcceptanceBrowser,
-    pauseA11ParentReduction, modelRuntime = "pi", assessmentReplayRef } = options;
+    pauseA11ParentReduction, pauseProjection, modelRuntime = "pi", assessmentReplayRef } = options;
   const presetRoot = bundleResources ? path.join(bundleResources, "app") : sourceAppRoot;
   const moduleUrl = (file: string) => pathToFileURL(path.join(presetRoot, file)).href;
   const resolveNativeSelection = f.selectedRoot !== undefined
@@ -371,8 +372,11 @@ export async function app(f: WorkspaceFixture, model: ReturnType<typeof modelFix
   let observer: ((projection: DurableProjection) => Promise<void>) | undefined;
   const registerObserver = durable.observeProject.bind(durable);
   durable.observeProject = (root, update) => {
-    observer = update;
-    return registerObserver(root, update);
+    const observed = pauseProjection ? async (projection: DurableProjection) => {
+      if (!pauseProjection(projection)) await update(projection);
+    } : update;
+    observer = observed;
+    return registerObserver(root, observed);
   };
   const roleStates: Parameters<NonNullable<Parameters<typeof createDesktopInterface>[0]["emitRoleState"]>>[0][] = [];
   const watchdogDeliveryNotes: string[] = [];

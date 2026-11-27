@@ -3,7 +3,7 @@ import type {
   DurableAcceptancePreparationRework, DurableImplementationAggregate, DurableImplementationItem,
   DurableEvidenceAuditBasis, DurableEvidenceAuditProjection, DurableEvidenceAuditRecord, DurableEvidenceCollectionMissing,
   DurableVerificationRequirement,
-  DurableInstanceRef, DurablePendingTask, DurableResult, DurableTaskBinding,
+  DurableInstanceRef, DurablePendingTask, DurableResult, DurableStandardRework, DurableTaskBinding,
 } from '../../model/durable-workflow.ts';
 import type { ImplementationSelfTestObservation, RuntimeReportSnapshotV1 } from '../../model/runtime.ts';
 import type { DurableLedger, StoredFact, StoredInstance } from '../../provider/durable-workflow/public.ts';
@@ -87,6 +87,33 @@ export function runtimeReportFromEvidence(
       || report.origin === 'terminal-fallback' && report.status === 'completed') return undefined;
     return report;
   } catch { return undefined; }
+}
+
+export function standardReworkBasis(ledger: DurableLedger, value: StoredInstance): DurableStandardRework['basis'] | undefined {
+  const graph = value.graph;
+  const teamPlanKey = graph?.proofs['team-plan'];
+  if (!value.baseline || !graph?.proposalRoster || !teamPlanKey || !graph.proofs.appointed || !graph.proofs['proposal-approved']) return;
+  const proposal = currentProposalDecision(ledger, value);
+  return { definitionDigest: value.ref.definitionDigest, baseline: value.baseline, teamPlanKey, roster: graph.proposalRoster,
+    governanceDigest: digest(stableJson([scopeGovernanceDigest(value), graph.expectedRoles, graph.activatedRoles, graph.writeSets, proposal])),
+    ...(proposal ? { proposal } : {}) };
+}
+
+export function standardReworkProjection(ledger: DurableLedger, value: StoredInstance): DurableStandardRework | undefined {
+  if (!proposalQuestionGroupsEnabled(value)) return;
+  const row = ledger.facts(value.ref.instanceId).findLast(row => row.receipt.state !== 'ignored'
+    && row.fact.kind === 'capability-event' && row.fact.event.input.kind === 'standard-rework-recorded');
+  const event = row?.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
+  return event?.kind === 'standard-rework-recorded' ? event.rework : undefined;
+}
+
+const maxStandardReworks = 2;
+
+export function standardReworkBudget(ledger: DurableLedger, value: StoredInstance): Pick<DurableStandardRework, 'retriesUsed' | 'exhausted'> {
+  const used = ledger.facts(value.ref.instanceId).filter(row => row.receipt.state === 'consumed' && row.fact.stepId === value.stepId
+    && row.fact.kind === 'capability-event' && row.fact.event.input.kind === 'standard-rework-recorded'
+    && !row.fact.event.input.rework.exhausted).length;
+  return { retriesUsed: Math.min(used + 1, maxStandardReworks), exhausted: used >= maxStandardReworks };
 }
 
 const reportText = (report: RuntimeReportSnapshotV1) =>
@@ -329,20 +356,27 @@ export function auditCommandReceipt(ledger: DurableLedger, value: StoredInstance
 }
 
 export function missingAuditEvidence(requirements: readonly DurableVerificationRequirement[], records: readonly DurableEvidenceAuditRecord[],
-  requireCommandReceipt = false):
-  DurableEvidenceCollectionMissing[] {
-  return requirements.flatMap(requirement => {
+  requireCommandReceipt = false): DurableEvidenceCollectionMissing[] {
+  const missing = new Map<string, Set<string>>();
+  for (const requirement of requirements) {
+    const checkCommand = requireCommandReceipt || requirement.capability === 'module-shell'
+      && requirements.some(other => other !== requirement && other.id === requirement.id && other.capability === 'module-shell');
     const rows = records.filter(row => row.requirementId === requirement.id && row.source === requirement.source
-      && (!requireCommandReceipt || row.source !== 'task-command' || row.commandReceipt && equal(requirement.command, row.commandReceipt.argv)
-        && (!/^node(?:\.(?:cmd|exe|ps1))?$/i.test(row.commandReceipt.argv[0]?.split(/[\\/]/).at(-1) ?? '') || row.commandReceipt.argv[1] !== '--test'
-          || !!row.commandReceipt.testSummary)));
+      && (row.source !== 'task-command' || !checkCommand
+        || row.outcome === 'executed' && row.commandReceipt?.exitCode === 0 && equal(requirement.command, row.commandReceipt.argv)
+        && (!requireCommandReceipt || !/^node(?:\.(?:cmd|exe|ps1))?$/i.test(row.commandReceipt.argv[0]?.split(/[\\/]/).at(-1) ?? '')
+          || row.commandReceipt.argv[1] !== '--test' || !!row.commandReceipt.testSummary)));
     const artifact = !requirement.paths?.length || requirement.paths.every(path => rows.some(row => row.artifact?.path === path));
-    if (rows.length && artifact) return [];
+    if (rows.length && artifact) continue;
     const reason = requirement.source === 'external-session' ? '当前批准执行通道没有可核实的同候选外部会话来源。'
       : requirement.capability === 'approved-build' ? '当前构建通道缺同一次批准进程所产生的前后原件摘要及获批产物绑定。'
+      : requirement.source === 'task-command' && requirement.command ? `缺少命令 ${JSON.stringify(requirement.command)} 的有效执行回执。`
       : '缺少当前签发项所需的可核验证据。';
-    return [{ requirementId: requirement.id, reason }];
-  }).filter((missing, index, all) => all.findIndex(item => item.requirementId === missing.requirementId) === index);
+    const reasons = missing.get(requirement.id) ?? new Set<string>();
+    reasons.add(reason);
+    missing.set(requirement.id, reasons);
+  }
+  return [...missing].map(([requirementId, reasons]) => ({ requirementId, reason: [...reasons].join(' ') }));
 }
 
 export function evidenceAuditProjection(ledger: DurableLedger, value: StoredInstance): DurableEvidenceAuditProjection | undefined {
@@ -414,8 +448,7 @@ function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, ba
     const commandReceipt = auditCommandReceipt(ledger, value, { ...basis, generation }, record);
     return commandReceipt ? { ...record, commandReceipt } : record;
   });
-  const needed = missingAuditEvidence(requirements, records, assessmentDispositionEnabled(value));
-  const missing = needed.map(item => latest?.missing.find(row => row.requirementId === item.requirementId) ?? item);
+  const missing = missingAuditEvidence(requirements, records, assessmentDispositionEnabled(value));
   const blocker = facts.findLast(event => event.kind === 'evidence-audit-blocked' && !event.legacy
     && event.scope.origin.entry === value.entry && sameAuditBasis(event.basis, basis) && event.basis.generation === generation);
   const auditor = value.graph?.tasks.findLast(task => task.attempt === value.attempt && task.capability === 'independent-assessment');
@@ -603,6 +636,21 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       }
       break;
     }
+    case 'standard-rework-recorded': {
+      const rework = input.rework;
+      if (!trustedBlockedRouting || !host || !proposalQuestionGroupsEnabled(instance) || step.action !== 'independent-standard'
+        || !binding || binding.state !== 'reported' || binding.outcome || originId !== binding.taskId
+        || !sameTask(rework.task, binding.task) || rework.reportKey !== binding.report?.key || !equal(rework.report, binding.report.evidence)
+        || rework.entry !== instance.entry || rework.stepId !== stepId || rework.expectedPath !== binding.reviewWritePath
+        || !equal(rework.basis, standardReworkBasis(ledger, instance)) || !equal(rework.capabilities, binding.verificationCapabilities)
+        || rework.capabilitiesDigest !== digest(stableJson(binding.verificationCapabilities))
+        || !equal({ retriesUsed: rework.retriesUsed, exhausted: rework.exhausted }, standardReworkBudget(ledger, instance))) {
+        return fail('workflow-standard-rework-stale', '标准退回须匹配当前质检、正式回交和已批准依据。');
+      }
+      binding.state = binding.outcome = rework.exhausted ? 'rejected' : 'rework';
+      if (rework.original) binding.documents = [rework.original];
+      break;
+    }
     case 'evidence-collection-recorded': {
       const audit = evidenceAuditProjection(ledger, instance);
       if (!trustedBlockedRouting || !host || !binding?.evidenceWorkOrder || !binding.report || binding.state !== 'reported'
@@ -747,6 +795,13 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         bound.dispatch = { ...bound.dispatch, text: bound.dispatch.text + '\n本次签发的独立验收要求：'
           + JSON.stringify(plan.requirements.filter(item => item.stage === 'A12b'))
           + '\n正式报告 YAML 前置区写 verifiedCriteria，列出依实际证据完成的 A12b 条目编号。通过时须逐项完成。' };
+      }
+      const standardRework = verification ? standardReworkProjection(ledger, instance) : undefined;
+      if (standardRework && !standardRework.exhausted && standardRework.task.stageAttempt < attempt) {
+        bound.dispatch = { ...bound.dispatch, text: bound.dispatch.text
+          + '\n应用退回原 A12a 标准。请修正当前错误后提交正式完成回交。\n'
+          + JSON.stringify({ ...standardRework, newPath: input.reviewWritePath })
+          + '\n保留原件及批准的业务范围，仅写本次预检分配的新标准路径。正式回交应注明新路径和实际修正。' };
       }
       const approved = currentProposalDecision(ledger, instance);
       if (approved && (input.task.stage === 'A11' || input.task.stage === 'A12a' || input.task.stage === 'A12b')
@@ -1071,6 +1126,8 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
     case 'review-preflight-failed':
       if (!host || originId !== id || !descriptor.independent || !validKey(input.roleId)
         || key !== 'review-preflight:' + stepId + ':' + attempt || !input.reason.trim() || input.reason.length > 1500
+        || input.verificationCapabilities !== undefined && (!trustedBlockedRouting || step.action !== 'independent-standard'
+          || !proposalQuestionGroupsEnabled(instance) || !verificationCapabilitiesValid(input.verificationCapabilities, true))
         || state.tasks.some(task => task.stepId === stepId && task.attempt === attempt)) {
         return fail('workflow-review-preflight-invalid', '验收前检异常未绑定当前未派发步骤。');
       }
@@ -1505,6 +1562,7 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
     && deliveredReport.origin === 'submitted-report' && !assigned?.outcome;
   const assessmentDisposition = action === 'independent-assessment' ? assessmentDispositionProjection(ledger, instance) : undefined;
   const preflight = find('review-preflight-failed');
+  const returnedStandard = find('standard-rework-recorded');
   const environmentMissing = find('environment-missing');
   const blocked = blockedRoutingProjection(ledger, instance);
   if (!blocked && action === 'operations-implementation' && a11DispositionProjection(ledger, instance)?.state === 'parked') {
@@ -1623,7 +1681,7 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
     source = preflight;
     instance.businessReason = '独立验收派发前检未通过（' + preflight.fact.event.input.roleId + '）：' + preflight.fact.event.input.reason;
     outcome = step.on?.blocked ? 'blocked' : 'failure';
-  } else if (workflowOwned && (sendFailed || assigned && !directAction && (assigned.outcome === 'rejected'
+  } else if (workflowOwned && (sendFailed || assigned && !directAction && (assigned.outcome === 'rejected' && !returnedStandard
     || !assigned.outcome && deliveredReport && deliveredReport.status !== 'completed' && !assessmentNeedsDisposition)) && !busy()) {
     source = sendFailed ?? closed ?? here.find(item => item.fact.key === assigned?.report?.key);
     const failure = sendFailed?.fact.event.input;
@@ -1708,7 +1766,24 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
       outcome = 'done';
     }
   } else if (workflowOwned && action === 'independent-standard') {
-    if (assigned?.outcome === 'accepted' && !busy()) {
+    const returned = returnedStandard;
+    if (returned?.fact.event.input.kind === 'standard-rework-recorded'
+      && returned.fact.attempt === instance.attempt && assigned && sameTask(assigned.task, returned.fact.event.input.task) && !busy()) {
+      const rework = returned.fact.event.input.rework;
+      const report = here.find(item => item.fact.key === rework.reportKey);
+      if (report) consume(ledger, id, report);
+      if (!rework.exhausted) {
+        for (const item of pending) if (item !== returned && item.fact.attempt === instance.attempt
+          && (item.fact.kind === 'effect-settled' || item.fact.kind === 'capability-event' && item.fact.event.input.kind === 'task-bound')) consume(ledger, id, item);
+        consume(ledger, id, returned);
+        instance.attempt++;
+        changeStep(instance, instance.stepId, returned.fact.key);
+        return { next: instance.stepId, entry: instance.entry };
+      }
+      instance.businessReason = `A12a 标准两次自动返工后仍无法签发（${rework.expectedPath}，${rework.reportKey}）。${rework.diagnostic.message}`;
+      source = returned;
+      outcome = 'failure';
+    } else if (assigned?.outcome === 'accepted' && !busy()) {
       source = closed;
       outcome = 'done';
     }

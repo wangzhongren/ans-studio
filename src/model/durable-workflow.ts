@@ -562,6 +562,31 @@ export interface DurableGraphCard extends DurableDecisionBinding {
   payload?: Readonly<Record<string, unknown>>;
 }
 
+export interface DurableStandardRework {
+  task: DurableTaskBinding;
+  reportKey: string;
+  report: DurableEvidenceRef;
+  turnId: string;
+  stepId: string;
+  entry: number;
+  expectedPath: string;
+  original?: DurableEvidenceRef;
+  missingOriginal?: true;
+  diagnostic: { code: string; message: string };
+  basis: {
+    definitionDigest: string;
+    governanceDigest: string;
+    baseline: { branch: string; oid: string };
+    teamPlanKey: string;
+    roster: DurableEvidenceRef;
+    proposal?: DurableProposalDecision;
+  };
+  capabilities: DurableVerificationCapabilitySnapshot;
+  capabilitiesDigest: string;
+  retriesUsed: number;
+  exhausted: boolean;
+}
+
 export type DurableCapabilityInput =
   | { kind: 'stage-request'; stage: WorkflowStage; workflowPath: 'A' | 'B'; requestDigest: string; dispatch: DurableDispatchDetails; existingPaths?: readonly string[]; reason?: string }
   | { kind: 'task-bound'; task: DurableTaskBinding; dispatch: DurableDispatchDetails; modulePaths?: readonly string[]; reviewWritePath?: string;
@@ -571,7 +596,8 @@ export type DurableCapabilityInput =
   | { kind: 'environment-missing'; missing: DurableAcceptanceEnvironmentMissing }
   | { kind: 'environment-recovery-dispatch'; dispatch: DurableAcceptanceEnvironmentDispatch }
   | { kind: 'environment-recovery-settled'; settlement: DurableAcceptanceEnvironmentSettlement }
-  | { kind: 'review-preflight-failed'; roleId: string; reason: string }
+  | { kind: 'review-preflight-failed'; roleId: string; reason: string; verificationCapabilities?: DurableVerificationCapabilitySnapshot }
+  | { kind: 'standard-rework-recorded'; task: DurableTaskBinding; requestDigest: string; rework: DurableStandardRework }
   | { kind: 'implementation-self-test'; receipt: DurableImplementationSelfTest }
   | { kind: 'blocked-scope-prepared'; scope: DurableBlockedRoutingProjection }
   | { kind: 'blocked-scope-decided'; decision: DurableBlockedScopeDecisionInput }
@@ -832,6 +858,8 @@ export interface DurableProjection {
   blockedRoutingEnabled?: boolean;
   verificationCapabilities?: DurableVerificationCapabilitySnapshot;
   verificationPlan?: DurableVerificationPlan;
+  standardReworkEnabled?: true;
+  standardRework?: DurableStandardRework;
   blockedRouting?: DurableBlockedRoutingProjection;
   a11Disposition?: DurableA11Disposition;
   implementationRepair?: DurableAcceptancePreparationRework;

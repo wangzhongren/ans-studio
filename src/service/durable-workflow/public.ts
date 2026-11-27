@@ -11,12 +11,12 @@ import type {
   DurableAcceptancePreparationPath, DurableAcceptancePreparationRework, DurableAcceptancePreparationResult,
   DurableCloseEvidenceCollectionInput, DurableDispatchEvidenceCollectionInput, DurableEvidenceAuditProjection, DurableEvidenceAuditRecord,
   DurableB2EvidenceDecision, DurableEvidenceBlockerInput, DurableEvidenceCollectionArtifact, DurableRecordEvidenceCollectionInput,
-  DurableA11Disposition, DurableA11GitObservation,
+  DurableA11Disposition, DurableA11GitObservation, DurableStandardRework,
   DurableAcceptanceEnvironmentDispatch, DurableAcceptanceEnvironmentMissing, DurableAcceptanceEnvironmentSettlement,
   DurableAcceptanceWorkspaceBrowserCaptureReceipt, DurableAcceptanceWorkspaceProjection, DurableAcceptanceWorkspaceRunReceipt, DurableGraphCard, DurableProposalDecision,
   DurableBlockedRoutingProjection, DurableBlockedScopeDecisionInput, DurableBlockedScopeRequest, DurableVerificationCapabilitySnapshot, DurableVerificationPreflightFn,
   DurableCapabilityEvent, DurableDecisionBinding, DurableDefinitionSelection, DurableDefinitionSnapshot, DurableDelivery, DurableDomainRequest, DurableEffect, DurableEffectClaim, DurableEffectIntent, DurableEffectOutcome, DurableEffectRecord,
-  DurableEvidenceRef, DurableFact, DurableFactReceipt, DurableInstanceRef, DurableOwner, DurableProjection, DurableResult, DurableStartInput,
+  DurableEvidenceRef, DurableFact, DurableFactReceipt, DurableInstanceRef, DurableOwner, DurablePendingTask, DurableProjection, DurableResult, DurableStartInput,
   DurableReleaseDecisionInput, DurableStartProposal, DurableStartProposalDecisionInput, DurableStartProposalInput, DurableTaskBinding, DurableReviewPreflightFn,
 } from '../../model/durable-workflow.ts';
 import {
@@ -47,7 +47,8 @@ import { WorkflowStartActivation } from './activation.ts';
 import { capabilities, graphNeedsWrite, workflowTaskRoles } from './capabilities.ts';
 import { activeAssessmentRetry, admitCapability, applyGraph, assessmentDispositionProjection, assessmentRetryStep, auditCommandReceipt, capabilityEvidence, graphCardDigest, graphTaskId, implementationAggregate,
   evidenceAuditDeliveryPermit, evidenceAuditProjection, implementationChildren, implementationDispatchItems, implementationHead, implementationItems,
-  implementationPreparationRepair, missingAuditEvidence, proposalRevisionContext, runtimeReportFromEvidence, sameAuditBasis } from './path-a.ts';
+  implementationPreparationRepair, missingAuditEvidence, proposalRevisionContext, runtimeReportFromEvidence, sameAuditBasis,
+  standardReworkBasis, standardReworkBudget, standardReworkProjection } from './path-a.ts';
 import { graphDocumentRoots, graphImplementationPaths, requiresEffectResolution, takeEffect, settleEffect } from './effects.ts';
 import { acceptancePreparationArchitecture, admitFact, b2EvidenceDecisionProjection, currentProposalDecision, deliveryFor, evidenceRequirementsFromB1, scopeDecisionFor, storedFact } from './facts.ts';
 import { activeAction, applyStep, assessmentDispositionEnabled, decisionProvenanceMatches, equal, evidenceAuditConfiguration, factShape, fail, hashValid, liveEffect, oidValid, ok, project as baseProjection, proposalQuestionGroupsEnabled, safePath, sameInstance, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
@@ -215,6 +216,7 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
   const a11Disposition = routing ? a11DispositionProjection(ledger, value) : undefined;
   const implementationRepair = implementationPreparationRepair(ledger, value);
   const assessmentDisposition = assessmentDispositionProjection(ledger, value);
+  const standardRework = standardReworkProjection(ledger, value);
   const assessmentWait = activeAction(value) === 'independent-assessment' && assessmentDisposition?.task.stageAttempt === value.attempt
     ? '质检报告已登记，等候幕僚及实际处置。' : undefined;
   const audit = evidenceAuditProjection(ledger, value);
@@ -234,6 +236,7 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
     ...(acceptanceWorkspace ? { acceptanceWorkspace } : {}),
     ...(proposalDecision ? { proposalDecision } : {}),
     ...(proposalQuestionGroupsEnabled(value) ? { proposalQuestionGroupsEnabled: true as const } : {}),
+    ...(proposalQuestionGroupsEnabled(value) ? { standardReworkEnabled: true as const, standardRework } : {}),
     ...(routing ? { blockedRoutingEnabled: true, verificationPlan, verificationCapabilities } : {}),
     ...(blockedRouting ? { blockedRouting } : {}),
     ...(a11Disposition ? { a11Disposition } : {}),
@@ -246,6 +249,8 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
     ...(documentRevisionEnabled(value) ? { documentRevisionEnabled: true, documentRevision: revision } : {}),
     ...(revisionWait ? { waitingFor: revisionWait } : {}),
     ...(assessmentWait ? { waitingFor: assessmentWait } : {}),
+    ...(standardRework && projection.action === 'independent-standard' && !standardRework.exhausted && !projection.blockedReason
+      ? { waitingFor: `原质检正在修订 A12a 标准，已用 ${standardRework.retriesUsed}/2 次返工。` } : {}),
     ...(revision?.blockedReason ? { blockedReason: revision.blockedReason } : {}),
     flowId: value.graph?.flowId, pendingTasks: value.graph?.tasks, writeSets: value.graph?.writeSets,
     acceptanceArchive: value.graph?.acceptanceArchive,
@@ -1073,9 +1078,12 @@ export class DurableWorkflowService {
       let verificationCapabilities: DurableVerificationCapabilitySnapshot | undefined;
       const requiresReviewPreflight = descriptor.independent
         && (value.metadata.workflowReviewPreflight === 'true' || selector !== 'independent-reviewer');
-      const reviewFailure = async (problem: { code: string; message: string }): Promise<DurableResult<never>> => {
-        if (requiresReviewPreflight) await this.submitCapability(ref, { ...address, key: 'review-preflight:' + stepId + ':' + attempt, source,
-          input: { kind: 'review-preflight-failed', roleId, reason: (problem.code + ' ' + problem.message).slice(0, 1500) } }, isCurrent);
+      const standardRework = action === 'independent-standard' ? standardReworkProjection(this.#ledger, value) : undefined;
+      const reviewFailure = async (problem: { code: string; message: string },
+        observedCapabilities?: DurableVerificationCapabilitySnapshot): Promise<DurableResult<never>> => {
+        if (requiresReviewPreflight) await this.#submitCapability(ref, { ...address, key: 'review-preflight:' + stepId + ':' + attempt, source,
+          input: { kind: 'review-preflight-failed', roleId, reason: (problem.code + ' ' + problem.message).slice(0, 1500),
+            ...(observedCapabilities ? { verificationCapabilities: observedCapabilities } : {}) } }, isCurrent, false, !!observedCapabilities);
         return { ok: false, ...problem };
       };
       if (selector === 'independent-reviewer') {
@@ -1133,7 +1141,12 @@ export class DurableWorkflowService {
         }
         if (descriptor.stage === 'A12a') {
           if (!value.baseline) return reviewFailure({ code: 'workflow-review-baseline-unavailable', message: '缺本次已核验基线。' });
-          const head = await this.#verifyImplementationGit(value, value.baseline.oid);
+          if (standardRework && (standardRework.exhausted || standardRework.task.stageAttempt >= attempt
+            || standardRework.task.roleId !== roleId || !equal(standardRework.basis, standardReworkBasis(this.#ledger, value)))) {
+            return reviewFailure({ code: 'workflow-standard-authority-drift', message: '原 A12a 的质检或批准依据已变化。' });
+          }
+          const head = standardRework ? await this.#verifyStandardAuthority(value, standardRework.basis, roleId)
+            : await this.#verifyImplementationGit(value, value.baseline.oid);
           if (!head.ok) return reviewFailure(head);
         } else {
           const standard = value.graph.tasks.findLast(task => task.capability === 'independent-standard' && task.outcome === 'accepted'
@@ -1163,8 +1176,12 @@ export class DurableWorkflowService {
           if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
           throw error;
         });
-        const existing = files.map(file => Number(new RegExp('^' + prefix + '-v([1-9][0-9]*)\\.md$').exec(file)?.[1] ?? 0));
-        reviewWritePath = 'docs/quality/' + prefix + '-v' + (Math.max(0, ...existing) + 1) + '.md';
+        const versionFor = (file: string) => Number(new RegExp('^' + prefix + '-v([1-9][0-9]*)\\.md$').exec(file)?.[1] ?? 0);
+        const existing = files.map(versionFor);
+        const priorVersion = standardRework ? versionFor(basename(standardRework.expectedPath)) : 0;
+        const nextVersion = Math.max(priorVersion, ...existing) + 1;
+        if (!Number.isSafeInteger(nextVersion)) return reviewFailure({ code: 'workflow-review-version-unavailable', message: '无法分配新的验收文件版本路径。' });
+        reviewWritePath = 'docs/quality/' + prefix + '-v' + nextVersion + '.md';
         const checked = await reviewerPreflight({ ...address, projectRoot, roleId, taskId, stage: descriptor.stage, path: reviewWritePath });
         if (!checked.ok) return reviewFailure(checked);
         if (descriptor.stage === 'A12a' && (blockedRoutingEnabled(value) || evidenceAuditConfiguration(value))) {
@@ -1173,6 +1190,9 @@ export class DurableWorkflowService {
             baselineOid: value.baseline.oid, proposalDecisionDigest: currentProposalDecision(this.#ledger, value)?.selectionDigest });
           if (!caps.ok) return reviewFailure(caps);
           if (!verificationCapabilitiesValid(caps.value, !!evidenceAuditConfiguration(value))) return fail('verification-capabilities-invalid', '应用验收能力快照不完整或无法核对。');
+          if (standardRework && !equal(caps.value, standardRework.capabilities)) {
+            return reviewFailure({ code: 'workflow-standard-capabilities-drift', message: '原 A12a 的实际能力快照已变化，须沿原前检阻塞处置。' }, caps.value);
+          }
           verificationCapabilities = caps.value;
         }
       }
@@ -1916,7 +1936,7 @@ export class DurableWorkflowService {
     const record: DurableEvidenceAuditRecord = { id: digest(stableJson([audit.basis, input.requirementId, input.receiptId])), requirementId: input.requirementId,
       source: 'task-command', sourceId: input.receiptId, sourceTask, observedAt, outcome };
     const commandReceipt = auditCommandReceipt(this.#ledger, value, audit.basis, record);
-    return commandReceipt ? { ...record, commandReceipt } : record;
+    return commandReceipt ? { ...record, commandReceipt } : undefined;
   }
 
   async recordEvidenceCollection(ref: DurableInstanceRef, input: DurableRecordEvidenceCollectionInput,
@@ -1947,16 +1967,26 @@ export class DurableWorkflowService {
         source: 'candidate-commit' as const, sourceId: audit.basis.candidateOid, observedAt: report.at, outcome: 'recorded' as const,
       }));
       const records = [...new Map([...rows.flatMap(row => row ? [[row.id, row] as const] : []), ...commits.map(row => [row.id, row] as const)]).values()];
-      if (pending.evidenceWorkOrder.approvedArtifacts) {
+      const refresh = activeAssessmentRetry(this.#ledger, value);
+      if (pending.evidenceWorkOrder.approvedArtifacts || refresh?.kind === 'evidence') {
         const prior = this.#ledger.facts(ref.instanceId).findLast(row => row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event'
           && row.fact.event.input.kind === 'evidence-collection-recorded' && sameAuditBasis(row.fact.event.input.basis, audit.basis)
           && row.fact.event.input.basis.generation < audit.basis.generation);
         const previous = prior?.fact.kind === 'capability-event' ? prior.fact.event.input : undefined;
         if (previous?.kind === 'evidence-collection-recorded') {
           for (const record of previous.records) {
+            const sourceTask = record.source === 'task-command';
+            if (refresh?.kind === 'evidence' && refresh.requirements?.includes(record.requirementId)) continue;
+            const commandReceipt = sourceTask ? auditCommandReceipt(this.#ledger, value, audit.basis, record) : undefined;
+            if (sourceTask && (!commandReceipt || commandReceipt.exitCode !== 0 || !audit.requirements.some(requirement =>
+              requirement.id === record.requirementId && requirement.source === 'task-command' && equal(requirement.command, commandReceipt.argv)))) continue;
             if (records.some(current => current.requirementId === record.requirementId && current.source === record.source
-              && current.artifact?.path === record.artifact?.path)) continue;
-            try { await this.#verifyAuditRecord(value, audit.basis, record); records.push(record); } catch { /* Keep the named missing requirement. */ }
+              && (sourceTask ? current.sourceId === record.sourceId && equal(current.commandReceipt?.argv, commandReceipt?.argv)
+                : current.artifact?.path === record.artifact?.path))) continue;
+            try {
+              await this.#verifyAuditRecord(value, audit.basis, record);
+              records.push(commandReceipt ? { ...record, commandReceipt } : record);
+            } catch { /* Keep the named missing requirement. */ }
           }
         }
       }
@@ -2612,11 +2642,129 @@ export class DurableWorkflowService {
     return disposition?.state === 'parked' && event.input.kind === 'task-report' && sameTask(event.input.task, disposition.parentTask);
   }
 
+  async #verifyStandardAuthority(value: StoredInstance, basis: DurableStandardRework['basis'], roleId: string): Promise<DurableResult<true>> {
+    const authority = await this.#verifyImplementationAuthority(value);
+    if (!authority.ok) return authority;
+    try {
+      const approved = this.#ledger.fact(value.ref.instanceId, value.graph!.proofs['proposal-approved']!);
+      const decision = approved?.fact.kind === 'capability-event' ? approved.fact.event.input : undefined;
+      if (approved?.receipt.state !== 'consumed' || decision?.kind !== 'card-decided' || decision.decision !== 'approve'
+        || decision.requestId !== value.graph?.approvedProposalRequestId || decision.decisionValues !== undefined && !basis.proposal) {
+        return fail('workflow-standard-authority-unverified', '无法核对本次已批准的 A6 决定。');
+      }
+      const prepared = this.#ledger.fact(value.ref.instanceId, 'card-prepared:' + decision.requestId);
+      const card = prepared?.fact.kind === 'capability-event' ? prepared.fact.event.input : undefined;
+      if (prepared?.receipt.state !== 'consumed' || card?.kind !== 'card-prepared' || card.card.digest !== decision.digest
+        || card.card.generation !== decision.generation || !card.card.documents.some(document => equal(document, basis.roster))) {
+        return fail('workflow-standard-authority-unverified', '无法核对本次批准的 A6 卡和名单。');
+      }
+      await Promise.all(card.card.documents.map(document => this.#captureEffective(value, document)));
+      const roster = await loadLatestRoster({ projectRoot: value.projectRoot, flowId: value.graph!.flowId!,
+        evidenceCollectorRoleId: evidenceAuditConfiguration(value)?.collectorRoleId });
+      if (!roster.ok || !equal(basis.roster, { path: roster.path, sha256: roster.sha256 })
+        || roleId !== 'verifier' && !roster.roster.roles.some(entry => entry.id === roleId)) {
+        return fail('workflow-standard-authority-drift', '原独立质检及已批准名单无法复核。');
+      }
+      return await this.#verifyImplementationGit(value, basis.baseline.oid);
+    } catch { return fail('workflow-standard-authority-drift', '原已批准 A6 材料、团队依据或基线无法复核。'); }
+  }
+
+  async #readStandardOriginal(value: StoredInstance, task: DurablePendingTask, path: string,
+    references: readonly DurableEvidenceRef[]): Promise<DurableResult<Evidence | undefined>> {
+    const unverified = () => fail('workflow-standard-original-unverified', '当前标准存在、曾写入或已引用，但无法由原任务回执核实字节。');
+    const writes = this.#ledger.effects(value.ref.instanceId).filter(effect => effect.intent.kind === 'task-write'
+      && effect.intent.stepId === task.stepId && effect.intent.attempt === task.attempt && sameTask(effect.intent.task, task.task)
+      && equal(effect.intent.expected?.paths, [path]) && effect.state !== 'not-started');
+    let stat;
+    try {
+      for (const directory of ['docs', 'docs/quality']) {
+        const parent = await lstat(join(value.projectRoot, directory));
+        if (!parent.isDirectory() || parent.isSymbolicLink()) return unverified();
+      }
+      stat = await lstat(join(value.projectRoot, path));
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT' && !references.length && !writes.length ? ok(undefined) : unverified();
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) return unverified();
+    try {
+      const bytes = await readProjectFile(value.projectRoot, path, MaxEvidenceBytes);
+      const ref = { path, sha256: digest(bytes) };
+      if (references.some(reference => !equal(reference, ref)) || !writes.some(effect => effect.state === 'succeeded'
+        && effect.result?.outcome === 'succeeded' && effect.result.key === effect.intent.key && effect.result.token === effect.token
+        && effect.intent.expected?.contentSha256 === ref.sha256)) return unverified();
+      return ok({ ref, bytes });
+    } catch { return unverified(); }
+  }
+
+  async #verifyStandardClose(value: StoredInstance, event: DurableCapabilityEvent): Promise<DurableResult<{
+    original?: Evidence; rework?: DurableStandardRework; basis: DurableStandardRework['basis']; entry: number;
+  }>> {
+    const invalid = () => fail('workflow-standard-close-unverified', '签发须绑定当前质检任务、原正式回交、实际送达和预检路径。');
+    const input = event.input;
+    if (input.kind !== 'task-closed' || input.outcome !== 'accepted') return invalid();
+    const ledger = this.#ledger;
+    const id = value.ref.instanceId;
+    const task = value.graph?.tasks.find(row => sameTask(row.task, input.task));
+    if (!task?.report || task.state !== 'reported' || task.outcome || task.capability !== 'independent-standard'
+      || !task.reviewWritePath || !new RegExp('^docs/quality/' + event.flowId + '-criteria-v[1-9][0-9]*\\.md$').test(task.reviewWritePath)
+      || value.graph?.flowId !== event.flowId || task.flowId !== event.flowId || value.stepId !== task.stepId || value.attempt !== task.attempt
+      || event.stepId !== task.stepId || event.attempt !== task.attempt || value.status !== 'waiting' || value.engine !== 'healthy' || !this.#owns(value)
+      || event.source.roleId !== 'host' || event.source.originId !== task.taskId || event.source.parentTaskId !== id
+      || task.report.key !== input.reportKey || input.tipOid !== undefined) return invalid();
+    const row = ledger.fact(id, input.reportKey);
+    const source = row?.fact.kind === 'capability-event' ? row.fact.event : undefined;
+    const report = runtimeReportFromEvidence(ledger, value, task.report.evidence);
+    const effect = ledger.effect(id, 'model:' + task.taskId);
+    if (!source || row?.receipt.state === 'ignored' || source.stepId !== task.stepId || source.attempt !== task.attempt
+      || source.input.kind !== 'task-report' || !sameTask(source.input.task, task.task) || !equal(source.input.evidence, task.report.evidence)
+      || report?.origin !== 'submitted-report' || report.status !== 'completed' || report.taskId !== task.taskId || report.source?.roleId !== task.roleId
+      || source.source.roleId !== task.roleId || source.source.originId !== report.source.turnId || source.source.parentTaskId !== task.taskId
+      || effect?.intent.kind !== 'model-send' || effect.intent.stepId !== task.stepId || effect.intent.attempt !== task.attempt
+      || !sameTask(effect.intent.task, task.task) || effect.intent.expected?.roleId !== task.roleId || effect.intent.expected?.runtime !== report.source.runtime
+      || effect.state !== 'succeeded' || effect.result?.outcome !== 'succeeded' || effect.result.result?.turnId !== report.source.turnId) return invalid();
+    const capabilities = task.verificationCapabilities;
+    if (!verificationCapabilitiesValid(capabilities, true) || capabilities.stage !== 'A12a') {
+      return fail('verification-capabilities-invalid', '原 A12a 能力快照无法核对。');
+    }
+    const basis = standardReworkBasis(ledger, value);
+    if (!basis || task.baselineOid !== basis.baseline.oid) return invalid();
+    const previous = standardReworkProjection(ledger, value);
+    if (previous && (!equal(previous.basis, basis) || !equal(previous.capabilities, capabilities) || previous.task.roleId !== task.roleId)) {
+      return fail('workflow-standard-authority-drift', '原 A12a 的批准依据、质检或能力已变化，须沿原处置核对。');
+    }
+    const authority = await this.#verifyStandardAuthority(value, basis, task.roleId);
+    if (!authority.ok) return authority;
+    const snapshot = this.getEvidence(value.ref, task.report.evidence) as { artifacts?: readonly DurableEvidenceRef[] };
+    const refs = [...(input.documents ?? []), ...(snapshot.artifacts ?? [])];
+    const observed = await this.#readStandardOriginal(value, task, task.reviewWritePath, refs);
+    if (!observed.ok) return observed;
+    const original = observed.value;
+    const checked = original ? readVerificationPlan(original.ref, original.bytes, event.flowId, capabilities,
+      implementationItems(value).filter(item => item.roleId !== task.roleId), true)
+      : fail('workflow-standard-original-missing', `当前正式回交未交付本次唯一预检文件 ${task.reviewWritePath}。请在新分配路径交付完整标准。`);
+    const diagnostic = !checked.ok ? { code: checked.code, message: checked.message }
+      : basis.proposal && original && !this.#reviewMatchesProposal(original.bytes.toString('utf8'), basis.proposal)
+        ? { code: 'workflow-review-proposal-decision-mismatch', message: '标准 YAML 前置区中的 proposalDecisionDigest 或 decisionValues 与当前批准的 A6 选择不一致。请按所附批准值修订。' }
+        : undefined;
+    const rework: DurableStandardRework | undefined = diagnostic ? {
+      task: task.task, reportKey: task.report.key, report: task.report.evidence, turnId: report.source.turnId,
+      stepId: value.stepId, entry: value.entry, expectedPath: task.reviewWritePath,
+      ...(original ? { original: original.ref } : { missingOriginal: true }),
+      diagnostic: { code: diagnostic.code, message: diagnostic.message.slice(0, 1800) },
+      basis, capabilities, capabilitiesDigest: digest(stableJson(capabilities)), ...standardReworkBudget(ledger, value),
+    } : undefined;
+    return ok({ original, rework, basis, entry: value.entry });
+  }
+
   async #submitCapability(ref: DurableInstanceRef, event: DurableCapabilityEvent, isCurrent?: () => boolean,
     trustedEnvironment = false, trustedBlockedRouting = false, observedEvidence?: Evidence): Promise<DurableResult<DurableFactReceipt>> {
     const ledger = this.#ledger;
     const value = this.#find(ref);
     if (!value) return fail('workflow-not-found', '作用域与已有实例不匹配。');
+    const submitted = event;
+    const closingStandard = proposalQuestionGroupsEnabled(value) && submitted.input.kind === 'task-closed'
+      && submitted.input.task.stage === 'A12a' && submitted.input.outcome === 'accepted';
+    const standardRequestDigest = closingStandard ? digest(stableJson(submitted)) : undefined;
     const decision = event.input.kind === 'card-decided' ? event.input : undefined;
     const sourceStale = () => fail('capability-source-stale', '原应用来源或授权已变化。');
     if (decision && !isCurrent?.()) return sourceStale();
@@ -2625,13 +2773,20 @@ export class DurableWorkflowService {
     const disposition = a11DispositionProjection(ledger, value);
     if (disposition?.state === 'resumed' && (event.key === disposition.childReport.key || event.key === disposition.parentReport?.key))
       return ok({ key: event.key, state: 'ignored', reason: '原回交保留为历史，本次恢复需要新的正式回交。' });
-    const fact: DurableFact = { kind: 'capability-event', source: 'host', key: event.key, stepId: event.stepId, attempt: event.attempt, event };
+    let fact: Extract<DurableFact, { kind: 'capability-event' }> = { kind: 'capability-event', source: 'host', key: event.key, stepId: event.stepId, attempt: event.attempt, event };
     const replay = (original: ReturnType<DurableLedger['fact']>): DurableResult<DurableFactReceipt> | undefined => {
       if (!original) return;
       if (equal(original.fact, fact) || decision && original.fact.kind === 'capability-event' && equal(original.fact.event, event)) {
         return ok(original.receipt);
       }
       const prior = original.fact.kind === 'capability-event' ? original.fact.event : undefined;
+      if (standardRequestDigest && prior?.input.kind === 'standard-rework-recorded' && prior.input.requestDigest === standardRequestDigest) {
+        return ok(original.receipt);
+      }
+      if (closingStandard && submitted.input.kind === 'task-closed' && !submitted.input.documents?.length
+        && prior?.input.kind === 'task-closed' && equal({ ...prior, input: { ...prior.input, documents: submitted.input.documents } }, submitted)) {
+        return ok(original.receipt);
+      }
       if (prior?.input.kind === 'implementation-dispatch' && event.input.kind === 'implementation-dispatch'
         && isCurrent?.() && event.source.roleId === 'convener' && prior.source.roleId === 'convener'
         && event.source.parentTaskId === prior.source.parentTaskId && equal(prior.input, event.input)
@@ -2656,6 +2811,17 @@ export class DurableWorkflowService {
     }
     const evidence: Evidence[] = observedEvidence ? [observedEvidence] : [];
     try {
+      let standardClose: { basis: DurableStandardRework['basis']; entry: number } | undefined;
+      if (closingStandard && submitted.input.kind === 'task-closed') {
+        const checked = await this.#verifyStandardClose(value, submitted);
+        if (!checked.ok) return checked;
+        standardClose = checked.value;
+        if (checked.value.original) evidence.push(checked.value.original);
+        event = { ...submitted, input: checked.value.rework
+          ? { kind: 'standard-rework-recorded', task: submitted.input.task, requestDigest: standardRequestDigest!, rework: checked.value.rework }
+          : { ...submitted.input, documents: [checked.value.original!.ref] } };
+        fact = { ...fact, event };
+      }
       const input = event.input;
       let intentPath: string | undefined;
       const preflight = input.kind === 'environment-missing' && input.missing.origin === 'preflight' ? input.missing : undefined;
@@ -2711,7 +2877,9 @@ export class DurableWorkflowService {
           }
         }
       }
-      for (const item of capabilityEvidence(event)) evidence.push(await this.#capture(value, item));
+      for (const item of capabilityEvidence(event)) {
+        if (!evidence.some(captured => equal(captured.ref, item))) evidence.push(await this.#capture(value, item));
+      }
       if (input.kind === 'card-prepared' && input.card.cardKind === 'intent-confirm') {
         const actual = intentPath ?? (await readIntentEntryFacts({ projectRoot: value.projectRoot, flowId: event.flowId })).productIntentPath;
         const checked = this.#verifyIntentDecisionCard(input.card, actual, evidence);
@@ -2737,7 +2905,7 @@ export class DurableWorkflowService {
         }
       }
       const auditConfigured = !!evidenceAuditConfiguration(value);
-      if (input.kind === 'task-closed' && input.outcome !== 'rework' && (blockedRoutingEnabled(value) || auditConfigured)
+      if (!standardClose && input.kind === 'task-closed' && input.outcome !== 'rework' && (blockedRoutingEnabled(value) || auditConfigured)
         && reviewAction === 'independent-standard') {
         const assigned = value.graph?.tasks.find(task => sameTask(task.task, input.task));
         const standard = evidence.find(item => item.ref.path === assigned?.reviewWritePath);
@@ -2755,7 +2923,7 @@ export class DurableWorkflowService {
           return fail('verification-plan-invalid', '缺本次正式标准与应用能力依据。');
         }
       }
-      if (currentProposal && input.kind === 'task-closed' && input.outcome !== 'rejected'
+      if (!standardClose && currentProposal && input.kind === 'task-closed' && input.outcome !== 'rejected'
         && (reviewAction === 'independent-standard' || reviewAction === 'independent-assessment')) {
         const suffix = reviewAction === 'independent-standard' ? 'criteria' : 'report';
         const document = evidence.find(item => item.ref.path.startsWith('docs/quality/' + event.flowId + '-' + suffix + '-v'));
@@ -2935,6 +3103,9 @@ export class DurableWorkflowService {
           return fail('workflow-blocked-scope-parked', '当前节点等待实际阻塞决定或原授权恢复。');
         }
         if (decision && !equal(current.graph?.card, card)) return sourceStale();
+        if (standardClose && (current.engine !== 'healthy' || current.entry !== standardClose.entry
+          || current.stepId !== event.stepId || current.attempt !== event.attempt
+          || !equal(standardClose.basis, standardReworkBasis(ledger, current)))) return sourceStale();
         if (preflight) {
           const rootTreePresent = readdirSync(current.projectRoot).some(entry => entry.toLowerCase() === 'node_modules');
           if (rootTreePresent && preflight.installTarget !== 'assessment-private') {
@@ -2944,7 +3115,7 @@ export class DurableWorkflowService {
             return fail('environment-preflight-install-tree-changed', '原项目依赖目录状态已变化，需重新核对本次候选的安装位置。');
           }
         }
-        const admitted = admitCapability(ledger, current, event, isCurrent !== undefined, trustedEnvironment, trustedBlockedRouting);
+        const admitted = admitCapability(ledger, current, event, isCurrent !== undefined, trustedEnvironment, trustedBlockedRouting || !!standardClose);
         if (!admitted.ok) return admitted;
         if (current.graph && intentId) current.graph.proofs.intentId = intentId;
         if (current.graph && confirmedRoster?.ok && event.input.kind === 'card-decided') {
