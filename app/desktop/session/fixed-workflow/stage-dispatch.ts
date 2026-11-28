@@ -1,12 +1,13 @@
 // Durable graph synchronization within the fixed-workflow routing component.
 
 import type { ChiefDecisionExecutor } from "../../customer-input.ts";
+import { readRoleLog, ROLE_ACTIVITY_MAX_LIMIT } from "../../../../src/common/编排/role-log.ts";
 import { renderWorkReportPrompt, type TaskHandback } from "../../../../src/common/编排/handback.ts";
 import type { WorkflowStage } from "../../../../src/model/runtime.ts";
 import type { RuntimeKind } from "../../../../src/common/shared/runtime-shared.ts";
 import { evidenceHandbackModelKey, type DurableAssessmentDisposition, type DurableDispatchDetails, type DurableEvidenceRef, type DurablePendingTask, type DurableProjection, type DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice, workspacePreparationSummary } from "../../durable-workflow.ts";
-import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, evidenceCollectionHandbackDelivery, evidenceOperatorInstructions, evidenceRevisionDispositionKey, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
+import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, evidenceCollectionHandbackDelivery, evidenceOperatorInstructions, evidenceRevisionAuthorTurn, evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../durable-document-revision.ts";
 import { BLOCKED_SCOPE_REPLY_COMMAND, desktopVerificationPreflight, evidenceReviewOnlyExplanation, holdDesktopUnavailableAssessment, preflightDesktopA11IsolatedRecovery, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
 import { acceptanceEnvironmentTask, confirmAcceptanceEnvironmentAssessment, recoveryWakeKey } from "../../durable-acceptance-environment.ts";
@@ -415,17 +416,29 @@ export class FixedWorkflowStageDispatch {
     if (!parent || parent.taskId !== revision.origin.taskId) return false;
     if (revision.status !== "awaiting-approval") closeDocumentRevisionCard(durable, view.projectRoot);
     switch (revision.status) {
-      case "pending": {
+      case "pending":
+      case "blocked": {
+        const retryKey = evidenceRevisionFormatRetryPrefix + revision.id;
+        const reviewOnly = evidenceRevisionDispositionKey(view, revision.task.taskId, revision.task)
+          ?? evidenceRevisionDispositionKey(view, retryKey, revision.task);
+        if (revision.status === "blocked" && !reviewOnly) {
+          await this.noteWorkflowException(view, chief, "revision-blocked:" + revision.id,
+            revision.blockedReason ?? mainT("main.durableWorkflow.dispatch.documentRevisionResumeFailed", { path: revision.path }), revision.task.taskId);
+          break;
+        }
         const operations = this.sessions.get(this.sessionKey(view.projectRoot, convener, runtime));
         if (operations?.busy || operations?.origins.running) return true;
         if (revision.task.stage === "readonly" || !view.flowId) break;
+        const operationKey = reviewOnly ? await this.documentRevisionAuthorOperation(view, chief, runtime) : revision.task.taskId;
+        if (!operationKey) break;
         await this.materializeDurableTask(view, {
+          ...(operationKey !== revision.task.taskId ? { operationKey } : {}),
           taskId: revision.task.taskId, sourceRoleId: "application", roleId: revision.roleId,
           stage: revision.task.stage, binding: revision.task, sideEffect: "docs", parentTaskId: parent.taskId,
           details: { flowId: view.flowId, actor: "application", text: `${roleText.dispatch.pauseOperationsTaskForRevision[0]}${parent.taskId}${roleText.dispatch.pauseOperationsTaskForRevision[1]}${revision.path}${roleText.dispatch.pauseOperationsTaskForRevision[2]}` +
             `${roleText.dispatch.reviseOriginalGovernanceFileInstruction[0]}${revision.reason}${roleText.dispatch.reviseOriginalGovernanceFileInstruction[1]}` +
-            roleText.dispatch.isolatedRevisionCandidateInstruction + (evidenceRevisionDispositionKey(view, revision.task.taskId, revision.task)
-              ? roleText.dispatch.evidenceReviewOnlyRevisionAuthor : "") },
+            roleText.dispatch.isolatedRevisionCandidateInstruction + (operationKey !== revision.task.taskId ? roleText.dispatch.evidenceRevisionFormatRetry : "")
+            + (reviewOnly ? roleText.dispatch.evidenceReviewOnlyRevisionAuthor : "") },
         });
         break;
       }
@@ -443,10 +456,6 @@ export class FixedWorkflowStageDispatch {
         if (!result.ok) await this.noteWorkflowException(view, chief, `revision:${revision.id}:${result.code}`, result.message, revision.task.taskId);
         break;
       }
-      case "blocked":
-        await this.noteWorkflowException(view, chief, `revision-blocked:${revision.id}`,
-          revision.blockedReason ?? mainT("main.durableWorkflow.dispatch.documentRevisionResumeFailed", { path: revision.path }), revision.task.taskId);
-        break;
       case "resumed": {
         const key = `a11-revision-resume:${revision.id}`;
         const sent = store.listEffects(view.ref, "model-send").find(effect => effect.intent.key === `model:${key}`);
@@ -461,6 +470,38 @@ export class FixedWorkflowStageDispatch {
       }
     }
     return true;
+  }
+
+  private async documentRevisionAuthorOperation(view: DurableProjection, chief: string, runtime: RuntimeKind): Promise<string | undefined> {
+    const revision = view.documentRevision!;
+    const { ref, projectRoot } = view;
+    const store = await this.deps.durableWorkflow!.store();
+    const operationKey = evidenceRevisionFormatRetryPrefix + revision.id;
+    const current = () => evidenceRevisionDispositionKey(store.lookup(ref), operationKey, revision.task);
+    const session = () => this.sessions.get(this.sessionKey(projectRoot, revision.roleId, runtime));
+    const busy = () => !!(session()?.busy || session()?.origins.running);
+    if (!current() || busy()) return;
+    const originalKey = revision.task.taskId;
+    const effect = (key: string) => store.listEffects(ref, "model-send").find(row => row.intent.key === "model:" + key);
+    const original = effect(originalKey);
+    if (!original || original.state === "not-started") return revision.status === "pending" ? originalKey : undefined;
+    const retry = effect(operationKey);
+    const checked = retry ?? original;
+    const turnId = evidenceRevisionAuthorTurn(view, checked, retry ? operationKey : originalKey, runtime);
+    const note = (reason: string) => this.noteWorkflowException(view, chief,
+      "revision-format:" + revision.id + (retry ? ":retry" : ":original"), reason, originalKey);
+    if (!turnId) {
+      await note(checked.result?.evidence || roleText.dispatch.evidenceRevisionFormatUncertain);
+      return;
+    }
+    const origin = session()?.origins.byTurn.get(turnId);
+    const ended = origin?.taskId === originalKey && origin.settled ? origin.outcome : undefined;
+    const log = ended ? undefined : await readRoleLog(projectRoot, { roleId: revision.roleId, limit: ROLE_ACTIVITY_MAX_LIMIT });
+    const outcome = ended ?? (log?.ok ? log.entries.findLast(row => row.kind === "turn.end" && row.turnId === turnId)?.status : undefined);
+    if (!current() || busy() || effect(operationKey)?.state !== retry?.state) return;
+    if (retry && outcome) await note(roleText.dispatch.evidenceRevisionFormatNoCandidate + outcome);
+    else if (!retry && (outcome === "completed" || outcome === "aborted")) return operationKey;
+    else if (!retry && outcome) await note(roleText.dispatch.evidenceRevisionFormatOriginalFailed + outcome);
   }
 
   private async closeReportedStandard(view: DurableProjection, chief: string, pending: DurablePendingTask,

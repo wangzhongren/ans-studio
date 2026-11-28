@@ -131,6 +131,15 @@ export function readVerificationPlan(document: DurableEvidenceRef, bytes: Buffer
     }
   } catch { return invalid('标准 YAML 前置区无法核对。请修订 verificationRequirements 所在的前置区。'); }
   if (!Array.isArray(raw) || !raw.length || raw.length > 96) return invalid('标准须写入每项 verificationRequirements。');
+  if (mode === 'issue') {
+    const invalidA11Paths = raw.flatMap((row, index) => {
+      if (!row || typeof row !== 'object' || Array.isArray(row) || row.stage !== 'A11' || !Object.hasOwn(row, 'paths')) return [];
+      const criterion = criteria.doc.criteria.find(item => item.id === row.id);
+      return ['第 ' + (index + 1) + ' 条' + (criterion ? ' ' + criterion.id : '') + ' A11 含不适用的 paths'];
+    });
+    if (invalidA11Paths.length) return invalid('verificationRequirements：' + invalidA11Paths.join('；')
+      + '。请移除这些行的 paths，保留 A11 的 workItemId 以使用已批准工作项写域。独立验收文件路径写入对应的 A12b 条目。');
+  }
   const requirements: DurableVerificationRequirement[] = [];
   const legacyCommands = mode === 'signed-history' && raw.some(row => row && typeof row === 'object' && Object.hasOwn(row, 'command'));
   for (const row of raw) {
@@ -138,8 +147,10 @@ export function readVerificationPlan(document: DurableEvidenceRef, bytes: Buffer
       ...(evidenceAudit ? ['behavior', 'source', 'paths'] : row.stage === 'A11' ? ['behavior'] : [])].includes(key))
       || (row.stage !== 'A11' && row.stage !== 'A12b') || !known.some(item => item === row.capability)) return invalid('标准缺少有效的阶段与能力，新合同不得引用退役工作区执行。');
     const capability: DurableVerificationCapability = row.capability;
-    if (mode === 'issue' && Object.hasOwn(row, 'command'))
-      return invalid(`verificationRequirements 中 ${row.id} ${row.stage} 含旧 command 字段。请改为实际行为和证据要求，由执行角色选择命令。`);
+    if (mode === 'issue' && Object.hasOwn(row, 'command')) {
+      const criterion = criteria.doc.criteria.find(item => item.id === row.id);
+      return invalid(`verificationRequirements 中${criterion ? ' ' + criterion.id : ''} ${row.stage} 含旧 command 字段。请改为实际行为和证据要求，由执行角色选择命令。`);
+    }
     if (row.command !== undefined && (!['module-shell', 'approved-build'].includes(capability) || !implementationTestCommand(row.command))) {
       const id = typeof row.id === 'string' ? row.id.slice(0, 80) : '未知条目';
       const argv = JSON.stringify(row.command).slice(0, 1400);

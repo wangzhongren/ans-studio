@@ -125,6 +125,18 @@ export function a11RetestReviewWakeKey(view: DurableProjection | undefined): str
   return child?.report && operationsWakeKey(child.taskId, child.report.key, disposition.retest.reportReviewGeneration);
 }
 
+export const evidenceRevisionFormatRetryPrefix = "revision-format-retry:";
+
+export function evidenceRevisionAuthorTurn(view: DurableProjection, effect: DurableEffectRecord | undefined, operation: string, runtime: string): string | undefined {
+  const task = view.documentRevision?.task;
+  const turnId = effect?.result?.result?.turnId;
+  if (task && effect?.state === "succeeded" && effect.result?.outcome === "succeeded" && typeof turnId === "string" && turnId
+    && effect.intent.kind === "model-send" && effect.intent.key === "model:" + operation
+    && effect.intent.stepId === view.stepId && effect.intent.attempt === view.attempt
+    && effect.intent.expected?.roleId === task.roleId && effect.intent.expected.runtime === runtime
+    && workflowTaskBindingMatches(effect.intent.task, task)) return turnId;
+}
+
 export function evidenceRevisionDispositionKey(view: DurableProjection | undefined, key: string, task?: DurableTaskBinding): string | undefined {
   const scope = view?.blockedRouting;
   if (view?.status !== "waiting" || view.engine !== "healthy" || view.action !== "operations-implementation"
@@ -134,11 +146,16 @@ export function evidenceRevisionDispositionKey(view: DurableProjection | undefin
   if (!parent || parent.roleId !== "convener" || parent.stage !== "A11" || !workflowTaskBindingMatches(parent, scope.origin.task)) return;
   if (key === "a11-scope-revise:" + scope.binding.requestId && (!task || workflowTaskBindingMatches(task, parent))) return scope.binding.requestId;
   const revision = view.documentRevision;
-  if (revision?.status === "pending" && revision.roleId === "verifier" && revision.task.roleId === revision.roleId && revision.task.stage === "A12a"
+  if (!revision) return;
+  const retry = key === evidenceRevisionFormatRetryPrefix + revision.id && !revision.candidate && !revision.approval;
+  const unsentDraft = revision.status === "blocked" && revision.blockedReason === roleText.dispatch.evidenceRevisionNoSubmittedCandidate;
+  if ((revision.status === "pending" || retry && unsentDraft) && revision.roleId === "verifier"
+    && revision.task.roleId === revision.roleId && revision.task.stage === "A12a"
     && revision.path === scope.document.path && revision.original?.sha256 === scope.document.sha256
     && revision.origin.taskId === parent.taskId && revision.task.parentTaskId === parent.taskId
     && revision.origin.stepId === view.stepId && revision.origin.attempt === view.attempt && revision.origin.entry === scope.origin.entry
-    && key === revision.task.taskId && (!task || workflowTaskBindingMatches(task, revision.task))) return scope.binding.requestId;
+    && (key === revision.task.taskId || retry)
+    && (!task || workflowTaskBindingMatches(task, revision.task))) return scope.binding.requestId;
 }
 
 export function pendingDeliveryBlocksQueue(view: DurableProjection, key: string, pending?: { queued: boolean }): boolean {
@@ -732,7 +749,9 @@ export function recoveryDispositionShellDenial(durable: DesktopDurableWorkflow, 
     && key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX) && delivery.assignmentTaskId === task.taskId;
   const revisionRequest = task.roleId === "convener" && task.stage === "A11"
     && key === "model:a11-scope-revise:" + delivery.recoveryDispositionKey;
-  const revisionAuthor = task.roleId === "verifier" && task.stage === "A12a" && key === "model:" + task.taskId;
+  const revisionAuthor = task.roleId === "verifier" && task.stage === "A12a"
+    && (key === "model:" + task.taskId || key.startsWith("model:" + evidenceRevisionFormatRetryPrefix)
+      && typeof delivery.intent.expected?.revisionFormatRetryOf === "string");
   if (!dispositionReply && !revisionRequest && !revisionAuthor) return;
   return { kind: "deny" as const, reason: roleText.pathA.recoveredEvidenceDispositionShellDenied, targets: [] };
 }

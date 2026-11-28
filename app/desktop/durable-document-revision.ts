@@ -3,7 +3,7 @@ import type { DurableProjection, DurableResult } from "../../src/model/durable-w
 import type { CustomerInputRequest, RequestDocumentRevisionFn, SubmitDocumentRevisionFn } from "../../src/model/runtime.ts";
 import { DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS, durableDecisionProvenance, type ChiefDecisionExecutor,
   type DesktopCustomerInputFn } from "./customer-input.ts";
-import { graphTurn, operationsTasks } from "./durable-workflow-a.ts";
+import { evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphTurn, operationsTasks } from "./durable-workflow-a.ts";
 import type { DesktopDurableWorkflow } from "./durable-workflow.ts";
 import { isRuntimeKind } from "./runtime-config.ts";
 import type { LiveSession } from "./session/contracts/session-types.ts";
@@ -15,7 +15,9 @@ const workflowDecisionT = createTranslator("zh-CN");
 
 export function isDocumentRevisionTurn(view: DurableProjection | undefined, roleId: string, taskId?: string): boolean {
   const revision = view?.documentRevision;
-  return !!revision && revision.status === "pending" && revision.roleId === roleId && revision.task.taskId === taskId;
+  return !!revision && revision.roleId === roleId && revision.task.taskId === taskId
+    && (revision.status === "pending" || revision.status === "blocked"
+      && !!evidenceRevisionDispositionKey(view, evidenceRevisionFormatRetryPrefix + revision.id, revision.task));
 }
 
 function failure(message: string): DurableResult<never> {

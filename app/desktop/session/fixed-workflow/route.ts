@@ -32,7 +32,7 @@ import type { RoleDispatchPurpose } from "../../../../src/model/role.ts";
 import type { DurableBlockedScopeReply, DurableCapabilityEvent, DurableDispatchDetails, DurableEffectIntent, DurableEvidenceRef, DurableFact, DurablePendingTask, DurableProjection, DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { isRuntimeKind } from "../../runtime-config.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice } from "../../durable-workflow.ts";
-import { b3EvidenceDelivery, blockedScopeReplyDeliveryCurrent, closeDesktopGraphCard, evidenceOperatorBinding, evidenceOperatorInstructions, evidenceRevisionDispositionKey, evidenceRouteDelivery, graphEventAddress, graphTaskProfile, pendingDeliveryBlocksQueue, preflightDesktopEnvironmentOwner, preflightDesktopImplementationOwner, preflightDesktopReviewer, requestEvidenceCollectionFromTurn, requestOperationsChild, workflowRoleDuty, workflowTaskBindingMatches, workflowTaskEffectMatches } from "../../durable-workflow-a.ts";
+import { b3EvidenceDelivery, blockedScopeReplyDeliveryCurrent, closeDesktopGraphCard, evidenceOperatorBinding, evidenceOperatorInstructions, evidenceRevisionAuthorTurn, evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, evidenceRouteDelivery, graphEventAddress, graphTaskProfile, pendingDeliveryBlocksQueue, preflightDesktopEnvironmentOwner, preflightDesktopImplementationOwner, preflightDesktopReviewer, requestEvidenceCollectionFromTurn, requestOperationsChild, workflowRoleDuty, workflowTaskBindingMatches, workflowTaskEffectMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard } from "../../durable-document-revision.ts";
 import { closeBlockedScopeCard, desktopVerificationPreflight, retireStaleBlockedScopeCard } from "../../durable-blocked-routing.ts";
 import { assessmentHasEnvironmentFact, mirrorAcceptanceEnvironmentClosures } from "../../durable-acceptance-environment.ts";
@@ -526,8 +526,17 @@ export class FixedWorkflowRoute {
     if (admission) dedupKey += admission.dedup;
     const clientMessageId = this.appDispatchClientMessageId(dedupKey);
     const queued = () => this.port.pendingAppTaskDelivery(projectRoot, roleId, runtime, clientMessageId);
+    const formatRetry = key.startsWith(evidenceRevisionFormatRetryPrefix);
+    const retryOriginalTurn = () => {
+      const view = store.lookup(ref);
+      if (!view || !task || sourceRoleId !== "application" || task.roleId !== roleId || task.taskId !== taskId
+        || !evidenceRevisionDispositionKey(view, key, task)) return;
+      return evidenceRevisionAuthorTurn(view, store.listEffects(ref, "model-send").find(row =>
+        row.intent.key === "model:" + taskId), taskId, runtime);
+    };
     const shouldQueue = () => {
       const existing = store.listEffects(ref, "model-send").find(effect => effect.intent.key === operation);
+      if (formatRetry && (existing || !retryOriginalTurn())) return false;
       if (existing && existing.state !== "not-started" || pendingDeliveryBlocksQueue(projection, key, queued())) return false;
       if (task?.stage === "A12b" && projection.acceptanceEnvironment?.enabled && assessmentHasEnvironmentFact(store, projection, task)) return false;
       const live = store.lookup(ref);
@@ -547,6 +556,8 @@ export class FixedWorkflowRoute {
         ...(assignmentTaskId ? { taskId: assignmentTaskId } : {}) }, false);
       if (!opened.ok || !shouldQueue()) return;
     }
+    const revisionFormatRetryOf = formatRetry ? retryOriginalTurn() : undefined;
+    if (formatRetry && !revisionFormatRetryOf) return;
     const recoveryDispositionKey = sourceRoleId === "application" && task?.roleId === roleId && task.taskId === (assignmentTaskId ?? taskId)
       ? evidenceRevisionDispositionKey(store.lookup(ref), key, task) : undefined;
     durable.registerDelivery(projectRoot, clientMessageId, {
@@ -556,7 +567,7 @@ export class FixedWorkflowRoute {
       intent: {
         key: operation, kind: "model-send", stepId, attempt, task,
         expected: { roleId, runtime, inputDigest: durableHash(text), clientMessageId,
-          ...admission && admission.expected, ...(parentGeneration !== undefined ? { evidenceAuditParentGeneration: String(parentGeneration) } : {}) },
+          ...(revisionFormatRetryOf ? { revisionFormatRetryOf } : {}), ...admission && admission.expected, ...(parentGeneration !== undefined ? { evidenceAuditParentGeneration: String(parentGeneration) } : {}) },
       },
     });
     if (!queued()) this.enqueueDelivery(projectRoot, roleId, {

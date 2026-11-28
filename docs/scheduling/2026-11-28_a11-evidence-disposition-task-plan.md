@@ -30,3 +30,16 @@ BWR 既有桌面职责与本轮签发审批相交，现按已确认禁重跑范�
 - 已预留的 `app/desktop/durable-blocked-routing.ts`、`app/desktop/durable-workflow-role-text.json`、`app/desktop/session/fixed-workflow/stage-dispatch.ts` 和 `test/桌面应用/durable-path-a.test.ts`，限于现有卡提示、原处置发送和两类实际回合的定向验证。
 
 两处生产增补均属原桌面窗口 Section 1。查实际禁执行、原修订提交、普通审核或复测的对照及旧工单回执。授权沟通按表代启 T，同候选和同 P1 范围的独立 B1 约束继续适用。
+
+## 实盘正式修订的格式反馈与一次重提
+
+沟通记录更新 SHA-256 `1da9c4280bdb17ed0ce8c466de637f7511dbd48aa6748c350d77775c866956fc`。第 3 代卡已按正式修订派给原质检。原质检实际提交六次候选，A11 的 AC-1、AC-12 与 AC-16 带入只适用 A12b 的 `paths`，`validateCriteriaRevision` 仅回通用拒绝。把实际诊断和同一审批下的格式重提一并纳入当前原修订链。 [沟通更新](../communication/2026-11-28_a11-evidence-disposition.md)
+
+- EVD-O 精确增补 `src/service/durable-workflow/document-revision.ts`，并在已预留的 `src/service/durable-workflow/{blocked-routing,effects}.ts` 接实际必要的诊断、作用键和准入。返回涉及的验收项及阶段、具体字段和合法格式，不降低标准或同意候选。回归用已预留的原编排定向，以及 `test/编排/durable-workflow/document-revision.test.ts` 的现有正式修订入口。
+- EVD-D 在已批准的 `app/desktop/session/fixed-workflow/{stage-dispatch,route}.ts`、`app/desktop/session/lifecycle/open.ts`、`app/desktop/durable-workflow-a.ts` 及 `app/desktop/durable-workflow-role-text.json` 适配真实送达与反馈，视精确结算需要增补 `app/desktop/session/handback.ts`，仅核当期专门修订回合。桌面定向沿原写集。
+
+只对当前 `reviewOnly` 的同一正式修订和原属主开放一次格式重提。旧送达已成功、未有已接受的草案候选、原回合已停且当前卡仍批准该原修订时，方可由稳定的新键产生一次实际送达。旧回合和旧作用保留；回执不明、活跃回合、已有候选、已换代或已用过重提时保留实际原因。沿原标准、Git、执行审批和修订批准，禁止重跑已完成测试。调度正式放行原 O/D 精确补项，授权沟通代启；独立 B2 暂停至最终同候选核证。
+
+### 旧已中止修订回合的入口兼容
+
+原质检旧回合以正式 Stop 结束，回合 `e083` 的结果为 `aborted`。原回交把同一 `reviewOnly` 修订记为 `blocked`，理由为「修订回合已经结束，尚未通过专用入口提交候选。」，当时没有候选或审批。EVD-D 精确增补 `app/desktop/durable-document-revision.ts::isDocumentRevisionTurn` 一处。仅认可已经由当期可信链验证的原 `reviewOnly`、原属主和原任务，且原因恰为上述遗留的无候选阻塞，使工具装配与实际专用提交在同一受限重提中使用一致判断。已批编排补项仍严格核旧事实和真实送达 ACK。其它终态、拒绝或不确定结果均使用原入口。该兼容保留原批准、历史和一次性重提键。现放行原桌面属主按此精确增补。

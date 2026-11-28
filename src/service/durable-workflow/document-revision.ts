@@ -4,12 +4,12 @@ import { parseDocument } from 'yaml';
 import { parseCriteriaText } from '../../common/编排/evidence-check.ts';
 import { loadLatestRoster, parseTeamPlan } from '../../common/编排/workflow-preconditions.ts';
 import type { DurableCapabilityEvent, DurableDocumentRevision, DurableDocumentRevisionDecisionInput, DurableDocumentRevisionReview, DurableEvidenceRef,
-  DurableFact, DurableInstanceRef, DurableResult, DurableTaskBinding } from '../../model/durable-workflow.ts';
+  DurableEffectIntent, DurableFact, DurableInstanceRef, DurableResult, DurableTaskBinding } from '../../model/durable-workflow.ts';
 import { digest, publishRevisionProjectFile, readRevisionProjectFile, stableJson } from '../../provider/durable-workflow/public.ts';
-import type { DurableLedger, StoredDocumentRevision, StoredInstance } from '../../provider/durable-workflow/public.ts';
+import type { DurableLedger, StoredDocumentRevision, StoredEffect, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { currentProposalDecision, storedFact } from './facts.ts';
-import { blockedRoutingEnabled, readVerificationPlan, unavailableVerification } from './blocked-routing.ts';
-import { decisionProvenanceMatches, equal, evidenceAuditConfiguration, fail, liveEffect, ok, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
+import { blockedRoutingEnabled, blockedRoutingProjection, readVerificationPlan, scopeGovernanceDigest, unavailableVerification } from './blocked-routing.ts';
+import { decisionProvenanceMatches, engineExecutionId, equal, evidenceAuditConfiguration, fail, liveEffect, ok, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 
 const MaxDocumentBytes = 128 * 1024;
 const maxRevisionsPerInstance = 16;
@@ -49,6 +49,54 @@ export function documentRevisionEnabled(value: StoredInstance): boolean {
 export function currentDocumentRevision(value: StoredInstance): StoredDocumentRevision | undefined {
   return value.graph?.documentRevisions?.findLast(item => item.origin.stepId === value.stepId
     && item.origin.entry === value.entry && item.origin.attempt === value.attempt);
+}
+
+export const revisionFormatRetryModelPrefix = 'model:revision-format-retry:';
+const originalRevisionEndedReasons = new Set([
+  '修订回合已经结束，尚未通过专用入口提交候选。',
+  '原修订回合已经结束，尚未通过专用入口提交候选。',
+]);
+
+function reviewOnlyCriteriaRevision(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision): boolean {
+  if (revision.roleId !== 'verifier' || revision.task.stage !== 'A12a' || revision.missingOriginal) return false;
+  const scope = blockedRoutingProjection(ledger, value);
+  return !!scope?.evidenceAuditKey && scope.evidenceCompromise?.reviewOnly === true && scope.decision?.option === 'compromise'
+    && scope.origin.stepId === revision.origin.stepId && scope.origin.entry === revision.origin.entry
+    && scope.origin.attempt === revision.origin.attempt && scope.origin.task.taskId === revision.origin.taskId
+    && scope.origin.task.roleId === 'convener' && revision.task.parentTaskId === revision.origin.taskId
+    && equal(scope.document, revision.original) && scope.governanceDigest === scopeGovernanceDigest(value);
+}
+
+function revisionModelEffect(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision,
+  key: string): StoredEffect | undefined {
+  const effect = ledger.effect(value.ref.instanceId, key);
+  return effect?.intent.kind === 'model-send' && effect.intent.stepId === revision.origin.stepId && effect.intent.attempt === revision.origin.attempt
+    && sameTask(effect.intent.task, revision.task) && effect.intent.expected?.roleId === revision.roleId
+    && (effect.executionId ?? value.ref.instanceId) === engineExecutionId(value) ? effect : undefined;
+}
+
+function closedWithoutRevisionCandidate(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision): boolean {
+  if (revision.status !== 'blocked' || !originalRevisionEndedReasons.has(revision.blockedReason ?? '')
+    || revision.candidate || revision.updates || revision.reviewDigest || revision.decision || revision.submittedBy || revision.candidateInputDigest) return false;
+  const row = ledger.fact(value.ref.instanceId, 'document-revision:' + revision.id + ':blocked');
+  return row?.receipt.state === 'consumed' && row.fact.kind === 'document-revision' && row.fact.source === 'host'
+    && row.fact.revisionId === revision.id && row.fact.state === 'blocked' && row.fact.approval === undefined
+    && row.fact.stepId === revision.origin.stepId && row.fact.attempt === revision.origin.attempt;
+}
+
+export function revisionFormatRetryIntentMatches(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision,
+  intent: DurableEffectIntent): boolean {
+  if (value.status !== 'waiting' || value.engine !== 'healthy' || revision.candidate
+    || revision.status !== 'pending' && !closedWithoutRevisionCandidate(ledger, value, revision)
+    || !reviewOnlyCriteriaRevision(ledger, value, revision) || intent.kind !== 'model-send'
+    || intent.key !== revisionFormatRetryModelPrefix + revision.id || intent.stepId !== revision.origin.stepId
+    || intent.attempt !== revision.origin.attempt || !sameTask(intent.task, revision.task)
+    || intent.expected?.roleId !== revision.roleId) return false;
+  const original = revisionModelEffect(ledger, value, revision, 'model:' + revision.task.taskId);
+  const turnId = original?.result?.result?.turnId;
+  return original?.state === 'succeeded' && typeof turnId === 'string' && validKey(turnId)
+    && typeof original.intent.expected?.runtime === 'string' && original.intent.expected.runtime === intent.expected.runtime
+    && intent.expected.revisionFormatRetryOf === turnId;
 }
 
 export function revisionParksNode(value: StoredInstance): boolean {
@@ -121,7 +169,8 @@ function validateCriteriaRevision(ledger: DurableLedger, value: StoredInstance, 
     const bytes = Buffer.from(content, 'utf8');
     const audit = value.definition.schema === 2 && !!value.definition.evidenceAudit;
     const plan = readVerificationPlan({ path, sha256: digest(bytes) }, bytes, flowId, standard.verificationCapabilities, undefined, audit, 'issue');
-    if (!plan.ok || unavailableVerification(plan.value)) throw new Error('修订后的标准须明确实际可核验职责与证据。');
+    if (!plan.ok) throw new Error(plan.message);
+    if (unavailableVerification(plan.value)) throw new Error('修订后的标准须明确实际可核验职责与证据。');
     const approved = currentProposalDecision(ledger, value);
     const header = markdownHeader(content)?.values;
     if (approved && (header?.proposalDecisionDigest !== approved.selectionDigest || !equal(header.decisionValues, approved.values))) {
@@ -167,6 +216,28 @@ function sourceOwnsTurn(ledger: DurableLedger, value: StoredInstance, task: Dura
     && effect.intent.stepId === value.stepId && effect.intent.attempt === value.attempt && sameTask(effect.intent.task, task)
     && (!initialKey || effect.intent.key === initialKey) && effect.intent.expected?.roleId === task.roleId
     && (effect.state === 'claimed' || effect.state === 'succeeded' && effect.result?.result?.turnId === source.originId));
+}
+
+function revisionCandidateSource(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision, source: Source): boolean {
+  const originalKey = 'model:' + revision.task.taskId;
+  const retry = revisionModelEffect(ledger, value, revision, revisionFormatRetryModelPrefix + revision.id);
+  const reviewOnly = reviewOnlyCriteriaRevision(ledger, value, revision);
+  if (!reviewOnly && !retry) return sourceOwnsTurn(ledger, value, revision.task, source, originalKey);
+  if ((!reviewOnly && revision.status === 'pending') || !sourceOwnsTurn(ledger, value, revision.task, source, retry?.intent.key ?? originalKey))
+    return false;
+  const original = revisionModelEffect(ledger, value, revision, originalKey);
+  const originalTurn = original?.result?.result?.turnId;
+  return original?.state === 'succeeded' && typeof originalTurn === 'string' && validKey(originalTurn)
+    && (retry ? retry.state === 'succeeded' && source.originId !== originalTurn && retry.result?.result?.turnId === source.originId
+      && retry.intent.expected?.revisionFormatRetryOf === originalTurn && retry.intent.expected.runtime === original.intent.expected?.runtime
+      : source.originId === originalTurn);
+}
+
+function revisionAwaitsCandidate(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision, source: Source): boolean {
+  if (revision.status === 'pending') return true;
+  if (!closedWithoutRevisionCandidate(ledger, value, revision) || !reviewOnlyCriteriaRevision(ledger, value, revision)) return false;
+  const retry = revisionModelEffect(ledger, value, revision, revisionFormatRetryModelPrefix + revision.id);
+  return retry?.state === 'succeeded' && retry.result?.result?.turnId === source.originId;
 }
 
 function idleForRevision(ledger: DurableLedger, value: StoredInstance, parent: DurableTaskBinding): boolean {
@@ -436,13 +507,12 @@ export class DocumentRevisionService {
   async submit(ref: DurableInstanceRef, input: { revisionId: string; content: string; source: Source }, isCurrent: () => boolean) {
     const active = this.#active(ref, input.revisionId);
     const revision = active?.revision;
-    const sourceValid = () => !!active && !!revision && isCurrent() && sourceOwnsTurn(this.ledger, active.value,
-      revision.task, input.source, 'model:' + revision.task.taskId);
+    const sourceValid = () => !!active && !!revision && isCurrent() && revisionCandidateSource(this.ledger, active.value, revision, input.source);
     if (!active || !revision || !sourceValid()) return fail('document-revision-candidate-source', '当前回合不持有实际内置角色修订任务。');
     if (typeof input.content !== 'string' || !input.content.trim() || Buffer.byteLength(input.content) > MaxDocumentBytes || input.content.includes('\0')) {
       return fail('document-revision-candidate-invalid', '修订须回交有界的完整 UTF-8 文件内容。');
     }
-    if (revision.status !== 'pending') {
+    if (!revisionAwaitsCandidate(this.ledger, active.value, revision, input.source)) {
       return equal(revision.submittedBy, input.source) && revision.candidateInputDigest === digest(input.content) ? ok(documentRevisionProjection(active.value)!)
         : fail('document-revision-candidate-state', '本修订不再接受候选。');
     }
@@ -454,8 +524,8 @@ export class DocumentRevisionService {
     return this.ledger.transaction(() => {
       const latest = this.#active(ref, revision.id);
       const draft = latest?.revision;
-      if (!latest || !draft || draft.status !== 'pending' || !equal(draft, revision) || !isCurrent()
-        || !sourceOwnsTurn(this.ledger, latest.value, draft.task, input.source, 'model:' + draft.task.taskId)) {
+      if (!latest || !draft || !revisionAwaitsCandidate(this.ledger, latest.value, draft, input.source) || !equal(draft, revision) || !isCurrent()
+        || !revisionCandidateSource(this.ledger, latest.value, draft, input.source)) {
         return fail('document-revision-candidate-stale', '实际修订回合或有效依据在处理期间已变化。');
       }
       for (const doc of bundle) this.ledger.saveEvidence(ref.instanceId, doc.candidate.sha256, doc.bytes);
@@ -464,6 +534,7 @@ export class DocumentRevisionService {
       draft.submittedBy = input.source;
       draft.candidateInputDigest = digest(input.content);
       draft.status = draft.missingOriginal ? 'ready' : 'awaiting-approval';
+      delete draft.blockedReason;
       draft.reviewDigest = digest(stableJson([ref, draft.id, draft.origin, draft.basis, draft.updates]));
       return this.#record(latest.value, draft);
     });
@@ -542,9 +613,15 @@ export class DocumentRevisionService {
     return this.ledger.transaction(() => {
       const active = this.#active(ref, input.revisionId);
       const revision = active?.revision;
-      const effect = revision && this.ledger.effect(ref.instanceId, 'model:' + revision.task.taskId);
-      if (!active || revision?.status !== 'pending' || !input.reason.trim()
+      if (!active || revision?.status !== 'pending' || !input.reason.trim())
+        return fail('document-revision-failure-source', '修订失败未绑定真实的原派发或实际回合。');
+      const original = revisionModelEffect(this.ledger, active.value, revision, 'model:' + revision.task.taskId);
+      const reviewOnly = reviewOnlyCriteriaRevision(this.ledger, active.value, revision);
+      const retry = reviewOnly && revisionModelEffect(this.ledger, active.value, revision, revisionFormatRetryModelPrefix + revision.id);
+      const effect = retry || original;
+      if (reviewOnly && original?.state === 'succeeded' && !retry
         || !(effect?.state === 'succeeded' && !!input.turnId && effect.result?.result?.turnId === input.turnId
+          || retry && retry.state === 'unknown' && effect?.result?.result?.turnId === input.turnId
           || (effect === undefined || effect.state === 'not-started') && !input.turnId)) {
         return fail('document-revision-failure-source', '修订失败未绑定真实的原派发或实际回合。');
       }
