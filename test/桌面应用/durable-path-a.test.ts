@@ -12,8 +12,8 @@ import { desktopEvidenceHandbackReportValidator, diagnoseCollectionEvidence, rea
 import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, openWorkflowBlockedScopeReply, preflightDesktopA11RetestDelivery, presentBlockedScopeCard,
   verificationAssessmentPrompt, verificationStandardPrompt } from "../../app/desktop/durable-blocked-routing.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, DesktopDurableWorkflow, durableHash, durableTaskId, recordWorkflowNotice } from "../../app/desktop/durable-workflow.ts";
-import { closeDesktopGraphCard, evidenceCollectionPrompt, evidenceRouteDelivery, nextOperationsDelivery, pendingDeliveryBlocksQueue, prepareDesktopGraphCard, requestOperationsChild,
-  resumeDesktopGraphCard, workflowReviewProof } from "../../app/desktop/durable-workflow-a.ts";
+import { closeDesktopGraphCard, evidenceCollectionHandbackDelivery, evidenceCollectionPrompt, evidenceRouteDelivery, nextOperationsDelivery, pendingDeliveryBlocksQueue, prepareDesktopGraphCard, requestOperationsChild,
+  recoveryDispositionShellDenial, resumeDesktopGraphCard, workflowReviewProof } from "../../app/desktop/durable-workflow-a.ts";
 import type { SessionManagerDeps } from "../../app/desktop/session/contracts/deps.ts";
 import type { ActualDispatchSource, LiveSession } from "../../app/desktop/session/contracts/session-types.ts";
 import { FixedWorkflowRoute, type FixedWorkflowPorts, type FixedWorkflowRefs } from "../../app/desktop/session/fixed-workflow/route.ts";
@@ -30,7 +30,7 @@ import type { TaskHandback } from "../../src/common/编排/handback.ts";
 import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, evidenceHandbackModelKey, type DurableCapabilityEvent, type DurableEffectRecord,
   type DurableAssessmentDisposition, type DurableA11IsolatedRetestPreflight, type DurableBlockedScopeDecisionInput, type DurableBlockedScopeReplyInput, type DurableEvidenceRef, type DurableEvidenceWorkOrder, type DurablePendingTask, type DurableProjection, type DurableStandardRework,
   type DurableResult, type DurableTaskBinding } from "../../src/model/durable-workflow.ts";
-import type { CustomerInputRequest, RuntimeReportSnapshotV1, WorkflowEvent } from "../../src/model/runtime.ts";
+import type { CustomerInputRequest, RuntimeReportSnapshotV1, ShellReviewRequest, WorkflowEvent } from "../../src/model/runtime.ts";
 
 function unwrap<T>(result: DurableResult<T>): T {
   if (!result.ok) assert.fail(`${result.code}: ${result.message}`);
@@ -1484,6 +1484,55 @@ test("tool admission describes all malformed rows only in the exact live collect
   assert.equal(await validate(report, metadata), "Candidate changed.");
 });
 
+test("recovered correction describes the exact failed report while retaining the initial execution source", () => {
+  const ref = { projectId: "project", instanceId: "dw-recovery", definitionId: "path-a", definitionVersion: 11,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const task: DurableTaskBinding = { taskId: "dw-collector", roleId: "acceptance-evidence-collector", parentTaskId: "dw-convener",
+    stage: "A11", stageAttempt: 2, executionAttempt: 1 };
+  const parentTask = { ...task, taskId: task.parentTaskId, roleId: "convener", parentTaskId: ref.instanceId };
+  const basis = { branch: "current-candidate", candidateOid: "b".repeat(40), standard: { path: "docs/quality/game-criteria-v1.md", sha256: "c".repeat(64) },
+    generation: 1, approvalDigest: "d".repeat(64) };
+  const evidence = (digit: string) => ({ path: "ans-evidence/" + digit.repeat(64), sha256: digit.repeat(64) });
+  const initial = evidence("1"), previous = evidence("2"), command = evidence("3");
+  const pending: DurablePendingTask = { task, taskId: task.taskId, roleId: task.roleId, stepId: "implement", attempt: 2, flowId: "game",
+    capability: "operations-implementation", state: "pending", evidenceWorkOrder: { task, parentTask, basis, requirementIds: ["AC-14"], writePaths: [] },
+    dispatch: { actor: "application", flowId: "game", text: "Original evidence collection" } };
+  const failureFactKey = "evidence-collection-handback-failed:previous";
+  const repair = { state: "pending" as const, key: "checkpoint", recoveryKey: "checkpoint", task, parentTask, basis, originalEffectKey: "model:" + task.taskId,
+    originalReportKey: "report:first", originalReport: initial, originalTurnId: "first-turn", runtime: "pi",
+    diagnostics: [{ index: 29, reason: "Remove AC-14 candidate-commit." }], executionKeys: ["first-execution"] };
+  const view: DurableProjection = { ref, schema: 2, definitionName: "Path A", projectRoot: os.tmpdir(), stepId: pending.stepId, stepName: "A11", attempt: 2,
+    status: "waiting", engine: "healthy", pendingFacts: 0, metadata: { runtime: "pi" }, flowId: pending.flowId, pendingTasks: [pending],
+    blockedWorkflowRecovery: { failureFactKey, state: "running", executionId: "dapr-independent" },
+    evidenceCollectionHandback: repair, evidenceAudit: { basis, state: "collecting", collector: task, requirements: [], records: [], missing: [], writePaths: [] } };
+  const argv = ["node", "--test", "src/test.mjs"];
+  const store = {
+    listCapabilityEvents: () => [
+      { receipt: { state: "consumed" }, event: { key: failureFactKey, input: { kind: "evidence-collection-handback-failed", task,
+        failure: { report: { evidence: previous, reportId: "correction", turnId: "correction-turn" } } } } },
+      { receipt: { state: "consumed" }, event: { key: "first-execution", input: { kind: "evidence-execution-recorded", task, basis, argv,
+        exitCode: 0, turnId: repair.originalTurnId, toolCallId: "first-command", receipt: command } } },
+    ],
+    getEvidence: (_ref: typeof ref, artifact: DurableEvidenceRef) => {
+      if (artifact.sha256 === command.sha256) return { argv, roleId: task.roleId, turnId: repair.originalTurnId, toolCallId: "first-command",
+        outcome: { exitCode: 0 }, output: { stdout: "The original test passed." } };
+      const isLatest = artifact.sha256 === previous.sha256;
+      const summary = isLatest ? "This is the previously refused correction." : "This is the original report.";
+      return { report: { reportId: isLatest ? "correction" : "first", taskId: task.taskId, source: {
+        roleId: task.roleId, runtime: "pi", turnId: isLatest ? "correction-turn" : repair.originalTurnId,
+      }, status: "completed", summary: { text: summary }, evidence: [] } };
+    },
+  } as unknown as Awaited<ReturnType<DesktopDurableWorkflow["store"]>>;
+  const delivery = unwrap(evidenceCollectionHandbackDelivery(store, view, repair));
+  assert.equal("model:" + delivery.key, evidenceHandbackModelKey(task.taskId, basis.generation, repair.recoveryKey));
+  assert.equal(pendingDeliveryBlocksQueue(view, delivery.key, { queued: true }), false);
+  assert.match(delivery.text, /第 29 条：Remove AC-14[\s\S]*上次补交的正式报告[\s\S]*previously refused correction/);
+  assert.match(delivery.text, /first-execution[\s\S]*The original test passed/);
+  assert.doesNotMatch(delivery.text, /This is the original report/);
+  assert.match(delivery.text, /候选提交证据.*由应用从真实 Git 候选自动生成/);
+  assert.equal(evidenceCollectionHandbackDelivery(store, { ...view, blockedWorkflowRecovery: undefined }, repair).ok, false);
+});
+
 test("A11 keeps one write lane and resumes the same operations parent from child facts", async () => {
   const ref = { projectId: "project", instanceId: "dw-operations", definitionId: "path-a", definitionVersion: 5,
     definitionDigest: "b".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
@@ -1989,6 +2038,35 @@ test("an informational blocker reply cannot claim the assigned task's write or G
   const claims = durable.taskEffectClaims({ projectRoot, taskId: task.taskId, roleId: task.roleId }, () => "reply-delivery");
   const denied = await claims.claimTaskGit({ kind: "task-write", key: "write", expected: { paths: ["docs/quality/criteria.md"] } });
   assert.equal(!denied.ok && denied.code, "workflow-blocked-reply-readonly");
+});
+
+test("the operator shell hook refuses foreground and background commands only for the bound recovery disposition turn", () => {
+  const projectRoot = path.join(os.tmpdir(), "ans-recovery-disposition-shell-guard");
+  const durable = new DesktopDurableWorkflow({ userDataRoot: projectRoot, resourceRoot: projectRoot });
+  const ref = { projectId: "project", instanceId: "dw-recovery", definitionId: "path-a", definitionDigest: "a".repeat(64), definitionVersion: 11,
+    executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const task: DurableTaskBinding = { taskId: "dw-original-operations", roleId: "convener", parentTaskId: ref.instanceId,
+    stage: "A11", stageAttempt: 2, executionAttempt: 1 };
+  const registered = { ref, roleId: task.roleId, runtime: "claude" as const, assignmentTaskId: task.taskId, selectionId: "native-selection",
+    intent: { key: BLOCKED_SCOPE_REPLY_MODEL_PREFIX + "old-saved-reply", kind: "model-send" as const, stepId: "implement", attempt: 2, task } };
+  durable.registerDelivery(projectRoot, "protected", { ...registered, recoveryDispositionKey: "persisted-recovery" });
+  durable.registerDelivery(projectRoot, "ordinary-reply", registered);
+  durable.registerDelivery(projectRoot, "ordinary-task", { ...registered, intent: { ...registered.intent, key: "model:" + task.taskId } });
+  const origin = { clientMessageId: "protected", taskId: task.taskId, turnId: "current-turn", settled: false };
+  let live = { projectRoot, roleId: task.roleId, runtime: "claude", assignedTaskId: task.taskId, origins: { running: origin } } as unknown as LiveSession | undefined;
+  const hook = (_req: ShellReviewRequest) => recoveryDispositionShellDenial(durable, live) ?? { kind: "pass" };
+  const request = { command: "node --test src/core/", argv: ["node", "--test", "src/core/"], cwd: projectRoot, roleId: task.roleId, toolCallId: "one-attempt" };
+  for (const entry of ["run_shell", "start_background_task"] as const) {
+    const result = hook({ ...request, entry, ...(entry === "run_shell" ? { turnId: origin.turnId } : {}) });
+    assert.equal(result.kind, "deny");
+    if ("reason" in result) assert.match(result.reason, /复用已保存的回执.*不能执行命令或启动后台任务/);
+  }
+  for (const clientMessageId of ["ordinary-reply", "ordinary-task"]) {
+    origin.clientMessageId = clientMessageId;
+    assert.deepEqual(hook({ ...request, entry: "run_shell" }), { kind: "pass" });
+  }
+  live = undefined;
+  assert.deepEqual(hook({ ...request, entry: "start_background_task" }), { kind: "pass" });
 });
 
 test("concurrent reply observers record one notice and can retry a failed write", async t => {

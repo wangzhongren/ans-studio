@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -741,6 +742,24 @@ export async function daprdListener(f: WorkspaceFixture) {
     }
   }
   return undefined;
+}
+
+export function daprExecutionHistory(f: WorkspaceFixture, executionId: string) {
+  const db = new DatabaseSync(path.join(f.userDataRoot, "dapr", "workflow.db"), { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout = 2000");
+    const rows = db.prepare(`SELECT key, value FROM state
+      WHERE instr(key, ?) > 0 ORDER BY key`).all(`||${executionId}||history-`);
+    return rows.map(row => {
+      const data = Buffer.from(String(row.value), "base64");
+      // The execution result is a protobuf StringValue with tag 10 and a nine-byte JSON value.
+      return { key: String(row.key).split("||").at(-1), sha256: createHash("sha256").update(data).digest("hex"),
+        terminal: /\{"terminal":"blocked","entry":\d+\}/.exec(data.toString())?.[0],
+        completedBlocked: data.includes(Buffer.concat([Buffer.from([10, 9]), Buffer.from('"blocked"')])) };
+    });
+  } finally {
+    db.close();
+  }
 }
 
 export type PackagedRun = {

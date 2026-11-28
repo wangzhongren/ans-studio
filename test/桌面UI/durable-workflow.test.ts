@@ -48,6 +48,8 @@ if (!process.versions.electron) {
       assert.ok(ipc.includes(`"${method}"`));
       assert.ok(preload.includes(`${method}: input => ipcRenderer.invoke("durable-workflow:${channel}", input)`));
     }
+    assert.match(ipc, /recoverBlockedDurableWorkflow\?\(input:/);
+    assert.match(preload, /recoverBlockedDurableWorkflow: input => ipcRenderer.invoke\("durable-workflow:recover", input\)/);
     assert.match(panel, /showDefinitions && drawerOpen \? \(/);
     assert.match(panel, /pendingOperator\[approval\.requestId\]/);
     assert.match(panel, /useDecisionCenterStore\.getState\(\)\.open\(approval\.requestId\)/);
@@ -157,12 +159,22 @@ if (!process.versions.electron) {
     stepName: "Release", attempt: 1, waiting: "Waiting for the customer",
     approval: { requestId, status: "pending" }, evidence: [{ kind: "approval", sha256: digest }],
   };
+  const blockedInstanceId = "dw-blocked-evidence-fixture";
+  const projectId = "project-durable-fixture";
+  const failureFactKey = "evidence-handback-failure-fixture";
+  const recoveryExecutionId = "recovery-execution-fixture";
+  const blockedWorkflowRecovery: { failureFactKey: string; state: "eligible" | "running"; executionId?: string } = {
+    failureFactKey, state: "eligible",
+  };
+  const blockedInstance = { ...instance, instanceId: blockedInstanceId, projectId, status: "blocked",
+    stepId: "blocked", stepName: "Blocked", action: undefined, approval: undefined, blockedWorkflowRecovery };
   const calls = {
     list: [] as unknown[],
     validation: [] as unknown[],
     copy: [] as unknown[],
     import: [] as unknown[],
     projection: [] as unknown[],
+    recover: [] as unknown[],
     start: [] as unknown[],
     revoke: [] as unknown[],
     operator: [] as unknown[],
@@ -175,6 +187,8 @@ if (!process.versions.electron) {
   let pauseRead: Promise<void> | undefined;
   let failRead = false;
   let failAck = true;
+  let pauseRecovery: Promise<void> | undefined;
+  let failRecovery = true;
   let emptyInstance: Record<string, unknown> | undefined;
   let projectA: "missing" | "valid" | "invalid" = "missing";
   let importMode: "cancel" | "success" | "conflict" = "cancel";
@@ -197,7 +211,8 @@ if (!process.versions.electron) {
       scopeDecision: decision,
       approval: { requestId: delivery.releaseRequestId, status: "approve" },
       delivery: deliverySummary(),
-    } : connected ? instance : { ...instance, engine: "offline", blockedReason: "Waiting for the local engine" } } : {}),
+    } : id === blockedInstanceId ? blockedInstance
+      : connected ? instance : { ...instance, engine: "offline", blockedReason: "Waiting for the local engine" } } : {}),
   });
 
   ipcMain.handle("app:pick-project", () => pickedRoot);
@@ -225,6 +240,19 @@ if (!process.versions.electron) {
       return ok({ controlPlane: { state: "ready" }, instance: emptyInstance });
     }
     return ok(input.projectRoot === root ? projection(input.instanceId) : { controlPlane: { state: "stopped" } });
+  });
+  ipcMain.handle("durable-workflow:recover", async (_, input) => {
+    calls.recover.push(input);
+    assert.deepEqual(input, { projectRoot: root, projectId, instanceId: blockedInstanceId, failureFactKey });
+    if (pauseRecovery) {
+      await pauseRecovery;
+      return { ok: false, code: "stale-recovery", message: "A stale recovery result" };
+    }
+    if (failRecovery) return { ok: false, code: "recovery-conflict", message: "Workspace is occupied" };
+    blockedInstance.status = "waiting";
+    blockedWorkflowRecovery.state = "running";
+    blockedWorkflowRecovery.executionId = recoveryExecutionId;
+    return ok(blockedWorkflowRecovery);
   });
   ipcMain.handle("durable-workflow:list", (_, input) => {
     calls.list.push(input);
@@ -456,6 +484,38 @@ if (!process.versions.electron) {
     assert.equal(await js(`${panel}.querySelector('input[type="checkbox"]') === null`), true);
     assert.equal(calls.list.length, 1);
     assert.equal(calls.start.length, 0);
+
+    const recoverySection = 'document.querySelector("[data-durable-recovery]")';
+    assert.equal(await js(`Boolean(${recoverySection})`), false);
+    await findInstance(blockedInstanceId);
+    await clickButton("Resume evidence report");
+    await clickButton("Cancel");
+    assert.equal(calls.recover.length, 0);
+    await clickButton("Resume evidence report");
+    await clickButton("Confirm recovery");
+    await includes("Workspace is occupied");
+
+    const pendingRecovery = Promise.withResolvers<void>();
+    pauseRecovery = pendingRecovery.promise;
+    await clickButton("Resume evidence report");
+    await waitFor(`Boolean(${button("Confirm recovery")})`);
+    await js(`{ const confirm = ${button("Confirm recovery")}; confirm.click(); confirm.click(); }`);
+    await includes("Starting recovery");
+    await findInstance(instanceId);
+    await waitFor(`!${recoverySection}`);
+    pendingRecovery.resolve();
+    pauseRecovery = undefined;
+    await findInstance(blockedInstanceId);
+    assert.equal(calls.recover.length, 2);
+    assert.equal(await js(`${panel}.textContent.includes("A stale recovery result")`), false);
+
+    failRecovery = false;
+    await clickButton("Resume evidence report");
+    await clickButton("Confirm recovery");
+    await includes("Original evidence task resumed");
+    assert.equal(await js(`${recoverySection}.dataset.durableRecovery`), "running");
+    assert.equal(await js(`Boolean(${button("Resume evidence report")})`), false);
+    assert.equal(calls.recover.length, 3);
 
     await findInstance(closedInstanceId);
     await click("[data-durable-scope-decision] > summary");
