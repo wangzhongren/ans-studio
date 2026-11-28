@@ -5,14 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { stringify } from "yaml";
-import { A11_ISOLATED_RETEST_OPTION, createCustomerInputChannel, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS,
+import { A11_ISOLATED_RETEST_OPTION, BLOCKED_SCOPE_REPLY_OPTION, createCustomerInputChannel, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS,
   type DurableCustomerAnswer, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../app/desktop/durable-document-revision.ts";
 import { desktopEvidenceHandbackReportValidator, diagnoseCollectionEvidence, readCollectionEvidence } from "../../app/desktop/durable-acceptance-workspace.ts";
 import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, openWorkflowBlockedScopeReply, preflightDesktopA11RetestDelivery, presentBlockedScopeCard,
   verificationAssessmentPrompt, verificationStandardPrompt } from "../../app/desktop/durable-blocked-routing.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, DesktopDurableWorkflow, durableHash, durableTaskId, recordWorkflowNotice } from "../../app/desktop/durable-workflow.ts";
-import { closeDesktopGraphCard, evidenceCollectionHandbackDelivery, evidenceCollectionPrompt, evidenceRouteDelivery, nextOperationsDelivery, pendingDeliveryBlocksQueue, prepareDesktopGraphCard, requestOperationsChild,
+import { closeDesktopGraphCard, evidenceCollectionHandbackDelivery, evidenceCollectionPrompt, evidenceRevisionDispositionKey, evidenceRouteDelivery, nextOperationsDelivery, pendingDeliveryBlocksQueue, prepareDesktopGraphCard, requestOperationsChild,
   recoveryDispositionShellDenial, resumeDesktopGraphCard, workflowReviewProof } from "../../app/desktop/durable-workflow-a.ts";
 import type { SessionManagerDeps } from "../../app/desktop/session/contracts/deps.ts";
 import type { ActualDispatchSource, LiveSession } from "../../app/desktop/session/contracts/session-types.ts";
@@ -1337,7 +1337,11 @@ test("v10 same-candidate evidence retries retain the original approved productio
   intent.key = evidenceHandbackModelKey(collector.taskId, basis.generation);
   assert.deepEqual(await guard(invocation), { mode: "denied" }, "The same task cannot run shell in its correction turn");
   intent.key = originalModelKey;
-  view = { ...view, evidenceAudit: { ...view.evidenceAudit!, basis: { ...basis, generation: basis.generation + 1 } } };
+  const activeAudit = view.evidenceAudit!;
+  view = { ...view, evidenceAudit: { ...activeAudit, reuseOnly: true } };
+  assert.deepEqual(await guard(invocation), { mode: "denied" }, "Existing evidence does not authorize another execution");
+  assert.match(evidenceCollectionPrompt(collecting, true), /仅复用已保存.*不重复测试.*逐条明确报告缺项/);
+  view = { ...view, evidenceAudit: { ...activeAudit, basis: { ...basis, generation: basis.generation + 1 } } };
   assert.deepEqual(await guard(invocation), { mode: "denied" });
 });
 
@@ -2216,6 +2220,64 @@ test("evidence disposition renders only the verified continuation and binds its 
   assert.equal(evidenceRouteDelivery(view)?.key, "evidence-route:evidence-recovery");
   assert.deepEqual(evidenceRouteDelivery(view)?.task, parent);
   closeBlockedScopeCard(durable, view.projectRoot);
+});
+
+test("review-only evidence compromise keeps the human reply and wakes only the original standard roles", async () => {
+  const ref = { projectId: "project", instanceId: "evidence-standard-review", definitionId: "path-a", definitionDigest: "a".repeat(64),
+    definitionVersion: 11, executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const owner: DurableTaskBinding = { taskId: "original-operator", roleId: "convener", parentTaskId: ref.instanceId,
+    stage: "A11", stageAttempt: 2, executionAttempt: 1 };
+  const parent: DurablePendingTask = { task: owner, taskId: owner.taskId, roleId: owner.roleId, stepId: "implement", attempt: 2,
+    flowId: "racing", capability: "operations-implementation", state: "pending",
+    dispatch: { actor: "application", flowId: "racing", text: "Original operations" } };
+  const binding = { requestId: "real-scope", digest: "b".repeat(64), generation: 3 };
+  const standard = { path: "docs/quality/racing-criteria-v1.md", sha256: "c".repeat(64) };
+  const missing = [{ requirementId: "AC-15", reason: "原执行没有该行为的观察" }];
+  const candidateOid = "d".repeat(40);
+  const scope: NonNullable<DurableProjection["blockedRouting"]> = { kind: "scope-change", binding,
+    origin: { stepId: "implement", entry: 9, attempt: 2, task: owner }, document: standard, candidateOid,
+    governanceDigest: "e".repeat(64), reason: "当前候选缺真实原件。", evidenceAuditKey: "audit-review",
+    evidenceCompromise: { requirementIds: ["AC-15"], paths: [], reviewOnly: true, reasons: missing },
+    options: [{ id: "compromise", label: "申请调整签发要求", impact: "等待原文件批准" }],
+    replyRequest: { ...binding, requestId: "human-reply" } };
+  let live: DurableProjection = { ref, schema: 2, projectRoot: path.join(os.tmpdir(), "ans-evidence-standard-review"),
+    flowId: "racing", pendingTasks: [parent], stepId: "implement", attempt: 2, action: "operations-implementation",
+    definitionName: "Path A", stepName: "A11", pendingFacts: 0, metadata: { runtime: "claude" },
+    status: "waiting", engine: "healthy", blockedRouting: scope,
+    evidenceAudit: { basis: { candidateOid, branch: "ans/task/racing", standard, approvalDigest: scope.governanceDigest, generation: 3 },
+      state: "blocked", requirements: [], records: [], missing, writePaths: [] } };
+  const durable = { store: async () => ({ lookup: () => live, listEffects: () => [],
+    decideBlockedScopeChange: async (_ref: typeof ref, decision: NonNullable<typeof scope.decision>) => {
+      assert.equal(decision.option, "compromise");
+      live = { ...live, blockedRouting: { ...scope, decision } };
+      return { ok: true };
+    },
+  }), activate() {} } as unknown as DesktopDurableWorkflow;
+  const cards: OperatorRequestPayload[] = [];
+  const channel = createCustomerInputChannel({ operatorId: "local-customer", presenter: card => { cards.push(card); } });
+  try {
+    await presentBlockedScopeCard({ durable, view: live, chief: "chief", customer: channel.customerInput, isRegistered: () => true });
+    const card = cards[0]!;
+    assert.deepEqual(card.request.kind === "choice" && card.request.options.map(option => option.id), ["compromise", BLOCKED_SCOPE_REPLY_OPTION]);
+    assert.match(card.request.preview ?? "", /AC-15.*原执行没有该行为的观察/s);
+    assert.match(card.request.preview ?? "", /当前申请没有已核准的替代证据/);
+    assert.match(card.request.preview ?? "", /也可选择直接回复/);
+    assert.doesNotMatch(card.request.preview ?? "", /可核对候选原件|等待期间/);
+    assert.equal((await channel.respondDurable({ id: card.id, decision: { kind: "choice", selected: ["compromise"] } }, () => true))?.ok, true);
+    const wake = "a11-scope-revise:" + binding.requestId;
+    assert.equal(evidenceRevisionDispositionKey(live, wake, owner), binding.requestId);
+    assert.equal(evidenceRevisionDispositionKey(live, wake, { ...owner, taskId: "wrong-owner" }), undefined);
+    const verifier: DurableTaskBinding = { taskId: "revision-verifier", roleId: "verifier", parentTaskId: owner.taskId,
+      stage: "A12a", stageAttempt: 2, executionAttempt: 1 };
+    const revision: NonNullable<DurableProjection["documentRevision"]> = { id: "new-revision", path: standard.path, reason: scope.reason,
+      roleId: "verifier", task: verifier, origin: { stepId: "implement", entry: 9, attempt: 2, taskId: owner.taskId },
+      status: "pending", original: standard };
+    assert.equal(evidenceRevisionDispositionKey({ ...live, documentRevision: revision }, verifier.taskId, verifier), binding.requestId);
+    assert.equal(evidenceRevisionDispositionKey({ ...live, documentRevision: { ...revision, original: { ...standard, sha256: "0".repeat(64) } } },
+      verifier.taskId, verifier), undefined);
+  } finally {
+    closeBlockedScopeCard(durable, live.projectRoot);
+  }
 });
 
 test("isolated A11 delivery reconciliation preserves live and saved reports and retires an orphan", async () => {
