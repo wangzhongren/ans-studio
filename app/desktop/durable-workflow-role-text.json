@@ -41,7 +41,10 @@
     "assignedRevisionMissing": "当前回合没有应用指派的文件修订任务。",
     "revisionTurnUnverified": "无法核实当前修订回合。",
     "revisionCandidateRecorded": "应用已记录修订候选。以应用确认和生效回执为准。",
-    "decisionEvidenceChanged": "原治理依据或修订候选已变化。"
+    "decisionEvidenceChanged": "原治理依据或修订候选已变化。",
+    "behaviorLengthReview": "行为字段改前与改后。请逐项核对触发条件、应做的动作、限制、验收结果及证据要求。仅在这些要求全部保留时批准，发现义务缺失或变化时退回。",
+    "behaviorBefore": "拒收草案原文",
+    "behaviorAfter": "本次待批候选"
   },
   "workflowStart": {
     "unverifiedProposalEvidence": "无法核验当前客户需求、启用提议或工作流定义。"

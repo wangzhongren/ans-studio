@@ -411,6 +411,54 @@ test("revision approval binds exact durable candidate and the current main frame
   closeDocumentRevisionCard(durable, view.projectRoot);
 });
 
+test("original revision approval foregrounds exact behavior edits for the customer and delegate", async () => {
+  const ref = { projectId: "fixture", instanceId: "dw-behavior-preview", definitionId: "path-a", definitionVersion: 11,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const revision: NonNullable<DurableProjection["documentRevision"]> = {
+    id: "length-revision", path: "docs/quality/fixture-criteria-v2.md", reason: "简化已列出的 behavior", roleId: "verifier",
+    origin: { stepId: "implement", entry: 14, attempt: 2, taskId: "original-ops" }, status: "awaiting-approval",
+    reviewDigest: "b".repeat(64),
+    task: { stage: "A12a", taskId: "same-verifier", roleId: "verifier", parentTaskId: "original-ops", executionAttempt: 1, stageAttempt: 2 },
+  };
+  const view: DurableProjection = { ref, engine: "healthy", status: "waiting", schema: 2, definitionName: "Path A",
+    projectRoot: "/fixture", stepId: "implement", stepName: "A11", action: "operations-implementation", attempt: 2,
+    metadata: {}, pendingFacts: 0, documentRevision: revision };
+  const original = { path: revision.path, sha256: "c".repeat(64) };
+  const candidate = { path: "docs/quality/fixture-criteria-v3.md", sha256: "d".repeat(64) };
+  const originalContent = "签发原件正文" + "字".repeat(65_000);
+  const changes = [
+    { stage: "A12b", requirementId: "AC-15", index: 36, before: "若需要新行为，应先获得签发批准。验证原结果。", after: "需要新行为时应先获签发批准。验证原结果。" },
+    { stage: "A12b", requirementId: "AC-15", index: 37, before: "条件尚未满足时不得通过。", after: "条件未满足不得通过。" },
+    { stage: "A12b", requirementId: "AC-16", index: 39, before: "核验签发列明的指定材料。", after: "核验签发指定材料。" },
+  ];
+  const durable = { store: async () => ({ lookup: () => view, readDocumentRevisionReview: async () => ({ ok: true, value: {
+    digest: revision.reviewDigest, requestId: ["document-revision", revision.id, revision.reviewDigest].join(":"), generation: 2,
+    originalContent, candidateContent: "待批候选正文", documents: [candidate], previews: [{ original, candidate, content: "待批候选正文" }],
+    behaviorLengthChanges: changes,
+  } }) }) } as unknown as DesktopDurableWorkflow;
+  let preview: string | undefined;
+  let delegated: Promise<{ context: string }> | undefined;
+  await presentDocumentRevisionCard({ durable, view, revision, chief: "chief", isRegistered: () => true, executeDecision: async () => {},
+    customer(request, context) {
+      preview = request.preview;
+      delegated = context.durableDecision?.host?.prepare(request);
+      return null;
+    },
+  });
+  const delegateContext = JSON.parse((await delegated)?.context ?? "{}") as { review?: string };
+  for (const display of [preview, delegateContext.review]) {
+    assert.ok(display);
+    assert.match(display ?? "", /逐项核对触发条件、应做的动作.*发现义务缺失或变化时退回/);
+    for (const change of changes) {
+      const row = ["A12b " + change.requirementId + " 条目 #" + change.index, "拒收草案原文", change.before,
+        "本次待批候选", change.after].join("\n");
+      assert.ok(display?.includes(row));
+      assert.ok(display.indexOf(row) < display.indexOf("签发原件正文"));
+    }
+  }
+  closeDocumentRevisionCard(durable, view.projectRoot);
+});
+
 test("restored A3 approval only resumes the effect bound to its recorded request", async () => {
   const ref = { projectId: "project", instanceId: "dw-a3", definitionId: "path-a", definitionVersion: 6,
     definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT } as const;

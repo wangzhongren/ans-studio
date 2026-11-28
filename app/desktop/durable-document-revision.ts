@@ -124,7 +124,14 @@ export async function presentDocumentRevisionCard(input: {
       release();
       return;
     }
-    const { originalContent, candidateContent, documents, previews } = review.value;
+    const { originalContent, candidateContent, documents, previews, behaviorLengthChanges } = review.value;
+    const changes = behaviorLengthChanges?.length ? [roleText.documentRevision.behaviorLengthReview,
+      ...behaviorLengthChanges.map(change => [
+        [change.stage, change.requirementId, "条目 #" + change.index].join(" "),
+        roleText.documentRevision.behaviorBefore + "\n" + change.before,
+        roleText.documentRevision.behaviorAfter + "\n" + change.after,
+      ].join("\n")),
+    ] : [];
     const evidence = documents.map(document => `${document.path}  SHA-256 ${document.sha256}`).join("\n");
     const summary = (t: MainTranslate) => {
       const companions = previews.filter(document => document.original.path !== revision.path).map(document =>
@@ -138,6 +145,7 @@ export async function presentDocumentRevisionCard(input: {
         preview: [
           t("main.durableWorkflow.documentRevision.requestReason", { reason: revision.reason }),
           t("main.durableWorkflow.documentRevision.evidence", { evidence }),
+          ...changes,
           t("main.durableWorkflow.documentRevision.currentVersion", {
             content: originalContent ?? t("main.durableWorkflow.documentRevision.currentFileMissing"),
           }),

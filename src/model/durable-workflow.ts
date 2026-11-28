@@ -775,6 +775,7 @@ export interface DurableDocumentRevisionReview extends DurableDecisionBinding {
   candidateContent: string;
   documents: readonly DurableEvidenceRef[];
   previews: readonly { original: DurableEvidenceRef; candidate: DurableEvidenceRef; content: string }[];
+  behaviorLengthChanges?: readonly { stage: 'A12b'; requirementId: string; index: number; before: string; after: string }[];
 }
 
 export interface DurableDocumentRevisionDecisionInput {

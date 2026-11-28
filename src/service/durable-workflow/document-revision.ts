@@ -356,30 +356,73 @@ function behaviorLengthCandidate(original: string, input: string, issues: readon
   return original.slice(0, start) + yaml + original.slice(start + header.original.length);
 }
 
-function onlyShortenedBehavior(original: string, candidate: string, issues: readonly DurableRevisionBehaviorLengthIssue[]): boolean {
+function conditionalObligations(description: string): Map<string, string> {
+  const obligations = new Map<string, string>();
+  for (const sentence of description.split(/[。！？!?；;\r\n]+|\.(?=\s|$)/u)) {
+    const clause = /(?:^|[，,])\s*((?:若|如果|一旦|当|(?:if|when|once)\b).*)/iu.exec(sentence)?.[1]?.trim();
+    if (!clause) continue;
+    const compact = clause.normalize('NFKC').replaceAll('`', '');
+    if (!/(?:[,，:：]|则|时|\bthen\b).*?(?:应|须|需|必须|不得|不可|不应|\b(?:must|shall|should|required)\b)/iu.test(compact)) continue;
+    obligations.set(compact.replaceAll(/\s+/gu, '').replaceAll(/[,，:：]/gu, ','), clause);
+  }
+  return obligations;
+}
+
+function behaviorFileReferences(description: string): Set<string> {
+  return new Set(description.match(/(?<![\w./\\-])(?:[\w.-]+[/\\])*[\w][\w.-]*\.[a-z][a-z0-9]{0,9}(?![\w./\\-])/giu) ?? []);
+}
+
+function behaviorChangeProblem(before: string, after: string, issue: DurableRevisionBehaviorLengthIssue): string | undefined {
+  const at = `第 ${issue.index} 条 ${issue.requirementId} A12b behavior`;
+  if (!validKey(after) || !after.trim() || after.length > issue.limit || after.length >= before.length) return `${at} 须缩至 ${issue.limit} 以内。`;
+  const oldClauses = conditionalObligations(before);
+  const nextClauses = conditionalObligations(after);
+  const lost = [...oldClauses].filter(([key]) => !nextClauses.has(key));
+  const added = [...nextClauses].filter(([key]) => !oldClauses.has(key));
+  const oldFiles = behaviorFileReferences(before);
+  const nextFiles = behaviorFileReferences(after);
+  const missingFiles = [...oldFiles].filter(file => !nextFiles.has(file));
+  const addedFiles = [...nextFiles].filter(file => !oldFiles.has(file));
+  const details = [...lost.map(([, clause]) => `保留条件义务「${clause}」`), ...added.map(([, clause]) => `移除新增或改写的条件义务「${clause}」`),
+    ...missingFiles.map(file => `保留文件引用「${file}」`), ...addedFiles.map(file => `移除新增文件引用「${file}」`)];
+  const terms = (description: string) => new Set(description.toLowerCase().match(
+    /(?:(?:[<>]=?|[≤≥=])\s*)?[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?(?:\s*%)?|\b(?:not|never|without|cannot|no)\b|不得|不能|禁止|不允许|必须|至少|至多|不少于|不超过|不/gu,
+  )?.map(term => term.replace(/\s+/g, '').replace('>=', '≥').replace('<=', '≤')) ?? []);
+  const required = terms(before);
+  const retained = terms(after);
+  if (required.size !== retained.size || [...required].some(term => !retained.has(term))) details.push('保留原数字、阈值及否定限制');
+  return details.length ? `${at} ${details.join('，')}。` : undefined;
+}
+
+function behaviorLengthChanges(before: unknown, after: unknown, issues: readonly DurableRevisionBehaviorLengthIssue[]) {
+  if (!Array.isArray(before) || !Array.isArray(after)) throw new Error('超长修订的原草案或候选缺少验收行为。');
+  return issues.map(({ index, requirementId, stage }) => {
+    const first = before[index - 1];
+    const next = after[index - 1];
+    if (first?.id !== requirementId || next?.id !== requirementId || first.stage !== stage || next.stage !== stage
+      || typeof first.behavior !== 'string' || typeof next.behavior !== 'string') throw new Error(`第 ${index} 条 ${requirementId} 的原行为或候选无法核对。`);
+    return { stage, requirementId, index, before: first.behavior, after: next.behavior };
+  });
+}
+
+function behaviorChangeProblems(changes: ReturnType<typeof behaviorLengthChanges>, issues: readonly DurableRevisionBehaviorLengthIssue[]) {
+  return changes.map((change, index) => behaviorChangeProblem(change.before, change.after, issues[index]!)).filter(Boolean).join('\n') || undefined;
+}
+
+function behaviorLengthProblem(original: string, candidate: string, issues: readonly DurableRevisionBehaviorLengthIssue[]): string | undefined {
+  const drift = '本次仅可缩短明确报错的 behavior，并保留其余 YAML 内容及 Markdown 正文。';
   const before = markdownHeader(original);
   const after = markdownHeader(candidate);
   if (!before || !after || before.textAfter !== after.textAfter || !issues.length
-    || !equal(revisionBehaviorLengthIssues(before.values.verificationRequirements), issues)) return false;
+    || !equal(revisionBehaviorLengthIssues(before.values.verificationRequirements), issues)) return drift;
   const mask = () => '<修正的 behavior>';
   const masked = replaceBehaviorYaml(before, issues, mask);
-  if (!masked || masked !== replaceBehaviorYaml(after, issues, mask)) return false;
-  const oldRows = before.values.verificationRequirements;
-  const rows = after.values.verificationRequirements;
-  if (!Array.isArray(oldRows) || !Array.isArray(rows)) return false;
-  return issues.every(issue => {
-    const oldBehavior = oldRows[issue.index - 1]?.behavior;
-    const behavior = rows[issue.index - 1]?.behavior;
-    if (typeof oldBehavior !== 'string' || !validKey(behavior) || !behavior.trim() || behavior.length >= oldBehavior.length) return false;
-    const protectedTerms = (description: string) => new Set(description.toLowerCase().match(
-      /(?:(?:[<>]=?|[≤≥=])\s*)?[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?(?:\s*%)?|\b(?:not|never|without|cannot|no)\b|不得|不能|禁止|不允许|必须|至少|至多|不少于|不超过|不/gu,
-    )?.map(term => term.replace(/\s+/g, '').replace('>=', '≥').replace('<=', '≤')) ?? []);
-    const required = protectedTerms(oldBehavior);
-    const retained = protectedTerms(behavior);
-    if (required.size !== retained.size || [...required].some(term => !retained.has(term))) return false;
-    rows[issue.index - 1].behavior = oldBehavior;
-    return true;
-  }) && equal(before.values, after.values);
+  if (!masked || masked !== replaceBehaviorYaml(after, issues, mask)) return drift;
+  const rows = after.values.verificationRequirements as { behavior: string }[];
+  const changes = behaviorLengthChanges(before.values.verificationRequirements, rows, issues);
+  for (const change of changes) rows[change.index - 1]!.behavior = change.before;
+  if (!equal(before.values, after.values)) return drift;
+  return behaviorChangeProblems(changes, issues);
 }
 
 function versionedText(content: string, originalPath: string, targetPath: string): string {
@@ -710,8 +753,8 @@ export class DocumentRevisionService {
         if (!original || !repair || !edited) return fail('document-revision-behavior-length-drift', '请仅提交明确报错条目的序号和缩短后的 behavior。');
         const overlong = revisionBehaviorLengthIssues(markdownHeader(edited)?.values.verificationRequirements);
         if (overlong.length) throw new RevisionBehaviorLengthError(revisionBehaviorLengthMessage(overlong));
-        if (!onlyShortenedBehavior(original, edited, repair.diagnostics))
-          return fail('document-revision-behavior-length-drift', '本次仅可缩短明确报错的 behavior，并保留其数字、限制、其余 YAML 内容及 Markdown 正文。');
+        const problem = behaviorLengthProblem(original, edited, repair.diagnostics);
+        if (problem) return fail('document-revision-behavior-length-drift', problem);
         candidate = edited;
       }
       bundle = await this.#bundle(active.value, revision, candidate);
@@ -738,6 +781,19 @@ export class DocumentRevisionService {
     });
   }
 
+  #reviewBehaviorLength(value: StoredInstance, revision: StoredDocumentRevision, candidateContent: string) {
+    const effect = revisionModelEffect(this.ledger, value, revision, revisionBehaviorLengthRetryModelPrefix + revision.id);
+    if (effect?.state !== 'succeeded' || effect.result?.result?.turnId !== revision.submittedBy?.originId) return;
+    const original = behaviorLengthRepairDraft(this.ledger, value, revision);
+    const repair = revision.behaviorLengthRepair;
+    if (!original || !repair) throw new Error('超长修订的受信原草案缺失或已变化。');
+    const changes = behaviorLengthChanges(markdownHeader(original)?.values.verificationRequirements,
+      markdownHeader(candidateContent)?.values.verificationRequirements, repair.diagnostics);
+    const problem = behaviorChangeProblems(changes, repair.diagnostics);
+    if (problem) throw new Error(problem);
+    return changes;
+  }
+
   async review(ref: DurableInstanceRef, id: string, isCurrent = () => true): Promise<DurableResult<DurableDocumentRevisionReview>> {
     const stale = () => fail('document-revision-decision-stale', '原修订决定的应用来源或委托已变化。');
     const active = this.#active(ref, id);
@@ -758,9 +814,11 @@ export class DocumentRevisionService {
         if (!isCurrent()) return stale();
         previews.push({ ...item, content: bytes.toString('utf8') });
       }
+      const candidateContent = previews[0]!.content;
+      const changes = this.#reviewBehaviorLength(active.value, revision, candidateContent);
       return ok({ ...revisionBinding(revision, revision.reviewDigest), originalContent: revision.original
-        && this.ledger.evidence(ref.instanceId, revision.original.sha256)?.toString('utf8'), candidateContent: previews[0]!.content,
-        documents: revision.updates.map(item => item.candidate), previews });
+        && this.ledger.evidence(ref.instanceId, revision.original.sha256)?.toString('utf8'), candidateContent,
+        documents: revision.updates.map(item => item.candidate), previews, ...(changes ? { behaviorLengthChanges: changes } : {}) });
     } catch (error) { return fail('document-revision-review-drift', reasonOf(error)); }
   }
 
@@ -864,6 +922,7 @@ export class DocumentRevisionService {
       for (const update of revision.updates) {
         const bytes = this.ledger.evidence(ref.instanceId, update.candidate.sha256);
         if (!bytes || digest(bytes) !== update.candidate.sha256) throw new Error('候选存档与本人确认的摘要不一致。');
+        if (equal(update.candidate, revision.candidate)) this.#reviewBehaviorLength(active.value, revision, bytes.toString('utf8'));
         if (revision.task.stage === 'A12a') validateCriteriaRevision(this.ledger, active.value, update.original,
           bytes.toString('utf8'), update.candidate.path);
         await publishRevisionProjectFile(active.value.projectRoot, update.candidate.path, bytes, revision.status === 'applying');
