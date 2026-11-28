@@ -125,12 +125,28 @@ export function a11RetestReviewWakeKey(view: DurableProjection | undefined): str
   return child?.report && operationsWakeKey(child.taskId, child.report.key, disposition.retest.reportReviewGeneration);
 }
 
+export function evidenceRevisionDispositionKey(view: DurableProjection | undefined, key: string, task?: DurableTaskBinding): string | undefined {
+  const scope = view?.blockedRouting;
+  if (view?.status !== "waiting" || view.engine !== "healthy" || view.action !== "operations-implementation"
+    || !scope?.evidenceAuditKey || !scope.evidenceCompromise?.reviewOnly || scope.decision?.option !== "compromise"
+    || scope.origin.stepId !== view.stepId || scope.origin.attempt !== view.attempt) return;
+  const parent = operationsTasks(view).parent?.task;
+  if (!parent || parent.roleId !== "convener" || parent.stage !== "A11" || !workflowTaskBindingMatches(parent, scope.origin.task)) return;
+  if (key === "a11-scope-revise:" + scope.binding.requestId && (!task || workflowTaskBindingMatches(task, parent))) return scope.binding.requestId;
+  const revision = view.documentRevision;
+  if (revision?.status === "pending" && revision.roleId === "verifier" && revision.task.roleId === revision.roleId && revision.task.stage === "A12a"
+    && revision.path === scope.document.path && revision.original?.sha256 === scope.document.sha256
+    && revision.origin.taskId === parent.taskId && revision.task.parentTaskId === parent.taskId
+    && revision.origin.stepId === view.stepId && revision.origin.attempt === view.attempt && revision.origin.entry === scope.origin.entry
+    && key === revision.task.taskId && (!task || workflowTaskBindingMatches(task, revision.task))) return scope.binding.requestId;
+}
+
 export function pendingDeliveryBlocksQueue(view: DurableProjection, key: string, pending?: { queued: boolean }): boolean {
   const disposition = view.a11Disposition;
   const isRetest = disposition?.retest && (key === a11ResumeKey(disposition.key) || key === a11RetestReviewWakeKey(view));
   const handback = view.evidenceCollectionHandback;
   const isCorrection = handback?.state === "pending" && "model:" + key === evidenceHandbackModelKey(handback.task.taskId, handback.basis.generation, handback.recoveryKey);
-  return !!pending && (!pending.queued || !isRetest && !isCorrection);
+  return !!pending && (!pending.queued || !isRetest && !isCorrection && !evidenceRevisionDispositionKey(view, key));
 }
 
 export function isOperationsParentEffect(effect: DurableEffectRecord, parent: DurablePendingTask): boolean {
@@ -235,7 +251,7 @@ export function evidenceRouteDelivery(view: DurableProjection) {
     text: `${roleText.pathA.dispatchEquivalentEvidenceRoute[0]}${route.parentTask.taskId}${roleText.pathA.dispatchEquivalentEvidenceRoute[1]}${evidenceOperatorInstructions(view)}` };
 }
 
-export function evidenceCollectionPrompt(task: DurablePendingTask): string {
+export function evidenceCollectionPrompt(task: DurablePendingTask, reuseOnly?: true): string {
   const evidence = task.evidenceWorkOrder;
   if (!evidence) return "";
   const availableExecutions = evidence.sourceReceipts?.flatMap(({ receiptId, requirementId, case: testCase, behavior }) => {
@@ -250,6 +266,7 @@ export function evidenceCollectionPrompt(task: DurablePendingTask): string {
     ...(availableExecutions?.length ? [roleText.pathA.referenceImplementationExecution,
       ...availableExecutions.map(receipt => JSON.stringify(receipt))] : []),
     `${roleText.pathA.evidenceOrderWriteScope[0]}${evidence.writePaths.join("、") || roleText.pathA.evidenceOrderNoWriteScope}${roleText.pathA.evidenceOrderWriteScope[1]}`,
+    ...(reuseOnly ? [roleText.pathA.reuseSavedEvidenceCollection] : []),
     roleText.pathA.reportEvidenceCollection,
   ].join("\n");
 }
@@ -327,7 +344,7 @@ export function b3EvidenceDelivery(
   const parent = evidenceOperatorBinding(view);
   const child = view.pendingTasks?.find(task => task.taskId === view.evidenceAudit?.collector?.taskId && task.evidenceWorkOrder);
   if (!parent || !child || parent.stage !== "B3") return;
-  if (child.state === "pending") return { child, text: evidenceCollectionPrompt(child) };
+  if (child.state === "pending") return { child, text: evidenceCollectionPrompt(child, view.evidenceAudit?.reuseOnly) };
   if (!child.report || child.state !== "reported" && child.state !== "accepted" && child.state !== "rework") return;
   const fact = store.listCapabilityEvents(view.ref).findLast(row => {
     const input = row.event.input;
@@ -444,7 +461,7 @@ export function nextOperationsDelivery(
   const refreshItems = evidenceRefresh ? `\n${roleText.pathA.rerunAssessmentEvidence}${evidenceRefresh.requirements?.join("、") ?? ""}。` : "";
   const active = children.find(child => child.state === "pending");
   if (active) {
-    if (active.evidenceWorkOrder) return { task: active, text: evidenceCollectionPrompt(active) + refreshItems };
+    if (active.evidenceWorkOrder) return { task: active, text: evidenceCollectionPrompt(active, view.evidenceAudit?.reuseOnly) + refreshItems };
     const work = view.blockedRoutingEnabled ? implementationWorkOrderPrompt(active) : active.dispatch.text;
     if (work === undefined) return undefined;
     const resumed = view.a11Disposition;
@@ -703,13 +720,20 @@ export async function runGraphDomain<T>(
 
 export function recoveryDispositionShellDenial(durable: DesktopDurableWorkflow, entry: LiveSession | undefined) {
   const origin = entry?.origins.running;
-  if (entry?.roleId !== "convener" || !origin || origin.settled) return;
+  if (!entry || !origin || origin.settled) return;
   const delivery = durable.delivery(entry.projectRoot, origin.clientMessageId);
   const task = delivery?.intent.task;
-  if (!delivery?.recoveryDispositionKey || !delivery.selectionId || !delivery.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX)
-    || delivery.roleId !== entry.roleId || delivery.runtime !== entry.runtime || task?.stage !== "A11" || task.roleId !== entry.roleId
-    || task.taskId !== origin.taskId || task.taskId !== entry.assignedTaskId || task.taskId !== delivery.assignmentTaskId
-    || task.stageAttempt !== delivery.intent.attempt) return;
+  if (!delivery?.recoveryDispositionKey || !delivery.selectionId || !task || delivery.roleId !== entry.roleId
+    || delivery.runtime !== entry.runtime || task.roleId !== entry.roleId
+    || task.taskId !== origin.taskId || task.taskId !== entry.assignedTaskId || task.stageAttempt !== delivery.intent.attempt
+    || delivery.assignmentTaskId !== undefined && delivery.assignmentTaskId !== task.taskId) return;
+  const key = delivery.intent.key;
+  const dispositionReply = task.roleId === "convener" && task.stage === "A11"
+    && key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX) && delivery.assignmentTaskId === task.taskId;
+  const revisionRequest = task.roleId === "convener" && task.stage === "A11"
+    && key === "model:a11-scope-revise:" + delivery.recoveryDispositionKey;
+  const revisionAuthor = task.roleId === "verifier" && task.stage === "A12a" && key === "model:" + task.taskId;
+  if (!dispositionReply && !revisionRequest && !revisionAuthor) return;
   return { kind: "deny" as const, reason: roleText.pathA.recoveredEvidenceDispositionShellDenied, targets: [] };
 }
 

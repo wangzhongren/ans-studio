@@ -369,7 +369,7 @@ export function observeEvidenceCollectionExecution(durable: DesktopDurableWorkfl
   const getCurrent = currentEvidenceCollectionTurn(durable, session, selectionId);
   return async (observation: ImplementationSelfTestObservation) => {
     const context = await getCurrent(observation.turnId);
-    if (!context || context.task.roleId !== observation.roleId || path.relative(context.live.view.projectRoot, observation.cwd)) return;
+    if (!context || context.audit.reuseOnly || context.task.roleId !== observation.roleId || path.relative(context.live.view.projectRoot, observation.cwd)) return;
     const { live, task, store, current } = context;
     const saved = await store.recordEvidenceExecution(live.view.ref, { task, observation }, current);
     if (saved.ok && saved.value.state !== "ignored") return { evidenceExecutionRef: saved.value.key };
@@ -408,7 +408,7 @@ export function desktopEvidenceCollectionCommandGuard(durable: DesktopDurableWor
   const getCurrent = currentEvidenceCollectionTurn(durable, session, selectionId);
   return async ({ turnId, toolCallId }) => {
     const context = toolCallId ? await getCurrent(turnId) : undefined;
-    if (!context) return { mode: "denied" };
+    if (!context || context.audit.reuseOnly) return { mode: "denied" };
     const { live, order, audit, store, current } = context;
     const requirements = audit.requirements.filter(row => order.requirementIds.includes(row.id)
       && row.capability === "module-shell" && row.source === "task-command");
@@ -573,11 +573,26 @@ export async function presentB2EvidenceScopeCard(input: {
   }
 }
 
+export function evidenceReviewOnlyExplanation(scope: NonNullable<DurableProjection["blockedRouting"]>): string | undefined {
+  const proposed = scope.evidenceCompromise;
+  if (!proposed?.reviewOnly) return;
+  return [
+    roleText.dispatch.evidenceReviewOnlyDisposition,
+    ...(proposed.reasons?.length ? proposed.reasons.map(({ requirementId, reason }) => requirementId + " " + reason)
+      : [proposed.requirementIds.join("、")]),
+    ...(proposed.paths.length ? [roleText.dispatch.evidenceReviewOnlyMissingPaths + " " + proposed.paths.join("、"),
+      roleText.dispatch.evidenceReviewOnlyCandidateWriteScope] : []),
+    roleText.dispatch.evidenceReviewOnlyNoApprovedAlternative,
+  ].join("\n");
+}
+
 function evidenceScopePreview(view: DurableProjection, scope: NonNullable<DurableProjection["blockedRouting"]>, t: MainTranslate): string {
   const audit = view.evidenceAudit;
   if (!audit) return "";
   const sources = scope.evidenceRoute?.artifacts.map(item => `${item.requirementId}（${item.path || item.receiptId}）`).join("、");
   const proposed = scope.evidenceCompromise;
+  const originalOwner = scope.evidenceRework;
+  const review = evidenceReviewOnlyExplanation(scope);
   return [
     "",
     t("main.durableWorkflow.blocker.auditEvidenceMissing", {
@@ -585,7 +600,9 @@ function evidenceScopePreview(view: DurableProjection, scope: NonNullable<Durabl
       requirements: audit.missing.map(item => `${item.requirementId}（${item.reason}）`).join("、"),
     }),
     ...(sources ? [t("main.durableWorkflow.blocker.equivalentEvidenceRoute", { roleId: String(scope.evidenceRoute?.roleId), sources })] : []),
-    ...(proposed ? [t("main.durableWorkflow.blocker.criteriaScopeRevision", {
+    ...(originalOwner ? [roleText.dispatch.evidenceOriginalOwnerRepair + " " + originalOwner.ownerTask.roleId + " #" + originalOwner.ownerTask.taskId,
+      originalOwner.paths.join("、"), originalOwner.reason] : []),
+    ...(review ? [review] : proposed ? [t("main.durableWorkflow.blocker.criteriaScopeRevision", {
       requirements: proposed.requirementIds.join("、"), paths: proposed.paths.join("、"),
     })] : []),
   ].join("\n");
@@ -615,6 +632,7 @@ export async function presentBlockedScopeCard(input: {
   const preparation = scope.a12bPrepareKey && view.acceptanceWorkspace?.preparation?.prepareKey === scope.a12bPrepareKey
     ? view.acceptanceWorkspace.preparation : undefined;
   const evidence = scope.evidenceAuditKey ? view.evidenceAudit : undefined;
+  const evidenceReviewOnly = !!scope.evidenceAuditKey && scope.evidenceCompromise?.reviewOnly === true;
   const confirmation = disposition?.confirmation === "stop" || preparation?.confirmation === "stop";
   const exhausted = exhaustedA11Retest(disposition);
   const wait = explicit && !exhausted && scope.decision?.option === "wait" ? scope.decision : undefined;
@@ -709,7 +727,9 @@ export async function presentBlockedScopeCard(input: {
         step: view.stepName, attempt: view.attempt, path: scope.document.path, sha256: scope.document.sha256,
       }) + (scope.candidateOid ? t("main.durableWorkflow.blocker.candidateCommit", { candidate: scope.candidateOid }) : "")
         + (assessment ? `\n${roleText.dispatch.assessmentDispositionReportLabel} ${assessment.reportDocument.path} (${assessment.reportDocument.sha256})\n` : "");
-      const replyHint = replyBinding ? `\n等待期间可在当前项目幕僚输入框输入 ${BLOCKED_SCOPE_REPLY_COMMAND}。` : "";
+      const replyHint = !replyBinding ? "" : evidenceReviewOnly
+        ? "\n也可选择直接回复，给当前责任方留言。"
+        : `\n等待期间可在当前项目幕僚输入框输入 ${BLOCKED_SCOPE_REPLY_COMMAND}。`;
       if (disposition) return basis + [
         ...(wait ? ["\n原处置：保留原标准并等待。\n"] : []),
         t("main.durableWorkflow.blocker.a11BlockedWorkItem", {
@@ -751,14 +771,16 @@ export async function presentBlockedScopeCard(input: {
         ...(customerOnly ? { customerOnly: true } : {}),
         host: !customerOnly && executeDecision ? {
         execute: (context, ...args) => executeDecision({
-          ...context, request: { ...context.request, question: title(workflowDecisionT) },
+          ...context, request: { ...context.request, question: title(workflowDecisionT),
+            ...(evidenceReviewOnly ? { options: context.request.options.filter(option => option.id !== BLOCKED_SCOPE_REPLY_OPTION) } : {}) },
         }, ...args),
         prepare: async () => {
           if (!await materialsCurrent()) throw new Error(roleText.blocker.decisionEvidenceChanged);
           const documents = assessment ? [scope.document, assessment.reportDocument] : [scope.document];
           return { baseDigest: digest, isCurrent: materialsCurrent, evidenceRefs: documents.map(file => ({ ...file, snapshotId: digest })),
             context: JSON.stringify({ reason: scope.reason, origin: scope.origin, preview: preview(workflowDecisionT),
-              options: replyBinding ? [...options, replyOption] : options }) };
+              options: replyBinding && !evidenceReviewOnly ? [...options, replyOption] : options,
+              ...(evidenceReviewOnly ? { guidance: roleText.dispatch.evidenceReviewOnlyDelegatedGuidance } : {}) }) };
         },
       } : undefined },
       persistWorkflowDecision: async (answer, delegated, isMainFrameCurrent) => {
@@ -769,7 +791,7 @@ export async function presentBlockedScopeCard(input: {
           ? options.find(item => item.id === answer.selected[0])?.id : undefined;
         const replay = () => !delegated && replyText !== undefined && currentScope()?.reply?.requestId === requestId;
         const authorized = () => sourceCurrent() && (current() || replay());
-        if ((!option && replyText === undefined) || customerOnly && delegated || !authorized()
+        if ((!option && replyText === undefined) || delegated && (customerOnly || evidenceReviewOnly && replyText !== undefined) || !authorized()
           || !replay() && !await materialsCurrent() || !authorized()) {
           return { ok: false, stale: !current(), message: mainT("main.durableWorkflow.blocker.validProjectOptionRequired") };
         }

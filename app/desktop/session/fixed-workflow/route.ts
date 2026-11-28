@@ -32,7 +32,7 @@ import type { RoleDispatchPurpose } from "../../../../src/model/role.ts";
 import type { DurableBlockedScopeReply, DurableCapabilityEvent, DurableDispatchDetails, DurableEffectIntent, DurableEvidenceRef, DurableFact, DurablePendingTask, DurableProjection, DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { isRuntimeKind } from "../../runtime-config.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice } from "../../durable-workflow.ts";
-import { b3EvidenceDelivery, blockedScopeReplyDeliveryCurrent, closeDesktopGraphCard, evidenceOperatorBinding, evidenceOperatorInstructions, evidenceRouteDelivery, graphEventAddress, graphTaskProfile, pendingDeliveryBlocksQueue, preflightDesktopEnvironmentOwner, preflightDesktopImplementationOwner, preflightDesktopReviewer, requestEvidenceCollectionFromTurn, requestOperationsChild, workflowRoleDuty, workflowTaskBindingMatches, workflowTaskEffectMatches } from "../../durable-workflow-a.ts";
+import { b3EvidenceDelivery, blockedScopeReplyDeliveryCurrent, closeDesktopGraphCard, evidenceOperatorBinding, evidenceOperatorInstructions, evidenceRevisionDispositionKey, evidenceRouteDelivery, graphEventAddress, graphTaskProfile, pendingDeliveryBlocksQueue, preflightDesktopEnvironmentOwner, preflightDesktopImplementationOwner, preflightDesktopReviewer, requestEvidenceCollectionFromTurn, requestOperationsChild, workflowRoleDuty, workflowTaskBindingMatches, workflowTaskEffectMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard } from "../../durable-document-revision.ts";
 import { closeBlockedScopeCard, desktopVerificationPreflight, retireStaleBlockedScopeCard } from "../../durable-blocked-routing.ts";
 import { assessmentHasEnvironmentFact, mirrorAcceptanceEnvironmentClosures } from "../../durable-acceptance-environment.ts";
@@ -547,7 +547,10 @@ export class FixedWorkflowRoute {
         ...(assignmentTaskId ? { taskId: assignmentTaskId } : {}) }, false);
       if (!opened.ok || !shouldQueue()) return;
     }
+    const recoveryDispositionKey = sourceRoleId === "application" && task?.roleId === roleId && task.taskId === (assignmentTaskId ?? taskId)
+      ? evidenceRevisionDispositionKey(store.lookup(ref), key, task) : undefined;
     durable.registerDelivery(projectRoot, clientMessageId, {
+      ...(recoveryDispositionKey ? { recoveryDispositionKey } : {}),
       ref, roleId, runtime, assignmentTaskId, workflowOwnedDispatch: projection.workflowOwnedDispatch,
       selectionId: this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId,
       intent: {

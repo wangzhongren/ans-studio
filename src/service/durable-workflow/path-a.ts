@@ -317,6 +317,11 @@ export function activeAssessmentRetry(ledger: DurableLedger, value: StoredInstan
 }
 
 export function implementationPreparationRepair(ledger: DurableLedger, value: StoredInstance): DurableAcceptancePreparationRework | undefined {
+  const evidenceKey = value.graph?.proofs['evidence-file-rework'];
+  const evidence = evidenceKey ? ledger.fact(value.ref.instanceId, evidenceKey) : undefined;
+  if (evidence?.receipt.state === 'consumed' && evidence.fact.kind === 'capability-event'
+    && evidence.fact.event.input.kind === 'evidence-audit-blocked' && evidence.fact.stepId === value.stepId
+    && evidence.fact.attempt + 1 === value.attempt) return evidence.fact.event.input.scope.evidenceRework;
   const assessment = activeAssessmentRetry(ledger, value);
   if (assessment?.kind === 'rework') return assessment.rework;
   const retry = acceptancePreparationReworkStep(value, 'assess');
@@ -618,6 +623,7 @@ function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, ba
     ...(!collector && resumed?.scope.evidenceRoute ? { route: { ...resumed.scope.evidenceRoute,
       requestId: resumed.scope.binding.requestId, parentTask: resumed.scope.origin.task } } : {}),
     collector: collector?.task, auditTask: auditor?.task, records, missing, writePaths: collector?.evidenceWorkOrder?.writePaths ?? [],
+    ...(value.recovery || collector?.evidenceWorkOrder?.approvedArtifacts ? { reuseOnly: true as const } : {}),
     ...(handback ? { handback } : {}) };
 }
 
@@ -1244,7 +1250,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
           && disposition?.observation.indexDigest === recovery.intent.expected?.beforeIndex)
         || preparation && (!equal(preparing, preparation.effect) || preparing?.state === 'claimed'
           || decision.option === 'rework' && (!preparation.rework || preparing?.state === 'unknown'))
-        || decision.option === 'rework' && !preparation
+        || decision.option === 'rework' && !preparation && !scope.evidenceRework
         || key !== 'blocked-scope-decided:' + decision.requestId || decision.requestId !== scope.binding.requestId
         || decision.generation !== scope.binding.generation || decision.digest !== scope.binding.digest
         || !scope.options.some(option => option.id === decision.option)
@@ -1376,6 +1382,17 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         || key !== 'blocked-scope-resumed:' + input.requestId) return fail('workflow-blocked-scope-stale', '恢复未匹配当前实际决定。');
       if (scope.evidenceAuditKey) {
         if (input.evidenceAction !== scope.decision.option) return fail('workflow-blocked-scope-stale', '证据处置与已批准选择不符。');
+        if (input.evidenceAction === 'rework' && scope.evidenceRework && equal(input.evidence, scope.document)) {
+          const owner = state.tasks.find(task => sameTask(task.task, scope.evidenceRework!.ownerTask));
+          const audit = evidenceAuditProjection(ledger, instance);
+          const collector = audit?.collector && state.tasks.find(task => sameTask(task.task, audit.collector!));
+          if (step.action !== 'operations-implementation' || owner?.outcome !== 'accepted' || !owner.workOrder
+            || owner.workOrder.digest !== scope.evidenceRework.workOrderDigest || audit?.basis.candidateOid !== scope.evidenceRework.sourceCandidateOid
+            || !collector || collector.state !== 'reported' || !collector.evidenceWorkOrder)
+            return fail('workflow-blocked-scope-stale', '原获批缺文件属主、工单或候选已变化。');
+          collector.state = collector.outcome = 'rework';
+          break;
+        }
         if (input.evidenceAction === 'route' && scope.evidenceRoute && equal(input.evidence, scope.document)) {
           const audit = evidenceAuditProjection(ledger, instance);
           const child = audit?.collector && state.tasks.find(task => sameTask(task.task, audit.collector!));
@@ -1916,6 +1933,13 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
     }
     const renewed = blocked.resumePending && find('blocked-scope-resumed');
     if (renewed && !busy()) {
+      if (renewed.fact.event.input.kind === 'blocked-scope-resumed' && renewed.fact.event.input.evidenceAction === 'rework'
+        && blocked.evidenceRework && blocked.evidenceAuditKey) {
+        graph.proofs['evidence-file-rework'] = 'evidence-audit-blocked:' + blocked.evidenceAuditKey;
+        graph.proofs.implementationTip = blocked.evidenceRework.sourceCandidateOid;
+        const routed = ledger.fact(id, graph.proofs['evidence-file-rework']);
+        if (routed?.receipt.state === 'pending') consume(ledger, id, routed);
+      }
       consume(ledger, id, renewed);
       instance.attempt++;
       changeStep(instance, instance.stepId, renewed.fact.key);

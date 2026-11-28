@@ -277,6 +277,7 @@ export interface DurableEvidenceAuditProjection {
   missing: readonly DurableEvidenceCollectionMissing[];
   writePaths: readonly string[];
   handback?: DurableEvidenceCollectionHandback;
+  reuseOnly?: true;
   legacy?: true;
   historicalCompletion?: true;
   route?: DurableEvidenceAuditRoute & { requestId: string; parentTask: DurableTaskBinding };
@@ -683,7 +684,7 @@ export type DurableCapabilityInput =
   | { kind: 'blocked-scope-decided'; decision: DurableBlockedScopeDecisionInput }
   | { kind: 'blocked-scope-replied'; reply: DurableBlockedScopeReply }
   | { kind: 'blocked-scope-resumed'; requestId: string; evidence: DurableEvidenceRef; verificationCapabilities?: DurableVerificationCapabilitySnapshot;
-    evidenceAction?: 'route' | 'compromise' }
+    evidenceAction?: 'route' | 'compromise' | 'rework' }
   | { kind: 'acceptance-preparation-observed'; observation: DurableAcceptancePreparationObservation }
   | { kind: 'evidence-collection-dispatched'; workOrder: DurableEvidenceWorkOrder }
   | { kind: 'evidence-collection-handback-rejected'; task: DurableTaskBinding; handback: DurableEvidenceCollectionHandbackBinding }
@@ -1101,7 +1102,9 @@ export interface DurableBlockedRoutingProjection {
   a12bPrepareKey?: string;
   evidenceAuditKey?: string;
   evidenceRoute?: DurableEvidenceAuditRoute;
-  evidenceCompromise?: { requirementIds: readonly string[]; paths: readonly string[] };
+  evidenceRework?: DurableAcceptancePreparationRework;
+  evidenceCompromise?: { requirementIds: readonly string[]; paths: readonly string[]; reviewOnly?: true;
+    reasons?: readonly DurableEvidenceCollectionMissing[] };
 }
 
 export interface DurableA11GitObservation {

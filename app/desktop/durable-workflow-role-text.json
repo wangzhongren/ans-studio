@@ -357,6 +357,13 @@
       "",
       "\n请核对真实证据后使用 close_created_task。若运营完成实施核验，请用 submit_report 回交实施依据。"
     ],
+    "evidenceOriginalOwnerRepair": "在既有批准路径内，由原属主补齐候选文件。原任务",
+    "evidenceReviewOnlyDisposition": "申请原签发标准的正式修订。请在原处置入口提交这些真实缺项，由原独立质检提出可审查的替代证据或范围候选，随后等待原文件批准、重新签发与独立审计。已保存的执行回执只引用原实际观察，不重复运行测试。此次处置不授予生产文件写入或 Git 提交权限。",
+    "evidenceReviewOnlyRevisionAuthor": "\n请仅用 submit_document_revision 提交本次原标准修订候选。已保存的原实际执行仅供引用，不重新运行测试，不修改候选文件。",
+    "evidenceReviewOnlyMissingPaths": "签发标准要求的当前缺失路径",
+    "evidenceReviewOnlyNoApprovedAlternative": "当前申请没有已核准的替代证据。",
+    "evidenceReviewOnlyCandidateWriteScope": "取证工单不授权补写候选文件或作 Git 提交。候选补齐须交具有原批准路径写域的属主。",
+    "evidenceReviewOnlyDelegatedGuidance": "需要变更签发标准时，选择现有的申请正式修订选项，由原质检提出候选并等待原审批。保留原执行事实和批准。",
     "evidenceCompromiseReissueInstruction": [
       "拟调整验收条目 ",
       "，可核对的候选原件 ",
@@ -547,6 +554,7 @@
       "本次批准换路的实际来源，请以原样 JSON 逐项引用：",
       "。"
     ],
+    "reuseSavedEvidenceCollection": "本工单仅复用已保存且与当期要求匹配的执行回执及已核准证据。不运行命令或后台任务，不重复测试；无法引用的要求逐条明确报告缺项。",
     "referenceImplementationExecution": "以下为同一候选实施回交中可引用的实际执行证据。逐项核对对应行为后，以该 JSON 登记到正式回交。",
     "evidenceOrderNoWriteScope": "本次无证据文件写域",
     "evidenceOrderWriteScope": [
@@ -568,7 +576,7 @@
     "evidenceHandbackDeliveryUncertain": "补交送达已进入执行边界，无法核对唯一实际回合。",
     "evidenceHandbackReportMissing": "补交回合已结束，缺少唯一可核验的正式回交。",
     "evidenceHandbackScopeRetired": "补交所绑定的工单、候选、签发标准或取证代次已变化。",
-    "recoveredEvidenceDispositionShellDenied": "当前回合仅处理恢复后的取证缺项。请复用已保存的回执，按原处置入口说明缺项。本回合不能执行命令或启动后台任务。",
+    "recoveredEvidenceDispositionShellDenied": "当前回合仅处理取证缺项或原验收标准修订。请复用已保存的回执，按原处置入口说明缺项。本回合不能执行命令或启动后台任务。",
     "evidenceHandbackWriteForbidden": "当前取证补交回合仅接受正式报告和已批准证据的读取，不能写入或操作 Git。",
     "reportEvidenceCollection": "使用 submit_report 正式回交。文件证据继续逐项填写 JSON {\"requirementId\":\"条目\",\"path\":\"真实相对路径\",\"source\":\"candidate-file\"}，候选提交证据（例如 AC-14）由应用从真实 Git 候选自动生成。请删除所有 source=candidate-commit 的自报条目。行为测试使用 {\"requirementId\":\"条目\",\"source\":\"task-command\",\"path\":\"\",\"receiptId\":\"应用真实回执号\",\"case\":\"实际通过的测试名称\"}。同一条目和来源有多项签发行为时，逐项写原 behavior 并使用可核对的通过用例。经批准的构建继续绑定实际执行和产物。缺项填写 {\"requirementId\":\"条目\",\"reason\":\"实际缺项\"}。",
     "reviewEvidenceTaskReport": [

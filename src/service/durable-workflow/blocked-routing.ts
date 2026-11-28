@@ -404,12 +404,14 @@ function activeBlockedScope(ledger: DurableLedger, value: StoredInstance): Durab
     return { ...scope, ...(decision?.kind === 'blocked-scope-decided' ? { decision: decision.decision } : {}) };
   }
   const audit = rows.findLast(row => row.kind === 'evidence-audit-blocked' && row.scope.origin.entry === value.entry);
-  if (audit?.kind === 'evidence-audit-blocked' && rows.some(row => row.kind === 'blocked-scope-resumed'
-    && row.requestId === audit.scope.binding.requestId && row.evidenceAction)) return undefined;
+  const resumedEvidence = audit?.kind === 'evidence-audit-blocked' ? rows.find(row => row.kind === 'blocked-scope-resumed'
+    && row.requestId === audit.scope.binding.requestId && row.evidenceAction) : undefined;
+  if (resumedEvidence?.kind === 'blocked-scope-resumed' && resumedEvidence.evidenceAction !== 'rework') return undefined;
   if (audit?.kind === 'evidence-audit-blocked' && !rows.some(row => row.kind === 'evidence-collection-recorded'
     && row.basis.candidateOid === audit.basis.candidateOid && row.basis.generation > audit.basis.generation)) {
     const decision = rows.find(row => row.kind === 'blocked-scope-decided' && row.decision.requestId === audit.scope.binding.requestId);
-    return { ...audit.scope, ...(decision?.kind === 'blocked-scope-decided' ? { decision: decision.decision } : {}) };
+    return { ...audit.scope, ...(decision?.kind === 'blocked-scope-decided' ? { decision: decision.decision } : {}),
+      ...(resumedEvidence ? { resumePending: true as const } : {}) };
   }
   if (!blockedRoutingEnabled(value)) return;
   const preparation = acceptancePreparationObservation(ledger, value);
@@ -618,19 +620,25 @@ export function blockedScopeEvent(input: DurableCapabilityEvent['input']): boole
 }
 
 export function newEvidenceAuditScope(value: StoredInstance, task: DurableTaskBinding, basis: import('../../model/durable-workflow.ts').DurableEvidenceAuditBasis,
-  reason: string, actions: Pick<DurableBlockedRoutingProjection, 'evidenceRoute' | 'evidenceCompromise'> = {}): DurableBlockedRoutingProjection {
+  reason: string, actions: Pick<DurableBlockedRoutingProjection, 'evidenceRoute' | 'evidenceCompromise' | 'evidenceRework'> = {}): DurableBlockedRoutingProjection {
   const original = newBlockedScope(value, task, basis.standard, reason, basis.candidateOid, undefined, false);
   const step = value.definition.steps[value.stepId];
   const stopId = step && 'action' in step ? step.on?.blocked ?? ('onFailure' in step ? step.onFailure : undefined) : undefined;
   const target = stopId ? value.definition.steps[stopId] : undefined;
   const retryEvidence = assessmentDispositionEnabled(value) && !!value.graph?.proofs['assessment-disposition'];
-  const options = retryEvidence && !actions.evidenceCompromise ? []
-    : original.options.filter(option => option.id !== 'stop' || target && 'terminal' in target && ['blocked', 'stopped'].includes(target.terminal));
-  if (actions.evidenceRoute && !retryEvidence) options.unshift({ id: 'route', label: '换用已核实的取证来源', impact: '在同一候选和签发标准下，由原授权属主重新取证。来源：'
+  const options = retryEvidence && !actions.evidenceCompromise && !actions.evidenceRework ? []
+    : original.options.filter(option => (option.id !== 'wait' || !actions.evidenceCompromise?.reviewOnly && !actions.evidenceRework)
+      && (option.id !== 'stop' || target && 'terminal' in target && ['blocked', 'stopped'].includes(target.terminal)));
+  if (actions.evidenceRoute && (!retryEvidence || activeAction(value) === 'operations-implementation')) options.unshift({ id: 'route', label: '换用已核实的取证来源', impact: '在同一候选和签发标准下，由原授权属主核对并提交已有证据。来源：'
     + actions.evidenceRoute.artifacts.map(artifact => artifact.path || artifact.receiptId).join('、') });
-  if (actions.evidenceCompromise) options.unshift({ id: 'compromise', label: '申请调整签发要求', impact: '原条目 '
-    + actions.evidenceCompromise.requirementIds.join('、') + ' 改用可核候选文件时，当前无法实证的行为仍缺原执行证明。提议参考 '
-    + actions.evidenceCompromise.paths.join('、') + '，需经原文件修订审批并重新审计。' });
+  if (actions.evidenceRework) options.unshift({ id: 'rework', label: '派原属主补齐签发文件',
+    impact: '仅派 ' + actions.evidenceRework.ownerTask.roleId + ' 在原获批写域补齐 ' + actions.evidenceRework.paths.join('、')
+      + '。按原工单、候选提交和验收门禁核验。' });
+  const compromise = actions.evidenceCompromise;
+  if (compromise) options.unshift({ id: 'compromise', label: '申请调整签发要求', impact: compromise.reviewOnly
+    ? '请原运营发起原签发标准的正式审查，由原签发属主说明各缺项拟调整的来源、范围和影响，再经原文件批准。现有签发条件及缺项继续有效。'
+    : '原条目 ' + compromise.requirementIds.join('、') + ' 改用可核候选文件时，当前无法实证的行为仍缺原执行证明。提议参考 '
+      + compromise.paths.join('、') + '，需经原文件修订审批并重新审计。' });
   const evidenceAuditKey = digest(stableJson([value.ref, original.origin, basis, reason, options, actions]));
   return { ...original, ...actions, options, evidenceAuditKey,
     binding: { requestId: 'workflow-blocked-scope:' + evidenceAuditKey, digest: evidenceAuditKey, generation: basis.generation } };

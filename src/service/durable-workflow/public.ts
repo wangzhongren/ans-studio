@@ -2174,7 +2174,7 @@ export class DurableWorkflowService {
     const value = this.#find(ref), observation = input.observation;
     const audit = value && evidenceAuditProjection(this.#ledger, value);
     const invalid = () => fail('evidence-execution-unverified', '缺当前受控命令、实际批准、进程结算或写入核验。');
-    if (!value || !audit || audit.handback || !sameTask(audit.collector, input.task) || !isCurrent() || observation.roleId !== input.task.roleId
+    if (!value || !audit || audit.reuseOnly || audit.handback || !sameTask(audit.collector, input.task) || !isCurrent() || observation.roleId !== input.task.roleId
       || relative(value.projectRoot, observation.cwd) || !validKey(observation.reviewedBy) || !validKey(observation.toolCallId)
       || !implementationTestCommand(observation.argv) || !audit.requirements.some(req => req.source === 'task-command' && req.capability === 'module-shell')
       || !implementationTransportMatches(observation, true) || observation.strictAudit?.status !== 'passed' || !hashValid(observation.strictAudit.digest) || !observation.writeAuditPassed
@@ -2349,7 +2349,51 @@ export class DurableWorkflowService {
       isCurrent, { task: input.parentTask, originId: input.originId });
   }
 
-  async #evidenceBlockerActions(value: StoredInstance, audit: DurableEvidenceAuditProjection): Promise<Pick<DurableBlockedRoutingProjection, 'evidenceRoute' | 'evidenceCompromise'>> {
+  async #evidenceFileRework(value: StoredInstance, audit: DurableEvidenceAuditProjection,
+    missing: readonly DurableEvidenceAuditProjection['missing'][number][]): Promise<DurableAcceptancePreparationRework | undefined> {
+    const aggregate = implementationAggregate(this.#ledger, value);
+    if (!aggregate || aggregate.tipOid !== audit.basis.candidateOid) return;
+    const items = implementationItems(value);
+    const plan = currentVerificationPlan(this.#ledger, value);
+    if (!plan) return;
+    const facts = this.listCapabilityEvents(value.ref).filter(row => row.receipt.state !== 'ignored');
+    const resumed = new Set(facts.flatMap(({ event }) => event.input.kind === 'blocked-scope-resumed' && event.input.evidenceAction === 'rework'
+      ? [event.input.requestId] : []));
+    const attempted = new Set(facts.flatMap(({ event }) => event.input.kind === 'evidence-audit-blocked'
+      && resumed.has(event.input.scope.binding.requestId) ? event.input.scope.evidenceRework?.paths ?? [] : []));
+    for (const requirement of audit.requirements.filter(item => item.source === 'candidate-file'
+      && missing.some(gap => gap.requirementId === item.id))) {
+      for (const path of requirement.paths ?? []) {
+        if (!safePath(path) || attempted.has(path)) continue;
+        const covering = (root: string) => path === root || root.endsWith('/') && path.startsWith(root);
+        const owners = items.filter(item => item.paths.some(covering));
+        if (owners.length !== 1) continue;
+        const item = owners[0]!;
+        if (plan.requirements.some(row => row.stage === 'A11' && row.workItemId === item.id && row.capability === 'module-shell')) continue;
+        const accepted = aggregate.entries.find(entry => entry.workItemId === item.id);
+        if (!accepted) continue;
+        const child = value.graph?.tasks.find(task => task.taskId === accepted.taskId && task.roleId === item.roleId
+          && task.outcome === 'accepted' && task.report?.key === accepted.reportKey && task.commitOid === accepted.commitOid
+          && task.workOrder && equal(task.workOrder.standard, audit.basis.standard) && task.workOrder.paths.some(covering));
+        if (!child?.workOrder || !this.#ledger.effects(value.ref.instanceId).some(effect => effect.intent.kind === 'task-commit'
+          && effect.state === 'succeeded' && sameTask(effect.intent.task, child.task) && effect.intent.expected?.branch === audit.basis.branch
+          && effect.result?.result?.oid === child.commitOid)) continue;
+        const read = (...args: string[]) => gitRead(value.projectRoot, ['--no-optional-locks', ...args]);
+        const destination = join(value.projectRoot, path);
+        const missingOnDisk = await lstat(destination).then(() => false, (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
+        if (!missingOnDisk || await realpath(dirname(destination)).catch(() => undefined) !== dirname(destination)
+          || await read('ls-tree', '--full-tree', '-z', audit.basis.candidateOid, '--', ':(literal)' + path)) continue;
+        const ignored = await read('check-ignore', '--no-index', '--', path).then(() => true,
+          (error: { code?: string | number }) => error.code !== 1);
+        if (ignored) continue;
+        return { sourceCandidateOid: audit.basis.candidateOid, ownerTask: child.task, workItemId: item.id,
+          workOrderDigest: child.workOrder.digest, paths: [path], writeEffectKeys: [],
+          inherited: aggregate.entries.filter(entry => entry.workItemId !== item.id), reason: requirement.id + ' 缺候选中已签发的文件 ' + path + '。' };
+      }
+    }
+  }
+
+  async #evidenceBlockerActions(value: StoredInstance, audit: DurableEvidenceAuditProjection): Promise<Pick<DurableBlockedRoutingProjection, 'evidenceRoute' | 'evidenceCompromise' | 'evidenceRework'>> {
     const review = activeAssessmentRetry(this.#ledger, value);
     if (review?.kind === 'scope' && review.scopeRevision && sameAuditBasis(review.basis, audit.basis)) {
       const revision = await this.#assessmentScopeRevision(value, audit, review.scopeRevision.requirementIds);
@@ -2380,19 +2424,50 @@ export class DurableWorkflowService {
       }
       const unique = [...new Map(artifacts.map(artifact => [stableJson(artifact), artifact])).values()];
       const unresolved = missingAuditEvidence(audit.requirements, [...audit.records, ...verified]);
-      if (unique.length && !unresolved.length && !currentFacts.some(({ event }) => event.kind === 'evidence-audit-blocked'
+      const operations = activeAction(value) === 'operations-implementation';
+      const evidenceRoute = unique.length && (operations || !unresolved.length) && !currentFacts.some(({ event }) => event.kind === 'evidence-audit-blocked'
         && sameAuditBasis(event.basis, audit.basis) && equal(event.scope.evidenceRoute?.artifacts, unique)
         && currentFacts.some(row => row.event.kind === 'blocked-scope-resumed' && row.event.evidenceAction === 'route'
-          && row.event.requestId === event.scope.binding.requestId))) {
-        return { evidenceRoute: { roleId: audit.collectorRoleId, artifacts: unique, fromGeneration: audit.basis.generation } };
-      }
+          && row.event.requestId === event.scope.binding.requestId))
+        ? { roleId: audit.collectorRoleId, artifacts: unique, fromGeneration: audit.basis.generation } : undefined;
+      const evidenceRework = operations ? await this.#evidenceFileRework(value, audit, unresolved).catch(() => undefined) : undefined;
+      const available = { ...(evidenceRoute ? { evidenceRoute } : {}), ...(evidenceRework ? { evidenceRework } : {}) };
       const standardOwner = value.graph?.flowId
         ? documentRevisionOwner(audit.basis.standard.path, value.graph.flowId, value.graph.expectedRoles ?? []) : undefined;
       const standard = value.graph?.tasks.find(task => task.outcome === 'accepted' && task.task.stage === 'A12a' && task.roleId === 'verifier'
         && task.documents?.some(document => equal(document, audit.basis.standard)));
-      if (!unresolved.length || standardOwner?.kind !== 'criteria' || !standard || !documentRevisionEnabled(value)) return {};
+      const reviewItems = evidenceRoute ? unresolved : audit.missing;
+      if (!reviewItems.length || standardOwner?.kind !== 'criteria' || !standard || !documentRevisionEnabled(value)) return available;
+      if (operations) {
+        const parent = value.graph?.tasks.find(task => task.stepId === value.stepId && task.attempt === value.attempt
+          && task.capability === 'operations-implementation' && !task.workItemId && !task.evidenceWorkOrder
+          && !task.outcome && collector.evidenceWorkOrder && sameTask(task.task, collector.evidenceWorkOrder.parentTask));
+        const proof = value.graph?.proofs['standard-open'];
+        const closure = proof ? this.#ledger.fact(value.ref.instanceId, proof) : undefined;
+        const signed = closure?.receipt.state === 'consumed' && closure.fact.kind === 'capability-event' ? closure.fact.event : undefined;
+        if (!parent || signed?.input.kind !== 'task-closed' || signed.input.outcome !== 'accepted' || signed.flowId !== value.graph?.flowId
+          || !sameTask(signed.input.task, standard.task) || !signed.input.documents?.some(ref =>
+            equal(effectiveRevisionEvidence(value, ref), audit.basis.standard))) return available;
+        const paths = new Set<string>();
+        const production = implementationItems(value);
+        const reasons = reviewItems.map(item => {
+          const signedPaths = new Set(audit.requirements.filter(requirement => requirement.id === item.requirementId
+            && requirement.source === 'candidate-file').flatMap(requirement => requirement.paths ?? []));
+          const notes = [...signedPaths].map(path => {
+            paths.add(path);
+            const owners = [...new Set(production.filter(work => work.paths.some(root => path === root || root.endsWith('/') && path.startsWith(root)))
+              .map(work => work.roleId))];
+            return owners.length === 1 ? '签发路径「' + path + '」的现有获批实现属主为 ' + owners[0] + '。'
+              : owners.length > 1 ? '签发路径「' + path + '」的获批实现属主不唯一。'
+                : '签发路径「' + path + '」不在现有获批候选写域，原取证工单的非 Git 写域无法补入候选。';
+          });
+          return { requirementId: item.requirementId, reason: [item.reason, ...notes].join(' ') };
+        });
+        return { ...available, evidenceCompromise: { requirementIds: reviewItems.map(item => item.requirementId),
+          paths: [...paths].sort(), reviewOnly: true, reasons } };
+      }
       const compromisePaths = new Set<string>();
-      for (const missing of unresolved) {
+      for (const missing of reviewItems) {
         const proposed = audit.requirements.filter(requirement => requirement.id === missing.requirementId).flatMap(requirement => requirement.paths ?? []);
         if (!proposed.length) return {};
         for (const path of new Set(proposed)) {
@@ -2401,7 +2476,7 @@ export class DurableWorkflowService {
           compromisePaths.add(path);
         }
       }
-      return { evidenceCompromise: { requirementIds: unresolved.map(item => item.requirementId), paths: [...compromisePaths] } };
+      return { evidenceCompromise: { requirementIds: reviewItems.map(item => item.requirementId), paths: [...compromisePaths] } };
     } catch { return {}; }
   }
 
@@ -2431,7 +2506,8 @@ export class DurableWorkflowService {
       const scope = blockedRoutingProjection(this.#ledger, value);
       if (!scope?.evidenceAuditKey || scope.decision && scope.decision.option !== 'wait') return ok(current);
       const actions = await this.#evidenceBlockerActions(value, current);
-      if (equal(actions.evidenceRoute, scope.evidenceRoute) && equal(actions.evidenceCompromise, scope.evidenceCompromise)) return ok(current);
+      if (equal(actions.evidenceRoute, scope.evidenceRoute) && equal(actions.evidenceCompromise, scope.evidenceCompromise)
+        && equal(actions.evidenceRework, scope.evidenceRework)) return ok(current);
       const basis = { ...current.basis, generation: current.basis.generation + 1 };
       if (actions.evidenceRoute) actions.evidenceRoute = { ...actions.evidenceRoute, fromGeneration: basis.generation };
       const update = newEvidenceAuditScope(value, scope.origin.task, basis, scope.reason, actions);
@@ -2439,7 +2515,9 @@ export class DurableWorkflowService {
         { kind: 'evidence-audit-blocked', basis, task: scope.origin.task, scope: update, missing: current.missing, observation: true },
         () => { const live = this.#find(ref); return !!live && blockedRoutingProjection(this.#ledger, live)?.binding.digest === scope.binding.digest; });
       const live = this.#find(ref);
-      return stored.ok && live ? ok(evidenceAuditProjection(this.#ledger, live)) : stored.ok ? ok(current) : stored;
+      if (live && (stored.ok || blockedRoutingProjection(this.#ledger, live)?.binding.requestId === update.binding.requestId))
+        return ok(evidenceAuditProjection(this.#ledger, live));
+      return stored.ok ? ok(current) : stored;
     }
     if (current || evidenceAuditConfiguration(value) || value.status !== 'waiting') return ok(current);
     if (action === 'operations-environment-recovery' || action === 'open-environment-recovery') {
@@ -2908,10 +2986,11 @@ export class DurableWorkflowService {
       if (!scope.options.some(option => option.id === decision.option)) return fail('workflow-blocked-scope-stale', '冻结节点没有本决定的现行出口。');
       const audit = evidenceAuditProjection(this.#ledger, value);
       if (!audit || scope.binding.generation !== audit.basis.generation) return fail('workflow-blocked-scope-stale', '已换代的证据卡无法结算。');
-      if (decision.option === 'route' || decision.option === 'compromise') {
+      if (decision.option === 'route' || decision.option === 'compromise' || decision.option === 'rework') {
         const available = await this.#evidenceBlockerActions(value, audit);
-        if (decision.option === 'route' ? !scope.evidenceRoute || !equal(available.evidenceRoute, scope.evidenceRoute)
-          : !scope.evidenceCompromise || !equal(available.evidenceCompromise, scope.evidenceCompromise)) {
+        const expected = decision.option === 'route' ? scope.evidenceRoute : decision.option === 'rework' ? scope.evidenceRework : scope.evidenceCompromise;
+        const checked = decision.option === 'route' ? available.evidenceRoute : decision.option === 'rework' ? available.evidenceRework : available.evidenceCompromise;
+        if (!expected || !equal(checked, expected)) {
           return fail('workflow-blocked-scope-stale', '本次实际取证路线或拟调整依据已变化。');
         }
       }
@@ -2986,6 +3065,13 @@ export class DurableWorkflowService {
         if (!audit || !scope.evidenceRoute || !equal((await this.#evidenceBlockerActions(value, audit)).evidenceRoute, scope.evidenceRoute)) return insufficient();
         return this.#submitAuditEvent(value, 'blocked-scope-resumed:' + requestId,
           { kind: 'blocked-scope-resumed', requestId, evidence, evidenceAction: 'route' }, isCurrent);
+      }
+      if (scope.evidenceAuditKey && scope.decision.option === 'rework' && scope.evidenceRework) {
+        const audit = evidenceAuditProjection(this.#ledger, value);
+        if (!audit || !equal((await this.#evidenceBlockerActions(value, audit)).evidenceRework, scope.evidenceRework)
+          || !(await this.#verifyImplementationAuthority(value)).ok) return insufficient();
+        return this.#submitAuditEvent(value, 'blocked-scope-resumed:' + requestId,
+          { kind: 'blocked-scope-resumed', requestId, evidence, evidenceAction: 'rework' }, isCurrent);
       }
       if (scope.decision.option === 'revise' || scope.decision.option === 'compromise' && scope.evidenceCompromise) {
         const revision = documentRevisionProjection(value);

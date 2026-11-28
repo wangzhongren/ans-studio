@@ -6,9 +6,9 @@ import type { WorkflowStage } from "../../../../src/model/runtime.ts";
 import type { RuntimeKind } from "../../../../src/common/shared/runtime-shared.ts";
 import { evidenceHandbackModelKey, type DurableAssessmentDisposition, type DurableDispatchDetails, type DurableEvidenceRef, type DurablePendingTask, type DurableProjection, type DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice, workspacePreparationSummary } from "../../durable-workflow.ts";
-import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, evidenceCollectionHandbackDelivery, evidenceOperatorInstructions, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
+import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, evidenceCollectionHandbackDelivery, evidenceOperatorInstructions, evidenceRevisionDispositionKey, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../durable-document-revision.ts";
-import { BLOCKED_SCOPE_REPLY_COMMAND, desktopVerificationPreflight, holdDesktopUnavailableAssessment, preflightDesktopA11IsolatedRecovery, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
+import { BLOCKED_SCOPE_REPLY_COMMAND, desktopVerificationPreflight, evidenceReviewOnlyExplanation, holdDesktopUnavailableAssessment, preflightDesktopA11IsolatedRecovery, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
 import { acceptanceEnvironmentTask, confirmAcceptanceEnvironmentAssessment, recoveryWakeKey } from "../../durable-acceptance-environment.ts";
 import { closeDesktopAcceptanceWorkspace, verifyDesktopAcceptanceWorkspaceEvidence } from "../../durable-acceptance-workspace.ts";
 import type { SessionManagerDeps } from "../contracts/deps.ts";
@@ -337,19 +337,21 @@ export class FixedWorkflowStageDispatch {
     }
     if (scope.a11DispositionKey || scope.a12bPrepareKey || !isRegistered() || scope.decision.option === "stop") return true;
     const choice = scope.decision.option;
-    if (scope.evidenceAuditKey && choice !== "route" && (choice !== "compromise" || !scope.evidenceCompromise)) return true;
+    const evidenceRepair = !!scope.evidenceAuditKey && choice === "rework" && !!scope.evidenceRework;
+    if (scope.evidenceAuditKey && choice !== "route" && !evidenceRepair && (choice !== "compromise" || !scope.evidenceCompromise)) return true;
     const store = await durable.store();
     const runtime = this.durableRuntime(view);
     const isCurrent = () => {
       const latest = store.lookup(ref);
       return isRegistered() && latest?.status === "waiting" && latest.engine === "healthy" && latest.stepId === view.stepId && latest.attempt === view.attempt
-        && latest.blockedRouting?.binding.digest === scope.binding.digest && latest.blockedRouting.decision?.option === scope.decision?.option;
+        && latest.blockedRouting?.binding.requestId === scope.binding.requestId && latest.blockedRouting.binding.generation === scope.binding.generation
+        && latest.blockedRouting.binding.digest === scope.binding.digest && latest.blockedRouting.decision?.option === scope.decision?.option;
     };
-    if (choice === "wait" || choice === "route" || view.documentRevision?.status === "resumed") {
+    if (choice === "wait" || choice === "route" || evidenceRepair || view.documentRevision?.status === "resumed") {
       const resumed = await store.resumeBlockedScopeChange(ref, scope.binding.requestId,
         choice === "wait" ? desktopVerificationPreflight(this.deps, runtime) : undefined, isCurrent);
       if (resumed.ok && !store.lookup(ref)?.blockedRouting) durable.activate();
-      else if (!resumed.ok && choice === "route") await this.noteWorkflowException(view, chief, resumed.code, resumed.message, scope.origin.task.taskId);
+      else if (!resumed.ok && (choice === "route" || evidenceRepair)) await this.noteWorkflowException(view, chief, resumed.code, resumed.message, scope.origin.task.taskId);
       return true;
     }
     if (await this.syncDocumentRevision(view, chief, convener)) return true;
@@ -362,8 +364,10 @@ export class FixedWorkflowStageDispatch {
       if (sent?.state === "succeeded") {
         await this.noteWorkflowException(view, chief, "workflow-scope-revision-request-missing", mainT("main.durableWorkflow.dispatch.documentRevisionRequestMissing"), parent.taskId);
       } else if (!sent || sent.state === "not-started") {
-        const text = `${roleText.dispatch.documentRevisionOperatorInstruction[0]}${scope.document.path}${roleText.dispatch.documentRevisionOperatorInstruction[1]}${scope.document.sha256}${roleText.dispatch.documentRevisionOperatorInstruction[2]}${parent.taskId}${roleText.dispatch.documentRevisionOperatorInstruction[3]}${scope.evidenceCompromise
-          ? `${roleText.dispatch.evidenceCompromiseReissueInstruction[0]}${scope.evidenceCompromise.requirementIds.join("、")}${roleText.dispatch.evidenceCompromiseReissueInstruction[1]}${scope.evidenceCompromise.paths.join("、")}${roleText.dispatch.evidenceCompromiseReissueInstruction[2]}` : ""}`;
+        const proposed = scope.evidenceCompromise;
+        const reviewOnly = evidenceReviewOnlyExplanation(scope);
+        const text = `${roleText.dispatch.documentRevisionOperatorInstruction[0]}${scope.document.path}${roleText.dispatch.documentRevisionOperatorInstruction[1]}${scope.document.sha256}${roleText.dispatch.documentRevisionOperatorInstruction[2]}${parent.taskId}${roleText.dispatch.documentRevisionOperatorInstruction[3]}${reviewOnly ? "\n" + reviewOnly : proposed
+          ? `${roleText.dispatch.evidenceCompromiseReissueInstruction[0]}${proposed.requirementIds.join("、")}${roleText.dispatch.evidenceCompromiseReissueInstruction[1]}${proposed.paths.join("、")}${roleText.dispatch.evidenceCompromiseReissueInstruction[2]}` : ""}`;
         const review = view.assessmentDisposition;
         if (review?.kind === "scope" && review.scopeRevision && view.attempt === review.task.stageAttempt + 1) {
           await this.materializeDurableTask(view, { taskId: parent.taskId, sourceRoleId: "application", roleId: parent.roleId, stage: "A11",
@@ -420,7 +424,8 @@ export class FixedWorkflowStageDispatch {
           stage: revision.task.stage, binding: revision.task, sideEffect: "docs", parentTaskId: parent.taskId,
           details: { flowId: view.flowId, actor: "application", text: `${roleText.dispatch.pauseOperationsTaskForRevision[0]}${parent.taskId}${roleText.dispatch.pauseOperationsTaskForRevision[1]}${revision.path}${roleText.dispatch.pauseOperationsTaskForRevision[2]}` +
             `${roleText.dispatch.reviseOriginalGovernanceFileInstruction[0]}${revision.reason}${roleText.dispatch.reviseOriginalGovernanceFileInstruction[1]}` +
-            roleText.dispatch.isolatedRevisionCandidateInstruction },
+            roleText.dispatch.isolatedRevisionCandidateInstruction + (evidenceRevisionDispositionKey(view, revision.task.taskId, revision.task)
+              ? roleText.dispatch.evidenceReviewOnlyRevisionAuthor : "") },
         });
         break;
       }

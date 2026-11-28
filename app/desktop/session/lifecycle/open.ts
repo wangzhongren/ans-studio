@@ -1289,7 +1289,7 @@ export class LifecycleOpen {
           ...(shellArming ? { shellArming } : {}),
           // **内置治理角色审批档（客户 2026-10-17 裁定、2026-10-19 扩至全部内置治理角色）**：
           // `role.builtIn === true` 且 (c)+(a) 同备时给出；缺件不传 ⇒ 不 arm（fail-closed，绝不放宽）。
-          ...(shellOperatorOnly ? { shellOperatorOnly: durable && req.roleId === "convener" ? {
+          ...(shellOperatorOnly ? { shellOperatorOnly: durable && (req.roleId === "convener" || revisionTask) ? {
             ...shellOperatorOnly, writeGuard: () => recoveryDispositionShellDenial(durable, getGraphSession()) ?? { kind: "pass" },
           } : shellOperatorOnly } : {}),
           // **旧只读档（`shellReadonly`）桌面不再注入**：内置治理角色统一走上方审批档，两档并存编排互斥拒绝。
