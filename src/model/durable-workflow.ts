@@ -1080,6 +1080,7 @@ export interface DurableBlockedScopeReply extends DurableBlockedScopeReplyInput 
   target: DurableTaskBinding;
   effectKey: string;
   deliveryText: string;
+  recoveryDispositionKey?: string;
 }
 
 export interface DurableBlockedRoutingProjection {

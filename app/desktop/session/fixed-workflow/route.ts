@@ -477,9 +477,12 @@ export class FixedWorkflowRoute {
       const store = await durable.store();
       const effect = store.listEffects(ref, "model-send").find(row => row.intent.key === intent.key);
       if (!isCurrent() || effect && effect.state !== "not-started") return false;
+      const activeReply = store.lookup(ref)?.blockedRouting?.reply;
+      const recoveryDispositionKey = activeReply?.effectKey === intent.key ? activeReply.recoveryDispositionKey : undefined;
       durable.registerDelivery(projectRoot, clientMessageId, {
         ref, roleId, runtime, assignmentTaskId: taskId,
         selectionId: this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId, intent,
+        ...(recoveryDispositionKey ? { recoveryDispositionKey } : {}),
       });
       if (!queued()) this.enqueueDelivery(projectRoot, roleId, {
         kind: "system", runtime, targetRoleId: roleId, sourceRoleId: "application", systemAssignment: null,

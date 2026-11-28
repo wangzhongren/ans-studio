@@ -27,3 +27,12 @@
 经沟通批准，BWR-D 精确增补 `app/desktop/durable-acceptance-workspace.ts:718` 与 `app/desktop/session/lifecycle/send.ts:359`。各处仅在已有 `evidenceHandbackModelKey` 核对调用中传入当前 `handback.recoveryKey` 作为第三参数，用一致的新送达键核对正式恢复的发送与报告。两文件均在桌面窗口原 Section 1 的 `app/desktop/` 内，既有两处守卫继续核对角色、原工单及实际回合。
 
 主窗口恢复请求使用现有实例投影中的规范 `instance.projectId`，预载入口为 `window.desktop.recoverBlockedDurableWorkflow({projectRoot,projectId,instanceId,failureFactKey})`。BWR-U 按原表精确写集补渲染类型及操作，消费可信入口返回的状态。BWR-D 与 BWR-U 此处职责保持原分工。
+
+## 实盘回交后的不重跑护栏
+
+沟通已记录同一恢复范围的实盘偏差，更新后记录 SHA-256 `f7381f0a88a3a2426b69ff44c600033e764ec27570f1d7a77863abbbf2a70033`。在候选 `467f61a2dbb7e92f87c4229947e8e993761e5b5b` 上，原取证角色正式补交并复用事实 126–129，随后取证缺项 143、自由回复 144 和运营送达 145 触发既有运营回合。实际运营工具日志显示重复执行了两条命令，覆盖原四次测试。原取证事实数量仍为四，这两条实际执行另由工具史取证。客户已明确要求原测试不重跑。 [更新的沟通记录](../communication/2026-11-28_blocked-workflow-recovery.md) [实际运营执行](../../release-output/collector-handback/recovery-live-operations.json)
+
+- BWR-O 精确增补 `src/service/durable-workflow/blocked-routing.ts`，只对该正式恢复引出的当期取证缺项绑定只处置标识和实际提示。增补 `src/pipeline/orchestration/run-role.ts` 的既有 `shellOperatorOnly.writeGuard` 装配，宿主的硬拒应先于审批。确需受信类型时沿原表 `src/model/durable-workflow.ts` 的现有回复或 `expected` 合同。测试限既有 `test/编排/durable-workflow/workflow-owned-dispatch.test.ts` 及 `test/编排/shell-operator-only.test.ts` 的对应回归。
+- BWR-D 精确增补 `app/desktop/session/lifecycle/open.ts` 和 `app/desktop/session/fixed-workflow/route.ts`，只在原活动项目、受信恢复检查点、当前取证缺项、持久送达键及实际运营角色回合匹配时设置和消费只处置标识。在原工具作用前硬拒执行。已预留的 `app/desktop/{durable-workflow,durable-workflow-a,interface}.ts` 仅实际同链适配。回归限 `test/桌面应用/durable-path-a.test.ts` 的原有定向入口。
+
+同一 T3 范围和独立 B1 继续作为核验依据。调度正式放行原 O/D 本段精确写集，授权沟通作为可信启动端代启。原运营从保留回执核对和按原入口处置，普通运营、其它 scope 和批准保持实际原契约。禁止手工修改真实 SQLite、Dapr 历史或原异常证据。复验必须同时检查取证事实和真实运营工具请求，确认拒绝发生在命令审批与实际执行之前。

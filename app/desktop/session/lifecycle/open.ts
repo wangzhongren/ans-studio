@@ -29,7 +29,7 @@ import type {
   DownloadRequestRuntime,
 } from "../../../../src/pipeline/orchestration/download-request.ts";
 import { buildDownloadCardRequest, createRequestDownloadCapability, toDownloadApprovalOutcome } from "../../download-request.ts";
-import { evidenceOperatorBinding, graphTurn, authorizeA11PackageLock, graphRolePorts, isA11PackageLockWorker, preflightDesktopEnvironmentOwner } from "../../durable-workflow-a.ts";
+import { evidenceOperatorBinding, graphTurn, authorizeA11PackageLock, graphRolePorts, isA11PackageLockWorker, preflightDesktopEnvironmentOwner, recoveryDispositionShellDenial } from "../../durable-workflow-a.ts";
 import { acceptanceCommandObserver, acceptanceEnvironmentRestore, acceptanceEnvironmentTask, closeAcceptanceEnvironmentChild } from "../../durable-acceptance-environment.ts";
 import { desktopEvidenceCollectionCommandGuard, desktopImplementationRetestGuard, observeEvidenceCollectionExecution, observeImplementationSelfTest } from "../../durable-blocked-routing.ts";
 import { documentRevisionPorts, isDocumentRevisionTurn } from "../../durable-document-revision.ts";
@@ -1289,7 +1289,9 @@ export class LifecycleOpen {
           ...(shellArming ? { shellArming } : {}),
           // **内置治理角色审批档（客户 2026-10-17 裁定、2026-10-19 扩至全部内置治理角色）**：
           // `role.builtIn === true` 且 (c)+(a) 同备时给出；缺件不传 ⇒ 不 arm（fail-closed，绝不放宽）。
-          ...(shellOperatorOnly ? { shellOperatorOnly } : {}),
+          ...(shellOperatorOnly ? { shellOperatorOnly: durable && req.roleId === "convener" ? {
+            ...shellOperatorOnly, writeGuard: () => recoveryDispositionShellDenial(durable, getGraphSession()) ?? { kind: "pass" },
+          } : shellOperatorOnly } : {}),
           // **旧只读档（`shellReadonly`）桌面不再注入**：内置治理角色统一走上方审批档，两档并存编排互斥拒绝。
           // 2026-10-31（判拒升级方案 v1.3 §6.4）：升级卡 presenter（每会话信号包装；缺省不传）。
           ...(shellEscalationPresenter ? { shellEscalationPresenter } : {}),

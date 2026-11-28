@@ -511,18 +511,43 @@ function blockedScopeReplyAddress(value: StoredInstance, scope: DurableBlockedRo
   };
 }
 
+function recoveryDispositionKey(ledger: DurableLedger, value: StoredInstance, scope: DurableBlockedRoutingProjection,
+  target: DurableTaskBinding): string | undefined {
+  const recovery = value.recovery;
+  if (!recovery || value.status !== 'waiting' || !scope.evidenceAuditKey || activeAction(value) !== 'operations-implementation'
+    || recovery.target.stepId !== value.stepId || recovery.target.attempt !== value.attempt || recovery.target.entry !== value.entry
+    || scope.origin.stepId !== value.stepId || scope.origin.attempt !== value.attempt || scope.origin.entry !== value.entry
+    || !sameTask(scope.origin.task, recovery.handback.parentTask) || !sameTask(target, recovery.handback.parentTask)) return;
+  const checkpoint = ledger.fact(value.ref.instanceId, recovery.key);
+  if (checkpoint?.receipt.state !== 'consumed' || checkpoint.fact.kind !== 'capability-event'
+    || checkpoint.fact.event.input.kind !== 'blocked-workflow-recovered' || !equal(checkpoint.fact.event.input.checkpoint, recovery)) return;
+  const row = ledger.fact(value.ref.instanceId, 'evidence-audit-blocked:' + scope.evidenceAuditKey);
+  const blocker = row?.receipt.state !== 'ignored' && row?.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
+  if (blocker?.kind !== 'evidence-audit-blocked' || blocker.legacy
+    || !sameTask(blocker.task, recovery.handback.task) && !sameTask(blocker.task, target)
+    || !equal(blocker.scope.binding, scope.binding) || !equal(blocker.scope.origin, scope.origin)
+    || !equal(blocker.basis, { ...recovery.handback.basis, generation: scope.binding.generation })) return;
+  return recovery.key;
+}
+
+function projectedBlockedScopeReply(ledger: DurableLedger, value: StoredInstance, scope: DurableBlockedRoutingProjection,
+  reply: DurableBlockedScopeReply): DurableBlockedScopeReply {
+  const key = recoveryDispositionKey(ledger, value, scope, reply.target);
+  return reply.recoveryDispositionKey === key ? reply : { ...reply, recoveryDispositionKey: key };
+}
+
 export function blockedRoutingProjection(ledger: DurableLedger, value: StoredInstance): DurableBlockedRoutingProjection | undefined {
   const scope = activeBlockedScope(ledger, value);
   if (!scope) return;
   if (scope.a11DispositionKey && a11DispositionProjection(ledger, value)?.resumeExhausted) return scope;
   const current = blockedScopeReplyRecord(ledger, value, scope.binding.requestId);
-  if (current) return { ...scope, reply: current.reply };
+  if (current) return { ...scope, reply: projectedBlockedScopeReply(ledger, value, scope, current.reply) };
   const target = blockedScopeReplyTarget(ledger, value, scope);
   if (!target || scope.decision && scope.decision.option !== 'wait') return scope;
   const replyRequest = blockedScopeReplyAddress(value, scope, target);
   const prior = blockedScopeReplyRecord(ledger, value, replyRequest.requestId)
     ?? (scope.decision?.option === 'wait' ? blockedScopeReplyRecord(ledger, value, scope.decision.requestId) : undefined);
-  return prior ? { ...scope, reply: prior.reply } : { ...scope, replyRequest };
+  return prior ? { ...scope, reply: projectedBlockedScopeReply(ledger, value, scope, prior.reply) } : { ...scope, replyRequest };
 }
 
 export function blockedScopeReplyTextValid(text: unknown): text is string {
@@ -541,6 +566,7 @@ export function newBlockedScopeReply(ledger: DurableLedger, value: StoredInstanc
   const effectKey = blockedScopeReplyModelPrefix + digest(stableJson([value.ref, request]));
   const source = provenance.source === 'customer' ? '本人' : '获授权幕僚';
   const workOrder = value.graph.tasks.find(task => sameTask(task.task, scope.origin.task))?.workOrder;
+  const recoveryKey = recoveryDispositionKey(ledger, value, scope, target);
   const deliveryText = [
     '工作流卡点收到' + source + '的直接回复。请按当前原工单职责处理。涉及签发材料、范围或权限的变更，须沿原受信审批入口提出。',
     '原卡：' + scope.binding.requestId,
@@ -550,12 +576,17 @@ export function newBlockedScopeReply(ledger: DurableLedger, value: StoredInstanc
     '依据：' + scope.document.path + '（SHA-256 ' + scope.document.sha256 + '），候选 ' + scope.candidateOid,
     ...(workOrder ? ['原工单范围：' + workOrder.paths.join('、') + '（工单摘要 ' + workOrder.digest + '）'] : []),
     ...(scope.decision?.option === 'wait' ? ['原处置：保留原标准并等待。'] : []),
+    ...(recoveryKey ? [
+      '本回合只核对已保留的原取证回执，按现有入口处置缺项或申请修订。请使用只读查阅；本回合禁止执行任何命令、重跑测试或追加取证。',
+      '原执行回执：' + value.recovery!.handback.executionKeys.join('、'),
+    ] : []),
     '回复原文：\n' + text,
   ].join('\n');
   return {
     ...request, kind: 'reply', text, provenance, ref: value.ref, flowId: value.graph.flowId, card: scope.binding,
     ...(scope.decision?.option === 'wait' ? { wait: scope.decision } : {}),
     ...(workOrder ? { workOrder: { digest: workOrder.digest, paths: workOrder.paths } } : {}),
+    ...(recoveryKey ? { recoveryDispositionKey: recoveryKey } : {}),
     origin: scope.origin, document: scope.document, candidateOid: scope.candidateOid, governanceDigest: scope.governanceDigest,
     target, effectKey, deliveryText,
   };

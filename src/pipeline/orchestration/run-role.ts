@@ -2850,7 +2850,12 @@ export async function openRoleSession(
       log.record("shell.operatorOnly.rejected", { mode: "shellOperatorOnly", outcome: "not-armed", reasonCode: "capability-denied" });
     } else {
       try {
-        shellGate = await assembleOperatorShellGate({ project: input.project, ...input.shellOperatorOnly, ...escalationWiring, ...directiveWiring, writeGuard: shellWriteGuard, snapshotBefore: (req) => shellPostAudit.snapshotBefore(req), approvalContextLoader: shellApprovalContextLoader,
+        const hostWriteGuard = input.shellOperatorOnly.writeGuard;
+        shellGate = await assembleOperatorShellGate({ project: input.project, ...input.shellOperatorOnly, ...escalationWiring, ...directiveWiring,
+          writeGuard: (req) => {
+            const host = hostWriteGuard?.(req);
+            return host?.kind === "deny" ? host : shellWriteGuard(req);
+          }, snapshotBefore: (req) => shellPostAudit.snapshotBefore(req), approvalContextLoader: shellApprovalContextLoader,
           // 2026-11-08（I0-6）：受保护范围启用审批类放行 + 审计失败 ⇒ 拒绝（fail-closed）。
           auditFailurePolicy: roleCapabilityProtection.state === "required" ? "deny-non-readonly" : "observe" });
       } catch (err) {

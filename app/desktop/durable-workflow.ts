@@ -308,6 +308,7 @@ interface DurableDelivery {
   intent: DurableEffectIntent;
   assignmentTaskId?: string;
   selectionId?: string;
+  recoveryDispositionKey?: string;
   workflowOwnedDispatch?: boolean;
 }
 

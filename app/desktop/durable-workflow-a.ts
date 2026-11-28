@@ -701,6 +701,18 @@ export async function runGraphDomain<T>(
   }, run);
 }
 
+export function recoveryDispositionShellDenial(durable: DesktopDurableWorkflow, entry: LiveSession | undefined) {
+  const origin = entry?.origins.running;
+  if (entry?.roleId !== "convener" || !origin || origin.settled) return;
+  const delivery = durable.delivery(entry.projectRoot, origin.clientMessageId);
+  const task = delivery?.intent.task;
+  if (!delivery?.recoveryDispositionKey || !delivery.selectionId || !delivery.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX)
+    || delivery.roleId !== entry.roleId || delivery.runtime !== entry.runtime || task?.stage !== "A11" || task.roleId !== entry.roleId
+    || task.taskId !== origin.taskId || task.taskId !== entry.assignedTaskId || task.taskId !== delivery.assignmentTaskId
+    || task.stageAttempt !== delivery.intent.attempt) return;
+  return { kind: "deny" as const, reason: roleText.pathA.recoveredEvidenceDispositionShellDenied, targets: [] };
+}
+
 export function graphTurn(durable: DesktopDurableWorkflow, session: () => LiveSession | undefined) {
   return async () => {
     const entry = session();
