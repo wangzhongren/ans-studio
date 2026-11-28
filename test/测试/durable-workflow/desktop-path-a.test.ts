@@ -6959,7 +6959,8 @@ decisionFields:
         assert.equal(changedObligations.ok, false, changedObligations.message);
         const problems = changedObligations.message ?? "";
         assert.match(problems, /document-revision-behavior-length-drift/);
-        assert.ok(problems.includes(`第 ${fixture.issues[1]!.index} 条 AC-15 A12b behavior 保留条件义务「${revisionReceiptObligation}」`));
+        assert.ok(problems.includes(`第 ${fixture.issues[1]!.index} 条 AC-15 A12b behavior 保留条件义务「${revisionReceiptObligation}」。`));
+        assert.doesNotMatch(problems, /保留文件引用「receipts\.json」/);
         assert.ok(problems.includes(`第 ${fixture.issues[2]!.index} 条 AC-16 A12b behavior 保留文件引用「${evidenceDispositionMissingPath}」`));
         assert.ok(problems.includes(`移除新增文件引用「${substitutedPath}」`));
         assert.doesNotMatch(problems, /原数字、阈值及否定限制/);

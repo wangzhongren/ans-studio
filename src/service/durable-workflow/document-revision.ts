@@ -369,7 +369,7 @@ function conditionalObligations(description: string): Map<string, string> {
 }
 
 function behaviorFileReferences(description: string): Set<string> {
-  return new Set(description.match(/(?<![\w./\\-])(?:[\w.-]+[/\\])*[\w][\w.-]*\.[a-z][a-z0-9]{0,9}(?![\w./\\-])/giu) ?? []);
+  return new Set(description.match(/(?<![\w./\\-])(?:[\w.-]+[/\\])*[\w][\w.-]*\.[a-z][a-z0-9]{0,9}(?![\w/\\-]|\.[\w./\\-])/giu) ?? []);
 }
 
 function behaviorChangeProblem(before: string, after: string, issue: DurableRevisionBehaviorLengthIssue): string | undefined {

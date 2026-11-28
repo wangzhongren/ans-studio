@@ -721,9 +721,9 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
                 assert.ok(originalExecutions.length > 0);
                 const duty = '若取证方取得核心属主当期回执 ID，应在 receipts.json 引用并补核。';
                 const behaviors = ['Exit with stdin open, at least 12 and not aborted。' + duty,
-                  'Check CLI without stale output; see docs/evidence/collector.yml。', 'Check core at ≥5%'];
+                  'Check CLI without stale output; see docs/evidence/collector.yml.', 'Check core at ≥5%'];
                 const actualLengths = [414, 303, 317];
-                const before = behaviors.map((behavior, index) => behavior.padEnd(actualLengths[index]!, '字'));
+                const before = behaviors.map((behavior, index) => behavior.replace(/\.$/, '。').padEnd(actualLengths[index]!, '字'));
                 const tooLong = amended.replace('behavior: Exit with stdin open', 'behavior: ' + JSON.stringify(before[0]))
                   .replace('behavior: Check CLI', 'behavior: ' + JSON.stringify(before[1]))
                   .replace(/^  - \{id: AC-2, stage: A12b, capability: module-shell, evidence: \[command-receipt\], source: task-command, behavior: Check core\}$/m,
@@ -764,13 +764,15 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
                 assert.equal((await submit(edits(behaviors), fixedTurn)).ok, false);
                 assert.equal((await submit(edits(behaviors.slice(1)), lengthTurn)).ok, false);
                 assert.equal((await submit(edits([behaviors[0]!.replace('12', '20'), ...behaviors.slice(1)]), lengthTurn)).ok, false);
-                const lostDuty = await submit(edits([behaviors[0]!.replace(duty, '另见 receipts.json。'), ...behaviors.slice(1)]), lengthTurn);
+                const lostDuty = await submit(edits([behaviors[0]!.replace(duty, 'See receipts.json.'), ...behaviors.slice(1)]), lengthTurn);
                 assert.ok(!lostDuty.ok);
                 assert.equal(lostDuty.code, 'document-revision-behavior-length-drift');
                 assert.match(lostDuty.message, /第 1 条 AC-1 A12b behavior .*保留条件义务「若取证方取得核心属主当期回执 ID，应在 receipts\.json 引用并补核」/);
-                const lostFile = await submit(edits([behaviors[0]!, behaviors[1]!.replace('collector.yml', 'other.yml'), behaviors[2]!]), lengthTurn);
+                assert.doesNotMatch(lostDuty.message, /文件引用/);
+                const lostFile = await submit(edits([behaviors[0]!, behaviors[1]!.replace('collector.yml', 'collector.yml.bak'), behaviors[2]!]), lengthTurn);
                 assert.ok(!lostFile.ok);
                 assert.match(lostFile.message, /第 2 条 AC-2 A12b behavior .*保留文件引用「docs\/evidence\/collector\.yml」/);
+                assert.match(lostFile.message, /移除新增文件引用「docs\/evidence\/collector\.yml\.bak」/);
                 const edited = unwrap(await submit(edits(behaviors), lengthTurn));
                 assert.equal(edited.status, 'awaiting-approval');
                 assert.equal(edited.blockedReason, undefined);
