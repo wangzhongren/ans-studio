@@ -36,7 +36,7 @@ async function approve(
 for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclassified', 'evidence', 'rework', 'wrong-owner', 'scope', 'scope-revision',
   'historical-audited', 'historical-pending', 'paired', 'paired-missing', 'paired-failed', 'paired-future', 'paired-candidate', 'paired-refresh',
   'paired-handback', 'paired-handback-invalid', 'paired-handback-unknown', 'paired-handback-disposition',
-  'paired-handback-evidence-review', 'paired-handback-evidence-review-closed'] as const) {
+  'paired-handback-evidence-review', 'paired-handback-evidence-review-closed', 'paired-handback-evidence-review-length'] as const) {
   test(`preset A12b keeps a verified ${scenario} report and gates follow-up on the chief notification`, async t => {
     const { project, dataDir, cleanup } = await fixture(t);
     let service = new DurableWorkflowService(dataDir, process.cwd());
@@ -55,7 +55,8 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     const argv = ['node', '--test', 'src/cli.test.mjs'];
     const secondArgv = ['node', '--test', 'src/core.test.mjs'];
     const repairingHandback = scenario.startsWith('paired-handback');
-    const closedRevision = scenario === 'paired-handback-evidence-review-closed';
+    const lengthRevision = scenario === 'paired-handback-evidence-review-length';
+    const closedRevision = scenario === 'paired-handback-evidence-review-closed' || lengthRevision;
     const evidenceReview = scenario === 'paired-handback-evidence-review' || closedRevision;
     const dispositionOnly = scenario === 'paired-handback-disposition' || evidenceReview;
     const refreshPair = scenario === 'paired-refresh' || repairingHandback;
@@ -655,8 +656,9 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
               const firstKey = 'model:' + revision.task.taskId;
               const first = unwrap(service.claimEffect(ref, { ...address, key: firstKey, kind: 'model-send', task: revision.task,
                 expected: { roleId: revision.roleId, runtime: 'claude' } }));
+              const originalInputDigest = digest('original generic delivery with authenticated context');
               const retry = { ...address, key: 'model:revision-format-retry:' + revision.id, kind: 'model-send' as const, task: revision.task,
-                expected: { roleId: revision.roleId, runtime: 'claude', revisionFormatRetryOf: firstTurn } };
+                expected: { roleId: revision.roleId, runtime: 'claude', revisionFormatRetryOf: firstTurn, inputDigest: originalInputDigest } };
               assert.equal(service.claimEffect(ref, retry).ok, false, 'an unacknowledged original cannot authorize a second delivery');
               const amended = criteriaText.replace(/, command: \[[^\]\r\n]+\]/g, '').replace('\n---\n', '\n'
                 + ['AC-1', 'AC-2'].map(id => '  - {id: ' + id + ', stage: A11, capability: module-inspection, '
@@ -713,6 +715,62 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
               assert.equal((await submit(amended, firstTurn)).ok, false, 'the new settled delivery retires the old submit route');
               assert.equal((await submit(amended, fixedTurn, false)).ok, false, 'obsolete window/turn cannot change the draft');
               assert.equal((await submit(malformed, fixedTurn)).ok, false);
+              if (lengthRevision) {
+                const behaviors = ['Exit with stdin open, at least 12 and not aborted', 'Check CLI without stale output', 'Check core at ≥5%'];
+                const actualLengths = [414, 303, 317];
+                const before = behaviors.map((behavior, index) => behavior.padEnd(actualLengths[index]!, '字'));
+                const tooLong = amended.replace('behavior: Exit with stdin open', 'behavior: ' + JSON.stringify(before[0]))
+                  .replace('behavior: Check CLI', 'behavior: ' + JSON.stringify(before[1]))
+                  .replace(/^  - \{id: AC-2, stage: A12b, capability: module-shell, evidence: \[command-receipt\], source: task-command, behavior: Check core\}$/m,
+                    '  - id: AC-2\n    stage: A12b\n    capability: module-shell\n    evidence: [command-receipt]\n'
+                    + '    behavior: |-\n      ' + before[2] + '\n    source: task-command');
+                const archived = new DurableLedger(dataDir);
+                try {
+                  const value = archived.instance(ref.instanceId)!;
+                  const old = value.graph!.documentRevisions!.find(item => item.id === revision.id)!;
+                  old.status = 'blocked';
+                  archived.save(value);
+                } finally { archived.close(); }
+                const saved = { revisionId: revision.id, content: tooLong,
+                  source: { roleId: revision.roleId, originId: fixedTurn, parentTaskId: revision.task.taskId } };
+                const rejection = { nativeSessionId: 'real-session-id', toolUseId: 'actual-tool-id', runtime: 'claude' as const,
+                  rejectionText: 'submit_document_revision：document-revision-candidate-evidence · 独立审计项须明确实际行为、允许的来源及需核对的交付文件。',
+                  deliveryInputDigest: originalInputDigest };
+                assert.equal((await service.submitDocumentRevision(ref, saved, current, { ...rejection, deliveryInputDigest: digest('wrong') })).ok, false);
+                assert.equal((await service.submitDocumentRevision(ref, { ...saved, content: malformed }, current, rejection)).ok, false);
+                const remembered = unwrap(await service.submitDocumentRevision(ref, saved, current, rejection));
+                const proof = remembered.behaviorLengthRepair!;
+                assert.deepEqual(proof.diagnostics.map(row => [row.requirementId, row.index, row.actualLength, row.limit]),
+                  [['AC-1', 1, 414, 256], ['AC-2', 2, 303, 256], ['AC-2', 3, 317, 256]]);
+                assert.equal(remembered.candidate, undefined);
+                assert.equal(unwrap(await service.submitDocumentRevision(ref, saved, current, rejection)).behaviorLengthRepair?.key, proof.key);
+                const effect = { ...retry, key: 'model:revision-behavior-length-retry:' + revision.id,
+                  expected: { roleId: revision.roleId, runtime: 'claude', revisionBehaviorLengthRepairKey: proof.key } };
+                assert.equal(service.claimEffect(ref, { ...effect, expected: { ...effect.expected, revisionBehaviorLengthRepairKey: 'old-proof' } }).ok, false);
+                const repair = unwrap(service.claimEffect(ref, effect));
+                assert.equal(repair.execute, true);
+                assert.equal(unwrap(service.claimEffect(ref, effect)).execute, false);
+                assert.equal(service.settleEffect(ref, { ...repair, outcome: 'succeeded', evidence: 'Cannot reuse the first delivery.',
+                  result: { turnId: fixedTurn } }).ok, false);
+                const lengthTurn = 'same-verifier-length-only-turn';
+                unwrap(service.settleEffect(ref, { ...repair, outcome: 'succeeded', evidence: 'Actual distinct verifier length turn.',
+                  result: { turnId: lengthTurn } }));
+                const edits = (values: readonly string[]) => JSON.stringify({ behaviorEdits: values.map((behavior, index) => ({ index: index + 1, behavior })) });
+                assert.equal((await submit(edits(behaviors), fixedTurn)).ok, false);
+                assert.equal((await submit(edits(behaviors.slice(1)), lengthTurn)).ok, false);
+                assert.equal((await submit(edits([behaviors[0]!.replace('12', '20'), ...behaviors.slice(1)]), lengthTurn)).ok, false);
+                const edited = unwrap(await submit(edits(behaviors), lengthTurn));
+                assert.equal(edited.status, 'awaiting-approval');
+                assert.equal(edited.blockedReason, undefined);
+                const preview = unwrap(await service.readDocumentRevisionReview(ref, revision.id));
+                assert.equal(preview.candidateContent, tooLong.replaceAll('version: 1', 'version: 2')
+                  .replace(JSON.stringify(before[0]), JSON.stringify(behaviors[0])).replace(JSON.stringify(before[1]), JSON.stringify(behaviors[1]))
+                  .replace('|-\n      ' + before[2], JSON.stringify(behaviors[2])));
+                assert.deepEqual(unwrap(await submit(edits(behaviors), lengthTurn)), edited);
+                assert.equal((await service.resumeDocumentRevision(ref)).ok, false);
+                assert.equal(await readFile(join(project, standard.path), 'utf8'), criteriaText);
+                return;
+              }
               const submitted = unwrap(await submit(amended, fixedTurn));
               assert.equal(submitted.status, 'awaiting-approval');
               assert.equal(submitted.blockedReason, undefined);

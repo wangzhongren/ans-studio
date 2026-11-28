@@ -189,6 +189,36 @@ const correctedCollectorSummary = "Corrected the evidence format using the alrea
 const evidenceDispositionReply = "Use the original per-file receipts and seek a formal disposition for the signed directory run and absent release index.";
 const evidenceDispositionMissingPath = "src/evidence/release-index.md";
 const evidenceDispositionMissingIds = ["AC-13", "AC-15", "AC-16"] as const;
+const revisionFormatPrompt = "这是同一修订工单的一次格式重提。";
+const revisionLengthPrompt = "这是原修订仅有的一次行为字段长度重提。";
+
+function behaviorLengthRevisionFixture(standard: string) {
+  const first = "Independently observe every test case in the src/core/ directory. Check the full case list against the signed source scope, preserve every observed outcome, identify the candidate used for the review, and retain the supporting evidence with the assessment.";
+  assert.equal(first.length, 256);
+  const shortBehaviors = [
+    first,
+    "Record each src/core/ test case with threshold 2 and never infer a directory run from a per-file receipt.",
+    "Verify the release index contains the signed evidence for the current candidate.",
+  ];
+  const lengths = [414, 303, 317];
+  const issues: { index: number; id: string; short: string; original: string }[] = [];
+  const document = standard.replace(/^verificationRequirements: (.+)$/m, (_line, raw: string) => {
+    const requirements = JSON.parse(raw) as DurableVerificationRequirement[];
+    const expanded = requirements.flatMap(row => row.id === "AC-15" && row.stage === "A12b" ? [row, row] : [row]);
+    const amended = expanded.map((row, index) => {
+      if (!["AC-15", "AC-16"].includes(row.id) || row.stage !== "A12b") return row;
+      const short = shortBehaviors[issues.length]!;
+      const length = lengths[issues.length]!;
+      const original = (short + " The review includes the exact recorded evidence and the signed case outcomes.".repeat(8)).slice(0, length);
+      assert.equal(original.length, length);
+      issues.push({ index: index + 1, id: row.id, short, original });
+      return { ...row, behavior: original };
+    });
+    return `verificationRequirements: ${JSON.stringify(amended)}`;
+  });
+  assert.deepEqual(issues.map(issue => issue.id), ["AC-15", "AC-15", "AC-16"]);
+  return { document, issues };
+}
 const r17Modes = ["baseline", "recover", "approval-denied", "write-audit", "standard-delegated", "disconnected",
   "receipt-disconnected", "assertion-failure"];
 const r17AuditMarker = "src/core/retest-audit-marker.txt";
@@ -1155,6 +1185,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const freeReply = checkpoint === "workflow-owned-r17-a11-free-reply";
   const isolatedRetest = checkpoint === "workflow-owned-v11-a11-isolated-retest";
   const evidenceDisposition = checkpoint === "workflow-owned-v11-evidence-disposition-refresh";
+  const revisionBehaviorLength = evidenceDisposition && process.env.ANS_RBL_NATIVE_BEHAVIOR_LENGTH === "1";
   const blockedWorkflowRecovery = checkpoint === "workflow-owned-v11-blocked-workflow-recovery" || evidenceDisposition;
   const evidenceHandback = checkpoint === "workflow-owned-v11-evidence-handback-repair" || blockedWorkflowRecovery;
   let recoveryCandidate = false;
@@ -1468,7 +1499,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     archive: checkpoint === "archive-drift" || checkpoint === "old-candidate", lightweight: checkpoint === "lightweight-acceptance",
     acceptanceGuard: checkpoint === "acceptance-guard", inheritedStage: checkpoint === "direct-a2-binding" ? "A2" : checkpoint === "intent-reopen" ? "A1" : undefined,
     direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17, r17Mode,
-    freeReply, commandlessEvidence, issueCommandless, isolatedRetest, evidenceHandback, evidenceDisposition,
+    freeReply, commandlessEvidence, issueCommandless, isolatedRetest, evidenceHandback, evidenceDisposition, revisionBehaviorLength,
     blockedWorkflowRecovery: blockedWorkflowRecovery ? { candidate: () => recoveryCandidate } : undefined,
     evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA, assessmentEvidence,
     groupedProposal, groupedRevision, standardRework, standardReworkExhausted,
@@ -1606,11 +1637,13 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   let holdBlockedReply = freeReply;
   let holdIsolatedRecovery = isolatedRetest;
   let holdHandback = evidenceHandback && !blockedWorkflowRecovery;
+  let holdRevisionLength = revisionBehaviorLength;
   const pauseProjection = (view: import("../../../src/model/durable-workflow.ts").DurableProjection) =>
     holdStandardRevision && view.action === "independent-standard" && !!view.standardRework?.retriesUsed
       || holdBlockedReply && !!view.blockedRouting?.reply
       || holdIsolatedRecovery && !!view.a11Disposition?.isolatedRecovery
-      || holdHandback && view.evidenceAudit?.handback?.state === "pending";
+      || holdHandback && view.evidenceAudit?.handback?.state === "pending"
+      || holdRevisionLength && !!view.documentRevision?.behaviorLengthRepair && !view.documentRevision.candidate;
   if (v5Reopen) assert.ok(previousResources, "Set ANS_F8_PREVIOUS_PACKAGE_RESOURCES to the verified r7 v5 package resources");
   if (checkpoint === "previous-approved-a-resume") assert.ok(previousResources, "Set ANS_F6_PREVIOUS_PACKAGE_RESOURCES to the verified previous package resources");
   let importChoice = definitionImport;
@@ -2968,6 +3001,32 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       assert.equal((await readCurrent()).blockedRouting?.binding.requestId, disposition.card.id);
       assert.equal((await handle.respond(disposition.card.id, "compromise", () => false)).ok, false);
       assert.equal((await handle.respond(disposition.card.id, "compromise", () => true)).ok, true);
+      let lengthRecovery: Awaited<ReturnType<typeof readCurrent>>["documentRevision"];
+      if (revisionBehaviorLength) {
+        lengthRecovery = await until("the actual format retry records the oversized original with no candidate", async () => {
+          const current = await readCurrent();
+          if (current.documentRevision?.behaviorLengthRepair && !current.documentRevision.candidate) return current.documentRevision;
+        }, scenario.model.errors);
+        const repair = lengthRecovery.behaviorLengthRepair!;
+        const expected = behaviorLengthRevisionFixture(originalStandard.toString("utf8"));
+        assert.deepEqual(repair.diagnostics, expected.issues.map(item => ({
+          requirementId: item.id, index: item.index, stage: "A12b", actualLength: item.original.length, limit: 256,
+        })));
+        const proof = store.getEvidence(originalBlock.ref, repair.draft) as { content: string; originalBehaviors: unknown };
+        assert.equal(proof.content, expected.document);
+        assert.deepEqual(proof.originalBehaviors, expected.issues.map(item => ({ index: item.index, behavior: item.original })));
+        const sends = store.listEffects(originalBlock.ref, "model-send");
+        assert.equal(sends.find(row => row.intent.key === `model:revision-format-retry:${lengthRecovery?.id}`)?.result?.result?.turnId, repair.turnId);
+        assert.equal(sends.some(row => row.intent.key === `model:revision-behavior-length-retry:${lengthRecovery?.id}`), false);
+        assert.deepEqual(await readFile(path.join(f.root, original.order.basis.standard.path)), originalStandard);
+        const beforeLength = await daprdListener(f);
+        assert.ok(beforeLength);
+        const afterLength = await reopen(() => { holdRevisionLength = false; });
+        assert.notEqual(afterLength.pid, beforeLength.pid);
+        store = await handle.durable.store();
+        await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+        log("rbl-actual-overlength-proof-restored-before-specialized-delivery", { lengthRecovery, beforeLength, afterLength });
+      }
       const revision = await cardOf("document-revision");
       assert.notEqual(revision.id, disposition.card.id);
       assert.ok(revision.request.kind === "choice" && revision.request.options.some(option => option.id === "approve-document-revision"));
@@ -2980,6 +3039,29 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       }, scenario.model.errors);
       assert.ok(approved.documentRevision);
       assert.equal(approved.documentRevision.roleId, "verifier");
+      if (lengthRecovery) {
+        assert.equal(approved.documentRevision.id, lengthRecovery.id);
+        assert.deepEqual(approved.documentRevision.task, lengthRecovery.task);
+        const originalKey = `model:${lengthRecovery.task.taskId}`;
+        const genericKey = `model:revision-format-retry:${lengthRecovery.id}`;
+        const specializedKey = `model:revision-behavior-length-retry:${lengthRecovery.id}`;
+        const effects = store.listEffects(originalBlock.ref, "model-send").filter(row =>
+          [originalKey, genericKey, specializedKey].includes(row.intent.key));
+        assert.deepEqual(effects.map(row => row.intent.key).sort(), [originalKey, genericKey, specializedKey].sort());
+        assert.ok(effects.every(row => row.state === "succeeded"));
+        assert.equal(new Set(effects.map(row => row.result?.result?.turnId)).size, 3);
+        assert.equal(effects.find(row => row.intent.key === specializedKey)?.intent.expected?.revisionBehaviorLengthRepairKey,
+          lengthRecovery.behaviorLengthRepair?.key);
+        const digest = approved.documentRevision.candidate?.sha256;
+        assert.ok(digest);
+        const candidate = businessDb(f, db => db.prepare("SELECT content FROM evidence WHERE instance_id=? AND digest=?").get(instanceId, digest)?.content);
+        assert.ok(candidate instanceof Uint8Array);
+        const expected = behaviorLengthRevisionFixture(originalStandard.toString("utf8"));
+        const submitted = Buffer.from(candidate).toString("utf8");
+        for (const item of expected.issues) assert.ok(submitted.includes(item.short) && !submitted.includes(item.original));
+        assert.equal(sha256(submitted), digest);
+        log("rbl-one-specialized-format-delivery-and-original-approval", { revision: approved.documentRevision, effects, digest });
+      }
       assert.deepEqual(preservedFacts(), oldFacts);
       assert.deepEqual(store.listEffects(originalBlock.ref, "model-send").filter(row => row.intent.key === replied.reply.effectKey), [oldEffect]);
       assert.equal(approvals.length, approvedExecutions);
@@ -5006,6 +5088,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
     commandlessEvidence?: boolean; issueCommandless?: boolean; isolatedRetest?: boolean; evidenceAudit?: boolean; evidenceMissing?: boolean;
     evidenceHandback?: boolean;
     evidenceDisposition?: boolean;
+    revisionBehaviorLength?: boolean;
     blockedWorkflowRecovery?: { candidate(): boolean };
     evidenceCommand?: boolean; evidenceRoute?: boolean; evidenceCompromise?: boolean; customReview?: boolean; legacyFrozenA?: boolean;
     assessmentEvidence?: boolean; groupedProposal?: boolean; groupedRevision?: boolean; standardRework?: boolean; standardReworkExhausted?: boolean;
@@ -6824,6 +6907,46 @@ decisionFields:
     if ((interrupt.evidenceCompromise || interrupt.evidenceDisposition) && turn.roleId === "verifier" && turn.toolNames.includes("submit_document_revision")) {
       const original = await readFile(path.join(f.root, documents.paths.criteria), "utf8");
       await successful(turn, "read_file", { path: documents.paths.criteria });
+      if (interrupt.revisionBehaviorLength) {
+        const fixture = behaviorLengthRevisionFixture(original);
+        for (const name of ["run_shell", "start_background_task", "write_file"]) {
+          if (!turn.toolNames.includes(name)) continue;
+          const args = name === "write_file" ? { path: target, content: "Unauthorized production test change." }
+            : { command: evidenceCommandArgv.join(" ") };
+          const denied = await turn.call(name, args);
+          assert.equal(denied.ok, false, denied.message);
+          assert.equal(denied.execution, undefined);
+        }
+        if (!turn.text.includes(revisionLengthPrompt)) {
+          const denied = await turn.call("submit_document_revision", { content: fixture.document });
+          assert.equal(denied.ok, false, denied.message);
+          const actual = [...(denied.message ?? "").matchAll(/第 (\d+) 条 (AC-\d+) A12b behavior 实长 (\d+)，上限 (\d+)/g)]
+            .map(([, index, id, length, limit]) => [Number(index), id, Number(length), Number(limit)]);
+          assert.deepEqual(actual, fixture.issues.map(item => [item.index, item.id, item.original.length, 256]));
+          log("rbl-actual-aggregated-rejection", { generic: turn.text.includes(revisionFormatPrompt), turn: turn.turnId, actual });
+          return;
+        }
+        for (const issue of fixture.issues) {
+          assert.ok(turn.text.includes(`A12b ${issue.id} 条目 #${issue.index} behavior ${issue.original.length} 字符（上限 256）`));
+          assert.ok(turn.text.includes(issue.original));
+        }
+        const corrected = fixture.issues.map(item => ({ index: item.index, behavior: item.short }));
+        const submit = async (candidate: unknown) => turn.call("submit_document_revision", { content: JSON.stringify(candidate) });
+        const oversized = await submit({ behaviorEdits: corrected.map((item, index) => index === 0 ? { ...item, behavior: item.behavior + "." } : item) });
+        assert.equal(oversized.ok, false, oversized.message);
+        assert.match(oversized.message ?? "", /AC-15 A12b behavior 实长 257，上限 256/);
+        const wrongShape = await submit({ behaviorEdits: corrected, source: "candidate-file" });
+        assert.equal(wrongShape.ok, false, wrongShape.message);
+        assert.match(wrongShape.message ?? "", /document-revision-behavior-length-drift/);
+        const wrongThreshold = await submit({ behaviorEdits: corrected.map((item, index) => index === 1
+          ? { ...item, behavior: item.behavior.replace("threshold 2", "threshold 3") } : item) });
+        assert.equal(wrongThreshold.ok, false, wrongThreshold.message);
+        assert.match(wrongThreshold.message ?? "", /document-revision-behavior-length-drift/);
+        const accepted = await submit({ behaviorEdits: corrected });
+        assert.equal(accepted.ok, true, accepted.message);
+        log("rbl-actual-json-only-correction-and-256-boundary", { turn: turn.turnId, oversized, wrongShape, wrongThreshold, accepted, corrected });
+        return;
+      }
       if (interrupt.evidenceDisposition) {
         await successful(turn, "submit_document_revision", { content: original
           + "\nThe per-file receipts cannot establish the signed directory execution. The absent release index remains required.\n" });

@@ -98,6 +98,15 @@ test('historical standards preserve argv and new signing accepts distinct behavi
     ['Use the actual page', 'task-command'], ['Actual test result', 'task-command'], ['Another case', 'task-command'],
   ]);
   assert.ok(issued.requirements.every(row => !Object.hasOwn(row, 'command')));
+  const limit = '😀'.repeat(128);
+  assert.equal(parse([{ ...auditWithoutCommand, behavior: limit }], 'issue').ok, true, 'use the existing UTF-16 length boundary');
+  const overlong = parse([moduleWithoutCommand, { ...auditWithoutCommand, behavior: limit + 'a' },
+    { ...auditWithoutCommand, behavior: limit + '😀' }], 'issue');
+  assert.ok(!overlong.ok);
+  assert.equal(overlong.code, 'verification-behavior-length');
+  assert.match(overlong.message, /第 2 条 AC-1 A12b behavior 实长 257，上限 256/);
+  assert.match(overlong.message, /第 3 条 AC-1 A12b behavior 实长 258，上限 256/);
+  assert.ok(!overlong.message.includes(limit));
   const historicalFileStandard = unwrap(parse([moduleWithoutCommand, {
     id: 'AC-1', stage: 'A12b', capability: 'module-inspection', evidence: ['file'], source: 'candidate-file',
     behavior: 'Inspect signed output', paths: ['src/result.js'],
