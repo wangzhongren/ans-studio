@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DurableCapability, DurableEffectClaim, DurableEffectIntent, DurableEffectOutcome, DurableFact, DurablePendingTask, DurableResult } from '../../model/durable-workflow.ts';
+import { EVIDENCE_HANDBACK_MODEL_PREFIX, evidenceHandbackModelKey } from '../../model/durable-workflow.ts';
 import { digest } from '../../provider/durable-workflow/public.ts';
 import type { DurableLedger, StoredEffect, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { approvalForRelease, storedFact } from './facts.ts';
@@ -10,7 +11,7 @@ import { acceptancePreparationPermit, acceptanceWorkspaceProjection, allowAccept
   verifyAcceptanceWorkspaceEffect } from './acceptance-workspace.ts';
 import { a11DispositionProjection, a11OperationsWakeModelKey, a11RecoveryClaimMatches, a11RecoveryEffectKey, a11ResumeModelKey,
   blockedRoutingEnabled, blockedRoutingProjection, blockedScopeReplyEffectCurrent, blockedScopeReplyModelPrefix } from './blocked-routing.ts';
-import { blockedScopeAuditBasisCurrent, evidenceAuditDeliveryPermit, evidenceAuditProjection } from './path-a.ts';
+import { blockedScopeAuditBasisCurrent, evidenceAuditDeliveryPermit, evidenceAuditProjection, evidenceHandbackFor } from './path-a.ts';
 import { activeAction, equal, evidenceAuditConfiguration, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 
 function allowedPath(allowed: readonly string[], path: string): boolean {
@@ -24,6 +25,10 @@ export function requiresEffectResolution(ledger: DurableLedger, instance: Stored
     if (effect.intent.key.startsWith(blockedScopeReplyModelPrefix)) return false;
     const a11 = a11DispositionProjection(ledger, instance);
     if (a11?.retest && a11.resumeExhausted && a11.state === 'parked' && effect.intent.key === a11ResumeModelKey(a11.key)) return false;
+    if (effect.intent.key.startsWith(EVIDENCE_HANDBACK_MODEL_PREFIX)) {
+      const task = instance.graph?.tasks.find(row => sameTask(effect.intent.task, row.task));
+      if (task && evidenceHandbackFor(ledger, instance, task)?.state === 'failed') return false;
+    }
   }
   if (effect.intent.kind === 'a11-index-recovery' && effect.state === 'unknown'
     && ledger.facts(instance.ref.instanceId).some(row => row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event'
@@ -100,6 +105,18 @@ function graphPermission(ledger: DurableLedger, instance: StoredInstance, intent
   const workflowOwned = workflowOwnsDispatch(instance);
   const pending = task && graph.tasks.find(item => item.stepId === intent.stepId && item.attempt === intent.attempt &&
     sameTask(item.task, task) && currentGraphTask(instance, item));
+  const handback = pending && evidenceHandbackFor(ledger, instance, pending);
+  if (intent.kind === 'model-send' && intent.key.startsWith(EVIDENCE_HANDBACK_MODEL_PREFIX)) {
+    const audit = evidenceAuditProjection(ledger, instance);
+    return active && pending && handback?.state === 'pending' && sameTask(audit?.collector, handback.task)
+      && equal(audit?.basis, handback.basis) && intent.key === evidenceHandbackModelKey(pending.taskId, handback.basis.generation)
+      && intent.expected?.evidenceHandbackKey === handback.key && intent.expected.roleId === handback.task.roleId
+      && intent.expected.runtime === handback.runtime ? ok(true)
+      : fail('evidence-collection-handback-delivery-invalid', '补交送达只授权当前绑定的原取证工单和运行时。');
+  }
+  if (handback && ['dispatch', 'model-send', 'task-write', 'task-commit', 'environment-install', 'acceptance-check-command'].includes(intent.kind)) {
+    return fail('evidence-collection-handback-readonly', '补交回合只允许正式报告和必要的只读核对。');
+  }
   if (active && pending?.capability === 'independent-assessment' && (intent.kind === 'dispatch' || intent.kind === 'model-send')) {
     const workspace = acceptanceWorkspaceProjection(ledger, instance);
     const preparation = workspace && ledger.effect(id, workspace.prepareKey);
@@ -458,6 +475,20 @@ export function settleEffect(ledger: DurableLedger, instance: StoredInstance, ou
     const turnId = outcome.result?.turnId;
     if (typeof turnId !== 'string' || !validKey(turnId)) {
       return fail('workflow-blocked-scope-reply-receipt-invalid', '直接回复送达须有原接收角色的实际模型回合。');
+    }
+  }
+  if (effect.intent.kind === 'model-send' && effect.intent.key.startsWith(EVIDENCE_HANDBACK_MODEL_PREFIX)) {
+    const collector = instance.graph?.tasks.find(task => sameTask(effect.intent.task, task.task));
+    const handback = collector && evidenceHandbackFor(ledger, instance, collector);
+    if (instance.status !== 'waiting' || handback?.state !== 'pending') {
+      return equal(outcome, effect.result) ? ok({ key: outcome.key, token: outcome.token, state: effect.state, execute: false, result: effect.result })
+        : fail('evidence-collection-handback-delivery-invalid', '补交已登记或处置，原送达事实已保留。');
+    }
+    const turnId = outcome.result?.turnId;
+    if (outcome.outcome === 'succeeded' && (typeof turnId !== 'string' || !validKey(turnId)
+      || ledger.effects(id).some(prior => prior.intent.key !== effect.intent.key
+        && prior.intent.kind === 'model-send' && prior.result?.result?.turnId === turnId))) {
+      return fail('evidence-collection-handback-delivery-invalid', '补交须提供独立于原报告的真实新回合。');
     }
   }
   if (effect.intent.kind === 'model-send' && effect.intent.key.startsWith('model:a11-resume:')

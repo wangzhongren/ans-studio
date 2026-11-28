@@ -5,12 +5,13 @@ import { lstat, readdir, realpath } from 'node:fs/promises';
 import type { readFile } from 'node:fs/promises';
 import { parseDocument } from 'yaml';
 import { DURABLE_ACTIVITY_CONTRACT, DURABLE_EXECUTOR, DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR,
-  DURABLE_EVIDENCE_AUDIT_EXECUTOR, DURABLE_EVIDENCE_AUDIT_ACTIVITY_CONTRACT } from '../../model/durable-workflow.ts';
+  DURABLE_EVIDENCE_AUDIT_EXECUTOR, DURABLE_EVIDENCE_AUDIT_ACTIVITY_CONTRACT, evidenceHandbackModelKey } from '../../model/durable-workflow.ts';
 import type {
   DurableAcceptanceDispatchPermit, DurableAssessmentDisposition, DurableAcceptancePreparationInput, DurableAcceptancePreparationObservation,
   DurableAcceptancePreparationPath, DurableAcceptancePreparationRework, DurableAcceptancePreparationResult,
   DurableCloseEvidenceCollectionInput, DurableDispatchEvidenceCollectionInput, DurableEvidenceAuditProjection, DurableEvidenceAuditRecord,
   DurableB2EvidenceDecision, DurableEvidenceBlockerInput, DurableEvidenceCollectionArtifact, DurableRecordEvidenceCollectionInput,
+  DurableEvidenceCollectionHandback, DurableFailEvidenceCollectionHandbackInput, DurableRejectEvidenceCollectionReportInput,
   DurableA11Disposition, DurableA11GitObservation, DurableA11IsolatedRetestPreflight, DurableStandardRework,
   DurableAcceptanceEnvironmentDispatch, DurableAcceptanceEnvironmentMissing, DurableAcceptanceEnvironmentSettlement,
   DurableAcceptanceWorkspaceBrowserCaptureReceipt, DurableAcceptanceWorkspaceProjection, DurableAcceptanceWorkspaceRunReceipt, DurableGraphCard, DurableProposalDecision,
@@ -49,6 +50,7 @@ import { WorkflowStartActivation } from './activation.ts';
 import { capabilities, graphNeedsWrite, workflowTaskRoles } from './capabilities.ts';
 import { acceptedImplementationCoverage, activeAssessmentRetry, admitCapability, applyGraph, assessmentDispositionProjection, assessmentRetryStep, auditCommandReceipt, capabilityEvidence, graphCardDigest, graphTaskId, implementationAggregate,
   evidenceAuditDeliveryPermit, evidenceAuditProjection, implementationChildren, implementationDispatchItems, implementationHead, implementationItems,
+  evidenceCollectionReportSource, evidenceHandbackExecutionKeys, evidenceHandbackFailureKey, evidenceHandbackFor, evidenceHandbackKey, rejectedEvidenceReport,
   implementationPreparationRepair, missingAuditEvidence, proposalRevisionContext, runtimeReportFromEvidence, sameAuditBasis,
   standardReworkBasis, standardReworkBudget, standardReworkProjection, validAuditCommandRecords } from './path-a.ts';
 import { graphDocumentRoots, graphImplementationPaths, requiresEffectResolution, takeEffect, settleEffect } from './effects.ts';
@@ -197,6 +199,9 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
   const assessmentWait = activeAction(value) === 'independent-assessment' && assessmentDisposition?.task.stageAttempt === value.attempt
     ? '质检报告已登记，等候幕僚及实际处置。' : undefined;
   const audit = evidenceAuditProjection(ledger, value);
+  const evidenceCollectionHandback = audit?.handback ?? value.graph?.tasks.filter(task => task.evidenceWorkOrder
+    && (value.status === 'blocked' || value.status === 'waiting' && task.stepId === value.stepId && task.attempt === value.attempt))
+    .map(task => evidenceHandbackFor(ledger, value, task)).findLast(item => !!item && (value.status === 'waiting' || item.state === 'failed'));
   const b2Evidence = b2EvidenceDecisionProjection(ledger, value);
   const verificationPlan = routing ? currentVerificationPlan(ledger, value) : undefined;
   const verificationCapabilities = verificationPlan?.capabilities ?? (routing ? value.graph?.tasks.find(task =>
@@ -222,6 +227,7 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
     ...(assessmentDispositionEnabled(value) ? { assessmentDispositionEnabled: true as const,
       assessmentDisposition } : {}),
     ...(audit ? { evidenceAudit: audit } : {}),
+    ...(evidenceCollectionHandback ? { evidenceCollectionHandback } : {}),
     ...(b2Evidence ? { b2EvidenceDecision: b2Evidence } : {}),
     ...(documentRevisionEnabled(value) ? { documentRevisionEnabled: true, documentRevision: revision } : {}),
     ...(revisionWait ? { waitingFor: revisionWait } : {}),
@@ -1785,6 +1791,81 @@ export class DurableWorkflowService {
     }, false, true, evidence);
   }
 
+  async rejectEvidenceCollectionReport(ref: DurableInstanceRef, input: DurableRejectEvidenceCollectionReportInput,
+    isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
+    const value = this.#find(ref);
+    const collector = value?.graph?.tasks.find(task => sameTask(task.task, input.task));
+    const order = collector?.evidenceWorkOrder;
+    const invalid = () => fail('evidence-collection-handback-source-invalid', '退回报告无法绑定本次实际取证送达、原件和当前工单。');
+    if (!value || !collector || !order || input.generation !== order.basis.generation) return invalid();
+    const key = evidenceHandbackKey(input.task, input.generation);
+    const handback = evidenceHandbackFor(this.#ledger, value, collector);
+    if (handback?.failure?.report && equal(handback.failure.report, input)) {
+      const prior = this.#ledger.fact(ref.instanceId, evidenceHandbackFailureKey(handback));
+      if (prior) return ok(prior.receipt);
+    }
+    if (handback?.originalReportKey === 'report:' + input.reportId && handback.originalTurnId === input.turnId
+      && handback.runtime === input.runtime && equal(handback.originalReport, input.evidence) && equal(handback.diagnostics, input.diagnostics)) {
+      const prior = this.#ledger.fact(ref.instanceId, key);
+      if (prior) return ok(prior.receipt);
+    }
+    if (!isCurrent() || collector.report || handback && handback.state !== 'pending'
+      || !rejectedEvidenceReport(this.#ledger, value, collector, input, handback?.key)) return invalid();
+    if (handback) {
+      return this.#failEvidenceHandback(value, handback, '唯一一次取证补交仍含不合规范的证据条目。', isCurrent, input);
+    }
+    return this.#submitAuditEvent(value, key, {
+      kind: 'evidence-collection-handback-rejected', task: input.task, handback: {
+        key, task: input.task, parentTask: order.parentTask, basis: order.basis, originalEffectKey: 'model:' + collector.taskId,
+        originalReportKey: 'report:' + input.reportId, originalReport: input.evidence, originalTurnId: input.turnId,
+        runtime: input.runtime, diagnostics: input.diagnostics,
+        executionKeys: evidenceHandbackExecutionKeys(this.#ledger, value, input.task, order.basis, input.turnId),
+      },
+    }, isCurrent);
+  }
+
+  async verifyEvidenceCollectionHandback(ref: DurableInstanceRef, task: DurableTaskBinding, handbackKey: string): Promise<DurableResult<true>> {
+    const value = this.#find(ref);
+    const audit = value && evidenceAuditProjection(this.#ledger, value);
+    const handback = audit?.handback;
+    const stale = () => fail('evidence-collection-handback-basis-stale', '取证补交的工单、候选、分支、签发标准或取证代次已变化。');
+    if (!value || value.engine !== 'healthy' || !this.#owns(value) || !handback || handback.state === 'failed' || handbackKey !== handback.key
+      || !sameTask(handback.task, task) || !equal(audit?.basis, handback.basis)) return stale();
+    try {
+      if (!await this.#auditMaterialCurrent(value, handback.basis)) return stale();
+      const current = this.#find(ref);
+      const latest = current && evidenceAuditProjection(this.#ledger, current);
+      return current?.engine === 'healthy' && this.#owns(current) && latest?.handback?.key === handback.key
+        && latest.handback.state !== 'failed' && equal(latest.basis, handback.basis) ? ok(true) : stale();
+    } catch { return stale(); }
+  }
+
+  async failEvidenceCollectionHandback(ref: DurableInstanceRef, input: DurableFailEvidenceCollectionHandbackInput,
+    isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
+    const value = this.#find(ref);
+    const collector = value?.graph?.tasks.find(task => sameTask(task.task, input.task));
+    const handback = value && collector && evidenceHandbackFor(this.#ledger, value, collector);
+    if (!value || !collector || !handback || input.handbackKey !== handback.key) {
+      return fail('evidence-collection-handback-failure-stale', '补交处置缺原工单和当前持久绑定。');
+    }
+    const prior = this.#ledger.fact(ref.instanceId, evidenceHandbackFailureKey(handback));
+    if (prior) return ok(prior.receipt);
+    const send = this.#ledger.effect(ref.instanceId, evidenceHandbackModelKey(input.task.taskId, handback.basis.generation));
+    const registered = collector.report && this.#ledger.fact(ref.instanceId, 'evidence-collection-recorded:' + collector.taskId + ':' + collector.report.key);
+    if (send?.state === 'claimed' || registered && registered.receipt.state !== 'ignored') {
+      return fail('evidence-collection-handback-failure-stale', '补交发送尚待实际结算，或有效登记已完成。');
+    }
+    return this.#failEvidenceHandback(value, handback, input.reason, isCurrent);
+  }
+
+  #failEvidenceHandback(value: StoredInstance, handback: DurableEvidenceCollectionHandback, reason: string, isCurrent: () => boolean,
+    report?: DurableRejectEvidenceCollectionReportInput): Promise<DurableResult<DurableFactReceipt>> {
+    return this.#submitAuditEvent(value, evidenceHandbackFailureKey(handback), {
+      kind: 'evidence-collection-handback-failed', task: handback.task, handbackKey: handback.key,
+      failure: { reason, responsibleRoleId: handback.parentTask.roleId, ...(report ? { report } : {}) },
+    }, isCurrent);
+  }
+
   async dispatchEvidenceCollection(ref: DurableInstanceRef, input: DurableDispatchEvidenceCollectionInput,
     isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
     const value = this.#find(ref);
@@ -1908,7 +1989,7 @@ export class DurableWorkflowService {
     const value = this.#find(ref), observation = input.observation;
     const audit = value && evidenceAuditProjection(this.#ledger, value);
     const invalid = () => fail('evidence-execution-unverified', '缺当前受控命令、实际批准、进程结算或写入核验。');
-    if (!value || !audit || !sameTask(audit.collector, input.task) || !isCurrent() || observation.roleId !== input.task.roleId
+    if (!value || !audit || audit.handback || !sameTask(audit.collector, input.task) || !isCurrent() || observation.roleId !== input.task.roleId
       || relative(value.projectRoot, observation.cwd) || !validKey(observation.reviewedBy) || !validKey(observation.toolCallId)
       || !implementationTestCommand(observation.argv) || !audit.requirements.some(req => req.source === 'task-command' && req.capability === 'module-shell')
       || !implementationTransportMatches(observation, true) || observation.strictAudit?.status !== 'passed' || !hashValid(observation.strictAudit.digest) || !observation.writeAuditPassed
@@ -1980,6 +2061,12 @@ export class DurableWorkflowService {
       case: input.case, ...(requirement.behavior === undefined ? {} : { behavior: requirement.behavior }),
       ...(collector?.report ? { collectionTask: collector.task, collectionReport: collector.report.evidence } : {}),
     };
+    if (audit.handback && collector?.report) {
+      const report = evidenceCollectionReportSource(this.#ledger, value, collector, collector.report.evidence, audit.handback.key);
+      if (!report) return;
+      record.collectionHandback = { key: audit.handback.key, originalReport: audit.handback.originalReport,
+        originalTurnId: audit.handback.originalTurnId, reportTurnId: report.source.turnId };
+    }
     const commandReceipt = auditCommandReceipt(this.#ledger, value, audit.basis, record);
     return commandReceipt ? { ...record, commandReceipt } : undefined;
   }
@@ -1996,10 +2083,8 @@ export class DurableWorkflowService {
     const key = 'evidence-collection-recorded:' + pending.taskId + ':' + pending.report.key;
     const existing = this.#ledger.fact(ref.instanceId, key);
     if (existing) return ok(existing.receipt);
-    const report = runtimeReportFromEvidence(this.#ledger, value, pending.report.evidence);
-    const model = this.#ledger.effect(ref.instanceId, 'model:' + pending.taskId);
-    if (report?.origin !== 'submitted-report' || typeof report.at !== 'string' || model?.state !== 'succeeded'
-      || model.result?.result?.turnId !== report.source.turnId || input.generation !== audit.basis.generation) return invalid();
+    const report = evidenceCollectionReportSource(this.#ledger, value, pending, pending.report.evidence, audit.handback?.key);
+    if (!report || (audit.handback && audit.handback.reportKey !== pending.report.key) || input.generation !== audit.basis.generation) return invalid();
     const reported = new Set((report.evidence ?? []).flatMap(evidence => {
       try { return [stableJson(JSON.parse(evidence.text))]; } catch { return []; }
     }));
@@ -2950,6 +3035,10 @@ export class DurableWorkflowService {
       }
       const input = event.input;
       let intentPath: string | undefined;
+      if (input.kind === 'task-report' && input.evidenceHandbackKey) {
+        const currentHandback = await this.verifyEvidenceCollectionHandback(ref, input.task, input.evidenceHandbackKey);
+        if (!currentHandback.ok) return currentHandback;
+      }
       const preflight = input.kind === 'environment-missing' && input.missing.origin === 'preflight' ? input.missing : undefined;
       if (input.kind === 'environment-missing' || input.kind === 'environment-recovery-dispatch'
         || input.kind === 'environment-recovery-settled' && input.settlement.outcome.kind !== 'blocked') {
@@ -3823,6 +3912,7 @@ export class DurableWorkflowService {
       || value.engine === 'incompatible' || value.engine === 'history-missing') return undefined;
     const retest = a11DispositionProjection(this.#ledger, value);
     if (retest?.retest && retest.childTask.taskId === taskId) return undefined;
+    if (evidenceHandbackFor(this.#ledger, value, task)) return undefined;
     if (task.stepId !== value.stepId && (task.capability !== 'independent-standard' || task.baselineOid !== value.baseline?.oid
       || task.bindingKey !== value.graph?.proofs['standard-open'])) return undefined;
     return task.evidenceWorkOrder?.writePaths ?? (task.reviewWritePath ? [task.reviewWritePath] : graphDocumentRoots(task.capability));

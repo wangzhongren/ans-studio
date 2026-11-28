@@ -615,35 +615,78 @@ export async function prepareDesktopAssessmentDispatch(durable: DesktopDurableWo
   return { hold: prepared.hold, text: prepared.text ?? preflight.instructions };
 }
 
+export function diagnoseCollectionEvidence(references: readonly string[]): {
+  artifacts: DurableEvidenceCollectionArtifact[]; missing: DurableEvidenceCollectionMissing[];
+  diagnostics: { index: number; reason: string }[];
+} {
+  const artifacts: DurableEvidenceCollectionArtifact[] = [];
+  const missing: DurableEvidenceCollectionMissing[] = [];
+  const diagnostics: { index: number; reason: string }[] = [];
+  const example = '{"requirementId":"AC-…","path":"…","source":"candidate-file"}';
+  const coverageText = (value: unknown): value is string =>
+    typeof value === "string" && !!value.trim() && value.length <= 256 && !/[\x00-\x1f]/.test(value);
+  for (const [offset, reference] of references.entries()) {
+    const index = offset + 1;
+    let row: unknown;
+    try {
+      row = JSON.parse(reference);
+    } catch {
+      const reason = reference.trimStart().startsWith("{") ? "JSON 对象语法无效" : "裸路径或说明必须转成一个 JSON 对象";
+      diagnostics.push({ index, reason: reason + "。例如 " + example + "。" });
+      continue;
+    }
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      diagnostics.push({ index, reason: "条目必须是单个 JSON 对象。请勿使用数组或标量。例如 " + example + "。" });
+      continue;
+    }
+    const fields = row as Record<string, unknown>;
+    const { requirementId, path, source, receiptId, reason, case: testCase, behavior } = fields;
+    const problems: string[] = [];
+    const validId = typeof requirementId === "string" && !!requirementId.trim();
+    if (!validId) problems.push("requirementId 必须为非空字符串");
+    if (Object.hasOwn(fields, "reason")) {
+      if (typeof reason !== "string" || !reason.trim()) problems.push("reason 必须为非空字符串");
+      const extras = Object.keys(fields).filter(key => key !== "requirementId" && key !== "reason");
+      if (extras.length) problems.push("缺项条目仅允许 requirementId 和 reason，多余字段 " + JSON.stringify(extras).slice(0, 140));
+      if (validId && typeof reason === "string" && reason.trim() && !problems.length) {
+        missing.push({ requirementId, reason });
+      } else {
+        diagnostics.push({ index, reason: problems.join("。") + '。缺项格式 {"requirementId":"AC-…","reason":"无法取得证据的原因"}。' });
+      }
+      continue;
+    }
+    const validSource = source === "candidate-file" || source === "task-command" || source === "external-session";
+    const validPath = typeof path === "string";
+    const validReceipt = receiptId === undefined || typeof receiptId === "string";
+    const validCase = testCase === undefined || coverageText(testCase) && !!receiptId;
+    const validBehavior = behavior === undefined || coverageText(behavior) && testCase !== undefined;
+    if (!validPath) problems.push("path 必须为字符串，纯命令回执可用空字符串");
+    if (!validSource) problems.push("source 必须为 candidate-file、task-command 或 external-session");
+    if (!validReceipt) problems.push("receiptId 必须为字符串");
+    if (!validCase) problems.push("case 须为不含控制字符、最多 256 字符的非空用例名，并附原 receiptId");
+    if (!validBehavior) problems.push("behavior 须为不含控制字符、最多 256 字符的非空字符串，并附 case");
+    const keys = source === "task-command" ? ["requirementId", "path", "source", "receiptId", "case", "behavior"]
+      : ["requirementId", "path", "source", "receiptId"];
+    const extras = Object.keys(fields).filter(key => !keys.includes(key));
+    if (extras.length) problems.push("多余字段 " + JSON.stringify(extras).slice(0, 140));
+    if (validId && validPath && validSource && validReceipt && validCase && validBehavior && !extras.length) {
+      artifacts.push({ requirementId, path, source, ...(receiptId ? { receiptId } : {}),
+        ...(testCase !== undefined ? { case: testCase } : {}), ...(behavior !== undefined ? { behavior } : {}) });
+    } else {
+      const format = source === "task-command"
+        ? '{"requirementId":"AC-…","path":"","source":"task-command","receiptId":"原执行事实键","case":"真实成功用例"}'
+        : source === "external-session" ? '{"requirementId":"AC-…","path":"…","source":"external-session","receiptId":"原会话回执"}' : example;
+      diagnostics.push({ index, reason: problems.join("。") + "。例如 " + format + "。" });
+    }
+  }
+  return { artifacts, missing, diagnostics };
+}
+
 export function readCollectionEvidence(references: readonly string[]): {
   artifacts: DurableEvidenceCollectionArtifact[]; missing: DurableEvidenceCollectionMissing[];
 } | undefined {
-  const artifacts: DurableEvidenceCollectionArtifact[] = [];
-  const missing: DurableEvidenceCollectionMissing[] = [];
-  const coverageText = (value: unknown): value is string =>
-    typeof value === "string" && !!value.trim() && value.length <= 256 && !/[\x00-\x1f]/.test(value);
-  for (const reference of references) {
-    let row: unknown;
-    try { row = JSON.parse(reference); } catch { return undefined; }
-    if (!row || typeof row !== "object" || Array.isArray(row)) return undefined;
-    const fields = row as Record<string, unknown>;
-    const { requirementId, path, source, receiptId, reason, case: testCase, behavior } = fields;
-    if (typeof requirementId !== "string" || !requirementId) return undefined;
-    if (typeof reason === "string" && reason.trim() && Object.keys(fields).length === 2) {
-      missing.push({ requirementId, reason });
-      continue;
-    }
-    const keys = source === "task-command" ? ["requirementId", "path", "source", "receiptId", "case", "behavior"]
-      : ["requirementId", "path", "source", "receiptId"];
-    if (typeof path !== "string" || source !== "candidate-file" && source !== "task-command" && source !== "external-session"
-      || receiptId !== undefined && typeof receiptId !== "string"
-      || testCase !== undefined && (!coverageText(testCase) || !receiptId)
-      || behavior !== undefined && (!coverageText(behavior) || testCase === undefined)
-      || Object.keys(fields).some(key => !keys.includes(key))) return undefined;
-    artifacts.push({ requirementId, path, source, ...(receiptId ? { receiptId } : {}),
-      ...(testCase !== undefined ? { case: testCase } : {}), ...(behavior !== undefined ? { behavior } : {}) });
-  }
-  return { artifacts, missing };
+  const { artifacts, missing, diagnostics } = diagnoseCollectionEvidence(references);
+  return diagnostics.length ? undefined : { artifacts, missing };
 }
 
 export function evidenceAuditInstructions(view: DurableProjection): string {

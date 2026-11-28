@@ -1,3 +1,4 @@
+import { EVIDENCE_HANDBACK_MODEL_PREFIX } from "../../src/model/durable-workflow.ts";
 import path from "node:path";
 import { loadEffectiveConfig } from "../../src/common/shared/config-loader.ts";
 import { createTranslator } from "../../src/common/shared/i18n/index.ts";
@@ -338,6 +339,7 @@ function currentEvidenceCollectionTurn(durable: DesktopDurableWorkflow, session:
   const getTurn = graphTurn(durable, session);
   return async (turnId: string) => {
     const live = await getTurn();
+    if (live?.delivery.intent.key.startsWith(EVIDENCE_HANDBACK_MODEL_PREFIX)) return;
     const task = live?.delivery.intent.task;
     const audit = live?.view.evidenceAudit;
     if (!live || !task || !audit || task.taskId !== live.entry.assignedTaskId || task.taskId !== live.source.parentTaskId

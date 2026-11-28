@@ -15,11 +15,12 @@ import {
   type CompleteTeamPlanFixedInput, type CompleteTeamPlanFixedResult, type FixedActivateRoleDocumentsDep, type TaskHandback,
 } from "./workflow.ts";
 import type { DurableCapability, DurableCapabilityEvent, DurableDomainOperation, DurableEffectIntent, DurableEffectRecord, DurableEvidenceRef, DurableGraphCard, DurablePendingTask, DurableProjection, DurableResult, DurableReviewPreflight, DurableTaskBinding } from "../../src/model/durable-workflow.ts";
-import type { DurableProposalDecisionValue } from "../../src/model/durable-workflow.ts";
-import type { CustomerInputMetadata, CustomerInputOutcome, CustomerInputRequest, DispatchReceipt, DispatchTaskPayload, GovernedPackageLockGenerator, TaskClosedOutcome, WorkflowDocumentRef, WorkflowStage } from "../../src/model/runtime.ts";
+import { evidenceHandbackModelKey, type DurableEvidenceCollectionHandback, type DurableProposalDecisionValue } from "../../src/model/durable-workflow.ts";
+import type { CustomerInputMetadata, CustomerInputOutcome, CustomerInputRequest, DispatchReceipt, DispatchTaskPayload, GovernedPackageLockGenerator, ImplementationSelfTestObservation, RuntimeReportSnapshotV1, TaskClosedOutcome, WorkflowDocumentRef, WorkflowStage } from "../../src/model/runtime.ts";
 import { normalizeProposalQuestionSelection } from "../../src/model/runtime.ts";
 import { durableDecisionProvenance, type ChiefDecisionExecutor, type ChiefDecisionHost, type DesktopCustomerInputFn, type PersistDurableCustomerAnswer } from "./customer-input.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableHash, type DesktopDurableWorkflow } from "./durable-workflow.ts";
+import type { RuntimeKind } from "../../src/common/shared/runtime-shared.ts";
 import { isRuntimeKind } from "./runtime-config.ts";
 import { latestVersionedDoc } from "./session/shared/text.ts";
 import type { SessionManagerDeps } from "./session/contracts/deps.ts";
@@ -127,7 +128,9 @@ export function a11RetestReviewWakeKey(view: DurableProjection | undefined): str
 export function pendingDeliveryBlocksQueue(view: DurableProjection, key: string, pending?: { queued: boolean }): boolean {
   const disposition = view.a11Disposition;
   const isRetest = disposition?.retest && (key === a11ResumeKey(disposition.key) || key === a11RetestReviewWakeKey(view));
-  return !!pending && (!pending.queued || !isRetest);
+  const handback = view.evidenceCollectionHandback;
+  const isCorrection = handback?.state === "pending" && "model:" + key === evidenceHandbackModelKey(handback.task.taskId, handback.basis.generation);
+  return !!pending && (!pending.queued || !isRetest && !isCorrection);
 }
 
 export function isOperationsParentEffect(effect: DurableEffectRecord, parent: DurablePendingTask): boolean {
@@ -249,6 +252,57 @@ export function evidenceCollectionPrompt(task: DurablePendingTask): string {
     `${roleText.pathA.evidenceOrderWriteScope[0]}${evidence.writePaths.join("、") || roleText.pathA.evidenceOrderNoWriteScope}${roleText.pathA.evidenceOrderWriteScope[1]}`,
     roleText.pathA.reportEvidenceCollection,
   ].join("\n");
+}
+
+export function evidenceCollectionHandbackDelivery(
+  store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>, view: DurableProjection, handback: DurableEvidenceCollectionHandback,
+): DurableResult<{ key: string; text: string; runtime: RuntimeKind }> {
+  const audit = view.evidenceAudit;
+  const task = view.pendingTasks?.find(task => workflowTaskBindingMatches(task.task, handback.task) && task.state === "pending");
+  const order = task?.evidenceWorkOrder;
+  const { ref } = view;
+  if (!audit || !task || !order || !workflowTaskBindingMatches(order.parentTask, handback.parentTask) || !isRuntimeKind(handback.runtime)) {
+    return graphFailure("evidence-handback-work-order-unavailable", roleText.pathA.evidenceHandbackWorkOrderUnavailable);
+  }
+  const prior = (store.getEvidence(ref, handback.originalReport) as { report?: RuntimeReportSnapshotV1 } | undefined)?.report;
+  if (!prior || prior.taskId !== task.taskId || prior.source.turnId !== handback.originalTurnId || prior.source.roleId !== task.roleId
+    || prior.source.runtime !== handback.runtime || "report:" + prior.reportId !== handback.originalReportKey) {
+    return graphFailure("evidence-handback-report-unavailable", roleText.pathA.evidenceHandbackReportUnavailable);
+  }
+  const executed = new Map(store.listCapabilityEvents(ref)
+    .filter(row => row.receipt.state !== "ignored").map(row => [row.event.key, row.event.input]));
+  const executions: Record<string, unknown>[] = [];
+  for (const receiptId of handback.executionKeys) {
+    const execution = executed.get(receiptId);
+    if (execution?.kind !== "evidence-execution-recorded" || execution.turnId !== handback.originalTurnId
+      || !workflowTaskBindingMatches(execution.task, handback.task)) {
+      return graphFailure("evidence-handback-receipt-unavailable", roleText.pathA.evidenceHandbackReceiptUnavailable + " " + receiptId);
+    }
+    const observation = store.getEvidence(ref, execution.receipt) as ImplementationSelfTestObservation | undefined;
+    if (!observation || observation.turnId !== execution.turnId || observation.toolCallId !== execution.toolCallId
+      || observation.roleId !== handback.task.roleId || observation.outcome?.exitCode !== execution.exitCode
+      || JSON.stringify(observation.argv) !== JSON.stringify(execution.argv)) {
+      return graphFailure("evidence-handback-receipt-unavailable", roleText.pathA.evidenceHandbackReceiptUnavailable + " " + receiptId);
+    }
+    executions.push({ receiptId, sha256: execution.receipt.sha256, argv: execution.argv, exitCode: execution.exitCode,
+      strictAudit: observation.strictAudit, output: observation.output });
+  }
+  const requirements = audit.requirements.filter(rule => order.requirementIds.includes(rule.id));
+  const text = [
+    roleText.pathA.evidenceHandbackTitle + " #" + task.taskId,
+    roleText.pathA.evidenceHandbackReadOnly,
+    JSON.stringify({ task: order.task, parentTask: order.parentTask, basis: handback.basis, originalReportKey: handback.originalReportKey,
+      originalTurnId: handback.originalTurnId, originalReport: handback.originalReport }),
+    ...handback.diagnostics.map(item => "第 " + item.index + " 条：" + item.reason),
+    roleText.pathA.evidenceHandbackOriginal,
+    JSON.stringify({ summary: prior.summary.text, status: prior.status, evidence: prior.evidence.map(item => item.text) }),
+    roleText.pathA.evidenceHandbackRequirements,
+    ...requirements.map(rule => JSON.stringify(rule)),
+    roleText.pathA.evidenceHandbackExecutions,
+    ...executions.map(execution => JSON.stringify(execution)),
+    roleText.pathA.reportEvidenceCollection,
+  ].join("\n");
+  return { ok: true, value: { text, runtime: handback.runtime, key: evidenceHandbackModelKey(task.taskId, handback.basis.generation).slice("model:".length) } };
 }
 
 export function b3EvidenceDelivery(

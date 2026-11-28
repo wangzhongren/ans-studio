@@ -8,7 +8,7 @@ import { stringify } from "yaml";
 import { A11_ISOLATED_RETEST_OPTION, createCustomerInputChannel, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS,
   type DurableCustomerAnswer, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../app/desktop/durable-document-revision.ts";
-import { readCollectionEvidence } from "../../app/desktop/durable-acceptance-workspace.ts";
+import { diagnoseCollectionEvidence, readCollectionEvidence } from "../../app/desktop/durable-acceptance-workspace.ts";
 import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, openWorkflowBlockedScopeReply, preflightDesktopA11RetestDelivery, presentBlockedScopeCard,
   verificationAssessmentPrompt, verificationStandardPrompt } from "../../app/desktop/durable-blocked-routing.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, DesktopDurableWorkflow, durableHash, durableTaskId, recordWorkflowNotice } from "../../app/desktop/durable-workflow.ts";
@@ -27,7 +27,7 @@ import { appendTaskEvent, readTaskState, taskEvent } from "../../src/common/编�
 import { appendWorkflowEvent } from "../../src/common/编排/workflow-service.ts";
 import { verifyImplementationRetestInputs } from "../../src/pipeline/orchestration/durable-workflow.ts";
 import type { TaskHandback } from "../../src/common/编排/handback.ts";
-import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, type DurableCapabilityEvent, type DurableEffectRecord,
+import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, evidenceHandbackModelKey, type DurableCapabilityEvent, type DurableEffectRecord,
   type DurableAssessmentDisposition, type DurableA11IsolatedRetestPreflight, type DurableBlockedScopeDecisionInput, type DurableBlockedScopeReplyInput, type DurableEvidenceRef, type DurableEvidenceWorkOrder, type DurablePendingTask, type DurableProjection, type DurableStandardRework,
   type DurableResult, type DurableTaskBinding } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputRequest, RuntimeReportSnapshotV1, WorkflowEvent } from "../../src/model/runtime.ts";
@@ -1332,6 +1332,10 @@ test("v10 same-candidate evidence retries retain the original approved productio
     assert.equal((await verifyImplementationRetestInputs(root, candidateOid, permit.modulePaths, ["node", "--test", collectorTest])).ok, false);
     assert.equal((await verifyImplementationRetestInputs(root, candidateOid, permit.modulePaths, ["node", "--test", reviewerTest])).ok, false);
   }
+  const originalModelKey = intent.key;
+  intent.key = evidenceHandbackModelKey(collector.taskId, basis.generation);
+  assert.deepEqual(await guard(invocation), { mode: "denied" }, "The same task cannot run shell in its correction turn");
+  intent.key = originalModelKey;
   view = { ...view, evidenceAudit: { ...view.evidenceAudit!, basis: { ...basis, generation: basis.generation + 1 } } };
   assert.deepEqual(await guard(invocation), { mode: "denied" });
 });
@@ -1350,6 +1354,58 @@ test("A12b collection accepts bounded case and behavior only for actual command 
     { ...execution, case: undefined }, { ...execution, receiptId: "" }, { ...execution, extra: true }]) {
     assert.equal(read([invalid]), undefined);
   }
+});
+
+test("collector handback diagnoses every malformed item and preserves valid rows", () => {
+  const evidence = { requirementId: "AC-7", path: "src/main.ts", source: "candidate-file" };
+  const input = [
+    "src/one.ts", "src/two.ts", "src/three.ts", "src/four.ts", "Test notes", "The report summary is complete",
+    JSON.stringify(evidence), "[]", "{invalid", '{"requirementId":"","path":0,"source":"none","extra":true}',
+    '{"requirementId":"AC-8","reason":" ","path":"src/main.ts"}',
+    '{"requirementId":"AC-9","path":"","source":"task-command","receiptId":[],"behavior":"Action"}',
+  ];
+  const parsed = diagnoseCollectionEvidence(input);
+  assert.deepEqual(parsed.artifacts, [evidence]);
+  assert.deepEqual(parsed.missing, []);
+  assert.deepEqual(parsed.diagnostics.map(row => row.index), [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12]);
+  for (const diagnostic of parsed.diagnostics.slice(0, 6)) assert.match(diagnostic.reason, /裸路径或说明.*JSON 对象/);
+  assert.match(parsed.diagnostics[6]!.reason, /JSON 对象.*数组/);
+  assert.match(parsed.diagnostics[7]!.reason, /JSON.*语法无效/);
+  assert.match(parsed.diagnostics[8]!.reason, /requirementId.*path.*source.*extra/);
+  assert.match(parsed.diagnostics[9]!.reason, /reason.*多余字段.*path/);
+  assert.match(parsed.diagnostics[10]!.reason, /receiptId.*behavior.*case/);
+  assert.equal(readCollectionEvidence(input), undefined);
+});
+
+test("collector correction can rebind a persisted queue and denies writes through the normal host claim", async () => {
+  const projectRoot = path.join(os.tmpdir(), "ans-evidence-handback-guard");
+  const ref = { projectId: "project", instanceId: "dw-evidence-handback", definitionId: "path-a", definitionVersion: 11,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const task: DurableTaskBinding = { taskId: "dw-collector", roleId: "acceptance-evidence-collector", parentTaskId: "dw-convener",
+    stage: "A11", stageAttempt: 1, executionAttempt: 1 };
+  const parentTask = { ...task, taskId: task.parentTaskId, roleId: "convener", parentTaskId: ref.instanceId };
+  const basis = { branch: "task-branch", candidateOid: "b".repeat(40), standard: { path: "docs/quality/game-criteria-v1.md", sha256: "c".repeat(64) },
+    generation: 1, approvalDigest: "d".repeat(64) };
+  const originalReport = { path: "ans-evidence/" + "e".repeat(64), sha256: "e".repeat(64) };
+  const view: DurableProjection = { ref, schema: 2, definitionName: "Path A", projectRoot, stepId: "implement", stepName: "A11", attempt: 1,
+    status: "waiting", engine: "healthy", pendingFacts: 0, metadata: { runtime: "pi" }, flowId: "game",
+    evidenceCollectionHandback: { state: "pending", key: "durable-rejection", task, parentTask, basis, originalEffectKey: "model:" + task.taskId,
+      originalReportKey: "report:original-report", originalReport, originalTurnId: "original-turn", runtime: "pi",
+      diagnostics: [{ index: 1, reason: "Malformed original row." }], executionKeys: [] } };
+  const modelKey = evidenceHandbackModelKey(task.taskId, basis.generation);
+  const queueKey = modelKey.slice("model:".length);
+  assert.equal(pendingDeliveryBlocksQueue(view, queueKey, { queued: true }), false, "Restart rebinds a persisted queued correction");
+  assert.equal(pendingDeliveryBlocksQueue(view, queueKey, { queued: false }), true, "The correction already sending stays unique");
+  assert.equal(pendingDeliveryBlocksQueue(view, "unrelated", { queued: true }), true);
+  const durable = new DesktopDurableWorkflow({ userDataRoot: projectRoot, resourceRoot: projectRoot });
+  durable.registerDelivery(projectRoot, "correction", { ref, roleId: task.roleId, runtime: "pi",
+    intent: { key: modelKey, kind: "model-send", stepId: view.stepId, attempt: view.attempt, task } });
+  const claims = durable.taskEffectClaims({ projectRoot, taskId: task.taskId, roleId: task.roleId }, () => "correction");
+  const write = await claims.claimFileWrite({ targetPath: path.join(projectRoot, "docs/verification/game/extra.txt"), operationId: "extra-write",
+    operation: "write", contentSha256: "a".repeat(64), signal: undefined });
+  const commit = await claims.claimTaskGit({ kind: "task-commit", key: "extra-commit", expected: {} });
+  assert.equal(!write.ok && write.code, "workflow-evidence-handback-readonly");
+  assert.equal(!commit.ok && commit.code, "workflow-evidence-handback-readonly");
 });
 
 test("A11 keeps one write lane and resumes the same operations parent from child facts", async () => {

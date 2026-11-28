@@ -1,3 +1,4 @@
+import { EVIDENCE_HANDBACK_MODEL_PREFIX } from "../../src/model/durable-workflow.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -601,6 +602,9 @@ export class DesktopDurableWorkflow {
       const task = delivery?.intent.task;
       if (!delivery || delivery.roleId !== session.roleId || task?.taskId !== session.taskId || task && task.roleId !== session.roleId) {
         return durableFailure("workflow-task-write-forbidden", "The current session does not hold the authorized role turn or task.");
+      }
+      if (delivery.intent.key.startsWith(EVIDENCE_HANDBACK_MODEL_PREFIX)) {
+        return durableFailure("workflow-evidence-handback-readonly", roleText.pathA.evidenceHandbackWriteForbidden);
       }
       if (delivery.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX)) {
         return durableFailure("workflow-blocked-reply-readonly", "当前回合只接收卡点回复，请按原正式入口申请所需授权。");

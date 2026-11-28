@@ -4,9 +4,9 @@ import type { ChiefDecisionExecutor } from "../../customer-input.ts";
 import { renderWorkReportPrompt, type TaskHandback } from "../../../../src/common/编排/handback.ts";
 import type { WorkflowStage } from "../../../../src/model/runtime.ts";
 import type { RuntimeKind } from "../../../../src/common/shared/runtime-shared.ts";
-import type { DurableAssessmentDisposition, DurableDispatchDetails, DurableEvidenceRef, DurablePendingTask, DurableProjection, DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
+import { evidenceHandbackModelKey, type DurableAssessmentDisposition, type DurableDispatchDetails, type DurableEvidenceRef, type DurablePendingTask, type DurableProjection, type DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice, workspacePreparationSummary } from "../../durable-workflow.ts";
-import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, evidenceOperatorInstructions, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
+import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, evidenceCollectionHandbackDelivery, evidenceOperatorInstructions, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../durable-document-revision.ts";
 import { BLOCKED_SCOPE_REPLY_COMMAND, desktopVerificationPreflight, holdDesktopUnavailableAssessment, preflightDesktopA11IsolatedRecovery, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
 import { acceptanceEnvironmentTask, confirmAcceptanceEnvironmentAssessment, recoveryWakeKey } from "../../durable-acceptance-environment.ts";
@@ -32,6 +32,8 @@ interface StageDispatchRefs {
 
 interface StageDispatchDecisionPort {
   durableDecisionExecutor(projectRoot: string, runtime: unknown): ChiefDecisionExecutor | undefined;
+  appDispatchClientMessageId?(dedupKey: string): string;
+  pendingAppTaskDelivery?(projectRoot: string, roleId: string, runtime: RuntimeKind, clientId: string): { queued: boolean } | undefined;
 }
 
 interface StageDispatchRoute {
@@ -54,6 +56,7 @@ export class FixedWorkflowStageDispatch {
   private readonly materializeDurableTask: StageDispatchRoute["materializeDurableTask"];
   private readonly reconcilingA11Dispositions = new Set<string>();
   private readonly closingStandards = new Set<string>();
+  private readonly syncingEvidenceHandbacks = new Set<string>();
   private readonly assessmentNotices = new Map<string, Promise<void>>();
 
   readonly sync = {
@@ -81,6 +84,7 @@ export class FixedWorkflowStageDispatch {
   }
 
   private async syncGraphTasks(view: DurableProjection, chief: string, convener: string): Promise<void> {
+    if (await this.syncEvidenceCollectionHandback(view)) return;
     const store = await this.deps.durableWorkflow!.store();
     const profile = graphTaskProfile(view);
     const events = store.listCapabilityEvents(view.ref).filter(row => row.receipt.state === "consumed");
@@ -214,6 +218,63 @@ export class FixedWorkflowStageDispatch {
           runtime, `graph-report:${pending.taskId}:${pending.report.key}`, undefined, reviewerTask,
           creator === convener ? pending.task.parentTaskId : undefined);
       }
+    }
+  }
+
+
+  private async syncEvidenceCollectionHandback(view: DurableProjection): Promise<boolean> {
+    const handback = view.evidenceCollectionHandback;
+    if (handback?.state !== "pending") return false;
+    const { projectRoot, ref } = view;
+    const { task } = handback;
+    const selection = this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
+    if (!selection) return true;
+    const durable = this.deps.durableWorkflow!;
+    const store = await durable.store();
+    const modelKey = evidenceHandbackModelKey(task.taskId, handback.basis.generation);
+    const lockKey = JSON.stringify([projectRoot, ref.instanceId, modelKey]);
+    if (this.syncingEvidenceHandbacks.has(lockKey)) return true;
+    this.syncingEvidenceHandbacks.add(lockKey);
+    try {
+      const current = () => {
+        const active = store.lookup(ref);
+        return this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === selection
+          && active?.status === "waiting" && active.engine === "healthy" && active.stepId === view.stepId && active.attempt === view.attempt
+          && active.evidenceCollectionHandback?.key === handback.key && active.evidenceCollectionHandback.state === "pending";
+      };
+      if (!current()) return true;
+      const started = () => store.listEffects(ref, "model-send").some(row => row.intent.key === modelKey && row.state !== "not-started");
+      if (started()) return true;
+      const fail = async (reason: string) => {
+        const failed = await store.failEvidenceCollectionHandback(ref, { task, handbackKey: handback.key, reason }, current);
+        if (failed.ok) durable.activate();
+      };
+      const verified = await store.verifyEvidenceCollectionHandback(ref, task, handback.key);
+      if (!verified.ok) {
+        await fail(verified.message);
+        return true;
+      }
+      if (!current()) return true;
+      const delivery = evidenceCollectionHandbackDelivery(store, view, handback);
+      if (!delivery.ok) {
+        await fail(delivery.message);
+        return true;
+      }
+      const { text, runtime, key } = delivery.value;
+      const busy = () => {
+        const entry = this.sessions.get(this.sessionKey(projectRoot, task.roleId, runtime));
+        return entry?.busy || entry?.origins.running !== undefined;
+      };
+      await this.queueDurablePrompt(view, task.roleId, "application", text, runtime, key, undefined, task, task.taskId);
+      const dedupKey = [projectRoot, runtime, "durable", ref.instanceId, key].join("\0");
+      const clientId = this.port.appDispatchClientMessageId?.(dedupKey);
+      if (clientId && this.port.pendingAppTaskDelivery && current() && !busy() && !started()
+        && !this.port.pendingAppTaskDelivery(projectRoot, task.roleId, runtime, clientId)) {
+        await fail(roleText.pathA.evidenceHandbackDispatchUnavailable);
+      }
+      return true;
+    } finally {
+      this.syncingEvidenceHandbacks.delete(lockKey);
     }
   }
 

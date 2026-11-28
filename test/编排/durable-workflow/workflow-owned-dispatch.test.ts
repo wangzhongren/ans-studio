@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { PROJECT_MODULES_SCHEMA_EXAMPLE, PROJECT_ROSTER_SCHEMA_EXAMPLE } from '../../../src/common/编排/workflow-preconditions.ts';
 import { ansGitignoreBlock } from '../../../src/common/编排/workflow-service.ts';
-import { DURABLE_EVIDENCE_AUDIT_CAPABILITIES, DURABLE_VERIFICATION_CAPABILITIES } from '../../../src/model/durable-workflow.ts';
+import { DURABLE_EVIDENCE_AUDIT_CAPABILITIES, DURABLE_VERIFICATION_CAPABILITIES, evidenceHandbackModelKey } from '../../../src/model/durable-workflow.ts';
 import type { DurableA11GitObservation, DurableCapabilityEvent, DurableEvidenceAuditRecord, DurablePendingTask, DurableResult, DurableTaskBinding, DurableVerificationCapabilitySnapshot } from '../../../src/model/durable-workflow.ts';
 import { DurableLedger, digest, stableJson } from '../../../src/provider/durable-workflow/public.ts';
 import { storedFact } from '../../../src/service/durable-workflow/facts.ts';
@@ -34,7 +34,8 @@ async function approve(
 }
 
 for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclassified', 'evidence', 'rework', 'wrong-owner', 'scope', 'scope-revision',
-  'historical-audited', 'historical-pending', 'paired', 'paired-missing', 'paired-failed', 'paired-future', 'paired-candidate', 'paired-refresh'] as const) {
+  'historical-audited', 'historical-pending', 'paired', 'paired-missing', 'paired-failed', 'paired-future', 'paired-candidate', 'paired-refresh',
+  'paired-handback', 'paired-handback-invalid', 'paired-handback-unknown'] as const) {
   test(`preset A12b keeps a verified ${scenario} report and gates follow-up on the chief notification`, async t => {
     const { project, dataDir, cleanup } = await fixture(t);
     let service = new DurableWorkflowService(dataDir, process.cwd());
@@ -52,15 +53,16 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     const secondRunCase = 'core result';
     const argv = ['node', '--test', 'src/cli.test.mjs'];
     const secondArgv = ['node', '--test', 'src/core.test.mjs'];
+    const repairingHandback = scenario.startsWith('paired-handback');
+    const refreshPair = scenario === 'paired-refresh' || repairingHandback;
     await writeFile(join(project, argv[2]!), 'import test from "node:test";\n'
-      + 'test("cli exits", () => {});\n' + (scenario === 'paired-refresh' ? 'test("cli process status", () => {});\n' : ''));
+      + 'test("cli exits", () => {});\n' + (refreshPair ? 'test("cli process status", () => {});\n' : ''));
     await writeFile(join(project, secondArgv[2]!), 'import test from "node:test"; test("core result", () => {'
       + (scenario === 'paired-failed' ? 'throw new Error("fixture failure");' : '') + '});');
     git(project, 'add', file, argv[2]!, secondArgv[2]!);
     git(project, '-c', 'user.name=ANS test', '-c', 'user.email=ans-test@example.invalid', 'commit', '-m', 'Original owned CLI file');
     const candidateOid = git(project, 'rev-parse', 'HEAD');
     const paired = scenario.startsWith('paired');
-    const refreshPair = scenario === 'paired-refresh';
     const evidenceDisposition = scenario === 'evidence' || refreshPair;
     const historicalAudited = scenario === 'historical-audited';
     const historical = historicalAudited || scenario === 'historical-pending';
@@ -310,7 +312,8 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     if (evidenceDisposition || scenario === 'rework' || scenario === 'scope-revision') {
       const retry = service.apply({ ...address, turn: 1 });
       assert.equal(retry.next, 'revise-implementation');
-      assert.equal(service.apply({ ref, stepId: retry.next!, entry: retry.entry, turn: 0 }).next, 'implement');
+      const implementationRetry = service.apply({ ref, stepId: retry.next!, entry: retry.entry, turn: 0 });
+      assert.equal(implementationRetry.next, 'implement');
       const recovering = service.lookup(ref)!;
       if (scenario === 'rework') {
         assert.deepEqual(recovering.implementationItems, [{ id: 'worker', roleId: 'worker', paths: [file] }]);
@@ -373,18 +376,109 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
           unwrap(service.settleEffect(ref, { key, token: delivery.token, outcome: 'succeeded', evidence: 'Actual fixture collector turn', result: { turnId } }));
           const run = spawnSync(process.execPath, argv.slice(1), testOptions);
           assert.equal(run.status, 0);
-          const fresh = unwrap(await service.recordEvidenceExecution(ref, { task: order.task, observation: { roleId: order.task.roleId,
+          const execution = { task: order.task, observation: { roleId: order.task.roleId,
             toolCallId: 'refresh-cli', turnId, cwd: project, argv, reviewedBy: 'fixture-operator', writeAuditPassed: true,
             outcome: { exitCode: run.status }, process: { started: true, transport: { kind: 'bundled-node', executable: process.execPath, argv: argv.slice(1) } },
             strictAudit: { status: 'passed', digest: digest('fixture audit') },
-            output: { stdout: run.stdout, stderr: run.stderr, stdoutTruncated: false, stderrTruncated: false } } }, current));
+            output: { stdout: run.stdout, stderr: run.stderr, stdoutTruncated: false, stderrTruncated: false } } } as const;
+          const fresh = unwrap(await service.recordEvidenceExecution(ref, execution, current));
           const artifact = { requirementId: 'AC-1', path: '', source: 'task-command' as const, receiptId: fresh.key, case: firstRunCase };
-          const collectorReport = { ...runtimeReport, reportId: 'fresh-evidence', status: 'completed', taskId: order.task.taskId,
-            source: { roleId: order.task.roleId, runtime: 'claude', turnId }, evidence: [{ text: JSON.stringify(artifact) }] };
-          const evidence = unwrap(service.storeEvidence(ref, { report: collectorReport }));
-          unwrap(await service.submitCapability(ref, { ...address, key: 'report:' + collectorReport.reportId, flowId: 'game',
-            source: { roleId: order.task.roleId, originId: turnId, parentTaskId: order.task.taskId },
-            input: { kind: 'task-report', task: order.task, evidence } }, current));
+          const collectionReport = (id: string, fromTurn: string, rows: readonly string[]) => ({ ...runtimeReport, reportId: id,
+            status: 'completed', taskId: order.task.taskId, source: { roleId: order.task.roleId, runtime: 'claude', turnId: fromTurn },
+            evidence: rows.map(text => ({ text })) });
+          const writeReport = (report: ReturnType<typeof collectionReport>, evidenceHandbackKey?: string) => {
+            const evidence = unwrap(service.storeEvidence(ref, { report }));
+            return service.submitCapability(ref, { ...address, key: 'report:' + report.reportId, flowId: 'game',
+              source: { roleId: order.task.roleId, originId: report.source.turnId, parentTaskId: order.task.taskId },
+              input: { kind: 'task-report', task: order.task, evidence, ...(evidenceHandbackKey ? { evidenceHandbackKey } : {}) } }, current);
+          };
+          let usedTurn = turnId;
+          let handbackKey: string | undefined;
+          if (repairingHandback) {
+            const original = collectionReport('original-collector-report', turnId, [argv[2]!, JSON.stringify(artifact)]);
+            const originalEvidence = unwrap(service.storeEvidence(ref, { report: original }));
+            const rejection = { task: order.task, generation: order.basis.generation, evidence: originalEvidence, reportId: original.reportId,
+              turnId, runtime: 'claude', diagnostics: [{ index: 1, reason: '应为包含证据来源的 JSON 对象。' }] };
+            assert.equal((await service.rejectEvidenceCollectionReport(ref, { ...rejection, generation: rejection.generation + 1 }, current)).ok, false);
+            assert.equal((await service.rejectEvidenceCollectionReport(ref, { ...rejection, runtime: 'codex' }, current)).ok, false);
+            const [rejected, replay] = await Promise.all([
+              service.rejectEvidenceCollectionReport(ref, rejection, current), service.rejectEvidenceCollectionReport(ref, rejection, current),
+            ]);
+            handbackKey = unwrap(rejected).key;
+            assert.deepEqual(unwrap(replay), unwrap(rejected));
+            service.close();
+            service = new DurableWorkflowService(dataDir, process.cwd());
+            const restored = service.lookup(ref)?.evidenceCollectionHandback;
+            assert.deepEqual(restored?.basis, order.basis);
+            assert.deepEqual(restored?.parentTask, parent.task);
+            assert.equal(restored?.originalTurnId, turnId);
+            assert.deepEqual(restored?.executionKeys, [fresh.key]);
+            assert.equal(service.taskWriteScope(ref, order.task.taskId, order.task.roleId), undefined);
+            assert.equal((await writeReport(original)).ok, false);
+            assert.equal((await service.recordEvidenceExecution(ref, execution, current)).ok, false);
+            const write = { ...address, key: 'file:correction', task: order.task,
+              kind: 'task-write' as const, expected: { paths: [order.writePaths[0]! + 'correction.txt'] } };
+            assert.equal(service.claimEffect(ref, write).ok, false);
+            if (scenario === 'paired-handback') {
+              await writeFile(join(project, standard.path), criteriaText + 'changed after signing');
+              assert.equal((await service.verifyEvidenceCollectionHandback(ref, order.task, handbackKey)).ok, false);
+              assert.equal(service.lookup(ref)?.evidenceCollectionHandback?.key, handbackKey);
+              await writeFile(join(project, standard.path), criteriaText);
+              git(project, 'switch', '--detach', baselineOid);
+              assert.equal((await service.verifyEvidenceCollectionHandback(ref, order.task, handbackKey)).ok, false);
+              git(project, 'switch', branch);
+            }
+            unwrap(await service.verifyEvidenceCollectionHandback(ref, order.task, handbackKey));
+            const send = { ...address, key: evidenceHandbackModelKey(order.task.taskId, order.basis.generation), task: order.task,
+              kind: 'model-send' as const, expected: { roleId: order.task.roleId, runtime: 'claude', evidenceHandbackKey: handbackKey } };
+            assert.equal(service.claimEffect(ref, { ...send, key: send.key + ':extra' }).ok, false);
+            assert.equal(service.claimEffect(ref, { ...send, expected: { ...send.expected, runtime: 'codex' } }).ok, false);
+            const fix = unwrap(service.claimEffect(ref, send));
+            assert.equal(fix.execute, true);
+            assert.equal(unwrap(service.claimEffect(ref, send)).execute, false);
+            const result = { key: fix.key, token: fix.token, evidence: 'Scoped actual collector fixture delivery.' };
+            assert.equal(service.settleEffect(ref, { ...result, outcome: 'succeeded', result: { turnId } }).ok, false);
+            usedTurn = 'collector-handback-turn';
+            if (scenario === 'paired-handback-unknown' || scenario === 'paired-handback-invalid') {
+              const unknown = scenario === 'paired-handback-unknown';
+              if (unknown) {
+                unwrap(service.settleEffect(ref, { ...result, outcome: 'unknown' }));
+                unwrap(await service.failEvidenceCollectionHandback(ref, {
+                  task: order.task, handbackKey, reason: '原运行时无法确认补交是否送达。',
+                }, current));
+              } else {
+                unwrap(service.settleEffect(ref, { ...result, outcome: 'succeeded', result: { turnId: usedTurn } }));
+                const invalid = collectionReport('invalid-correction', usedTurn, ['still not JSON']);
+                const evidence = unwrap(service.storeEvidence(ref, { report: invalid }));
+                const failed = { ...rejection, reportId: invalid.reportId, turnId: usedTurn, evidence };
+                const first = unwrap(await service.rejectEvidenceCollectionReport(ref, failed, current));
+                assert.deepEqual(unwrap(await service.rejectEvidenceCollectionReport(ref, failed, current)), first);
+              }
+              assert.equal(service.apply({ ...address, ref, entry: implementationRetry.entry, turn: 0 }).terminal, 'blocked');
+              const ended = service.lookup(ref)?.evidenceCollectionHandback;
+              assert.equal(ended?.state, 'failed');
+              assert.equal(ended?.failure?.responsibleRoleId, parent.roleId);
+              assert.equal(ended?.failure?.report?.turnId, unknown ? undefined : usedTurn);
+              assert.equal(service.listFacts(ref).filter(row => row.fact.key === ended?.reportKey).length, 0);
+              assert.equal(service.settleEffect(ref, { ...result, outcome: 'succeeded', result: { turnId: 'late-turn' } }).ok, false);
+              return;
+            }
+            unwrap(service.settleEffect(ref, { ...result, outcome: 'succeeded', result: { turnId: usedTurn } }));
+            service.close();
+            service = new DurableWorkflowService(dataDir, process.cwd());
+            assert.equal(unwrap(service.claimEffect(ref, send)).execute, false);
+            const wrongTurn = collectionReport('wrong-collector-turn', 'other-turn', [JSON.stringify(artifact)]);
+            assert.equal((await writeReport(wrongTurn, handbackKey)).ok, false);
+            assert.equal((await writeReport(collectionReport(original.reportId, usedTurn, [JSON.stringify(artifact)]), handbackKey)).ok, false);
+          }
+          const collectorReport = collectionReport('fresh-evidence', usedTurn, [JSON.stringify(artifact)]);
+          unwrap(await writeReport(collectorReport, handbackKey));
+          if (repairingHandback) {
+            service.close();
+            service = new DurableWorkflowService(dataDir, process.cwd());
+            assert.equal(service.lookup(ref)?.evidenceCollectionHandback?.reportKey, 'report:' + collectorReport.reportId);
+            unwrap(await writeReport(collectorReport, handbackKey));
+          }
           const collection = { task: order.task, generation: order.basis.generation, artifacts: [artifact] };
           const saved = unwrap(await service.recordEvidenceCollection(ref, collection, current));
           assert.deepEqual(unwrap(await service.recordEvidenceCollection(ref, collection, current)), saved);
@@ -394,6 +488,17 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
           assert.deepEqual(after?.missing, []);
           assert.deepEqual(after?.records.map(record => [record.requirementId, record.sourceId, record.commandReceipt?.argv]),
             [['AC-1', fresh.key, argv], ['AC-2', sourceId, argv], ['AC-2', secondId, secondArgv]]);
+          if (repairingHandback) {
+            assert.equal(after?.records[0]?.collectionHandback?.key, handbackKey);
+            assert.equal(after?.records[0]?.collectionHandback?.originalTurnId, turnId);
+            assert.equal(after?.records[0]?.collectionHandback?.reportTurnId, usedTurn);
+            assert.equal(service.listEffects(ref, 'model-send').filter(effect => effect.intent.expected?.evidenceHandbackKey === handbackKey).length, 1);
+            assert.equal(service.listFacts(ref).filter(row => row.fact.kind === 'capability-event'
+              && row.fact.event.input.kind === 'evidence-execution-recorded' && row.fact.event.input.task.taskId === order.task.taskId).length, 1);
+            unwrap(await service.closeEvidenceCollection(ref, { parentTask: parent.task, task: order.task, originId,
+              reportKey: 'report:' + collectorReport.reportId, outcome: 'accepted' }, current));
+            assert.equal(service.lookup(ref)?.evidenceAudit?.state, 'ready');
+          }
         }
       }
       if (scenario === 'scope-revision') {
@@ -480,7 +585,7 @@ test('an approved imported graph creates one planning task and branches on its a
   assert.match(view.blockedReason ?? '', /需要确认目标平台/);
 });
 
-for (const gather of ['none', 'approve', 'unavailable'] as const) test(`B2 preserves the production scope with evidence authorization ${gather}`, async t => {
+for (const gather of ['none', 'approve', 'unavailable', 'handback-failure'] as const) test(`B2 preserves the production scope with evidence authorization ${gather}`, async t => {
   const { project, definitions, dataDir, cleanup } = await fixture(t);
   await mkdir(join(project, 'src'));
   await mkdir(join(project, '角色卡', 'owner'), { recursive: true });
@@ -489,7 +594,8 @@ for (const gather of ['none', 'approve', 'unavailable'] as const) test(`B2 prese
   const ownerBoundary = 'role: owner\nentries:\n  - root: project\n    path: src/\n    kind: directory\n    purpose: Existing module\n';
   await writeFile(join(project, modulePath), 'export const limit = 4;\n');
   await writeFile(ownerBoundaryPath, ownerBoundary);
-  if (gather === 'approve') {
+  const approved = gather === 'approve' || gather === 'handback-failure';
+  if (approved) {
     const roleId = 'acceptance-evidence-collector';
     await mkdir(join(project, '角色卡', roleId), { recursive: true });
     await writeFile(join(project, '角色卡', roleId, 'boundary.yaml'),
@@ -527,7 +633,7 @@ for (const gather of ['none', 'approve', 'unavailable'] as const) test(`B2 prese
     task, reportKey, outcome: 'usable' }));
   assert.equal(service.apply({ ...address, ref, entry: 2, turn: 1 }).next, 'scope');
   view = unwrap(await service.prepareWorkflowDispatch(ref));
-  if (gather === 'approve') {
+  if (approved) {
     const card = view.b2EvidenceDecision;
     assert.ok(card);
     assert.equal(view.scope, undefined);
@@ -574,7 +680,7 @@ for (const gather of ['none', 'approve', 'unavailable'] as const) test(`B2 prese
   model(parent, operations);
   const collectorRoleId = 'acceptance-evidence-collector';
   const dispatch = { parentTask: parent, roleId: collectorRoleId, originId: operations, requestId: 'b3-collection' };
-  if (gather === 'approve') {
+  if (approved) {
     unwrap(await service.dispatchEvidenceCollection(ref, dispatch, current));
     const collecting = service.lookup(ref)?.evidenceAudit;
     assert.ok(collecting?.collector);
@@ -584,8 +690,24 @@ for (const gather of ['none', 'approve', 'unavailable'] as const) test(`B2 prese
     model(child, turnId);
     const report = { version: 1, reportId: 'b3-collection-report', taskId: child.taskId, status: 'blocked', origin: 'submitted-report',
       summary: { text: 'The approved module file was omitted from the collected evidence.' }, at: new Date().toISOString(),
-      source: { roleId: child.roleId, runtime: 'claude', turnId } };
+      source: { roleId: child.roleId, runtime: 'claude', turnId },
+      ...(gather === 'handback-failure' ? { evidence: [{ text: modulePath }] } : {}) };
     const refReport = unwrap(service.storeEvidence(ref, { report }));
+    if (gather === 'handback-failure') {
+      const rejected = unwrap(await service.rejectEvidenceCollectionReport(ref, { task: child, generation: collecting.basis.generation,
+        evidence: refReport, reportId: report.reportId, turnId, runtime: 'claude',
+        diagnostics: [{ index: 1, reason: '原路径应在结构化证据对象内引用。' }] }, current));
+      assert.equal(service.lookup(ref)?.evidenceCollectionHandback?.key, rejected.key);
+      assert.deepEqual(service.apply({ ...b3, ref, entry: 4, turn: 0 }), { entry: 4 });
+      assert.equal(service.listFacts(ref).find(row => row.fact.key === rejected.key)?.receipt.state, 'consumed');
+      unwrap(await service.failEvidenceCollectionHandback(ref, {
+        task: child, handbackKey: rejected.key, reason: '原运行时不可用，不能确认报告补交。',
+      }, current));
+      assert.equal(service.apply({ ...b3, ref, entry: 4, turn: 1 }).terminal, 'blocked');
+      assert.equal(service.lookup(ref)?.evidenceCollectionHandback?.failure?.responsibleRoleId, 'convener');
+      assert.equal(service.listEffects(ref, 'model-send').filter(item => item.intent.key.startsWith('model:evidence-handback:')).length, 0);
+      return;
+    }
     unwrap(await service.submitCapability(ref, { ...b3, key: 'report:' + report.reportId, flowId: view.flowId!,
       source: { roleId: child.roleId, originId: turnId, parentTaskId: child.taskId }, input: { kind: 'task-report', task: child, evidence: refReport } }, current));
     unwrap(await service.recordEvidenceCollection(ref, { task: child, generation: collecting.basis.generation, artifacts: [] }, current));

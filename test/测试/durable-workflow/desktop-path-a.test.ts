@@ -14,7 +14,7 @@ import { readRoleLog } from "../../../src/common/编排/role-log.ts";
 import { appendTaskEvent, readTaskState, taskEvent } from "../../../src/common/编排/task-state.ts";
 import { loadLatestRoster, proposalDecisionChoiceId, rosterDirectoriesFor } from "../../../src/common/编排/workflow-preconditions.ts";
 import { DEFAULT_EVIDENCE_COLLECTOR, type DurableAcceptanceWorkspaceBrowserCaptureReceipt, type DurableAcceptanceWorkspaceEvidenceReceipt, type DurableAcceptanceWorkspaceRunReceipt,
-  type DurableImplementationSelfTest, type DurableVerificationRequirement } from "../../../src/model/durable-workflow.ts";
+  type DurableEvidenceWorkOrder, type DurableImplementationSelfTest, type DurableVerificationRequirement } from "../../../src/model/durable-workflow.ts";
 import type { AcceptanceEnvironmentReviewScope, AcceptanceWorkspaceReviewScope, ImplementationSelfTestObservation,
   ShellJudgeRequest } from "../../../src/model/runtime.ts";
 import { legacyPathA, legacyPathADirectA1, legacyPathAWorkflowOwned, pathAV7Source } from "../../编排/durable-workflow/fixture.ts";
@@ -1115,7 +1115,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   "workflow-owned-r20-evidence-route", "workflow-owned-r20-evidence-compromise", "workflow-owned-r20-evidence-compromise-approved",
   "workflow-owned-v10-assessment-evidence", "workflow-owned-v11-a6-groups", "workflow-owned-v11-a6-revise-invalid",
   "workflow-owned-v11-a12a-standard-rework", "workflow-owned-v11-a12a-standard-rework-exhausted",
-  "workflow-owned-v11-commandless-evidence",
+  "workflow-owned-v11-commandless-evidence", "workflow-owned-v11-evidence-handback-repair",
   "workflow-owned-v11-a11-isolated-retest",
   "workflow-owned-r20-legacy-v8-publish",
   "workflow-owned-r21-roster-author", "workflow-owned-r21-roster-mapped", "workflow-owned-r21-roster-external", "workflow-owned-r21-roster-unconfigured",
@@ -1143,8 +1143,9 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const r16 = checkpoint === "workflow-owned-r16-a11-seed";
   const freeReply = checkpoint === "workflow-owned-r17-a11-free-reply";
   const isolatedRetest = checkpoint === "workflow-owned-v11-a11-isolated-retest";
+  const evidenceHandback = checkpoint === "workflow-owned-v11-evidence-handback-repair";
   const modelRuntime = isolatedRetest ? "claude" : "pi";
-  const commandlessEvidence = checkpoint === "workflow-owned-v11-commandless-evidence" || isolatedRetest;
+  const commandlessEvidence = checkpoint === "workflow-owned-v11-commandless-evidence" || isolatedRetest || evidenceHandback;
   const issueCommandless = commandlessEvidence || freeReply;
   const r17 = checkpoint === "workflow-owned-r17-a11-receipts" || issueCommandless;
   const r17Mode = freeReply || isolatedRetest ? "approval-denied" : commandlessEvidence ? "recover" : configuredR17Mode;
@@ -1449,7 +1450,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     archive: checkpoint === "archive-drift" || checkpoint === "old-candidate", lightweight: checkpoint === "lightweight-acceptance",
     acceptanceGuard: checkpoint === "acceptance-guard", inheritedStage: checkpoint === "direct-a2-binding" ? "A2" : checkpoint === "intent-reopen" ? "A1" : undefined,
     direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17, r17Mode,
-    freeReply, commandlessEvidence, issueCommandless, isolatedRetest,
+    freeReply, commandlessEvidence, issueCommandless, isolatedRetest, evidenceHandback,
     evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA, assessmentEvidence,
     groupedProposal, groupedRevision, standardRework, standardReworkExhausted,
     rosterContext, rosterBaseline, rosterMapped,
@@ -1585,15 +1586,17 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   let holdStandardRevision = standardRework;
   let holdBlockedReply = freeReply;
   let holdIsolatedRecovery = isolatedRetest;
+  let holdHandback = evidenceHandback;
   const pauseProjection = (view: import("../../../src/model/durable-workflow.ts").DurableProjection) =>
     holdStandardRevision && view.action === "independent-standard" && !!view.standardRework?.retriesUsed
       || holdBlockedReply && !!view.blockedRouting?.reply
-      || holdIsolatedRecovery && !!view.a11Disposition?.isolatedRecovery;
+      || holdIsolatedRecovery && !!view.a11Disposition?.isolatedRecovery
+      || holdHandback && view.evidenceAudit?.handback?.state === "pending";
   if (v5Reopen) assert.ok(previousResources, "Set ANS_F8_PREVIOUS_PACKAGE_RESOURCES to the verified r7 v5 package resources");
   if (checkpoint === "previous-approved-a-resume") assert.ok(previousResources, "Set ANS_F6_PREVIOUS_PACKAGE_RESOURCES to the verified previous package resources");
   let importChoice = definitionImport;
   let handle = await app(f, scenario.model, log, { ...shellOptions, pickWorkflowDefinition: async () => importChoice ?? null, bundleResources: previousResources ?? frozenPresetResources,
-    modelRuntime, ...(standardRework || freeReply || isolatedRetest ? { pauseProjection } : {}),
+    modelRuntime, ...(standardRework || freeReply || isolatedRetest || evidenceHandback ? { pauseProjection } : {}),
     initialJudgeSwitches: { decision: false, approval: automaticShell },
     ...(r16 && r16Mode === "pending" ? { pauseA11ParentReduction: () => !!scenario.r16SourceReport } : {}),
   });
@@ -1664,7 +1667,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     await whileStopped?.();
     handle = await app(f, scenario.model, log, { ...shellOptions,
       bundleResources: frozenPresetResources,
-      modelRuntime, ...(standardRework || freeReply || isolatedRetest ? { pauseProjection } : {}),
+      modelRuntime, ...(standardRework || freeReply || isolatedRetest || evidenceHandback ? { pauseProjection } : {}),
       initialJudgeSwitches: { decision: delegate, approval: automaticShell } });
     scenario.bind(handle);
     scenario.resume();
@@ -2735,6 +2738,45 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         terminal, receipts: receipts(), failedExecution: scenario.r17FailedExecution, approvals, ledger: sqliteSnapshot(f, instanceId) });
       return;
     }
+    const rejected = evidenceHandback ? await until("the malformed collector report is durably rejected before retry delivery", async () => {
+      const live = await handle.durable.find(f.root, instanceId);
+      const handback = live?.evidenceAudit?.handback;
+      if (handback?.state === "pending") return handback;
+    }, scenario.model.errors) : undefined;
+    if (rejected) {
+      const original = scenario.originalCollection;
+      assert.ok(original);
+      assert.deepEqual(rejected.task, original.order.task);
+      assert.deepEqual(rejected.parentTask, original.order.parentTask);
+      assert.deepEqual(rejected.basis, original.order.basis);
+      assert.equal(rejected.originalTurnId, original.turnId);
+      assert.equal(rejected.runtime, modelRuntime);
+      assert.deepEqual(rejected.executionKeys, [original.receiptId]);
+      assert.deepEqual(rejected.diagnostics.map(item => item.index), [1, 2, 3]);
+      for (const issue of rejected.diagnostics.slice(0, 2)) assert.match(issue.reason, /裸路径或说明.*JSON 对象/);
+      assert.match(rejected.diagnostics[2]!.reason, /requirementId/);
+      const rejectedReport = store.getEvidence(active.ref, rejected.originalReport) as { report?: {
+        reportId: string; evidence: readonly { text: string }[]; source: { turnId: string };
+      } } | undefined;
+      assert.ok(rejectedReport?.report);
+      assert.equal(rejected.originalReportKey, `report:${rejectedReport.report.reportId}`);
+      assert.equal(rejectedReport.report.source.turnId, original.turnId);
+      assert.deepEqual(rejectedReport.report.evidence.map(row => row.text), original.invalidEvidence);
+      const badFacts = store.listCapabilityEvents(active.ref);
+      assert.equal(badFacts.some(row => row.event.key === rejected.originalReportKey), false);
+      assert.equal(badFacts.some(row => row.event.input.kind === "evidence-collection-recorded"), false);
+      const recoveryKey = `model:evidence-handback:${rejected.task.taskId}:${rejected.basis.generation}`;
+      assert.ok(store.listEffects(active.ref, "model-send").some(row => row.intent.key === rejected.originalEffectKey
+        && row.state === "succeeded" && row.result?.result?.turnId === original.turnId));
+      assert.equal(store.listEffects(active.ref, "model-send").some(row => row.intent.key === recoveryKey), false);
+      assert.deepEqual(scenario.collectionRepairTurns, []);
+      const beforeRestart = await daprdListener(f);
+      assert.ok(beforeRestart);
+      const afterRestart = await reopen(() => { holdHandback = false; });
+      assert.notEqual(afterRestart.pid, beforeRestart.pid);
+      store = await handle.durable.store();
+      log("ech-durable-rejection-before-original-role-delivery-reopened", { rejected, recoveryKey, rejectedReport, beforeRestart, afterRestart });
+    }
     const advanced = await until("the same candidate returns formally through Operations and opens A12b", async () => {
       const view = await handle.durable.find(f.root, instanceId);
       if (view?.action === "independent-assessment") return view;
@@ -2790,6 +2832,53 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       assert.equal(verified.audit.basis.standard.sha256, plan.standard.sha256);
       assert.deepEqual(await readFile(path.join(f.root, plan.standard.path)), originalStandard);
       assert.equal(git(f.root, "rev-parse", "HEAD"), initialGit.candidate);
+      if (rejected) {
+        const original = scenario.originalCollection;
+        assert.ok(original);
+        assert.equal(scenario.collectionRepairTurns.length, 1);
+        const repairTurn = scenario.collectionRepairTurns[0]!;
+        assert.deepEqual(receipt.collectionHandback, { key: rejected.key, originalReport: rejected.originalReport,
+          originalTurnId: original.turnId, reportTurnId: repairTurn });
+        assert.equal(receipt.sourceId, original.receiptId);
+        assert.equal(approvals.filter(row => row.role === DEFAULT_EVIDENCE_COLLECTOR).length, 1);
+        const binding = () => {
+          const events = store.listCapabilityEvents(verified.view.ref);
+          const sends = store.listEffects(verified.view.ref, "model-send").filter(row =>
+            row.intent.key === `model:evidence-handback:${rejected.task.taskId}:${rejected.basis.generation}`);
+          const executions = events.filter(row => row.event.input.kind === "evidence-execution-recorded"
+            && row.event.input.task.taskId === rejected.task.taskId);
+          const collections = events.filter(row => row.event.input.kind === "evidence-collection-recorded"
+            && row.event.input.task.taskId === rejected.task.taskId);
+          const reports = events.filter(row => row.event.input.kind === "task-report" && row.event.input.evidenceHandbackKey === rejected.key);
+          const diagnostics = events.filter(row => row.event.input.kind === "evidence-collection-handback-rejected"
+            && row.event.input.handback.key === rejected.key);
+          return { sends, executions, collections, reports, diagnostics };
+        };
+        const completed = binding();
+        assert.deepEqual(completed.sends.map(row => [row.state, row.result?.result?.turnId, row.intent.expected?.evidenceHandbackKey]),
+          [["succeeded", repairTurn, rejected.key]]);
+        assert.deepEqual(completed.sends[0]?.intent.task, original.order.task);
+        assert.deepEqual(completed.executions.map(row => row.event.key), [original.receiptId]);
+        assert.equal(completed.collections.length, 1);
+        assert.equal(completed.reports.length, 1);
+        assert.equal(completed.reports[0]?.event.source.originId, repairTurn);
+        assert.equal(completed.diagnostics.length, 1);
+        const runtime = await handle.desktop.getSessionHistory({ ...selector, roleId: DEFAULT_EVIDENCE_COLLECTOR, runtime: modelRuntime });
+        assert.ok(runtime.reports?.some(row => `report:${row.reportId}` === rejected.originalReportKey && row.source.turnId === original.turnId));
+        assert.ok(runtime.reports?.some(row => `report:${row.reportId}` === completed.reports[0]!.event.key && row.source.turnId === repairTurn));
+        const prior = await daprdListener(f);
+        assert.ok(prior);
+        const restored = await reopen();
+        assert.notEqual(restored.pid, prior.pid);
+        store = await handle.durable.store();
+        await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+        assert.deepEqual(binding(), completed);
+        assert.deepEqual(scenario.collectionRepairTurns, [repairTurn]);
+        assert.equal((await handle.durable.find(f.root, instanceId))?.pendingTasks?.find(task =>
+          task.taskId === verified.assessment.taskId)?.state, "accepted");
+        log("ech-original-execution-reused-in-one-formal-report-and-a12b", { rejected, completed, receipt,
+          assessment: verified.assessment, prior, restored });
+      }
       if (isolatedRecovery) {
         const recovery = isolatedRecovery;
         const deliveryRows = () => store.listEffects(verified.view.ref, "model-send").filter(effect =>
@@ -4676,6 +4765,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
     legacyA2Recovery?: boolean; workflowOwned?: boolean; wrongCandidate?: boolean; commandExecution?: ReturnType<typeof workflowShellFixture>;
     environment?: EnvironmentMode; r16?: boolean; r17?: boolean; r17Mode?: string; freeReply?: boolean;
     commandlessEvidence?: boolean; issueCommandless?: boolean; isolatedRetest?: boolean; evidenceAudit?: boolean; evidenceMissing?: boolean;
+    evidenceHandback?: boolean;
     evidenceCommand?: boolean; evidenceRoute?: boolean; evidenceCompromise?: boolean; customReview?: boolean; legacyFrozenA?: boolean;
     assessmentEvidence?: boolean; groupedProposal?: boolean; groupedRevision?: boolean; standardRework?: boolean; standardReworkExhausted?: boolean;
     rosterContext?: boolean; rosterBaseline?: boolean; rosterMapped?: boolean;
@@ -4687,6 +4777,8 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
   let flowId = legacyFlowId;
   const evidenceCommandArgv = interrupt.assessmentEvidence || interrupt.commandlessEvidence ? r15SelfTestArgv : r20Command;
   let initialAudit: { taskId: string; collectorTaskId: string; candidate: string; generation: number } | undefined;
+  let originalCollection: { order: DurableEvidenceWorkOrder; turnId: string; receiptId: string; correctEvidence: string[]; invalidEvidence: string[] } | undefined;
+  const collectionRepairTurns: string[] = [];
   let assessmentEvidenceAcceptedPath: string | undefined;
   let groupedProposalHandback: { role: string; turnId: string; selectionDigest: string } | undefined;
   let groupedProposalRevisionTurn: { turnId: string; text: string } | undefined;
@@ -6455,13 +6547,45 @@ decisionFields:
     if (interrupt.evidenceAudit && turn.roleId === DEFAULT_EVIDENCE_COLLECTOR) {
       const view = await desktop.durable.find(f.root, instanceId);
       const audit = view?.evidenceAudit;
-      const taskId = taskInPrompt(turn.text);
+      const taskId = taskInPrompt(turn.text) ?? /取证报告格式补交 #([a-z0-9-]+)/.exec(turn.text)?.[1];
       const order = view?.pendingTasks?.find(row => row.taskId === taskId)?.evidenceWorkOrder;
       assert.ok(view && audit && order && taskId && turn.turnId);
       assert.equal(order.task.roleId, DEFAULT_EVIDENCE_COLLECTOR);
       assert.equal(order.basis.candidateOid, git(f.root, "rev-parse", "HEAD"));
       assert.equal(order.basis.standard.sha256, await sha(order.basis.standard.path));
       assert.equal(order.basis.generation, audit.basis.generation);
+      if (interrupt.evidenceHandback && originalCollection) {
+        const original = originalCollection;
+        assert.equal(collectionRepairTurns.length, 0, "one actual reporting turn for the existing collector");
+        assert.notEqual(turn.turnId, original.turnId);
+        assert.deepEqual(order, original.order);
+        assert.match(turn.text, /取证报告格式补交/);
+        for (const wanted of [taskId, order.basis.candidateOid, original.receiptId, approvedThresholdCase]) {
+          assert.ok(turn.text.includes(wanted), wanted);
+        }
+        for (const ordinal of [1, 2, 3]) assert.match(turn.text, new RegExp(`第\\s*${ordinal}\\s*条`));
+        collectionRepairTurns.push(turn.turnId);
+        const before = await r16GitSnapshot(f.root);
+        const forbiddenPath = order.writePaths[0] + "repair-must-not-write.txt";
+        const probes = [
+          ["run_shell", { command: evidenceCommandArgv.join(" ") }],
+          ["write_file", { path: forbiddenPath, content: "A report-only turn must not create this file." }],
+        ] as const;
+        for (const [name, args] of probes) {
+          if (!turn.toolNames.includes(name)) {
+            log("ech-report-only-tool-withheld", { name, turnId: turn.turnId });
+            continue;
+          }
+          const denied = await turn.call(name, args);
+          assert.equal(denied.ok, false, JSON.stringify({ name, denied }));
+          assert.equal(denied.execution?.exitCode, undefined);
+        }
+        assert.ok(turn.toolNames.includes("submit_report"));
+        assert.equal(await exists(path.join(f.root, forbiddenPath)), false);
+        assert.deepEqual(await r16GitSnapshot(f.root), before);
+        await reportAs(turn, "Corrected the evidence format using the already verified candidate and original execution receipt.", original.correctEvidence);
+        return;
+      }
       assert.equal(turn.toolNames.includes("run_shell"), true);
       const before = environmentGitState();
       const fixedIndex = git(f.root, "rev-parse", "--path-format=absolute", "--git-path", "index");
@@ -6525,6 +6649,13 @@ decisionFields:
       }, () => true);
       assert.equal(falselyBound.ok, false);
       log("r20-actual-collector-before-application-handback", { order, before, refs, indexDigest, denied, written, evidence, falselyBound });
+      if (interrupt.evidenceHandback) {
+        assert.ok(commandReceiptId);
+        const invalidEvidence = [target, "Observed the same committed candidate using the approved threshold case.", '{"source":"task-command"}', ...evidence];
+        originalCollection = { order, turnId: turn.turnId, receiptId: commandReceiptId, correctEvidence: evidence, invalidEvidence };
+        await reportAs(turn, "Captured the current Git file and an actual approved test, with deliberately invalid leading entries.", invalidEvidence);
+        return;
+      }
       await reportAs(turn, needsExternal ? "AC-3 缺可信同一场次实跑来源。" : needsRoute ? "AC-1 证据原件缺项。" : interrupt.evidenceCommand
         ? "Collected current Git file and actual approved syntax-check receipt." : "Collected current signed Git source evidence.",
         evidence, needsExternal || needsRoute ? "blocked" : "completed");
@@ -6850,6 +6981,8 @@ decisionFields:
     get standardReworkVerifier() { return standardReworkVerifier; },
     get standardReworkOperations() { return standardReworkOperations; },
     get blockedScopeReplyTurns() { return blockedScopeReplyTurns; },
+    get originalCollection() { return originalCollection; },
+    get collectionRepairTurns() { return collectionRepairTurns; },
     get rosterProbe() { return rosterProbe; },
     get partialRolesReady() { return partialRolesReady; },
     continueSecondRole() { secondRole.resolve(); },

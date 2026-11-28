@@ -149,6 +149,59 @@ export interface DurableEvidenceCollectionMissing {
   reason: string;
 }
 
+export interface DurableEvidenceHandbackDiagnostic {
+  index: number;
+  reason: string;
+}
+
+export const EVIDENCE_HANDBACK_MODEL_PREFIX = 'model:evidence-handback:';
+
+export function evidenceHandbackModelKey(taskId: string, generation: number): string {
+  return EVIDENCE_HANDBACK_MODEL_PREFIX + taskId + ':' + generation;
+}
+
+export interface DurableRejectEvidenceCollectionReportInput {
+  task: DurableTaskBinding;
+  generation: number;
+  evidence: DurableEvidenceRef;
+  reportId: string;
+  turnId: string;
+  runtime: string;
+  diagnostics: readonly DurableEvidenceHandbackDiagnostic[];
+}
+
+export interface DurableEvidenceHandbackFailure {
+  reason: string;
+  responsibleRoleId: string;
+  report?: DurableRejectEvidenceCollectionReportInput;
+}
+
+export interface DurableFailEvidenceCollectionHandbackInput {
+  task: DurableTaskBinding;
+  handbackKey: string;
+  reason: string;
+}
+
+export interface DurableEvidenceCollectionHandbackBinding {
+  key: string;
+  task: DurableTaskBinding;
+  parentTask: DurableTaskBinding;
+  basis: DurableEvidenceAuditBasis;
+  originalEffectKey: string;
+  originalReportKey: string;
+  originalReport: DurableEvidenceRef;
+  originalTurnId: string;
+  runtime: string;
+  diagnostics: readonly DurableEvidenceHandbackDiagnostic[];
+  executionKeys: readonly string[];
+}
+
+export interface DurableEvidenceCollectionHandback extends DurableEvidenceCollectionHandbackBinding {
+  state: 'pending' | 'reported' | 'failed';
+  reportKey?: string;
+  failure?: DurableEvidenceHandbackFailure;
+}
+
 export interface DurableEvidenceAuditRoute {
   roleId: string;
   artifacts: readonly DurableEvidenceCollectionArtifact[];
@@ -181,6 +234,7 @@ export interface DurableEvidenceAuditRecord {
   behavior?: string;
   collectionTask?: DurableTaskBinding;
   collectionReport?: DurableEvidenceRef;
+  collectionHandback?: { key: string; originalReport: DurableEvidenceRef; originalTurnId: string; reportTurnId: string };
   observedAt: string;
   outcome: 'recorded' | 'executed' | 'failed';
   commandReceipt?: {
@@ -204,6 +258,7 @@ export interface DurableEvidenceAuditProjection {
   records: readonly DurableEvidenceAuditRecord[];
   missing: readonly DurableEvidenceCollectionMissing[];
   writePaths: readonly string[];
+  handback?: DurableEvidenceCollectionHandback;
   legacy?: true;
   historicalCompletion?: true;
   route?: DurableEvidenceAuditRoute & { requestId: string; parentTask: DurableTaskBinding };
@@ -613,6 +668,8 @@ export type DurableCapabilityInput =
     evidenceAction?: 'route' | 'compromise' }
   | { kind: 'acceptance-preparation-observed'; observation: DurableAcceptancePreparationObservation }
   | { kind: 'evidence-collection-dispatched'; workOrder: DurableEvidenceWorkOrder }
+  | { kind: 'evidence-collection-handback-rejected'; task: DurableTaskBinding; handback: DurableEvidenceCollectionHandbackBinding }
+  | { kind: 'evidence-collection-handback-failed'; task: DurableTaskBinding; handbackKey: string; failure: DurableEvidenceHandbackFailure }
   | { kind: 'evidence-collection-recorded'; task: DurableTaskBinding; basis: DurableEvidenceAuditBasis; reportKey: string;
       records: readonly DurableEvidenceAuditRecord[]; missing: readonly DurableEvidenceCollectionMissing[] }
   | { kind: 'evidence-execution-recorded'; task: DurableTaskBinding; basis: DurableEvidenceAuditBasis;
@@ -628,7 +685,8 @@ export type DurableCapabilityInput =
   | { kind: 'a11-disposition-updated'; disposition: DurableA11Disposition }
   | { kind: 'a11-disposition-resumed'; disposition: DurableA11Disposition }
   | { kind: 'a11-retest-observed'; disposition: DurableA11Disposition }
-  | { kind: 'task-report'; task: DurableTaskBinding; evidence: DurableEvidenceRef; recoveryKey?: string; evidenceAuditGeneration?: number }
+  | { kind: 'task-report'; task: DurableTaskBinding; evidence: DurableEvidenceRef; recoveryKey?: string; evidenceAuditGeneration?: number;
+      evidenceHandbackKey?: string }
   | { kind: 'product-intake-recovery' | 'product-intent-recovery'; evidence: DurableEvidenceRef }
   | { kind: 'product-dispatch-failed' | 'task-dispatch-failed'; task: DurableTaskBinding; reason: string }
   | { kind: 'operator-report'; parentTaskId: string; evidence: DurableEvidenceRef }
@@ -872,6 +930,7 @@ export interface DurableProjection {
   a11Disposition?: DurableA11Disposition;
   implementationRepair?: DurableAcceptancePreparationRework;
   evidenceAudit?: DurableEvidenceAuditProjection;
+  evidenceCollectionHandback?: DurableEvidenceCollectionHandback;
   evidenceAuditEnabled?: true;
   assessmentDispositionEnabled?: true;
   assessmentDisposition?: DurableAssessmentDisposition;

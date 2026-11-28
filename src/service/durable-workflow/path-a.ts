@@ -2,10 +2,12 @@ import type {
   DurableA11Disposition, DurableAssessmentDisposition, DurableBlockedRoutingProjection, DurableCapability, DurableCapabilityEvent, DurableEvidenceRef, DurableFact, DurableFactReceipt, DurableGraphCard,
   DurableAcceptancePreparationRework, DurableImplementationAggregate, DurableImplementationItem,
   DurableEvidenceAuditBasis, DurableEvidenceAuditProjection, DurableEvidenceAuditRecord, DurableEvidenceCollectionMissing,
+  DurableEvidenceCollectionHandback, DurableEvidenceCollectionHandbackBinding, DurableRejectEvidenceCollectionReportInput,
   DurableVerificationRequirement,
   DurableInstanceRef, DurablePendingTask, DurableResult, DurableStandardRework, DurableTaskBinding,
 } from '../../model/durable-workflow.ts';
 import type { RuntimeReportSnapshotV1 } from '../../model/runtime.ts';
+import { evidenceHandbackModelKey } from '../../model/durable-workflow.ts';
 import type { DurableLedger, StoredFact, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { digest, stableJson } from '../../provider/durable-workflow/public.ts';
 import { INTENT_DECISION_REQUIREMENTS_AUTHORING, proposalDecisionAnswers, proposalDecisionChoiceId, proposalDecisionValuesValid } from '../../common/编排/workflow-preconditions.ts';
@@ -45,6 +47,8 @@ export function graphCardDigest(ref: DurableInstanceRef, input: Pick<DurableGrap
 export function capabilityEvidence(event: DurableCapabilityEvent): readonly DurableEvidenceRef[] {
   switch (event.input.kind) {
     case 'task-report': return [event.input.evidence];
+    case 'evidence-collection-handback-rejected': return [event.input.handback.originalReport];
+    case 'evidence-collection-handback-failed': return event.input.failure.report ? [event.input.failure.report.evidence] : [];
     case 'assessment-disposition-recorded': return [event.input.disposition.reportDocument];
     case 'product-intake-recovery':
     case 'product-intent-recovery': return [event.input.evidence];
@@ -354,6 +358,80 @@ export function sameAuditBasis(first: DurableEvidenceAuditBasis, second: Durable
     && first.approvalDigest === second.approvalDigest && equal(first.standard, second.standard);
 }
 
+export function evidenceHandbackKey(task: DurableTaskBinding, generation: number): string {
+  return 'evidence-collection-handback-rejected:' + task.taskId + ':' + generation;
+}
+
+export function evidenceHandbackFailureKey(handback: DurableEvidenceCollectionHandbackBinding): string {
+  return 'evidence-collection-handback-failed:' + handback.task.taskId + ':' + handback.basis.generation;
+}
+
+export function evidenceHandbackFor(ledger: DurableLedger, value: StoredInstance,
+  collector: DurablePendingTask): DurableEvidenceCollectionHandback | undefined {
+  const order = collector.evidenceWorkOrder;
+  if (!order) return;
+  const id = value.ref.instanceId;
+  const row = ledger.fact(id, evidenceHandbackKey(order.task, order.basis.generation));
+  const rejected = row?.receipt.state !== 'ignored' && row?.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
+  if (rejected?.kind !== 'evidence-collection-handback-rejected' || !sameTask(rejected.handback.task, collector.task)
+    || !sameTask(rejected.handback.parentTask, order.parentTask) || !equal(rejected.handback.basis, order.basis)) return;
+  const failureRow = ledger.fact(id, evidenceHandbackFailureKey(rejected.handback));
+  const failed = failureRow?.receipt.state !== 'ignored' && failureRow?.fact.kind === 'capability-event' ? failureRow.fact.event.input : undefined;
+  if (failed?.kind === 'evidence-collection-handback-failed' && failed.handbackKey === rejected.handback.key) {
+    return { ...rejected.handback, state: 'failed', failure: failed.failure };
+  }
+  return collector.report ? { ...rejected.handback, state: 'reported', reportKey: collector.report.key }
+    : { ...rejected.handback, state: 'pending' };
+}
+
+function reportMatchesCollectionSend(ledger: DurableLedger, value: StoredInstance, collector: DurablePendingTask,
+  report: RuntimeReportSnapshotV1 | undefined, expectedRuntime: string | undefined, key: string, handbackKey?: string): report is RuntimeReportSnapshotV1 {
+  const send = ledger.effect(value.ref.instanceId, key);
+  return report?.origin === 'submitted-report' && typeof report.at === 'string' && report.taskId === collector.taskId
+    && report.source?.roleId === collector.roleId && !!expectedRuntime && report.source.runtime === expectedRuntime
+    && validKey(report.source.turnId) && send?.state === 'succeeded' && send.intent.kind === 'model-send'
+    && send.intent.stepId === collector.stepId && send.intent.attempt === collector.attempt && sameTask(send.intent.task, collector.task)
+    && send.intent.expected?.roleId === collector.roleId && send.intent.expected.runtime === report.source.runtime
+    && send.intent.expected.evidenceHandbackKey === handbackKey && send.result?.result?.turnId === report.source.turnId;
+}
+
+export function evidenceCollectionReportSource(ledger: DurableLedger, value: StoredInstance, collector: DurablePendingTask,
+  evidence: DurableEvidenceRef, handbackKey?: string): RuntimeReportSnapshotV1 | undefined {
+  const report = runtimeReportFromEvidence(ledger, value, evidence);
+  const handback = evidenceHandbackFor(ledger, value, collector);
+  if (!handback) {
+    return handbackKey === undefined && report && reportMatchesCollectionSend(ledger, value, collector, report, report.source?.runtime,
+      'model:' + collector.taskId) ? report : undefined;
+  }
+  const original = runtimeReportFromEvidence(ledger, value, handback.originalReport);
+  return handback.state !== 'failed' && handback.key === handbackKey && report?.source?.turnId !== handback.originalTurnId
+    && 'report:' + report?.reportId !== handback.originalReportKey
+    && original?.source?.turnId === handback.originalTurnId && 'report:' + original.reportId === handback.originalReportKey
+    && reportMatchesCollectionSend(ledger, value, collector, original, handback.runtime, handback.originalEffectKey)
+    && reportMatchesCollectionSend(ledger, value, collector, report, handback.runtime,
+      evidenceHandbackModelKey(collector.taskId, handback.basis.generation), handback.key) ? report : undefined;
+}
+
+export function rejectedEvidenceReport(ledger: DurableLedger, value: StoredInstance, collector: DurablePendingTask,
+  rejected: DurableRejectEvidenceCollectionReportInput, handbackKey?: string): RuntimeReportSnapshotV1 | undefined {
+  const report = evidenceCollectionReportSource(ledger, value, collector, rejected.evidence, handbackKey);
+  if (!report || report.reportId !== rejected.reportId || report.source.turnId !== rejected.turnId || report.source.runtime !== rejected.runtime
+    || !Array.isArray(rejected.diagnostics) || !rejected.diagnostics.length || rejected.diagnostics.length > (report.evidence?.length ?? 0)
+    || rejected.diagnostics.some((item, position) => !item || !Number.isSafeInteger(item.index) || item.index < 1
+      || item.index > (report.evidence?.length ?? 0) || position > 0 && item.index <= rejected.diagnostics[position - 1]!.index
+      || typeof item.reason !== 'string' || !item.reason.trim() || item.reason.length > 2048)) return;
+  return report;
+}
+
+export function evidenceHandbackExecutionKeys(ledger: DurableLedger, value: StoredInstance, task: DurableTaskBinding,
+  basis: DurableEvidenceAuditBasis, originalTurnId: string): string[] {
+  return ledger.facts(value.ref.instanceId).flatMap(row => {
+    const input = row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
+    return input?.kind === 'evidence-execution-recorded' && sameTask(input.task, task) && equal(input.basis, basis)
+      && input.turnId === originalTurnId && input.exitCode === 0 ? [row.fact.key] : [];
+  });
+}
+
 /** Rehydrate the display receipt from the immutable execution original, including older recorded rows. */
 export function auditCommandReceipt(ledger: DurableLedger, value: StoredInstance, basis: DurableEvidenceAuditBasis,
   record: DurableEvidenceAuditRecord): DurableEvidenceAuditRecord['commandReceipt'] {
@@ -391,11 +469,14 @@ export function auditCommandReceipt(ledger: DurableLedger, value: StoredInstance
       if (!collector?.evidenceWorkOrder || !record.collectionReport || !equal(collector.report?.evidence, record.collectionReport)
         || !sameAuditBasis(collector.evidenceWorkOrder.basis, basis) || collector.evidenceWorkOrder.basis.generation > basis.generation
         || input?.kind === 'evidence-execution-recorded' && !sameTask(collector.task, input.task)) return;
-      const report = runtimeReportFromEvidence(ledger, value, record.collectionReport);
-      const send = ledger.effect(value.ref.instanceId, 'model:' + collector.taskId);
-      if (report?.origin !== 'submitted-report' || report.taskId !== collector.taskId || report.source.roleId !== collector.roleId
-        || send?.state !== 'succeeded' || send.result?.result?.turnId !== report.source.turnId
-        || input?.kind === 'evidence-execution-recorded' && report.source.turnId !== input.turnId
+      const handback = evidenceHandbackFor(ledger, value, collector);
+      const report = evidenceCollectionReportSource(ledger, value, collector, record.collectionReport, record.collectionHandback?.key);
+      if (!report || (handback && (!record.collectionHandback || !equal(record.collectionHandback, {
+        key: handback.key, originalReport: handback.originalReport, originalTurnId: handback.originalTurnId, reportTurnId: report.source.turnId,
+      }))) || (!handback && record.collectionHandback)
+        || input?.kind === 'evidence-execution-recorded' && (handback
+          ? input.turnId !== handback.originalTurnId || !equal(input.basis, handback.basis) || !handback.executionKeys.includes(record.sourceId)
+          : report.source.turnId !== input.turnId)
         || !(report.evidence ?? []).some(evidence => {
           const claim = commandEvidenceClaim(evidence.text) as (ReturnType<typeof commandEvidenceClaim> & { source?: string; path?: string });
           return claim?.source === 'task-command' && claim.path === '' && claim.requirementId === record.requirementId
@@ -520,12 +601,14 @@ function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, ba
   const missing = historicalCompletion ? [] : missingAuditEvidence(requirements, records);
   const ready = collector?.outcome === 'accepted' && !missing.length && !!latest;
   const completed = ready && (auditor?.outcome === 'accepted' || completedLegacyB3);
+  const handback = collector && evidenceHandbackFor(ledger, value, collector);
   return { basis: { ...basis, generation }, requirements, collectorRoleId,
     state: completed ? 'audited' : ready ? 'ready' : blocker ? 'blocked' : 'collecting',
     ...(historicalCompletion ? { historicalCompletion: true as const } : {}),
     ...(!collector && resumed?.scope.evidenceRoute ? { route: { ...resumed.scope.evidenceRoute,
       requestId: resumed.scope.binding.requestId, parentTask: resumed.scope.origin.task } } : {}),
-    collector: collector?.task, auditTask: auditor?.task, records, missing, writePaths: collector?.evidenceWorkOrder?.writePaths ?? [] };
+    collector: collector?.task, auditTask: auditor?.task, records, missing, writePaths: collector?.evidenceWorkOrder?.writePaths ?? [],
+    ...(handback ? { handback } : {}) };
 }
 
 function historicalAuditCompletion(ledger: DurableLedger, value: StoredInstance, basis: DurableEvidenceAuditBasis,
@@ -738,10 +821,47 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
           text: '应用验收取证工单。按真实来源提交原件引用和明确缺项。\n' + JSON.stringify({ ...order, requirements: audit.requirements.map(({ command: _historicalCommand, ...requirement }) => requirement) }) } });
       break;
     }
+    case 'evidence-collection-handback-rejected': {
+      const audit = evidenceAuditProjection(ledger, instance);
+      const handback = input.handback;
+      const order = binding?.evidenceWorkOrder;
+      const report = binding && !evidenceHandbackFor(ledger, instance, binding) && rejectedEvidenceReport(ledger, instance, binding, {
+        task: input.task, generation: handback.basis.generation, evidence: handback.originalReport,
+        reportId: handback.originalReportKey.slice('report:'.length), turnId: handback.originalTurnId,
+        runtime: handback.runtime, diagnostics: handback.diagnostics,
+      });
+      if (!trustedBlockedRouting || !host || !binding || binding.state !== 'pending' || !order || !audit || !report
+        || !sameTask(audit.collector, input.task) || !sameTask(handback.task, input.task) || !sameTask(handback.parentTask, order.parentTask)
+        || !equal(audit.basis, handback.basis) || !equal(order.basis, handback.basis) || handback.originalEffectKey !== 'model:' + binding.taskId
+        || handback.originalReportKey !== 'report:' + report.reportId || key !== handback.key
+        || key !== evidenceHandbackKey(binding.task, order.basis.generation)
+        || !equal(handback.executionKeys, evidenceHandbackExecutionKeys(ledger, instance, binding.task, order.basis, report.source.turnId))) {
+        return fail('evidence-collection-handback-source-invalid', '取证退回须绑定当前工单、原送达、实际回交和原执行事实。');
+      }
+      break;
+    }
+    case 'evidence-collection-handback-failed': {
+      const handback = binding && evidenceHandbackFor(ledger, instance, binding);
+      const report = input.failure.report;
+      const send = handback && ledger.effect(id, evidenceHandbackModelKey(handback.task.taskId, handback.basis.generation));
+      const registration = binding?.report && ledger.fact(id, 'evidence-collection-recorded:' + binding.taskId + ':' + binding.report.key);
+      if (!trustedBlockedRouting || !host || !binding || binding.outcome || !handback || handback.state === 'failed'
+        || input.handbackKey !== handback.key || key !== evidenceHandbackFailureKey(handback)
+        || send?.state === 'claimed' || registration && registration.receipt.state !== 'ignored'
+        || input.failure.responsibleRoleId !== handback.parentTask.roleId
+        || typeof input.failure.reason !== 'string' || !input.failure.reason.trim() || input.failure.reason.length > 2048
+        || report && (!sameTask(report.task, binding.task) || report.generation !== handback.basis.generation
+          || !rejectedEvidenceReport(ledger, instance, binding, report, handback.key))) {
+        return fail('evidence-collection-handback-failure-stale', '取证补交处置缺当前补交绑定或真实补交报告。');
+      }
+      binding.state = binding.outcome = 'rejected';
+      break;
+    }
     case 'evidence-execution-recorded': {
       const audit = evidenceAuditProjection(ledger, instance);
       const effect = binding && ledger.effect(id, 'model:' + binding.taskId);
       if (!trustedBlockedRouting || !host || !binding?.evidenceWorkOrder || binding.state !== 'pending' || !audit
+        || evidenceHandbackFor(ledger, instance, binding)
         || !equal(audit.basis, input.basis) || !equal(binding.evidenceWorkOrder.basis, input.basis)
         || effect?.state !== 'succeeded' || effect.result?.result?.turnId !== input.turnId
         || key !== 'evidence-execution:' + binding.taskId + ':' + digest(input.toolCallId)) {
@@ -1332,10 +1452,21 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         return fail('capability-report-invalid', '报告未绑定原生产或验收任务。');
       }
       const operationKey = 'model:' + binding.taskId;
+      const handback = evidenceHandbackFor(ledger, instance, binding);
+      if (handback || input.evidenceHandbackKey !== undefined) {
+        const audit = evidenceAuditProjection(ledger, instance);
+        const report = evidenceCollectionReportSource(ledger, instance, binding, input.evidence, input.evidenceHandbackKey);
+        if (!handback || handback.state !== 'pending' || !trustedLiveSource || !audit || !sameTask(audit.collector, binding.task)
+          || !equal(audit.basis, handback.basis) || !report || key !== 'report:' + report.reportId
+          || parentTaskId !== binding.taskId || report.source.turnId !== originId || !report.evidence?.length) {
+          return fail('evidence-collection-handback-report-invalid', '补交须由原角色在当前候选范围内从唯一已结算补交回合正式提交。');
+        }
+      }
       if (productDirect(binding.capability) || workflowOwned) {
         const report = runtimeReportFromEvidence(ledger, instance, input.evidence);
         const controller = binding === implementationParent;
-        const effect = controller ? parentEffect() : resumedChild ? resumedModel : ledger.effect(id, operationKey);
+        const effect = controller ? parentEffect() : resumedChild ? resumedModel : ledger.effect(id,
+          handback ? evidenceHandbackModelKey(binding.taskId, handback.basis.generation) : operationKey);
         const effectTurnId = effect?.result?.result?.turnId;
         if (!report || key !== 'report:' + report.reportId || parentTaskId !== binding.taskId
           || report.taskId !== binding.taskId || report.source?.roleId !== roleId || report.source.turnId !== originId
@@ -1378,7 +1509,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
             binding.aggregate = aggregate;
           }
         }
-      } else if (!modelOrigin(operationKey)) {
+      } else if (!handback && !modelOrigin(operationKey)) {
         return fail('capability-report-invalid', '报告未绑定原生产或验收任务。');
       }
       binding.report = { key, evidence: input.evidence };
@@ -1652,10 +1783,15 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
   const action = activeAction(instance);
   const id = instance.ref.instanceId;
   if (!graph || !action) return applyStep(ledger, instance, input);
-  if (legacyActions.has(action)) {
-    for (const item of ledger.facts(id, true)) {
+  const pending = ledger.facts(id, true);
+  const handbackFailurePending = pending.some(({ fact }) => fact.kind === 'capability-event'
+    && fact.stepId === instance.stepId && fact.attempt === instance.attempt && fact.event.input.kind === 'evidence-collection-handback-failed');
+  if (legacyActions.has(action) && !handbackFailurePending) {
+    for (const item of pending) {
       if (item.fact.kind !== 'capability-event') continue;
       const event = item.fact.event;
+      if (event.input.kind === 'evidence-collection-handback-rejected'
+        && item.fact.stepId === instance.stepId && item.fact.attempt === instance.attempt) consume(ledger, id, item);
       if (!('task' in event.input) || !['task-report', 'task-closed'].includes(event.input.kind)) continue;
       const binding = event.input.task;
       if (graph.tasks.some(task => task.capability === 'independent-standard' && sameTask(task.task, binding)
@@ -1673,7 +1809,6 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
   if (input.stepId !== instance.stepId || input.entry !== instance.entry) throw new Error('工作流重放步骤不一致。');
   const step = instance.definition.steps[instance.stepId]!;
   if ('terminal' in step) return { terminal: step.terminal, entry: instance.entry };
-  const pending = ledger.facts(id, true);
   for (const item of pending) {
     if (item.fact.kind === 'document-revision' || revisionParksNode(instance) && item.fact.kind === 'effect-settled') consume(ledger, id, item);
     if (item.fact.kind === 'capability-event' && item.fact.event.input.kind === 'blocked-scope-replied') consume(ledger, id, item);
@@ -1723,14 +1858,20 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
   const returnedStandard = find('standard-rework-recorded');
   const environmentMissing = find('environment-missing');
   const blocked = blockedRoutingProjection(ledger, instance);
-  if (!blocked && action === 'operations-implementation' && a11DispositionProjection(ledger, instance)?.state === 'parked') {
+  const handbackFailed = find('evidence-collection-handback-failed');
+  if (!handbackFailed && !blocked && action === 'operations-implementation' && a11DispositionProjection(ledger, instance)?.state === 'parked') {
     for (const item of pending) {
       if (item.fact.kind === 'effect-settled' || item.fact.kind === 'capability-event'
         && ['a11-disposition-updated', 'a11-retest-observed'].includes(item.fact.event.input.kind)) consume(ledger, id, item);
     }
     return { entry: instance.entry };
   }
-  if (blocked?.a12bPrepareKey) {
+  if (handbackFailed?.fact.event.input.kind === 'evidence-collection-handback-failed') {
+    const { failure } = handbackFailed.fact.event.input;
+    source = handbackFailed;
+    instance.businessReason = '取证补交受阻：' + failure.reason + ' 后续由 ' + failure.responsibleRoleId + ' 核对。';
+    outcome = 'failure';
+  } else if (blocked?.a12bPrepareKey) {
     const decision = blocked.decision?.option;
     const preparation = acceptancePreparationObservation(ledger, instance);
     if (decision === 'rework' && preparation?.rework && !busy()) {
@@ -2038,7 +2179,8 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
     if (item === source || (item.fact.event.input.kind !== 'stage-request' || action !== 'observe-existing')
       && ['stage-request', 'task-bound', 'task-report', 'implementation-dispatch', 'environment-recovery-dispatch',
         'implementation-self-test', 'blocked-scope-prepared', 'blocked-scope-decided', 'blocked-scope-resumed', 'acceptance-preparation-observed',
-        'evidence-collection-dispatched', 'evidence-collection-recorded', 'evidence-collection-closed', 'evidence-execution-recorded', 'evidence-audit-blocked',
+        'evidence-collection-dispatched', 'evidence-collection-handback-rejected',
+        'evidence-collection-recorded', 'evidence-collection-closed', 'evidence-execution-recorded', 'evidence-audit-blocked',
         'assessment-disposition-recorded', 'assessment-disposition-notified',
         'a11-disposition-updated', 'a11-disposition-resumed', 'a11-retest-observed',
         'product-intake-recovery', 'product-intent-recovery', 'card-prepared', 'role-activated'].includes(item.fact.event.input.kind)
