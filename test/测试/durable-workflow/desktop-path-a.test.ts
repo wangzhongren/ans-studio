@@ -191,14 +191,16 @@ const evidenceDispositionMissingPath = "src/evidence/release-index.md";
 const evidenceDispositionMissingIds = ["AC-13", "AC-15", "AC-16"] as const;
 const revisionFormatPrompt = "这是同一修订工单的一次格式重提。";
 const revisionLengthPrompt = "这是原修订仅有的一次行为字段长度重提。";
+const revisionReceiptObligation = "若取证方取得核心属主当期回执 ID，应在 receipts.json 引用并补核";
 
 function behaviorLengthRevisionFixture(standard: string) {
   const first = "Independently observe every test case in the src/core/ directory. Check the full case list against the signed source scope, preserve every observed outcome, identify the candidate used for the review, and retain the supporting evidence with the assessment.";
   assert.equal(first.length, 256);
   const shortBehaviors = [
     first,
-    "Record each src/core/ test case with threshold 2 and never infer a directory run from a per-file receipt.",
-    "Verify the release index contains the signed evidence for the current candidate.",
+    "Record each src/core/ test case with threshold 2 and never infer a directory run from a per-file receipt. Preserve receipts.json. "
+      + revisionReceiptObligation + "。",
+    "Verify " + evidenceDispositionMissingPath + " contains the signed evidence for the current candidate.",
   ];
   const lengths = [414, 303, 317];
   const issues: { index: number; id: string; short: string; original: string }[] = [];
@@ -3030,6 +3032,12 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       const revision = await cardOf("document-revision");
       assert.notEqual(revision.id, disposition.card.id);
       assert.ok(revision.request.kind === "choice" && revision.request.options.some(option => option.id === "approve-document-revision"));
+      if (revisionBehaviorLength) {
+        const preview = revision.request.preview ?? "";
+        for (const issue of behaviorLengthRevisionFixture(originalStandard.toString("utf8")).issues) {
+          assert.ok(preview.includes(`A12b ${issue.id} 条目 #${issue.index}\n拒收草案原文\n${issue.original}\n本次待批候选\n${issue.short}`));
+        }
+      }
       assert.deepEqual(await readFile(path.join(f.root, original.order.basis.standard.path)), originalStandard);
       assert.equal((await handle.respond(revision.id, "approve-document-revision", () => false)).ok, false);
       assert.equal((await handle.respond(revision.id, "approve-document-revision", () => true)).ok, true);
@@ -6942,6 +6950,24 @@ decisionFields:
           ? { ...item, behavior: item.behavior.replace("threshold 2", "threshold 3") } : item) });
         assert.equal(wrongThreshold.ok, false, wrongThreshold.message);
         assert.match(wrongThreshold.message ?? "", /document-revision-behavior-length-drift/);
+        const omitCondition = corrected[1]!.behavior.replace(` ${revisionReceiptObligation}。`, "");
+        assert.ok(omitCondition.includes("threshold 2") && omitCondition.includes("never") && omitCondition.includes("receipts.json"));
+        const substitutedPath = "src/evidence/other-index.md";
+        const changedObligations = await submit({ behaviorEdits: corrected.map((item, index) => index === 1
+          ? { ...item, behavior: omitCondition }
+          : index === 2 ? { ...item, behavior: item.behavior.replace(evidenceDispositionMissingPath, substitutedPath) } : item) });
+        assert.equal(changedObligations.ok, false, changedObligations.message);
+        const problems = changedObligations.message ?? "";
+        assert.match(problems, /document-revision-behavior-length-drift/);
+        assert.ok(problems.includes(`第 ${fixture.issues[1]!.index} 条 AC-15 A12b behavior 保留条件义务「${revisionReceiptObligation}」`));
+        assert.ok(problems.includes(`第 ${fixture.issues[2]!.index} 条 AC-16 A12b behavior 保留文件引用「${evidenceDispositionMissingPath}」`));
+        assert.ok(problems.includes(`移除新增文件引用「${substitutedPath}」`));
+        assert.doesNotMatch(problems, /原数字、阈值及否定限制/);
+        const afterRejection = (await desktop.durable.find(f.root, instanceId))?.documentRevision;
+        assert.ok(afterRejection?.behaviorLengthRepair);
+        assert.equal(afterRejection.candidate, undefined);
+        assert.equal(afterRejection.approval, undefined);
+        log("rbl-conditional-and-file-drift-leave-no-candidate", { turn: turn.turnId, changedObligations, revisionId: afterRejection.id });
         const accepted = await submit({ behaviorEdits: corrected });
         assert.equal(accepted.ok, true, accepted.message);
         log("rbl-actual-json-only-correction-and-256-boundary", { turn: turn.turnId, oversized, wrongShape, wrongThreshold, accepted, corrected });

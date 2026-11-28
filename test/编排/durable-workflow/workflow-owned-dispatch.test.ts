@@ -716,7 +716,12 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
               assert.equal((await submit(amended, fixedTurn, false)).ok, false, 'obsolete window/turn cannot change the draft');
               assert.equal((await submit(malformed, fixedTurn)).ok, false);
               if (lengthRevision) {
-                const behaviors = ['Exit with stdin open, at least 12 and not aborted', 'Check CLI without stale output', 'Check core at ≥5%'];
+                const executions = () => service.listCapabilityEvents(ref).filter(row => row.event.input.kind === 'evidence-execution-recorded');
+                const originalExecutions = executions();
+                assert.ok(originalExecutions.length > 0);
+                const duty = '若取证方取得核心属主当期回执 ID，应在 receipts.json 引用并补核。';
+                const behaviors = ['Exit with stdin open, at least 12 and not aborted。' + duty,
+                  'Check CLI without stale output; see docs/evidence/collector.yml。', 'Check core at ≥5%'];
                 const actualLengths = [414, 303, 317];
                 const before = behaviors.map((behavior, index) => behavior.padEnd(actualLengths[index]!, '字'));
                 const tooLong = amended.replace('behavior: Exit with stdin open', 'behavior: ' + JSON.stringify(before[0]))
@@ -759,16 +764,55 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
                 assert.equal((await submit(edits(behaviors), fixedTurn)).ok, false);
                 assert.equal((await submit(edits(behaviors.slice(1)), lengthTurn)).ok, false);
                 assert.equal((await submit(edits([behaviors[0]!.replace('12', '20'), ...behaviors.slice(1)]), lengthTurn)).ok, false);
+                const lostDuty = await submit(edits([behaviors[0]!.replace(duty, '另见 receipts.json。'), ...behaviors.slice(1)]), lengthTurn);
+                assert.ok(!lostDuty.ok);
+                assert.equal(lostDuty.code, 'document-revision-behavior-length-drift');
+                assert.match(lostDuty.message, /第 1 条 AC-1 A12b behavior .*保留条件义务「若取证方取得核心属主当期回执 ID，应在 receipts\.json 引用并补核」/);
+                const lostFile = await submit(edits([behaviors[0]!, behaviors[1]!.replace('collector.yml', 'other.yml'), behaviors[2]!]), lengthTurn);
+                assert.ok(!lostFile.ok);
+                assert.match(lostFile.message, /第 2 条 AC-2 A12b behavior .*保留文件引用「docs\/evidence\/collector\.yml」/);
                 const edited = unwrap(await submit(edits(behaviors), lengthTurn));
                 assert.equal(edited.status, 'awaiting-approval');
                 assert.equal(edited.blockedReason, undefined);
                 const preview = unwrap(await service.readDocumentRevisionReview(ref, revision.id));
+                assert.deepEqual(preview.behaviorLengthChanges, behaviors.map((after, index) => ({ stage: 'A12b', requirementId: index === 0 ? 'AC-1' : 'AC-2',
+                  index: index + 1, before: before[index], after })));
                 assert.equal(preview.candidateContent, tooLong.replaceAll('version: 1', 'version: 2')
                   .replace(JSON.stringify(before[0]), JSON.stringify(behaviors[0])).replace(JSON.stringify(before[1]), JSON.stringify(behaviors[1]))
                   .replace('|-\n      ' + before[2], JSON.stringify(behaviors[2])));
                 assert.deepEqual(unwrap(await submit(edits(behaviors), lengthTurn)), edited);
                 assert.equal((await service.resumeDocumentRevision(ref)).ok, false);
                 assert.equal(await readFile(join(project, standard.path), 'utf8'), criteriaText);
+                assert.deepEqual(executions(), originalExecutions, 'revision preserves the original test receipts and runs no new tests');
+                const legacy = new DurableLedger(dataDir);
+                const installLegacyCandidate = (approved: boolean) => {
+                  const value = legacy.instance(ref.instanceId)!;
+                  const old = value.graph!.documentRevisions!.find(item => item.id === revision.id)!;
+                  const bytes = Buffer.from(preview.candidateContent.replace(duty, '另见 receipts.json。'));
+                  const sha256 = digest(bytes);
+                  legacy.saveEvidence(ref.instanceId, sha256, bytes);
+                  old.candidate = { ...old.candidate!, sha256 };
+                  old.updates = [{ original: old.original!, candidate: old.candidate }];
+                  old.reviewDigest = digest(stableJson([ref, old.id, old.origin, old.basis, old.updates]));
+                  if (approved) {
+                    old.status = 'ready';
+                    old.approval = { requestId: `document-revision:${old.id}:${old.reviewDigest}`, generation: old.origin.attempt,
+                      digest: old.reviewDigest, decision: 'approve', at: new Date().toISOString(), provenance: { source: 'customer' } };
+                  }
+                  legacy.save(value);
+                };
+                try {
+                  installLegacyCandidate(false);
+                  const invalidPreview = await service.readDocumentRevisionReview(ref, revision.id);
+                  assert.ok(!invalidPreview.ok);
+                  assert.match(invalidPreview.message, /保留条件义务/);
+                  installLegacyCandidate(true);
+                  const invalidPublication = unwrap(await service.resumeDocumentRevision(ref));
+                  assert.equal(invalidPublication.status, 'blocked');
+                  assert.match(invalidPublication.blockedReason ?? '', /保留条件义务/);
+                  await assert.rejects(readFile(join(project, edited.candidate!.path)), { code: 'ENOENT' });
+                  assert.deepEqual(executions(), originalExecutions);
+                } finally { legacy.close(); }
                 return;
               }
               const submitted = unwrap(await submit(amended, fixedTurn));
