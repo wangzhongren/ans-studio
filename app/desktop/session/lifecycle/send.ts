@@ -356,7 +356,7 @@ export class LifecycleSend {
         return !!handback && selected() && live?.status === "waiting" && live.engine === "healthy"
           && live.stepId === sent.intent.stepId && live.attempt === sent.intent.attempt
           && live.evidenceCollectionHandback?.key === handback.key && live.evidenceCollectionHandback.state === "pending"
-          && sent.intent.key === evidenceHandbackModelKey(handback.task.taskId, handback.basis.generation)
+          && sent.intent.key === evidenceHandbackModelKey(handback.task.taskId, handback.basis.generation, handback.recoveryKey)
           && workflowTaskBindingMatches(sent.intent.task, handback.task) && handback.runtime === entry.runtime;
       };
       const failCorrection = async (reason: string) => {

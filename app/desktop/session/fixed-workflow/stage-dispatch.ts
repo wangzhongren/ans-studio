@@ -231,7 +231,7 @@ export class FixedWorkflowStageDispatch {
     if (!selection) return true;
     const durable = this.deps.durableWorkflow!;
     const store = await durable.store();
-    const modelKey = evidenceHandbackModelKey(task.taskId, handback.basis.generation);
+    const modelKey = evidenceHandbackModelKey(task.taskId, handback.basis.generation, handback.recoveryKey);
     const lockKey = JSON.stringify([projectRoot, ref.instanceId, modelKey]);
     if (this.syncingEvidenceHandbacks.has(lockKey)) return true;
     this.syncingEvidenceHandbacks.add(lockKey);
@@ -240,7 +240,8 @@ export class FixedWorkflowStageDispatch {
         const active = store.lookup(ref);
         return this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === selection
           && active?.status === "waiting" && active.engine === "healthy" && active.stepId === view.stepId && active.attempt === view.attempt
-          && active.evidenceCollectionHandback?.key === handback.key && active.evidenceCollectionHandback.state === "pending";
+          && active.evidenceCollectionHandback?.key === handback.key && active.evidenceCollectionHandback.state === "pending"
+          && active.evidenceCollectionHandback.recoveryKey === handback.recoveryKey;
       };
       if (!current()) return true;
       const started = () => store.listEffects(ref, "model-send").some(row => row.intent.key === modelKey && row.state !== "not-started");

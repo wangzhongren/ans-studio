@@ -156,8 +156,8 @@ export interface DurableEvidenceHandbackDiagnostic {
 
 export const EVIDENCE_HANDBACK_MODEL_PREFIX = 'model:evidence-handback:';
 
-export function evidenceHandbackModelKey(taskId: string, generation: number): string {
-  return EVIDENCE_HANDBACK_MODEL_PREFIX + taskId + ':' + generation;
+export function evidenceHandbackModelKey(taskId: string, generation: number, recoveryKey?: string): string {
+  return EVIDENCE_HANDBACK_MODEL_PREFIX + taskId + ':' + generation + (recoveryKey ? ':recovery:' + recoveryKey : '');
 }
 
 export interface DurableRejectEvidenceCollectionReportInput {
@@ -184,6 +184,7 @@ export interface DurableFailEvidenceCollectionHandbackInput {
 
 export interface DurableEvidenceCollectionHandbackBinding {
   key: string;
+  recoveryKey?: string;
   task: DurableTaskBinding;
   parentTask: DurableTaskBinding;
   basis: DurableEvidenceAuditBasis;
@@ -200,6 +201,23 @@ export interface DurableEvidenceCollectionHandback extends DurableEvidenceCollec
   state: 'pending' | 'reported' | 'failed';
   reportKey?: string;
   failure?: DurableEvidenceHandbackFailure;
+}
+
+export interface DurableWorkflowRecoveryCheckpoint {
+  key: string;
+  ref: DurableInstanceRef;
+  executionId: string;
+  original: { executionId: string; stepId: string; entry: number; attempt: number; activityKey: string; failureFactKey: string;
+    rejectionFactKey: string; failedReport: DurableEvidenceRef; failedReportId: string; failedTurnId: string; handbackEffectKey: string };
+  target: { stepId: string; entry: number; attempt: number };
+  handback: DurableEvidenceCollectionHandbackBinding;
+}
+
+export interface DurableWorkflowRecovery {
+  failureFactKey: string;
+  state: 'eligible' | 'starting' | 'running' | 'failed';
+  executionId?: string;
+  message?: string;
 }
 
 export interface DurableEvidenceAuditRoute {
@@ -670,6 +688,7 @@ export type DurableCapabilityInput =
   | { kind: 'evidence-collection-dispatched'; workOrder: DurableEvidenceWorkOrder }
   | { kind: 'evidence-collection-handback-rejected'; task: DurableTaskBinding; handback: DurableEvidenceCollectionHandbackBinding }
   | { kind: 'evidence-collection-handback-failed'; task: DurableTaskBinding; handbackKey: string; failure: DurableEvidenceHandbackFailure }
+  | { kind: 'blocked-workflow-recovered'; checkpoint: DurableWorkflowRecoveryCheckpoint }
   | { kind: 'evidence-collection-recorded'; task: DurableTaskBinding; basis: DurableEvidenceAuditBasis; reportKey: string;
       records: readonly DurableEvidenceAuditRecord[]; missing: readonly DurableEvidenceCollectionMissing[] }
   | { kind: 'evidence-execution-recorded'; task: DurableTaskBinding; basis: DurableEvidenceAuditBasis;
@@ -931,6 +950,7 @@ export interface DurableProjection {
   implementationRepair?: DurableAcceptancePreparationRework;
   evidenceAudit?: DurableEvidenceAuditProjection;
   evidenceCollectionHandback?: DurableEvidenceCollectionHandback;
+  blockedWorkflowRecovery?: DurableWorkflowRecovery;
   evidenceAuditEnabled?: true;
   assessmentDispositionEnabled?: true;
   assessmentDisposition?: DurableAssessmentDisposition;

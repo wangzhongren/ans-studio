@@ -129,7 +129,7 @@ export function pendingDeliveryBlocksQueue(view: DurableProjection, key: string,
   const disposition = view.a11Disposition;
   const isRetest = disposition?.retest && (key === a11ResumeKey(disposition.key) || key === a11RetestReviewWakeKey(view));
   const handback = view.evidenceCollectionHandback;
-  const isCorrection = handback?.state === "pending" && "model:" + key === evidenceHandbackModelKey(handback.task.taskId, handback.basis.generation);
+  const isCorrection = handback?.state === "pending" && "model:" + key === evidenceHandbackModelKey(handback.task.taskId, handback.basis.generation, handback.recoveryKey);
   return !!pending && (!pending.queued || !isRetest && !isCorrection);
 }
 
@@ -269,11 +269,26 @@ export function evidenceCollectionHandbackDelivery(
     || prior.source.runtime !== handback.runtime || "report:" + prior.reportId !== handback.originalReportKey) {
     return graphFailure("evidence-handback-report-unavailable", roleText.pathA.evidenceHandbackReportUnavailable);
   }
-  const executed = new Map(store.listCapabilityEvents(ref)
+  const facts = new Map(store.listCapabilityEvents(ref)
     .filter(row => row.receipt.state !== "ignored").map(row => [row.event.key, row.event.input]));
+  let sourceReport = prior;
+  let sourceRef = handback.originalReport;
+  if (handback.recoveryKey) {
+    const failureKey = view.blockedWorkflowRecovery?.failureFactKey;
+    const failure = failureKey ? facts.get(failureKey) : undefined;
+    const failedReport = failure?.kind === "evidence-collection-handback-failed" && workflowTaskBindingMatches(failure.task, handback.task)
+      ? failure.failure.report : undefined;
+    const report = failedReport && (store.getEvidence(ref, failedReport.evidence) as { report?: RuntimeReportSnapshotV1 } | undefined)?.report;
+    if (!failedReport || !report || report.reportId !== failedReport.reportId || report.taskId !== task.taskId
+      || report.source.turnId !== failedReport.turnId || report.source.roleId !== task.roleId || report.source.runtime !== handback.runtime) {
+      return graphFailure("evidence-handback-report-unavailable", roleText.pathA.evidenceHandbackReportUnavailable);
+    }
+    sourceReport = report;
+    sourceRef = failedReport.evidence;
+  }
   const executions: Record<string, unknown>[] = [];
   for (const receiptId of handback.executionKeys) {
-    const execution = executed.get(receiptId);
+    const execution = facts.get(receiptId);
     if (execution?.kind !== "evidence-execution-recorded" || execution.turnId !== handback.originalTurnId
       || !workflowTaskBindingMatches(execution.task, handback.task)) {
       return graphFailure("evidence-handback-receipt-unavailable", roleText.pathA.evidenceHandbackReceiptUnavailable + " " + receiptId);
@@ -294,15 +309,16 @@ export function evidenceCollectionHandbackDelivery(
     JSON.stringify({ task: order.task, parentTask: order.parentTask, basis: handback.basis, originalReportKey: handback.originalReportKey,
       originalTurnId: handback.originalTurnId, originalReport: handback.originalReport }),
     ...handback.diagnostics.map(item => "第 " + item.index + " 条：" + item.reason),
-    roleText.pathA.evidenceHandbackOriginal,
-    JSON.stringify({ summary: prior.summary.text, status: prior.status, evidence: prior.evidence.map(item => item.text) }),
+    handback.recoveryKey ? roleText.pathA.evidenceHandbackPreviousCorrection : roleText.pathA.evidenceHandbackOriginal,
+    JSON.stringify({ reportId: sourceReport.reportId, report: sourceRef, summary: sourceReport.summary.text, status: sourceReport.status,
+      evidence: sourceReport.evidence.map(item => item.text) }),
     roleText.pathA.evidenceHandbackRequirements,
     ...requirements.map(rule => JSON.stringify(rule)),
     roleText.pathA.evidenceHandbackExecutions,
     ...executions.map(execution => JSON.stringify(execution)),
     roleText.pathA.reportEvidenceCollection,
   ].join("\n");
-  return { ok: true, value: { text, runtime: handback.runtime, key: evidenceHandbackModelKey(task.taskId, handback.basis.generation).slice("model:".length) } };
+  return { ok: true, value: { text, runtime: handback.runtime, key: evidenceHandbackModelKey(task.taskId, handback.basis.generation, handback.recoveryKey).slice("model:".length) } };
 }
 
 export function b3EvidenceDelivery(

@@ -14,6 +14,7 @@ import type {
   DurableResult,
   DurableScopeDecision, DurableEvidenceAuditProjection,
   DurableTaskBinding,
+  DurableWorkflowRecovery,
 } from "../../src/model/durable-workflow.ts";
 import type { ChiefDecisionExecutionContext, ClaimFileWriteFn } from "../../src/model/runtime.ts";
 import type { RuntimeKind } from "../../src/common/shared/runtime-shared.ts";
@@ -138,6 +139,7 @@ export interface DesktopDurableInstance {
   attempt: number;
   waiting?: string;
   blockedReason?: string;
+  blockedWorkflowRecovery?: DurableWorkflowRecovery;
   acceptanceEnvironment?: DurableProjection["acceptanceEnvironment"];
   approval?: { requestId: string; status: string; decisionId?: string; source?: "customer" | "delegated-chief" };
   evidence?: { kind: "analysis" | "scope" | "operator" | "approval"; sha256: string }[];
@@ -266,6 +268,7 @@ export function durableInstanceView(projection: DurableProjection): DesktopDurab
     attempt,
     waiting: waitingFor,
     blockedReason: evidenceAuditBlockerSummary(projection) ?? workspacePreparationSummary(projection) ?? blockedReason,
+    ...(projection.blockedWorkflowRecovery ? { blockedWorkflowRecovery: projection.blockedWorkflowRecovery } : {}),
     ...(projection.acceptanceEnvironment ? { acceptanceEnvironment: projection.acceptanceEnvironment } : {}),
     ...(release ? { approval: { requestId: release.requestId, status: release.decision?.action ?? "pending",
       ...(release.decision ? { decisionId: release.decision.id, source: release.decision.source } : {}) } } : {}),
@@ -322,7 +325,7 @@ export class DesktopDurableWorkflow {
   private retryAfter = 0;
   private readonly projectWorkers = new Map<string, (projection: DurableProjection) => Promise<void>>();
   private readonly observedEnvironmentBlocks = new Set<string>();
-  private readonly observedTerminalReplies = new Map<string, string>();
+  private readonly observedTerminalUpdates = new Map<string, string>();
   private readonly deliveries = new Map<string, DurableDelivery>();
   private readonly sessions = new WeakMap<object, DurableSessionOwner | undefined>();
 
@@ -403,15 +406,18 @@ export class DesktopDurableWorkflow {
       for (const projection of await store.listProjections(projectRoot)) {
         const { instanceId } = projection.ref;
         const blocked = projection.acceptanceEnvironment?.state === "blocked" && !this.observedEnvironmentBlocks.has(instanceId);
-        const signature = projection.status !== "waiting" && projection.blockedRoutingEnabled
+        const replySignature = projection.status !== "waiting" && projection.blockedRoutingEnabled
           && store.listCapabilityEvents(projection.ref).some(({ event, receipt }) => receipt.state !== "ignored" && event.input.kind === "blocked-scope-replied")
           ? JSON.stringify(store.listEffects(projection.ref, "model-send").filter(effect => effect.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX))
             .map(effect => [effect.intent.key, effect.state]))
           : undefined;
-        if (!blocked && (signature === undefined || this.observedTerminalReplies.get(instanceId) === signature)) continue;
+        const handback = projection.evidenceCollectionHandback;
+        const recoveryFailure = projection.status !== "waiting" && handback?.state === "failed" ? handback.recoveryKey : undefined;
+        const signature = replySignature !== undefined || recoveryFailure ? JSON.stringify([replySignature, recoveryFailure]) : undefined;
+        if (!blocked && (signature === undefined || this.observedTerminalUpdates.get(instanceId) === signature)) continue;
         await update(projection);
         if (blocked) this.observedEnvironmentBlocks.add(instanceId);
-        if (signature !== undefined) this.observedTerminalReplies.set(instanceId, signature);
+        if (signature !== undefined) this.observedTerminalUpdates.set(instanceId, signature);
       }
     }
   }
@@ -521,6 +527,25 @@ export class DesktopDurableWorkflow {
 
   async lookup(ref: DurableInstanceRef): Promise<DurableProjection | undefined> {
     return (await this.store()).lookup(ref);
+  }
+
+  async recoverBlockedWorkflow(projectRoot: string, projectId: string, instanceId: string, failureFactKey: string,
+    isCurrent: () => boolean): Promise<DurableResult<DurableWorkflowRecovery>> {
+    const stale = () => durableFailure("workflow-recovery-source-stale", roleText.status.workflowRecoverySourceStale);
+    if (!isCurrent() || this.closing) return stale();
+    const store = await this.store();
+    const projection = await store.projection(projectRoot, instanceId);
+    if (!isCurrent() || this.closing) return stale();
+    if (projection?.ref.projectId !== projectId || projection.ref.instanceId !== instanceId
+      || projection.blockedWorkflowRecovery?.failureFactKey !== failureFactKey) {
+      return durableFailure("workflow-recovery-address-stale", roleText.status.workflowRecoveryAddressStale);
+    }
+    this.activate();
+    await this.working;
+    if (!isCurrent() || this.closing) return stale();
+    const result = await store.recoverBlockedWorkflow(projection.ref, failureFactKey, () => !this.closing && isCurrent());
+    if (result.ok && (result.value.state === "starting" || result.value.state === "running")) this.activate();
+    return isCurrent() ? result : stale();
   }
 
   async findDelivery(projectRoot: string, instanceId: string, deliveryId: string): Promise<

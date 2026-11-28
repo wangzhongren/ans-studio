@@ -127,7 +127,17 @@ export interface ActivityInput {
   stepId: string;
   entry: number;
   turn: number;
+  executionId?: string;
+  recoveryKey?: string;
   timer?: boolean;
+}
+
+export function engineExecutionId(value: Pick<StoredInstance, 'ref' | 'recovery'>): string {
+  return value.recovery?.executionId ?? value.ref.instanceId;
+}
+
+export function engineActivityIsCurrent(value: StoredInstance, input: ActivityInput): boolean {
+  return engineExecutionId(value) === (input.executionId ?? input.ref.instanceId) && value.recovery?.key === input.recoveryKey;
 }
 
 export interface ActivityOutcome {

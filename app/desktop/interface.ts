@@ -469,7 +469,7 @@ import {
   type DesktopDurableView,
   type DesktopDurableWorkflow,
 } from "./durable-workflow.ts";
-import type { DurableRequestWorkflowStartFn, DurableResult } from "../../src/model/durable-workflow.ts";
+import type { DurableRequestWorkflowStartFn, DurableResult, DurableWorkflowRecovery } from "../../src/model/durable-workflow.ts";
 import { WorkflowChiefStart, type DesktopWorkflowStartProposal } from "./workflow-chief-start.ts";
 import { A11_STOP_COMMAND, BLOCKED_SCOPE_REPLY_COMMAND, openWorkflowBlockedScopeReply, openWorkflowStopConfirmation } from "./durable-blocked-routing.ts";
 import { MERGE_MAIN_OPTION_IDS } from "./customer-input.ts";
@@ -781,6 +781,7 @@ export interface DesktopInterface {
   listWorkflowStartProposals(input: unknown): Promise<DurableResult<DesktopWorkflowStartProposal[]>>;
   revokeWorkflowStartProposal(input: unknown, isMainFrameCurrent?: () => boolean): Promise<DurableResult<DesktopWorkflowStartProposal>>;
   getDurableWorkflowProjection(input: unknown): Promise<DurableResult<DesktopDurableView>>;
+  recoverBlockedDurableWorkflow(input: unknown, isMainFrameCurrent: () => boolean): Promise<DurableResult<DurableWorkflowRecovery>>;
   readDurableWorkflowDelivery(input: unknown): Promise<DurableResult<DesktopDurableDeliveryView>>;
   acknowledgeDurableWorkflowDelivery(input: unknown): Promise<DurableResult<DesktopDurableDeliverySummary>>;
   replayDurableReleaseDecision(input: unknown): Promise<{ ok: boolean; error?: string } | undefined>;
@@ -2556,6 +2557,14 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
         return durableFailure("workflow-instance-invalid", "Invalid workflow instance.");
       }
       return { ok: true, value: durable.view(await durable.find(projectRoot, request.instanceId)) };
+    }),
+    recoverBlockedDurableWorkflow: (input, isMainFrameCurrent) => durableCall(input, async (durable, projectRoot, request, isSelected) => {
+      const { projectId, instanceId, failureFactKey } = request;
+      if (!isMainFrameCurrent?.()) return durableFailure("workflow-source-invalid", "Invalid workflow recovery request source.");
+      if (!durableIdentifier(projectId) || !durableIdentifier(instanceId) || !durableIdentifier(failureFactKey)) {
+        return durableFailure("workflow-recovery-address-invalid", "Choose the original workflow instance and its blocked recovery address.");
+      }
+      return durable.recoverBlockedWorkflow(projectRoot, projectId, instanceId, failureFactKey, () => isSelected() && isMainFrameCurrent());
     }),
     readDurableWorkflowDelivery: input => durableCall(input, async (durable, projectRoot, request, isCurrent) => {
       const { instanceId, deliveryId } = request;

@@ -15,6 +15,7 @@ import {
   type DurableResult,
   type DurableScopeDecision,
   type DurableWorkflowBridge,
+  type DurableWorkflowRecovery,
 } from "@/chat/ipc";
 import { runtimeLabel } from "@/chat/runtime-config";
 import { Button } from "@/components/ui/button";
@@ -275,11 +276,107 @@ function DeliveryExplanation({
   );
 }
 
-function InstanceStatus({ instance, projectRoot, bridge, drawerOpen }: {
+function BlockedWorkflowRecovery({
+  recovery, projectRoot, projectId, instanceId, bridge, onRefresh,
+}: {
+  recovery: DurableWorkflowRecovery;
+  projectRoot: string;
+  projectId: string;
+  instanceId: string;
+  bridge: DurableWorkflowBridge;
+  onRefresh: () => void;
+}) {
+  const locale = useLocaleState((state) => state.locale);
+  const copy = locale === "zh-CN" ? {
+    open: "恢复取证报告",
+    confirm: "确认恢复",
+    cancel: "取消",
+    ask: "从原工单续交取证报告，沿用已有测试回执。",
+    starting: "正在启动恢复",
+    running: "已继续原取证工单",
+    failed: "恢复失败",
+  } : {
+    open: "Resume evidence report",
+    confirm: "Confirm recovery",
+    cancel: "Cancel",
+    ask: "Resume the original evidence report task using the existing test receipts.",
+    starting: "Starting recovery",
+    running: "Original evidence task resumed",
+    failed: "Recovery failed",
+  };
+  const section = useRef<HTMLElement>(null);
+  const inFlight = useRef(false);
+  const [confirming, setConfirming] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [result, setResult] = useState<DurableWorkflowRecovery>();
+  const [error, setError] = useState<true | DurableProblem>();
+  const current = recovery.state === "eligible" ? result ?? recovery : recovery;
+  const isCurrent = () => Boolean(section.current?.isConnected &&
+    section.current.closest<HTMLDetailsElement>("details[data-durable-workflow]")?.open &&
+    useUiStore.getState().drawerOpen && useChatStore.getState().projectRoot === projectRoot);
+
+  const confirm = async () => {
+    if (!confirming || inFlight.current || !isCurrent() || current.state !== "eligible") return;
+    inFlight.current = true;
+    setConfirming(false);
+    setSending(true);
+    setError(undefined);
+    try {
+      const response = await bridge.recoverBlockedDurableWorkflow?.({
+        projectRoot, projectId, instanceId, failureFactKey: recovery.failureFactKey,
+      });
+      if (!isCurrent()) return;
+      if (response?.ok && response.value.failureFactKey === recovery.failureFactKey) {
+        setResult(response.value);
+        onRefresh();
+      } else {
+        setError(response && !response.ok ? response : true);
+      }
+    } catch {
+      if (isCurrent()) setError(true);
+    } finally {
+      inFlight.current = false;
+      if (section.current?.isConnected) setSending(false);
+    }
+  };
+
+  const state = sending ? "starting" : current.state;
+  return (
+    <section ref={section} className="ps-section" aria-label={copy.open} data-durable-recovery={state}>
+      {state === "eligible" && !confirming ? (
+        <Button type="button" variant="outline" size="sm" className="self-start"
+          onClick={() => { setError(undefined); setConfirming(true); }}>
+          {copy.open}
+        </Button>
+      ) : null}
+      {state === "eligible" && confirming ? (
+        <>
+          <p className="ps-note">{copy.ask}</p>
+          <div className="ps-tools">
+            <Button type="button" variant="outline" size="sm" onClick={() => void confirm()}>{copy.confirm}</Button>
+            <Button type="button" variant="ghost" size="sm" onClick={() => setConfirming(false)}>{copy.cancel}</Button>
+          </div>
+        </>
+      ) : null}
+      {state !== "eligible" ? (
+        <p className={state === "failed" ? "ps-error break-all" : "ps-note break-all"} role="status">
+          {[copy[state], current.message].filter(Boolean).join(" · ")}
+        </p>
+      ) : null}
+      {error && state === "eligible" ? (
+        <p className="ps-error break-all" role="status">{error === true ? copy.failed : detail(error)}</p>
+      ) : null}
+    </section>
+  );
+}
+
+function InstanceStatus({ instance, projectRoot, bridge, drawerOpen, projectionCurrent, onRefresh }: {
   instance: DesktopDurableInstance;
   projectRoot: string;
   bridge: DurableWorkflowBridge;
   drawerOpen: boolean;
+  projectionCurrent: boolean;
+  onRefresh: () => void;
 }) {
   const t = useT();
   const locale = useLocaleState((state) => state.locale);
@@ -326,6 +423,17 @@ function InstanceStatus({ instance, projectRoot, bridge, drawerOpen }: {
         ) : null}
       </dl>
       {instance.flowId ? <p className="ps-focus">{t("ui.versionChange.flow", { flowId: instance.flowId })}</p> : null}
+      {drawerOpen && projectionCurrent && bridge.recoverBlockedDurableWorkflow && instance.projectId && instance.blockedWorkflowRecovery ? (
+        <BlockedWorkflowRecovery
+          key={JSON.stringify([projectRoot, instance.projectId, instance.instanceId, instance.blockedWorkflowRecovery.failureFactKey])}
+          recovery={instance.blockedWorkflowRecovery}
+          projectRoot={projectRoot}
+          projectId={instance.projectId}
+          instanceId={instance.instanceId}
+          bridge={bridge}
+          onRefresh={onRefresh}
+        />
+      ) : null}
       {pendingTasks?.length ? (
         <section className="ps-section" aria-label={t("ui.durableWorkflow.pendingTasks")} data-durable-pending-tasks>
           <h3 className="ps-heading">{t("ui.durableWorkflow.pendingTasks")}</h3>
@@ -802,7 +910,9 @@ export function DurableWorkflowPanel({ projectRoot }: { projectRoot: string }) {
             <p className="ps-error break-all" role="status">{detail(control)}</p>
           ) : null}
           {view?.instance ? (
-            <InstanceStatus instance={view.instance} projectRoot={projectRoot} bridge={bridge} drawerOpen={drawerOpen} />
+            <InstanceStatus instance={view.instance} projectRoot={projectRoot} bridge={bridge}
+              drawerOpen={drawerOpen} projectionCurrent={!projectionError}
+              onRefresh={() => setRefreshVersion((value) => value + 1)} />
           ) : null}
           {view && !view.instance ? (
             <p className="ps-note" role="status">{t(instanceId ? "ui.durableWorkflow.notFound" : "ui.durableWorkflow.empty")}</p>

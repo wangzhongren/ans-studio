@@ -593,7 +593,7 @@ export class Handback {
     const handbackRepair = order && repair && workflowTaskBindingMatches(repair.task, order.task) && repair.basis.generation === order.basis.generation ? repair : undefined;
     if (handbackRepair?.originalReportKey === "report:" + report.reportId && handbackRepair.originalTurnId === report.source.turnId) return true;
     if (handbackRepair?.state === "failed") return false;
-    const repairModelKey = handbackRepair && evidenceHandbackModelKey(taskId, handbackRepair.basis.generation);
+    const repairModelKey = handbackRepair && evidenceHandbackModelKey(taskId, handbackRepair.basis.generation, handbackRepair.recoveryKey);
     const effects = store.listEffects(ref, "model-send").filter(effect =>
       effect.intent.task?.taskId === taskId && effect.intent.task.roleId === report.source.roleId
       && effect.intent.expected?.runtime === report.source.runtime && effect.state !== "not-started");
@@ -873,7 +873,7 @@ export class Handback {
     const roleId = failure.responsibleRoleId;
     const selection = this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
     const current = () => !!selection && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === selection;
-    const key = "evidence-handback-failed:" + repair.key;
+    const key = ["evidence-handback-failed", repair.key, repair.recoveryKey].filter(Boolean).join(":");
     const pendingKey = JSON.stringify([projectRoot, view.ref.instanceId, key]);
     if (!current() || this.pendingHandbackKeys.has(pendingKey)) return;
     this.pendingHandbackKeys.add(pendingKey);
@@ -938,7 +938,7 @@ export class Handback {
         const activeRepair = projection.evidenceCollectionHandback;
         const repair = item.evidenceWorkOrder && activeRepair && workflowTaskBindingMatches(activeRepair.task, item.task) ? activeRepair : undefined;
         if (repair?.state === "failed") continue;
-        const repairModelKey = repair && evidenceHandbackModelKey(item.taskId, repair.basis.generation);
+        const repairModelKey = repair && evidenceHandbackModelKey(item.taskId, repair.basis.generation, repair.recoveryKey);
         const operationsParent = item.capability === "operations-implementation" && !item.workItemId && !item.evidenceWorkOrder;
         const a11 = projection.a11Disposition;
         const resumedOwner = a11?.state === "resumed" && a11.childTask.taskId === item.taskId ? a11 : undefined;

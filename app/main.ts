@@ -1005,6 +1005,10 @@ function registerIpc(win: BrowserWindow): void {
   });
   registerHandler("durable-workflow:projection", (event, input) =>
     event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame ? desktop.getDurableWorkflowProjection(input) : workflowSourceError());
+  registerHandler("durable-workflow:recover", (event, input) => {
+    const isMainFrameCurrent = () => !win.isDestroyed() && event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame;
+    return isMainFrameCurrent() ? desktop.recoverBlockedDurableWorkflow(input, isMainFrameCurrent) : workflowSourceError();
+  });
   registerHandler("durable-workflow:delivery-read", (event, input) =>
     event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame ? desktop.readDurableWorkflowDelivery(input) : workflowSourceError());
   registerHandler("durable-workflow:delivery-acknowledge", (event, input) =>

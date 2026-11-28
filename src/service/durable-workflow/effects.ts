@@ -12,7 +12,7 @@ import { acceptancePreparationPermit, acceptanceWorkspaceProjection, allowAccept
 import { a11DispositionProjection, a11OperationsWakeModelKey, a11RecoveryClaimMatches, a11RecoveryEffectKey, a11ResumeModelKey,
   blockedRoutingEnabled, blockedRoutingProjection, blockedScopeReplyEffectCurrent, blockedScopeReplyModelPrefix } from './blocked-routing.ts';
 import { blockedScopeAuditBasisCurrent, evidenceAuditDeliveryPermit, evidenceAuditProjection, evidenceHandbackFor } from './path-a.ts';
-import { activeAction, equal, evidenceAuditConfiguration, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
+import { activeAction, engineExecutionId, equal, evidenceAuditConfiguration, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 
 function allowedPath(allowed: readonly string[], path: string): boolean {
   return safePath(path) && allowed.some(prefix => path === prefix || path.startsWith(prefix.endsWith('/') ? prefix : prefix + '/'));
@@ -108,8 +108,9 @@ function graphPermission(ledger: DurableLedger, instance: StoredInstance, intent
   const handback = pending && evidenceHandbackFor(ledger, instance, pending);
   if (intent.kind === 'model-send' && intent.key.startsWith(EVIDENCE_HANDBACK_MODEL_PREFIX)) {
     const audit = evidenceAuditProjection(ledger, instance);
-    return active && pending && handback?.state === 'pending' && sameTask(audit?.collector, handback.task)
-      && equal(audit?.basis, handback.basis) && intent.key === evidenceHandbackModelKey(pending.taskId, handback.basis.generation)
+    return active && pending && handback?.state === 'pending' && (!handback.recoveryKey || instance.engine === 'healthy')
+      && sameTask(audit?.collector, handback.task)
+      && equal(audit?.basis, handback.basis) && intent.key === evidenceHandbackModelKey(pending.taskId, handback.basis.generation, handback.recoveryKey)
       && intent.expected?.evidenceHandbackKey === handback.key && intent.expected.roleId === handback.task.roleId
       && intent.expected.runtime === handback.runtime ? ok(true)
       : fail('evidence-collection-handback-delivery-invalid', '补交送达只授权当前绑定的原取证工单和运行时。');
@@ -451,10 +452,13 @@ export function takeEffect(ledger: DurableLedger, instance: StoredInstance, inte
     if (existing.state !== 'not-started') {
       return ok({ key: intent.key, token: existing.token, state: existing.state, execute: false, result: existing.result });
     }
+    if ((existing.executionId ?? id) !== engineExecutionId(instance))
+      return fail('effect-execution-retired', '原工作流执行的作用已退休。');
   }
   const permission = checkPermission(ledger, instance, intent);
   if (!permission.ok) return permission;
-  const value: StoredEffect = { intent, token: randomUUID(), state: 'claimed' };
+  const value: StoredEffect = { intent, token: randomUUID(), state: 'claimed',
+    ...(instance.recovery ? { executionId: instance.recovery.executionId } : {}) };
   ledger.saveEffect(id, value);
   return ok({ key: intent.key, token: value.token, state: value.state, execute: true });
 }
@@ -467,6 +471,9 @@ export function settleEffect(ledger: DurableLedger, instance: StoredInstance, ou
     || !['not-started', 'succeeded', 'unknown'].includes(outcome.outcome)) {
     return fail('effect-claim-mismatch', '回执未对应实际认领或核对依据。');
   }
+  if ((effect.executionId ?? id) !== engineExecutionId(instance))
+    return equal(effect.result, outcome) ? ok({ key: outcome.key, token: outcome.token, state: effect.state, execute: false, result: effect.result })
+      : fail('effect-execution-retired', '原工作流执行的结算不能改变当前状态。');
   if (effect.state === 'succeeded' || effect.state === 'not-started') {
     if (!equal(outcome, effect.result)) return fail('effect-outcome-conflict', '此前已确认该操作的结果。');
     return ok({ key: outcome.key, token: outcome.token, state: effect.state, execute: false, result: effect.result });

@@ -125,6 +125,7 @@ export interface DesktopDurableDefinition {
 
 export interface DesktopDurableInstance {
   owner: "dapr";
+  projectId?: string;
   instanceId: string;
   definitionId: string;
   definitionName: string;
@@ -145,10 +146,18 @@ export interface DesktopDurableInstance {
   attempt: number;
   waiting?: string;
   blockedReason?: string;
+  blockedWorkflowRecovery?: DurableWorkflowRecovery;
   approval?: { requestId: string; status: string };
   evidence?: { kind: "analysis" | "scope" | "operator" | "approval"; sha256: string }[];
   scopeDecision?: DurableScopeDecision;
   delivery?: DurableDeliverySummary;
+}
+
+export interface DurableWorkflowRecovery {
+  failureFactKey: string;
+  state: "eligible" | "starting" | "running" | "failed";
+  executionId?: string;
+  message?: string;
 }
 
 type DurableDeliveryRequest = DurableProjectRequest & { instanceId: string; deliveryId: string };
@@ -206,6 +215,11 @@ export interface DurableWorkflowBridge {
   getDurableWorkflowProjection(input: DurableProjectRequest & {
     instanceId?: string;
   }): Promise<DurableResult<DesktopDurableView>>;
+  recoverBlockedDurableWorkflow?(input: DurableProjectRequest & {
+    projectId: string;
+    instanceId: string;
+    failureFactKey: string;
+  }): Promise<DurableResult<DurableWorkflowRecovery>>;
   readDurableWorkflowDelivery(input: DurableDeliveryRequest): Promise<DurableResult<DurableDeliveryView>>;
   acknowledgeDurableWorkflowDelivery(input: DurableDeliveryRequest & {
     viewToken: string;

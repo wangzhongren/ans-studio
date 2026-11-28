@@ -363,7 +363,8 @@ export function evidenceHandbackKey(task: DurableTaskBinding, generation: number
 }
 
 export function evidenceHandbackFailureKey(handback: DurableEvidenceCollectionHandbackBinding): string {
-  return 'evidence-collection-handback-failed:' + handback.task.taskId + ':' + handback.basis.generation;
+  return 'evidence-collection-handback-failed:' + handback.task.taskId + ':' + handback.basis.generation
+    + (handback.recoveryKey ? ':recovery:' + handback.recoveryKey : '');
 }
 
 export function evidenceHandbackFor(ledger: DurableLedger, value: StoredInstance,
@@ -375,13 +376,15 @@ export function evidenceHandbackFor(ledger: DurableLedger, value: StoredInstance
   const rejected = row?.receipt.state !== 'ignored' && row?.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
   if (rejected?.kind !== 'evidence-collection-handback-rejected' || !sameTask(rejected.handback.task, collector.task)
     || !sameTask(rejected.handback.parentTask, order.parentTask) || !equal(rejected.handback.basis, order.basis)) return;
-  const failureRow = ledger.fact(id, evidenceHandbackFailureKey(rejected.handback));
+  const recovered = value.recovery?.handback;
+  const handback = recovered && sameTask(recovered.task, order.task) && equal(recovered.basis, order.basis) ? recovered : rejected.handback;
+  const failureRow = ledger.fact(id, evidenceHandbackFailureKey(handback));
   const failed = failureRow?.receipt.state !== 'ignored' && failureRow?.fact.kind === 'capability-event' ? failureRow.fact.event.input : undefined;
-  if (failed?.kind === 'evidence-collection-handback-failed' && failed.handbackKey === rejected.handback.key) {
-    return { ...rejected.handback, state: 'failed', failure: failed.failure };
+  if (failed?.kind === 'evidence-collection-handback-failed' && failed.handbackKey === handback.key) {
+    return { ...handback, state: 'failed', failure: failed.failure };
   }
-  return collector.report ? { ...rejected.handback, state: 'reported', reportKey: collector.report.key }
-    : { ...rejected.handback, state: 'pending' };
+  return collector.report ? { ...handback, state: 'reported', reportKey: collector.report.key }
+    : { ...handback, state: 'pending' };
 }
 
 function reportMatchesCollectionSend(ledger: DurableLedger, value: StoredInstance, collector: DurablePendingTask,
@@ -403,13 +406,20 @@ export function evidenceCollectionReportSource(ledger: DurableLedger, value: Sto
     return handbackKey === undefined && report && reportMatchesCollectionSend(ledger, value, collector, report, report.source?.runtime,
       'model:' + collector.taskId) ? report : undefined;
   }
+  return handback.state !== 'failed' && handback.key === handbackKey
+    ? evidenceHandbackFormalReport(ledger, value, collector, handback, evidence) : undefined;
+}
+
+export function evidenceHandbackFormalReport(ledger: DurableLedger, value: StoredInstance, collector: DurablePendingTask,
+  handback: DurableEvidenceCollectionHandbackBinding, evidence: DurableEvidenceRef): RuntimeReportSnapshotV1 | undefined {
   const original = runtimeReportFromEvidence(ledger, value, handback.originalReport);
-  return handback.state !== 'failed' && handback.key === handbackKey && report?.source?.turnId !== handback.originalTurnId
+  const report = runtimeReportFromEvidence(ledger, value, evidence);
+  return report?.source?.turnId !== handback.originalTurnId
     && 'report:' + report?.reportId !== handback.originalReportKey
     && original?.source?.turnId === handback.originalTurnId && 'report:' + original.reportId === handback.originalReportKey
     && reportMatchesCollectionSend(ledger, value, collector, original, handback.runtime, handback.originalEffectKey)
     && reportMatchesCollectionSend(ledger, value, collector, report, handback.runtime,
-      evidenceHandbackModelKey(collector.taskId, handback.basis.generation), handback.key) ? report : undefined;
+      evidenceHandbackModelKey(collector.taskId, handback.basis.generation, handback.recoveryKey), handback.key) ? report : undefined;
 }
 
 export function rejectedEvidenceReport(ledger: DurableLedger, value: StoredInstance, collector: DurablePendingTask,
@@ -764,6 +774,8 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
     || parentEffect()?.state !== 'succeeded'))
     return fail('capability-close-invalid', '回执预核仅支持当前正式接受请求。');
   switch (input.kind) {
+    case 'blocked-workflow-recovered':
+      return fail('workflow-recovery-host-required', '恢复检查点须由已核对原引擎终态的应用入口登记。');
     case 'assessment-disposition-recorded': {
       const item = input.disposition;
       const actual = state.tasks.find(task => sameTask(task.task, item.task));
@@ -843,7 +855,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
     case 'evidence-collection-handback-failed': {
       const handback = binding && evidenceHandbackFor(ledger, instance, binding);
       const report = input.failure.report;
-      const send = handback && ledger.effect(id, evidenceHandbackModelKey(handback.task.taskId, handback.basis.generation));
+      const send = handback && ledger.effect(id, evidenceHandbackModelKey(handback.task.taskId, handback.basis.generation, handback.recoveryKey));
       const registration = binding?.report && ledger.fact(id, 'evidence-collection-recorded:' + binding.taskId + ':' + binding.report.key);
       if (!trustedBlockedRouting || !host || !binding || binding.outcome || !handback || handback.state === 'failed'
         || input.handbackKey !== handback.key || key !== evidenceHandbackFailureKey(handback)
@@ -1466,7 +1478,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         const report = runtimeReportFromEvidence(ledger, instance, input.evidence);
         const controller = binding === implementationParent;
         const effect = controller ? parentEffect() : resumedChild ? resumedModel : ledger.effect(id,
-          handback ? evidenceHandbackModelKey(binding.taskId, handback.basis.generation) : operationKey);
+          handback ? evidenceHandbackModelKey(binding.taskId, handback.basis.generation, handback.recoveryKey) : operationKey);
         const effectTurnId = effect?.result?.result?.turnId;
         if (!report || key !== 'report:' + report.reportId || parentTaskId !== binding.taskId
           || report.taskId !== binding.taskId || report.source?.roleId !== roleId || report.source.turnId !== originId

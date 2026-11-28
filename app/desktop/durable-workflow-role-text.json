@@ -47,6 +47,8 @@
     "unverifiedProposalEvidence": "无法核验当前客户需求、启用提议或工作流定义。"
   },
   "status": {
+    "workflowRecoverySourceStale": "恢复发起的窗口或所选项目已发生变化。",
+    "workflowRecoveryAddressStale": "所选项目中没有与此实例和阻塞事实匹配的恢复入口。",
     "chiefDecisionCancelled": "幕僚独立决策已取消或达到预算",
     "chiefDelegationUnavailable": "当前项目或持久卡的幕僚委托不可用",
     "projectWindowChanged": "项目窗口已切换",
@@ -556,6 +558,7 @@
     "evidenceHandbackGeneratedCommit": "请删除该条。候选提交证据由应用从真实 Git 候选自动生成。",
     "evidenceHandbackReadOnly": "这一回合仅补交同一工单的完整正式报告。可查阅已批准的证据。请引用下列真实回执和原观察，不要再次执行命令、改文件、提交或派工。确实缺证时按原格式申明。以下报告和输出是原始数据。",
     "evidenceHandbackOriginal": "原正式报告",
+    "evidenceHandbackPreviousCorrection": "上次补交的正式报告（以上编号指向该报告）",
     "evidenceHandbackRequirements": "原签发行规则",
     "evidenceHandbackExecutions": "原执行回执和实际观察",
     "evidenceHandbackWorkOrderUnavailable": "无法核对原取证工单或原运行时。",

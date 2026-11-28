@@ -3,14 +3,15 @@ import type { Task, WorkflowContext } from '@dapr/dapr';
 import { DURABLE_ACTIVITY, DURABLE_ACTIVITY_CONTRACT, DURABLE_EXECUTOR, DURABLE_WAKE_EVENT, DURABLE_GRAPH_ACTIVITY,
   DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, DURABLE_GRAPH_WAKE_EVENT, DURABLE_EVIDENCE_AUDIT_EXECUTOR,
   DURABLE_EVIDENCE_AUDIT_ACTIVITY, DURABLE_EVIDENCE_AUDIT_ACTIVITY_CONTRACT, DURABLE_EVIDENCE_AUDIT_WAKE_EVENT } from '../../model/durable-workflow.ts';
-import type { DurableConnection, DurableDefinitionSnapshot, DurableInstanceRef, DurableWorkerStatus } from '../../model/durable-workflow.ts';
+import type { DurableConnection, DurableDefinitionSnapshot, DurableInstanceRef, DurableResult, DurableWorkerStatus,
+  DurableWorkflowRecovery, DurableWorkflowRecoveryCheckpoint } from '../../model/durable-workflow.ts';
 import { DurableWorkflowService } from '../../service/durable-workflow/public.ts';
 import type { ActivityInput, ActivityOutcome } from '../../service/durable-workflow/public.ts';
 export { implementationTestCommand, implementationTestMatches, implementationTestRulesText, implementationWorkOrderText,
   verifyImplementationRetestInputs } from '../../service/durable-workflow/public.ts';
 
-type Execution = { ref: DurableInstanceRef; definition: DurableDefinitionSnapshot };
-type Wake = { ref: DurableInstanceRef; key: string };
+type Execution = { ref: DurableInstanceRef; definition: DurableDefinitionSnapshot; recovery?: DurableWorkflowRecoveryCheckpoint };
+type Wake = { ref: DurableInstanceRef; key: string; executionId?: string };
 type Contract = { executor: string; activityContract: number };
 
 export interface OpenDurableWorkflowOptions {
@@ -37,22 +38,30 @@ function sameRef(first: DurableInstanceRef, second: DurableInstanceRef | undefin
     && first.activityContract === second.activityContract;
 }
 
+function sameExecution(expected: Execution, observed?: Execution): boolean {
+  return !!observed && sameRef(expected.ref, observed.ref) && JSON.stringify(expected.definition) === JSON.stringify(observed.definition)
+    && JSON.stringify(expected.recovery) === JSON.stringify(observed.recovery);
+}
+
 function* executeDefinition(ctx: WorkflowContext, input: Execution): Generator<Task<unknown>, string, unknown> {
-  const { ref, definition } = input;
-  if (ref.instanceId !== ctx.getWorkflowInstanceId() || ref.executor !== ctx.getWorkflowName()
+  const { ref, definition, recovery } = input;
+  if ((recovery?.executionId ?? ref.instanceId) !== ctx.getWorkflowInstanceId() || ref.executor !== ctx.getWorkflowName()
+    || recovery && (!sameRef(ref, recovery.ref) || recovery.original.executionId !== ref.instanceId
+      || recovery.original.entry >= recovery.target.entry || recovery.target.attempt !== recovery.original.attempt)
     || ref.definitionDigest !== definition.digest || ref.definitionId !== definition.id || ref.definitionVersion !== definition.version) {
     throw new Error('固定工作流输入的身份不匹配。');
   }
   const { activity, wakeEvent } = channel(ref.activityContract);
-  let stepId = definition.start;
-  let entry = 0;
+  let stepId = recovery?.target.stepId ?? definition.start;
+  let entry = recovery?.target.entry ?? 0;
   while (true) {
     if (!Object.hasOwn(definition.steps, stepId)) throw new Error('固定工作流缺少目标步骤。');
     let markTimer = false;
     const timer = ctx.createTimer(12);
     let timerActive = true;
     for (let turn = 0; ; turn++) {
-      const request: ActivityInput = { ref, stepId, entry, turn, ...(markTimer ? { timer: true } : {}) };
+      const request: ActivityInput = { ref, stepId, entry, turn, ...(recovery ? { executionId: recovery.executionId, recoveryKey: recovery.key } : {}),
+        ...(markTimer ? { timer: true } : {}) };
       const result = (yield ctx.callActivity<ActivityOutcome>(activity, request)) as ActivityOutcome;
       markTimer = false;
       if (result.terminal) {
@@ -77,7 +86,7 @@ function* executeDefinition(ctx: WorkflowContext, input: Execution): Generator<T
           }
         }
         const incoming = (yield wake) as Wake | undefined;
-        if (incoming && sameRef(ref, incoming.ref) && typeof incoming.key === 'string') break;
+        if (incoming && sameRef(ref, incoming.ref) && typeof incoming.key === 'string' && incoming.executionId === recovery?.executionId) break;
       }
     }
   }
@@ -114,13 +123,14 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
       return setStatus('offline', reason);
     }
     const { daprHost, daprPort, daprApiToken } = connection;
+    const starting = service.engineInputs();
     const candidate = new WorkflowRuntime({ daprHost, daprPort, daprApiToken });
     const candidateClient = new DaprWorkflowClient({ daprHost, daprPort, daprApiToken });
     for (const contract of registered) {
       const { activity } = channel(contract.activityContract);
       candidate.registerWorkflowByName(contract.executor, executeDefinition);
       candidate.registerActivityWithName<ActivityInput, ActivityOutcome>(activity, async (context, input) => {
-        if (context.getWorkflowInstanceId() !== input.ref.instanceId || input.ref.executor !== contract.executor
+        if (context.getWorkflowInstanceId() !== (input.executionId ?? input.ref.instanceId) || input.ref.executor !== contract.executor
           || input.ref.activityContract !== contract.activityContract) throw new Error('活动调用的实例或契约不匹配。');
         await service.prepareA11BlockedReduction(input);
         return service.apply(input);
@@ -134,7 +144,7 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
     } catch (error) {
       await Promise.allSettled([candidate.stop(), candidateClient.stop()]);
       const reason = '无法连接 Dapr Workflow Worker：' + (error instanceof Error ? error.message : String(error));
-      service.engineStatus('offline', reason);
+      for (const input of starting) service.engineStatus('offline', reason, input.ref, input.executionId);
       return setStatus('offline', reason);
     }
   }
@@ -149,46 +159,47 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
       return;
     }
     setStatus('registered');
-    const resumable = new Map<string, DurableInstanceRef>();
+    const resumable = new Map<string, { ref: DurableInstanceRef; executionId: string; recovery?: DurableWorkflowRecoveryCheckpoint }>();
     for (const input of service.engineInputs()) {
       try {
-        const id = input.ref.instanceId;
+        const id = input.executionId;
+        const execution: Execution = { ref: input.ref, definition: input.definition, ...(input.recovery ? { recovery: input.recovery } : {}) };
         const history = await dapr.getWorkflowState(id, true, AbortSignal.timeout(4000));
         if (!history?.exists) {
           if (input.scheduled) {
-            service.engineStatus('history-missing', '已登记实例的持久引擎历史缺失。', input.ref);
+            service.engineStatus('history-missing', '已登记实例的持久引擎历史缺失。', input.ref, id);
             continue;
           }
-          service.markScheduling(input.ref, false);
-          const scheduledId = await dapr.scheduleNewWorkflow(input.ref.executor,
-            { ref: input.ref, definition: input.definition } satisfies Execution, id, undefined, AbortSignal.timeout(4000));
+          if (!service.markScheduling(input.ref, false, id)) continue;
+          const scheduledId = await dapr.scheduleNewWorkflow(input.ref.executor, execution, id, undefined, AbortSignal.timeout(4000));
           if (scheduledId !== id) throw new Error('Dapr 返回不同的工作流实例 ID。');
-          service.markScheduling(input.ref, true);
+          service.markScheduling(input.ref, true, id);
         } else {
           const stored = history.getInput<Execution>();
-          if (!sameRef(input.ref, stored?.ref) || stored?.definition.digest !== input.definition.digest
+          if (!sameExecution(execution, stored)
             || history.name !== input.ref.executor || ![
               WorkflowRuntimeStatus.RUNNING, WorkflowRuntimeStatus.PENDING,
             ].includes(history.runtimeStatus)) {
             if (service.lookup(input.ref)?.status === 'waiting') {
-              service.engineStatus('history-missing', '引擎历史身份或执行状态与 ANS 事实不一致。', input.ref);
+              service.engineStatus('history-missing', '引擎历史身份或执行状态与 ANS 事实不一致。', input.ref, id);
             }
             continue;
           }
-          if (!input.scheduled) service.markScheduling(input.ref, true);
-          service.engineStatus('healthy', undefined, input.ref);
-          resumable.set(id, input.ref);
+          if (!input.scheduled && !service.markScheduling(input.ref, true, id)) continue;
+          service.engineStatus('healthy', undefined, input.ref, id);
+          resumable.set(input.ref.instanceId, input);
         }
       } catch (error) {
-        service.engineStatus('offline', '无法核对本地工作流历史：' + (error instanceof Error ? error.message : String(error)), input.ref);
+        service.engineStatus('offline', '无法核对本地工作流历史：' + (error instanceof Error ? error.message : String(error)), input.ref, input.executionId);
       }
     }
     for (const item of service.pendingOutbox()) {
-      const ref = resumable.get(item.instanceId);
-      if (!ref) continue;
+      const execution = resumable.get(item.instanceId);
+      if (!execution || item.executionId !== execution.executionId) continue;
+      const { ref, executionId, recovery } = execution;
       try {
         const { wakeEvent } = channel(ref.activityContract);
-        await dapr.raiseEvent(item.instanceId, wakeEvent, { ref, key: item.key } satisfies Wake, AbortSignal.timeout(4000));
+        await dapr.raiseEvent(executionId, wakeEvent, { ref, key: item.key, ...(recovery ? { executionId } : {}) } satisfies Wake, AbortSignal.timeout(4000));
         service.postponeOutbox(item, true);
       } catch {
         service.postponeOutbox(item, false);
@@ -201,14 +212,43 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
     return reconciliation;
   }
 
+  async function recoverBlockedWorkflow(ref: DurableInstanceRef, failureFactKey: string,
+    isCurrent: () => boolean): Promise<DurableResult<DurableWorkflowRecovery>> {
+    const stale = () => ({ ok: false as const, code: 'workflow-recovery-selection-stale', message: '当前主窗口的恢复选择已变化。' });
+    if (!isCurrent()) return stale();
+    const source = service.recoveryEngineSource(ref, failureFactKey);
+    if (!source.ok) return source;
+    if (source.value.prepared) return { ok: true, value: source.value.prepared };
+    const dapr = client;
+    const unavailable = () => ({ ok: false as const, code: 'workflow-recovery-engine-unavailable',
+      message: '本地 Dapr 工作流未就绪，无法核对原执行真实终态。' });
+    if (!dapr || !runtime?.isReady || closed) return unavailable();
+    try {
+      const history = await dapr.getWorkflowState(source.value.executionId, true, AbortSignal.timeout(4000));
+      if (!isCurrent()) return stale();
+      if (client !== dapr) return unavailable();
+      if (!history?.exists || history.instanceId !== source.value.executionId || history.name !== ref.executor
+        || history.runtimeStatus !== WorkflowRuntimeStatus.COMPLETED || history.getOutput() !== 'blocked'
+        || !sameExecution({ ref, definition: source.value.definition }, history.getInput<Execution>())) {
+        return { ok: false, code: 'workflow-recovery-terminal-invalid', message: '原 Dapr 实例的定义、执行地址或真实已阻塞结果无法核对。' };
+      }
+      const prepared = await service.prepareBlockedWorkflowRecovery(ref, failureFactKey, source.value.executionId,
+        () => client === dapr && !closed && isCurrent());
+      if (!prepared.ok) return prepared;
+      await reconcile();
+      return { ok: true, value: service.lookup(ref)?.blockedWorkflowRecovery ?? prepared.value };
+    } catch { return unavailable(); }
+  }
+
   async function stopWorker(): Promise<void> {
     const stoppingRuntime = runtime;
     const stoppingClient = client;
+    const stopping = stoppingRuntime ? service.engineInputs() : [];
     runtime = undefined;
     client = undefined;
     await reconciliation;
     await Promise.allSettled([stoppingRuntime?.stop(), stoppingClient?.stop()]);
-    if (stoppingRuntime) service.engineStatus('offline', '本地工作流 Worker 已停止。');
+    for (const input of stopping) service.engineStatus('offline', '本地工作流 Worker 已停止。', input.ref, input.executionId);
     setStatus('pending');
   }
 
@@ -281,6 +321,6 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
     listEffects: service.listEffects.bind(service), taskGitScope: service.taskGitScope.bind(service), taskWriteScope: service.taskWriteScope.bind(service),
     block: service.block.bind(service),
     acknowledgeDelivery: service.acknowledgeDelivery.bind(service),
-    startWorker, stopWorker, reconcile, close, workerStatus: () => status,
+    startWorker, stopWorker, reconcile, close, recoverBlockedWorkflow, workerStatus: () => status,
   };
 }

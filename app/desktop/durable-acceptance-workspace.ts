@@ -715,7 +715,7 @@ export function desktopEvidenceHandbackReportValidator(durable: DesktopDurableWo
     const handback = live?.view.evidenceCollectionHandback;
     if (!live || live.delivery !== delivery || !handback || handback.state !== "pending"
       || handback.runtime !== entry.runtime || !workflowTaskBindingMatches(handback.task, task.task)
-      || delivery.intent.key !== evidenceHandbackModelKey(task.taskId, handback.basis.generation)) return stale;
+      || delivery.intent.key !== evidenceHandbackModelKey(task.taskId, handback.basis.generation, handback.recoveryKey)) return stale;
 
     const store = await durable.store();
     const effect = store.listEffects(live.view.ref, "model-send").find(row =>

@@ -6,6 +6,7 @@ import type {
   DurableEvidenceRef, DurableFact, DurableFactReceipt, DurableInstanceRef, DurableOwner, DurableProjection, DurableReleaseRequest,
   DurableGraphCard, DurablePendingTask, DurableScopeDecision, DurableTaskBinding, DurableTerminal, DurableWriteSet,
   DurableStartInput, DurableStartProposal, DurableDocumentRevision, DurableCapabilityEvent,
+  DurableWorkflowRecoveryCheckpoint,
 } from '../../model/durable-workflow.ts';
 import type { RepositoryIdentity } from './files.ts';
 
@@ -28,6 +29,7 @@ export interface StoredInstance {
   businessReason?: string;
   scheduled: boolean;
   scheduling: boolean;
+  recovery?: DurableWorkflowRecoveryCheckpoint;
   visits: Record<string, number>;
   task?: DurableTaskBinding;
   analysisReport?: DurableProjection['analysisReport'];
@@ -73,8 +75,9 @@ export interface StoredEffect {
   token: string;
   state: DurableEffectClaim['state'];
   result?: DurableEffectOutcome;
+  executionId?: string;
 }
-export interface OutboxItem { instanceId: string; key: string; nextAt: number; attempts: number; phase: 'pending' | 'accepted' }
+export interface OutboxItem { instanceId: string; key: string; nextAt: number; attempts: number; phase: 'pending' | 'accepted'; executionId?: string }
 
 export interface StoredStartSelection {
   definition: DurableDefinitionSnapshot;
@@ -323,6 +326,16 @@ export class DurableLedger {
 
   activity<T>(instanceId: string, key: string): T | undefined {
     return asJson(this.#db.prepare('SELECT data FROM activity WHERE instance_id=? AND business_key=?').get(instanceId, key));
+  }
+
+  blockedActivity(instanceId: string, entry: number): string | undefined {
+    const rows = this.#db.prepare('SELECT business_key AS key,data FROM activity WHERE instance_id=? AND business_key LIKE ?')
+      .all(instanceId, 'apply:' + (entry - 1) + ':%');
+    const matches = rows.filter(row => {
+      const result = asJson<{ entry: number; terminal?: string }>(row);
+      return result?.entry === entry && result.terminal === 'blocked';
+    });
+    return matches.length === 1 ? String(matches[0]!.key) : undefined;
   }
 
   saveActivity(instanceId: string, key: string, result: unknown): void {

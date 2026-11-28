@@ -68,6 +68,7 @@ contextBridge.exposeInMainWorld("desktop", {
   listWorkflowStartProposals: input => ipcRenderer.invoke("durable-workflow:start-proposals", input),
   revokeWorkflowStartProposal: input => ipcRenderer.invoke("durable-workflow:start-proposal-revoke", input),
   getDurableWorkflowProjection: input => ipcRenderer.invoke("durable-workflow:projection", input),
+  recoverBlockedDurableWorkflow: input => ipcRenderer.invoke("durable-workflow:recover", input),
   readDurableWorkflowDelivery: input => ipcRenderer.invoke("durable-workflow:delivery-read", input),
   acknowledgeDurableWorkflowDelivery: input => ipcRenderer.invoke("durable-workflow:delivery-acknowledge", input),
   retryReportSave: input => ipcRenderer.invoke('report:retry-save', input),
