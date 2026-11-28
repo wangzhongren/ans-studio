@@ -5,7 +5,8 @@ import { digest } from '../../provider/durable-workflow/public.ts';
 import type { DurableLedger, StoredEffect, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { approvalForRelease, storedFact } from './facts.ts';
 import { capabilities } from './capabilities.ts';
-import { currentDocumentRevision, revisionFormatRetryIntentMatches, revisionFormatRetryModelPrefix, revisionParksNode } from './document-revision.ts';
+import { currentDocumentRevision, revisionBehaviorLengthRetryIntentMatches, revisionBehaviorLengthRetryModelPrefix,
+  revisionFormatRetryIntentMatches, revisionFormatRetryModelPrefix, revisionParksNode } from './document-revision.ts';
 import { privateInstallClaimMatches, privateInstallReceiptMatches, recoveryBudget, recoveryInstallKey, recoveryMissing, recoveryTasks } from './acceptance-environment.ts';
 import { acceptancePreparationPermit, acceptanceWorkspaceProjection, allowAcceptanceWorkspaceEffect, isAcceptanceWorkspaceEffect,
   verifyAcceptanceWorkspaceEffect } from './acceptance-workspace.ts';
@@ -307,6 +308,11 @@ function checkPermission(ledger: DurableLedger, instance: StoredInstance, intent
       ? ok(true) : fail('effect-attempt-retired', '直接回复的原卡点、接收任务或已保存内容发生变化。');
   }
   const revision = currentDocumentRevision(instance);
+  if (intent.key.startsWith(revisionBehaviorLengthRetryModelPrefix)) {
+    return revision && !ledger.effect(instance.ref.instanceId, intent.key)
+      && revisionBehaviorLengthRetryIntentMatches(ledger, instance, revision, intent)
+      ? ok(true) : fail('document-revision-behavior-length-retry-unavailable', '缺同一修订的已结算原回合、实际超长拒收或一次性送达资格。');
+  }
   if (intent.key.startsWith(revisionFormatRetryModelPrefix)) {
     return revision && !ledger.effect(instance.ref.instanceId, intent.key) && revisionFormatRetryIntentMatches(ledger, instance, revision, intent)
       ? ok(true) : fail('document-revision-format-retry-unavailable', '本次格式重提缺当前原修订、已结算的真实原回合或唯一送达资格。');
@@ -495,6 +501,15 @@ export function settleEffect(ledger: DurableLedger, instance: StoredInstance, ou
       || typeof turnId !== 'string' || !validKey(turnId) || ledger.effects(id).some(prior => prior.intent.key !== effect.intent.key
         && prior.intent.kind === 'model-send' && prior.result?.result?.turnId === turnId)) {
       return fail('document-revision-format-retry-source', '格式重提须由原质检在独立的实际新回合接收。');
+    }
+  }
+  if (effect.intent.key.startsWith(revisionBehaviorLengthRetryModelPrefix) && outcome.outcome === 'succeeded') {
+    const revision = currentDocumentRevision(instance);
+    const turnId = outcome.result?.turnId;
+    if (!revision || !revisionBehaviorLengthRetryIntentMatches(ledger, instance, revision, effect.intent)
+      || typeof turnId !== 'string' || !validKey(turnId) || ledger.effects(id).some(prior => prior.intent.key !== effect.intent.key
+        && prior.intent.kind === 'model-send' && prior.result?.result?.turnId === turnId)) {
+      return fail('document-revision-behavior-length-retry-source', '长度修正须由原质检在独立的实际新回合接收。');
     }
   }
   if (effect.intent.kind === 'model-send' && effect.intent.key.startsWith(EVIDENCE_HANDBACK_MODEL_PREFIX)) {

@@ -1,13 +1,58 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
 import { link, mkdtemp, rm, readdir, readFile, realpath, writeFile, symlink, mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createRuntimeSessionStore, readRuntimeSessionHistory,
+import { createRuntimeSessionStore, readRuntimeSessionHistory, readRuntimeDocumentRevisionRejections,
   verifyClaudeNativeSessionIsolation } from "../../src/provider/runtime/session-store.ts";
 import type { RuntimeKind, RuntimeSessionRecord } from "../../src/model/runtime.ts";
 const record = (roleId: string, runtime: RuntimeKind, contextSource: RuntimeSessionRecord["contextSource"] = "fresh"): RuntimeSessionRecord => ({ version: 1, id: "ans-id", roleId, runtime, contextSource, nativeSessionId: "native-id", createdAt: "2026-10-14T00:00:00.000Z", updatedAt: "2026-10-14T00:00:00.000Z" });
 const temp = () => mkdtemp(path.join(os.tmpdir(), "ans-store-"));
+
+test("legacy Claude draft reader requires the exact closed delivery and paired tool rejection", async t => {
+  const root = await temp();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projectRoot = await realpath(await mkdtemp(path.join(root, "project-")));
+  const options = { projectRoot, roleId: "verifier", runtime: "claude" as const, claudeNativeRoot: path.join(root, "native") };
+  const store = createRuntimeSessionStore(options);
+  const nativeSessionId = randomUUID();
+  await store.saveSession({ ...record(options.roleId, options.runtime), nativeSessionId });
+  const directory = path.join(store.nativeDirectory, "projects", "test-project");
+  await mkdir(directory, { recursive: true });
+  const file = path.join(directory, nativeSessionId + ".jsonl");
+  const stamp = (second: number) => `2026-10-14T00:00:${String(second).padStart(2, "0")}.000Z`;
+  const wire = (text: string, second: number) => {
+    const uuid = randomUUID();
+    return { type: "user", uuid, timestamp: stamp(second), message: { role: "user", content: `[ANS_INPUT_CONTEXT:${uuid}]\n${text}` } };
+  };
+  const rejected = (toolUseId: string, content: string, second: number, falseAssistant = false) => {
+    const uuid = randomUUID();
+    return [{ type: "assistant", uuid, timestamp: stamp(second), message: { role: "assistant", content: [{
+      type: "tool_use", name: "mcp__ans__submit_document_revision", id: toolUseId, input: { content },
+    }] } }, { type: "user", sourceToolAssistantUUID: falseAssistant ? randomUUID() : uuid, timestamp: stamp(second),
+      message: { role: "user", content: [{ type: "tool_result", tool_use_id: toolUseId, is_error: true,
+        content: "submit_document_revision：document-revision-candidate-evidence · 独立审计项须明确实际行为、允许的来源及需核对的交付文件。",
+      }] } }];
+  };
+  const rows = [wire("previous delivery", 1), ...rejected("old", "old draft", 2), wire("exact delivery", 3),
+    ...rejected("wrong pair", "invalid pairing", 5, true), ...rejected("first", "first rejected draft", 6),
+    ...rejected("last", "last rejected draft", 10), wire("other delivery", 11), ...rejected("other", "other draft", 12)];
+  const publish = (lines: typeof rows) => writeFile(file, lines.map(row => JSON.stringify({
+    cwd: projectRoot, sessionId: nativeSessionId, isSidechain: false, ...row,
+  })).join("\n") + "\n");
+  const criteria = { ...options, deliveryInputDigest: createHash("sha256").update("exact delivery").digest("hex"),
+    deniedAt: stamp(10), endedAt: stamp(13) };
+  await publish(rows);
+  assert.deepEqual((await readRuntimeDocumentRevisionRejections(criteria)).map(({ toolUseId, content, nativeSessionId: session }) =>
+    [toolUseId, content, session]), [["first", "first rejected draft", nativeSessionId], ["last", "last rejected draft", nativeSessionId]]);
+  assert.deepEqual(await readRuntimeDocumentRevisionRejections({ ...criteria, deniedAt: stamp(2) }), []);
+  assert.deepEqual(await readRuntimeDocumentRevisionRejections({ ...criteria, deniedAt: stamp(13) }), []);
+  assert.deepEqual(await readRuntimeDocumentRevisionRejections({ ...criteria, endedAt: stamp(9) }), []);
+  assert.deepEqual(await readRuntimeDocumentRevisionRejections({ ...criteria, deliveryInputDigest: "a".repeat(64) }), []);
+  await publish([...rows, wire("exact delivery", 13)]);
+  assert.deepEqual(await readRuntimeDocumentRevisionRejections(criteria), []);
+});
 
 /** K4（2026-11-16，KR-33）：目录链接能力适配——优先真实符号链接；Windows 无
  *  SeCreateSymbolicLinkPrivilege 时 EPERM，改用 junction（lstat().isSymbolicLink() 同样为 true，

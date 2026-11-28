@@ -1,20 +1,23 @@
 import { readdir } from 'node:fs/promises';
 import { basename, join, relative, sep } from 'node:path';
-import { parseDocument } from 'yaml';
+import { isMap, isScalar, isSeq, parseDocument, stringify } from 'yaml';
 import { parseCriteriaText } from '../../common/编排/evidence-check.ts';
 import { loadLatestRoster, parseTeamPlan } from '../../common/编排/workflow-preconditions.ts';
 import type { DurableCapabilityEvent, DurableDocumentRevision, DurableDocumentRevisionDecisionInput, DurableDocumentRevisionReview, DurableEvidenceRef,
-  DurableEffectIntent, DurableFact, DurableInstanceRef, DurableResult, DurableTaskBinding } from '../../model/durable-workflow.ts';
+  DurableEffectIntent, DurableFact, DurableInstanceRef, DurableResult, DurableRevisionBehaviorLengthIssue, DurableRevisionBehaviorLengthRepair,
+  DurableRevisionHistoricalLengthRejection, DurableTaskBinding } from '../../model/durable-workflow.ts';
 import { digest, publishRevisionProjectFile, readRevisionProjectFile, stableJson } from '../../provider/durable-workflow/public.ts';
 import type { DurableLedger, StoredDocumentRevision, StoredEffect, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { currentProposalDecision, storedFact } from './facts.ts';
-import { blockedRoutingEnabled, blockedRoutingProjection, readVerificationPlan, scopeGovernanceDigest, unavailableVerification } from './blocked-routing.ts';
-import { decisionProvenanceMatches, engineExecutionId, equal, evidenceAuditConfiguration, fail, liveEffect, ok, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
+import { blockedRoutingEnabled, blockedRoutingProjection, readVerificationPlan, revisionBehaviorLengthIssues, revisionBehaviorLengthMessage,
+  scopeGovernanceDigest, unavailableVerification } from './blocked-routing.ts';
+import { decisionProvenanceMatches, engineExecutionId, equal, evidenceAuditConfiguration, fail, hashValid, liveEffect, ok, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 
 const MaxDocumentBytes = 128 * 1024;
 const maxRevisionsPerInstance = 16;
 type Source = DurableCapabilityEvent['source'];
 type RevisionUpdate = NonNullable<StoredDocumentRevision['updates']>[number];
+type Submission = { revisionId: string; content: string; source: Source };
 type DocumentKind = 'intent' | 'proposal' | 'modules' | 'roster' | 'architecture' | 'team' | 'criteria' | 'report' | 'role';
 type Owner = { role: DurableDocumentRevision['roleId']; stage: DurableTaskBinding['stage']; kind: DocumentKind };
 type AuthorizeChangedDocument = (facts: { value: StoredInstance; original: DurableEvidenceRef; task: DurableTaskBinding;
@@ -52,6 +55,7 @@ export function currentDocumentRevision(value: StoredInstance): StoredDocumentRe
 }
 
 export const revisionFormatRetryModelPrefix = 'model:revision-format-retry:';
+export const revisionBehaviorLengthRetryModelPrefix = 'model:revision-behavior-length-retry:';
 const originalRevisionEndedReasons = new Set([
   '修订回合已经结束，尚未通过专用入口提交候选。',
   '原修订回合已经结束，尚未通过专用入口提交候选。',
@@ -99,6 +103,48 @@ export function revisionFormatRetryIntentMatches(ledger: DurableLedger, value: S
     && intent.expected.revisionFormatRetryOf === turnId;
 }
 
+function behaviorLengthRepairSource(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision) {
+  const scope = blockedRoutingProjection(ledger, value);
+  if (!reviewOnlyCriteriaRevision(ledger, value, revision) || !scope || revision.candidate || revision.decision
+    || (revision.status !== 'pending' && !closedWithoutRevisionCandidate(ledger, value, revision))) return;
+  const generic = revisionModelEffect(ledger, value, revision, revisionFormatRetryModelPrefix + revision.id);
+  const turnId = generic?.result?.result?.turnId;
+  const runtime = generic?.intent.expected?.runtime;
+  if (generic?.state !== 'succeeded' || typeof turnId !== 'string' || !validKey(turnId) || typeof runtime !== 'string') return;
+  return { generic, turnId, runtime, scopeDigest: scope.binding.digest };
+}
+
+function behaviorLengthRepairFact(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision) {
+  const repair = revision.behaviorLengthRepair;
+  if (!repair || repair.draft.path !== 'ans-evidence/' + repair.draft.sha256) return;
+  const row = ledger.fact(value.ref.instanceId, repair.key);
+  return row?.receipt.state === 'consumed' && row.fact.kind === 'document-revision'
+    && row.fact.source === 'host' && row.fact.revisionId === revision.id && equal(row.fact.behaviorLengthRepair, repair) ? row.fact : undefined;
+}
+
+function behaviorLengthRepairDraft(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision): string | undefined {
+  const repair = behaviorLengthRepairFact(ledger, value, revision)?.behaviorLengthRepair;
+  if (!repair) return;
+  const bytes = ledger.evidence(value.ref.instanceId, repair.draft.sha256);
+  if (!bytes || digest(bytes) !== repair.draft.sha256) return;
+  try {
+    const stored = JSON.parse(bytes.toString('utf8')) as { content?: string };
+    return typeof stored.content === 'string' ? stored.content : undefined;
+  } catch { return; }
+}
+
+export function revisionBehaviorLengthRetryIntentMatches(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision,
+  intent: DurableEffectIntent): boolean {
+  const repair = revision.behaviorLengthRepair;
+  const proof = behaviorLengthRepairSource(ledger, value, revision);
+  return value.status === 'waiting' && value.engine === 'healthy' && !!repair && !!proof
+    && repair.turnId === proof.turnId && repair.runtime === proof.runtime && repair.scopeDigest === proof.scopeDigest
+    && intent.kind === 'model-send' && intent.key === revisionBehaviorLengthRetryModelPrefix + revision.id
+    && intent.stepId === revision.origin.stepId && intent.attempt === revision.origin.attempt && sameTask(intent.task, revision.task)
+    && intent.expected?.roleId === revision.roleId && intent.expected.runtime === proof.runtime
+    && intent.expected.revisionBehaviorLengthRepairKey === repair.key && !!behaviorLengthRepairDraft(ledger, value, revision);
+}
+
 export function revisionParksNode(value: StoredInstance): boolean {
   const active = currentDocumentRevision(value);
   return active !== undefined && active.status !== 'resumed';
@@ -122,10 +168,13 @@ function revisionApproval(revision: StoredDocumentRevision): DurableDocumentRevi
 }
 
 function revisionProjection(current: StoredDocumentRevision): DurableDocumentRevision {
-  const { id, path, reason, roleId, task, origin, status, original, candidate, reviewDigest, blockedReason } = current;
+  const { id, path, reason, roleId, task, origin, status, original, candidate, reviewDigest, blockedReason, behaviorLengthRepair } = current;
   const approval = revisionApproval(current);
-  return { id, path, reason, roleId, task, origin, status, original, candidate, reviewDigest, blockedReason, ...(approval ? { approval } : {}) };
+  return { id, path, reason, roleId, task, origin, status, original, candidate, reviewDigest, blockedReason,
+    ...(behaviorLengthRepair ? { behaviorLengthRepair } : {}), ...(approval ? { approval } : {}) };
 }
+
+class RevisionBehaviorLengthError extends Error {}
 
 export function effectiveRevisionEvidence(value: StoredInstance, original: DurableEvidenceRef): DurableEvidenceRef {
   let effective = original;
@@ -169,7 +218,7 @@ function validateCriteriaRevision(ledger: DurableLedger, value: StoredInstance, 
     const bytes = Buffer.from(content, 'utf8');
     const audit = value.definition.schema === 2 && !!value.definition.evidenceAudit;
     const plan = readVerificationPlan({ path, sha256: digest(bytes) }, bytes, flowId, standard.verificationCapabilities, undefined, audit, 'issue');
-    if (!plan.ok) throw new Error(plan.message);
+    if (!plan.ok) throw plan.code === 'verification-behavior-length' ? new RevisionBehaviorLengthError(plan.message) : new Error(plan.message);
     if (unavailableVerification(plan.value)) throw new Error('修订后的标准须明确实际可核验职责与证据。');
     const approved = currentProposalDecision(ledger, value);
     const header = markdownHeader(content)?.values;
@@ -219,6 +268,16 @@ function sourceOwnsTurn(ledger: DurableLedger, value: StoredInstance, task: Dura
 }
 
 function revisionCandidateSource(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision, source: Source): boolean {
+  const lengthRetry = revisionModelEffect(ledger, value, revision, revisionBehaviorLengthRetryModelPrefix + revision.id);
+  const lengthProof = behaviorLengthRepairFact(ledger, value, revision);
+  if (lengthRetry) {
+    const waiting = revision.status === 'pending' || revision.status === 'blocked';
+    return !!lengthProof && lengthRetry.state === 'succeeded' && lengthRetry.result?.result?.turnId === source.originId
+      && sourceOwnsTurn(ledger, value, revision.task, source, lengthRetry.intent.key)
+      && lengthRetry.intent.expected?.revisionBehaviorLengthRepairKey === lengthProof.behaviorLengthRepair?.key
+      && (!waiting || revisionBehaviorLengthRetryIntentMatches(ledger, value, revision, lengthRetry.intent));
+  }
+  if (lengthProof?.historicalLengthRejection) return false;
   const originalKey = 'model:' + revision.task.taskId;
   const retry = revisionModelEffect(ledger, value, revision, revisionFormatRetryModelPrefix + revision.id);
   const reviewOnly = reviewOnlyCriteriaRevision(ledger, value, revision);
@@ -236,7 +295,8 @@ function revisionCandidateSource(ledger: DurableLedger, value: StoredInstance, r
 function revisionAwaitsCandidate(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision, source: Source): boolean {
   if (revision.status === 'pending') return true;
   if (!closedWithoutRevisionCandidate(ledger, value, revision) || !reviewOnlyCriteriaRevision(ledger, value, revision)) return false;
-  const retry = revisionModelEffect(ledger, value, revision, revisionFormatRetryModelPrefix + revision.id);
+  const retry = revisionModelEffect(ledger, value, revision, revisionBehaviorLengthRetryModelPrefix + revision.id)
+    ?? revisionModelEffect(ledger, value, revision, revisionFormatRetryModelPrefix + revision.id);
   return retry?.state === 'succeeded' && retry.result?.result?.turnId === source.originId;
 }
 
@@ -256,6 +316,70 @@ function markdownHeader(text: string): Header | undefined {
   const values: unknown = parsed.toJS({ maxAliasCount: 0 });
   if (!values || typeof values !== 'object' || Array.isArray(values)) throw new Error('候选元数据必须为映射。');
   return { original: header[1]!, values: values as Record<string, unknown>, textAfter: text.slice(header[0].length) };
+}
+
+function replaceBehaviorYaml(header: Header, issues: readonly DurableRevisionBehaviorLengthIssue[], replacement: (index: number) => string): string | undefined {
+  const doc = parseDocument(header.original, { uniqueKeys: true, strict: true, merge: false });
+  const rows = doc.get('verificationRequirements', true);
+  if (!isSeq(rows)) return;
+  let cursor = 0;
+  let result = '';
+  for (const { index } of issues) {
+    const row = rows.items[index - 1];
+    const value = isMap(row) ? row.get('behavior', true) : undefined;
+    const range = isScalar(value) ? value.range : undefined;
+    if (!range || range[0] < cursor || range[0] >= range[1]) return;
+    result += header.original.slice(cursor, range[0]) + replacement(index);
+    // A YAML block scalar can consume the physical line break before the next key.
+    const lineBreaks = /(?:\r?\n)+$/.exec(header.original.slice(range[0], range[1]))?.[0];
+    cursor = range[1] - (lineBreaks?.length ?? 0);
+  }
+  return result + header.original.slice(cursor);
+}
+
+function behaviorLengthCandidate(original: string, input: string, issues: readonly DurableRevisionBehaviorLengthIssue[]): string | undefined {
+  if (!input.trimStart().startsWith('{')) return input;
+  const request = JSON.parse(input);
+  if (!request || typeof request !== 'object' || Object.keys(request).length !== 1 || !Array.isArray(request.behaviorEdits)
+    || request.behaviorEdits.length !== issues.length) return;
+  const edits = new Map<number, string>();
+  const indices = new Set(issues.map(issue => issue.index));
+  for (const edit of request.behaviorEdits) {
+    if (!edit || typeof edit !== 'object' || Object.keys(edit).length !== 2 || !indices.delete(edit.index) || typeof edit.behavior !== 'string') return;
+    edits.set(edit.index, edit.behavior);
+  }
+  const header = markdownHeader(original);
+  if (!header) return;
+  const yaml = replaceBehaviorYaml(header, issues, index => JSON.stringify(edits.get(index)!));
+  if (yaml === undefined) return;
+  const start = original.indexOf('\n') + 1;
+  return original.slice(0, start) + yaml + original.slice(start + header.original.length);
+}
+
+function onlyShortenedBehavior(original: string, candidate: string, issues: readonly DurableRevisionBehaviorLengthIssue[]): boolean {
+  const before = markdownHeader(original);
+  const after = markdownHeader(candidate);
+  if (!before || !after || before.textAfter !== after.textAfter || !issues.length
+    || !equal(revisionBehaviorLengthIssues(before.values.verificationRequirements), issues)) return false;
+  const mask = () => '<修正的 behavior>';
+  const masked = replaceBehaviorYaml(before, issues, mask);
+  if (!masked || masked !== replaceBehaviorYaml(after, issues, mask)) return false;
+  const oldRows = before.values.verificationRequirements;
+  const rows = after.values.verificationRequirements;
+  if (!Array.isArray(oldRows) || !Array.isArray(rows)) return false;
+  return issues.every(issue => {
+    const oldBehavior = oldRows[issue.index - 1]?.behavior;
+    const behavior = rows[issue.index - 1]?.behavior;
+    if (typeof oldBehavior !== 'string' || !validKey(behavior) || !behavior.trim() || behavior.length >= oldBehavior.length) return false;
+    const protectedTerms = (description: string) => new Set(description.toLowerCase().match(
+      /(?:(?:[<>]=?|[≤≥=])\s*)?[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?(?:\s*%)?|\b(?:not|never|without|cannot|no)\b|不得|不能|禁止|不允许|必须|至少|至多|不少于|不超过|不/gu,
+    )?.map(term => term.replace(/\s+/g, '').replace('>=', '≥').replace('<=', '≤')) ?? []);
+    const required = protectedTerms(oldBehavior);
+    const retained = protectedTerms(behavior);
+    if (required.size !== retained.size || [...required].some(term => !retained.has(term))) return false;
+    rows[issue.index - 1].behavior = oldBehavior;
+    return true;
+  }) && equal(before.values, after.values);
 }
 
 function versionedText(content: string, originalPath: string, targetPath: string): string {
@@ -504,14 +628,73 @@ export class DocumentRevisionService {
     return changes;
   }
 
-  async submit(ref: DurableInstanceRef, input: { revisionId: string; content: string; source: Source }, isCurrent: () => boolean) {
+  async #rememberBehaviorLengthRepair(ref: DurableInstanceRef, input: Submission, isCurrent: () => boolean,
+    historical?: DurableRevisionHistoricalLengthRejection): Promise<DurableResult<DurableDocumentRevision>> {
+    const invalid = () => fail('document-revision-behavior-length-source', '缺少同一修订的原通用重提、真实超长草案和原拒绝回执。');
     const active = this.#active(ref, input.revisionId);
     const revision = active?.revision;
-    const sourceValid = () => !!active && !!revision && isCurrent() && revisionCandidateSource(this.ledger, active.value, revision, input.source);
-    if (!active || !revision || !sourceValid()) return fail('document-revision-candidate-source', '当前回合不持有实际内置角色修订任务。');
+    const original = active && revision && behaviorLengthRepairSource(this.ledger, active.value, revision);
+    if (!active || !revision || !original || !isCurrent() || input.source.roleId !== revision.roleId
+      || input.source.parentTaskId !== revision.task.taskId || input.source.originId !== original.turnId
+      || this.ledger.effect(ref.instanceId, revisionBehaviorLengthRetryModelPrefix + revision.id)) return invalid();
+    try {
+      const header = markdownHeader(input.content);
+      const diagnostics = revisionBehaviorLengthIssues(header?.values.verificationRequirements);
+      if (!header || !diagnostics.length) return invalid();
+      if (historical) {
+        const result = typeof historical.rejectionText === 'string' ? historical.rejectionText.trim()
+          .replace(/^submit_document_revision：document-revision-candidate-evidence · /u, '') : '';
+        if (!validKey(historical.nativeSessionId) || !validKey(historical.toolUseId) || historical.runtime !== original.runtime
+          || !hashValid(historical.deliveryInputDigest) || historical.deliveryInputDigest !== original.generic.intent.expected?.inputDigest
+          || !['独立审计项须明确实际行为、允许的来源及需核对的交付文件。', '修订后的标准须明确实际可核验职责与证据。',
+            revisionBehaviorLengthMessage(diagnostics)].includes(result)) return invalid();
+      }
+      const diagnosticValues = structuredClone(header.values);
+      const rows = diagnosticValues.verificationRequirements as { behavior?: string }[];
+      const originalBehaviors = diagnostics.map(({ index }) => ({ index, behavior: rows[index - 1]!.behavior! }));
+      for (const issue of diagnostics) rows[issue.index - 1]!.behavior = 'Behavior length diagnostic for requirement ' + issue.index;
+      await this.#verifyBasis(active.value, revision);
+      // Recheck the rest of the actual rejected draft with the ordinary gate. It must be repairable through these fields alone.
+      await this.#bundle(active.value, revision, '---\n' + stringify(diagnosticValues, { lineWidth: 0 }) + '---\n' + header.textAfter);
+      const bytes = Buffer.from(stableJson({ content: input.content, originalBehaviors }));
+      const sha256 = digest(bytes);
+      const draft = { path: 'ans-evidence/' + sha256, sha256 };
+      const key = 'document-revision-behavior-length-rejected:' + digest(stableJson([ref, revision.id, original.scopeDigest,
+        original.turnId, original.runtime, draft, diagnostics]));
+      const repair: DurableRevisionBehaviorLengthRepair = { key, scopeDigest: original.scopeDigest,
+        turnId: original.turnId, runtime: original.runtime, draft, diagnostics };
+      return this.ledger.transaction(() => {
+        const latest = this.#active(ref, revision.id);
+        const pending = latest?.revision;
+        const current = latest && pending && behaviorLengthRepairSource(this.ledger, latest.value, pending);
+        if (!latest || !pending || !current || !isCurrent() || current.scopeDigest !== original.scopeDigest
+          || current.turnId !== original.turnId || current.generic.token !== original.generic.token
+          || this.ledger.effect(ref.instanceId, revisionBehaviorLengthRetryModelPrefix + revision.id)) return invalid();
+        const existing = behaviorLengthRepairFact(this.ledger, latest.value, pending);
+        if (existing?.behaviorLengthRepair?.key === key) return ok(revisionProjection(pending));
+        if (historical && existing) return invalid();
+        const fact: DurableFact = { kind: 'document-revision', source: 'host', key, state: pending.status,
+          stepId: revision.origin.stepId, attempt: revision.origin.attempt, revisionId: revision.id, behaviorLengthRepair: repair,
+          ...(historical ? { historicalLengthRejection: historical } : {}) };
+        this.ledger.saveEvidence(ref.instanceId, sha256, bytes);
+        this.ledger.saveFact(ref.instanceId, storedFact(fact, { key, state: 'consumed' }));
+        pending.behaviorLengthRepair = repair;
+        this.ledger.save(latest.value);
+        return ok(revisionProjection(pending));
+      });
+    } catch { return invalid(); }
+  }
+
+  async submit(ref: DurableInstanceRef, input: Submission, isCurrent: () => boolean,
+    historical?: DurableRevisionHistoricalLengthRejection) {
+    const active = this.#active(ref, input.revisionId);
+    const revision = active?.revision;
     if (typeof input.content !== 'string' || !input.content.trim() || Buffer.byteLength(input.content) > MaxDocumentBytes || input.content.includes('\0')) {
       return fail('document-revision-candidate-invalid', '修订须回交有界的完整 UTF-8 文件内容。');
     }
+    if (historical) return this.#rememberBehaviorLengthRepair(ref, input, isCurrent, historical);
+    if (!active || !revision || !isCurrent() || !revisionCandidateSource(this.ledger, active.value, revision, input.source))
+      return fail('document-revision-candidate-source', '当前回合不持有实际内置角色修订任务。');
     if (!revisionAwaitsCandidate(this.ledger, active.value, revision, input.source)) {
       return equal(revision.submittedBy, input.source) && revision.candidateInputDigest === digest(input.content) ? ok(documentRevisionProjection(active.value)!)
         : fail('document-revision-candidate-state', '本修订不再接受候选。');
@@ -519,8 +702,23 @@ export class DocumentRevisionService {
     let bundle: Bundle[];
     try {
       await this.#verifyBasis(active.value, revision);
-      bundle = await this.#bundle(active.value, revision, input.content);
-    } catch (error) { return fail('document-revision-candidate-evidence', reasonOf(error)); }
+      let candidate = input.content;
+      if (revisionModelEffect(this.ledger, active.value, revision, revisionBehaviorLengthRetryModelPrefix + revision.id)) {
+        const original = behaviorLengthRepairDraft(this.ledger, active.value, revision);
+        const repair = revision.behaviorLengthRepair;
+        const edited = original && repair && behaviorLengthCandidate(original, input.content, repair.diagnostics);
+        if (!original || !repair || !edited) return fail('document-revision-behavior-length-drift', '请仅提交明确报错条目的序号和缩短后的 behavior。');
+        const overlong = revisionBehaviorLengthIssues(markdownHeader(edited)?.values.verificationRequirements);
+        if (overlong.length) throw new RevisionBehaviorLengthError(revisionBehaviorLengthMessage(overlong));
+        if (!onlyShortenedBehavior(original, edited, repair.diagnostics))
+          return fail('document-revision-behavior-length-drift', '本次仅可缩短明确报错的 behavior，并保留其数字、限制、其余 YAML 内容及 Markdown 正文。');
+        candidate = edited;
+      }
+      bundle = await this.#bundle(active.value, revision, candidate);
+    } catch (error) {
+      if (error instanceof RevisionBehaviorLengthError) await this.#rememberBehaviorLengthRepair(ref, input, isCurrent);
+      return fail('document-revision-candidate-evidence', reasonOf(error));
+    }
     return this.ledger.transaction(() => {
       const latest = this.#active(ref, revision.id);
       const draft = latest?.revision;
@@ -617,7 +815,8 @@ export class DocumentRevisionService {
         return fail('document-revision-failure-source', '修订失败未绑定真实的原派发或实际回合。');
       const original = revisionModelEffect(this.ledger, active.value, revision, 'model:' + revision.task.taskId);
       const reviewOnly = reviewOnlyCriteriaRevision(this.ledger, active.value, revision);
-      const retry = reviewOnly && revisionModelEffect(this.ledger, active.value, revision, revisionFormatRetryModelPrefix + revision.id);
+      const retry = reviewOnly && (revisionModelEffect(this.ledger, active.value, revision, revisionBehaviorLengthRetryModelPrefix + revision.id)
+        ?? revisionModelEffect(this.ledger, active.value, revision, revisionFormatRetryModelPrefix + revision.id));
       const effect = retry || original;
       if (reviewOnly && original?.state === 'succeeded' && !retry
         || !(effect?.state === 'succeeded' && !!input.turnId && effect.result?.result?.turnId === input.turnId

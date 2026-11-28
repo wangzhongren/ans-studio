@@ -126,6 +126,29 @@ export function a11RetestReviewWakeKey(view: DurableProjection | undefined): str
 }
 
 export const evidenceRevisionFormatRetryPrefix = "revision-format-retry:";
+export const evidenceRevisionBehaviorLengthRetryPrefix = "revision-behavior-length-retry:";
+
+export function isEvidenceRevisionRetry(key: string): boolean {
+  return key.startsWith(evidenceRevisionFormatRetryPrefix) || key.startsWith(evidenceRevisionBehaviorLengthRetryPrefix);
+}
+
+export function evidenceRevisionRetryExpected(view: DurableProjection, effects: readonly DurableEffectRecord[], key: string, runtime: string,
+  task: DurableTaskBinding): { revisionFormatRetryOf: string } | { revisionBehaviorLengthRepairKey: string } | undefined {
+  if (!evidenceRevisionDispositionKey(view, key, task)) return;
+  const revision = view.documentRevision!;
+  if (key.startsWith(evidenceRevisionBehaviorLengthRetryPrefix)) {
+    const proof = revision.behaviorLengthRepair;
+    const originalKey = evidenceRevisionFormatRetryPrefix + revision.id;
+    const effect = effects.find(effect => effect.intent.key === "model:" + originalKey);
+    if (proof?.runtime === runtime && proof.turnId === evidenceRevisionAuthorTurn(view, effect, originalKey, runtime)) {
+      return { revisionBehaviorLengthRepairKey: proof.key };
+    }
+    return;
+  }
+  const original = effects.find(effect => effect.intent.key === "model:" + task.taskId);
+  const turnId = evidenceRevisionAuthorTurn(view, original, task.taskId, runtime);
+  if (turnId) return { revisionFormatRetryOf: turnId };
+}
 
 export function evidenceRevisionAuthorTurn(view: DurableProjection, effect: DurableEffectRecord | undefined, operation: string, runtime: string): string | undefined {
   const task = view.documentRevision?.task;
@@ -147,7 +170,8 @@ export function evidenceRevisionDispositionKey(view: DurableProjection | undefin
   if (key === "a11-scope-revise:" + scope.binding.requestId && (!task || workflowTaskBindingMatches(task, parent))) return scope.binding.requestId;
   const revision = view.documentRevision;
   if (!revision) return;
-  const retry = key === evidenceRevisionFormatRetryPrefix + revision.id && !revision.candidate && !revision.approval;
+  const retry = !revision.candidate && !revision.approval && (key === evidenceRevisionFormatRetryPrefix + revision.id
+    || key === evidenceRevisionBehaviorLengthRetryPrefix + revision.id && revision.behaviorLengthRepair?.scopeDigest === scope.binding.digest);
   const unsentDraft = revision.status === "blocked"
     && roleText.dispatch.evidenceRevisionNoSubmittedCandidate.some(reason => reason === revision.blockedReason);
   if ((revision.status === "pending" || retry && unsentDraft) && revision.roleId === "verifier"
@@ -752,7 +776,8 @@ export function recoveryDispositionShellDenial(durable: DesktopDurableWorkflow, 
     && key === "model:a11-scope-revise:" + delivery.recoveryDispositionKey;
   const revisionAuthor = task.roleId === "verifier" && task.stage === "A12a"
     && (key === "model:" + task.taskId || key.startsWith("model:" + evidenceRevisionFormatRetryPrefix)
-      && typeof delivery.intent.expected?.revisionFormatRetryOf === "string");
+      && typeof delivery.intent.expected?.revisionFormatRetryOf === "string" || key.startsWith("model:" + evidenceRevisionBehaviorLengthRetryPrefix)
+      && typeof delivery.intent.expected?.revisionBehaviorLengthRepairKey === "string");
   if (!dispositionReply && !revisionRequest && !revisionAuthor) return;
   return { kind: "deny" as const, reason: roleText.pathA.recoveredEvidenceDispositionShellDenied, targets: [] };
 }

@@ -729,6 +729,31 @@ export interface DurableCapabilityEvent {
   input: DurableCapabilityInput;
 }
 
+export interface DurableRevisionBehaviorLengthIssue {
+  requirementId: string;
+  index: number;
+  stage: 'A12b';
+  actualLength: number;
+  limit: 256;
+}
+
+export interface DurableRevisionBehaviorLengthRepair {
+  key: string;
+  scopeDigest: string;
+  turnId: string;
+  runtime: string;
+  draft: DurableEvidenceRef;
+  diagnostics: readonly DurableRevisionBehaviorLengthIssue[];
+}
+
+export interface DurableRevisionHistoricalLengthRejection {
+  nativeSessionId: string;
+  runtime: string;
+  toolUseId: string;
+  rejectionText: string;
+  deliveryInputDigest: string;
+}
+
 export interface DurableDocumentRevision {
   id: string;
   path: string;
@@ -741,6 +766,7 @@ export interface DurableDocumentRevision {
   candidate?: DurableEvidenceRef;
   reviewDigest?: string;
   blockedReason?: string;
+  behaviorLengthRepair?: DurableRevisionBehaviorLengthRepair;
   approval?: DurableDecisionBinding & { decision: 'approve' | 'reject'; at: string; provenance: DurableDecisionProvenance };
 }
 
@@ -809,7 +835,8 @@ export type DurableFact = FactAddress & (
   | ({ kind: 'intent-decision-applied'; source: 'host'; appliedAt: string } & DurableDecisionBinding)
   | { kind: 'effect-settled'; source: 'host'; effectKey: string }
   | { kind: 'document-revision'; source: 'host'; revisionId: string; state: DurableDocumentRevision['status'];
-      approval?: DurableDocumentRevision['approval'] }
+      approval?: DurableDocumentRevision['approval']; behaviorLengthRepair?: DurableRevisionBehaviorLengthRepair;
+      historicalLengthRejection?: DurableRevisionHistoricalLengthRejection }
 );
 
 export interface DurableFactReceipt {

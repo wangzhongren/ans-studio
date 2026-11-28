@@ -2080,6 +2080,13 @@ test("the operator shell hook refuses foreground and background commands only fo
   for (const entry of ["run_shell", "start_background_task"] as const) {
     assert.equal(hook({ ...request, roleId: verifier.roleId, entry }).kind, "deny");
   }
+  const lengthRetry = { ...formatRetry, intent: { ...formatRetry.intent, key: "model:revision-behavior-length-retry:original-revision",
+    expected: { revisionBehaviorLengthRepairKey: "verified-proof" } } };
+  durable.registerDelivery(projectRoot, "formal-length-retry", lengthRetry);
+  live!.origins.running!.clientMessageId = "formal-length-retry";
+  for (const entry of ["run_shell", "start_background_task"] as const) {
+    assert.equal(hook({ ...request, roleId: verifier.roleId, entry }).kind, "deny");
+  }
   live = undefined;
   assert.deepEqual(hook({ ...request, entry: "start_background_task" }), { kind: "pass" });
 });
@@ -2260,7 +2267,21 @@ test("review-only evidence compromise keeps the human reply and wakes only the o
     evidenceAudit: { basis: { candidateOid, branch: "ans/task/racing", standard, approvalDigest: scope.governanceDigest, generation: 3 },
       state: "blocked", requirements: [], records: [], missing, writePaths: [] } };
   let effects: DurableEffectRecord[] = [];
+  const originalDraft = "---\nverificationRequirements:\n  - id: AC-15\n    behavior: " + "查".repeat(414) + "\n---\n保持原正文。";
+  const imports: string[] = [];
+  let importOriginalDraft: (() => void) | undefined;
   const durable = { store: async () => ({ lookup: () => live, listEffects: () => effects,
+    getEvidence: () => ({ content: originalDraft, originalBehaviors: [
+      { index: 4, behavior: "查".repeat(414) }, { index: 6, behavior: "验".repeat(303) },
+      { index: 7, behavior: "核".repeat(317) },
+    ] }),
+    submitDocumentRevision: async (_ref: typeof ref, input: { content: string; revisionId: string }, isCurrent: () => boolean) => {
+      assert.equal(isCurrent(), true);
+      imports.push(input.content);
+      if (input.content !== originalDraft) return { ok: false, code: "document-revision-candidate-evidence", message: "No verified length rejects" };
+      importOriginalDraft?.();
+      return { ok: true, value: live.documentRevision };
+    },
     decideBlockedScopeChange: async (_ref: typeof ref, decision: NonNullable<typeof scope.decision>) => {
       assert.equal(decision.option, "compromise");
       live = { ...live, blockedRouting: { ...scope, decision } };
@@ -2300,10 +2321,22 @@ test("review-only evidence compromise keeps the human reply and wakes only the o
       result: { key: effectKey, token, outcome: "succeeded", evidence: "Actual runtime ACK", result: { turnId } } };
     const authors = new Map<string, LiveSession>();
     const pending: Array<{ operationKey?: string; taskId: string; text: string }> = [];
+    const historicalDigest = "f".repeat(64);
+    let historyReads = 0;
+    const originalRejection = "document-revision-candidate-evidence · 独立审计项须明确实际行为、允许的来源及需核对的交付文件。";
     const stage = new FixedWorkflowStageDispatch({ sessions: authors, evidence: {} as never }, { durableDecisionExecutor: () => undefined },
       { durableWorkflow: durable, getRegisteredProjectLifecycle: () => ({ selectionId: "racing" }) } as unknown as SessionManagerDeps, {
         durableRuntime: () => "claude", emitDeliveryNote: () => {},
         queueDurablePrompt: async () => assert.fail("Use the original assigned verifier task"),
+        readRoleDocumentRevisionRejections: async query => {
+          historyReads++;
+          assert.equal(query.roleId, verifier.roleId);
+          assert.equal(query.projectRoot, projectRoot);
+          assert.equal(query.deliveryInputDigest, historicalDigest);
+          return ["no match", originalDraft, "unrelated later rewrite"].map((content, index) => ({
+            content, nativeSessionId: "same-native-session", toolUseId: "call-" + index, rejectionText: originalRejection,
+          }));
+        },
         materializeDurableTask: async (_view, input) => { pending.push({ operationKey: input.operationKey, taskId: input.taskId, text: input.details.text }); },
       });
     const sync = () => stage.sync.syncBlockedScope(live, "chief", "convener");
@@ -2339,7 +2372,7 @@ test("review-only evidence compromise keeps the human reply and wakes only the o
     assert.equal(pending[0]?.operationKey, retryKey);
     assert.match(pending[0]?.text ?? "", /一次格式重提.*所有条目都不能含 command.*所有 A11 条目都不得写 paths.*module-inspection.*不重复运行测试/s);
     const retryIntent = { ...original.intent, key: "model:" + retryKey,
-      expected: { ...original.intent.expected, revisionFormatRetryOf: turnId } };
+      expected: { ...original.intent.expected, inputDigest: historicalDigest, revisionFormatRetryOf: turnId } };
     effects = [original, { intent: retryIntent, token: "known-not-started", state: "not-started" }];
     await sync();
     assert.equal(pending.length, 1);
@@ -2347,6 +2380,52 @@ test("review-only evidence compromise keeps the human reply and wakes only the o
     live = { ...live, documentRevision: { ...revision, candidate: standard } };
     await sync();
     assert.equal(pending.length, 1);
+    const genericTurn = "generic-purpose-verifier-turn";
+    const generic: DurableEffectRecord = { intent: retryIntent, token: "generic-claim", state: "succeeded",
+      result: { key: retryIntent.key, token: "generic-claim", outcome: "succeeded", evidence: "Actual generic runtime ACK", result: { turnId: genericTurn } } };
+    effects = [original, generic];
+    const lengthKey = "revision-behavior-length-retry:" + revision.id;
+    const repair = { key: "bound-proof", scopeDigest: binding.digest, turnId: genericTurn, runtime: "claude",
+      draft: { path: "ans-evidence/draft", sha256: "f".repeat(64) }, diagnostics: [
+        { stage: "A12b" as const, requirementId: "AC-15", index: 4, actualLength: 414, limit: 256 as const },
+        { stage: "A12b" as const, requirementId: "AC-15", index: 6, actualLength: 303, limit: 256 as const },
+        { stage: "A12b" as const, requirementId: "AC-16", index: 7, actualLength: 317, limit: 256 as const },
+      ] };
+    live = { ...live, documentRevision: { ...abandoned, behaviorLengthRepair: repair } };
+    await sync();
+    assert.equal(pending.length, 1);
+    const denied = { kind: "tool.denied", tool: "submit_document_revision", summary: originalRejection };
+    assert.equal((await appendRoleLog(projectRoot, verifier.roleId, { ...denied, turnId: "other-turn" })).ok, true);
+    assert.equal((await ended(genericTurn, "aborted")).ok, true);
+    live = { ...live, documentRevision: abandoned };
+    await sync();
+    assert.equal(historyReads, 0);
+    const at = new Date(Date.now() - 1000).toISOString();
+    assert.equal((await appendRoleLog(projectRoot, verifier.roleId, { ...denied, at, turnId: genericTurn })).ok, true);
+    importOriginalDraft = () => { live = { ...live, documentRevision: { ...abandoned, behaviorLengthRepair: repair } }; };
+    await sync();
+    assert.equal(historyReads, 1);
+    assert.deepEqual(imports, ["no match", originalDraft]);
+    assert.equal(pending.length, 1);
+    live = { ...live, documentRevision: { ...abandoned, behaviorLengthRepair: { ...repair, scopeDigest: "stale" } } };
+    await sync();
+    assert.equal(pending.length, 1);
+    live = { ...live, documentRevision: { ...abandoned, behaviorLengthRepair: repair } };
+    await sync();
+    assert.equal(pending.length, 2);
+    assert.equal(pending[1]?.operationKey, lengthKey);
+    assert.equal(pending[1]?.taskId, verifier.taskId);
+    assert.match(pending[1]?.text ?? "", /AC-15 条目 #4 behavior 414 字符.*AC-15 条目 #6 behavior 303 字符.*AC-16 条目 #7 behavior 317 字符/s);
+    assert.match(pending[1]?.text ?? "", /"behaviorEdits":\[\{"index":4,"behavior":".+?\},\{"index":6,.+?\{"index":7,/);
+    assert.match(pending[1]?.text ?? "", /作为 submit_document_revision 的唯一参数 content/);
+    assert.ok(pending[1]?.text.includes(JSON.stringify("查".repeat(414))));
+    assert.ok(pending[1]?.text.includes(JSON.stringify("验".repeat(303))));
+    assert.ok(pending[1]?.text.includes(JSON.stringify("核".repeat(317))));
+    assert.doesNotMatch(pending[1]?.text ?? "", /保持原正文。/);
+    assert.match(pending[1]?.text ?? "", /只缩短下面逐条列出的 behavior.*其. YAML 值及 Markdown 正文原样保留.*不执行任何命令或测试/s);
+    effects = [original, generic, { intent: { ...retryIntent, key: "model:" + lengthKey }, token: "length-claim", state: "unknown" }];
+    await sync();
+    assert.equal(pending.length, 2);
   } finally {
     closeBlockedScopeCard(durable, live.projectRoot);
   }

@@ -1,13 +1,13 @@
 // Durable graph synchronization within the fixed-workflow routing component.
 
 import type { ChiefDecisionExecutor } from "../../customer-input.ts";
-import { readRoleLog, ROLE_ACTIVITY_MAX_LIMIT } from "../../../../src/common/编排/role-log.ts";
+import { readRoleLog, ROLE_ACTIVITY_MAX_LIMIT, type RoleLogReadResult } from "../../../../src/common/编排/role-log.ts";
 import { renderWorkReportPrompt, type TaskHandback } from "../../../../src/common/编排/handback.ts";
 import type { WorkflowStage } from "../../../../src/model/runtime.ts";
 import type { RuntimeKind } from "../../../../src/common/shared/runtime-shared.ts";
-import { evidenceHandbackModelKey, type DurableAssessmentDisposition, type DurableDispatchDetails, type DurableEvidenceRef, type DurablePendingTask, type DurableProjection, type DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
+import { evidenceHandbackModelKey, type DurableAssessmentDisposition, type DurableDispatchDetails, type DurableEffectRecord, type DurableEvidenceRef, type DurablePendingTask, type DurableProjection, type DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice, workspacePreparationSummary } from "../../durable-workflow.ts";
-import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, evidenceCollectionHandbackDelivery, evidenceOperatorInstructions, evidenceRevisionAuthorTurn, evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
+import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, evidenceCollectionHandbackDelivery, evidenceOperatorInstructions, evidenceRevisionAuthorTurn, evidenceRevisionBehaviorLengthRetryPrefix, evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../durable-document-revision.ts";
 import { BLOCKED_SCOPE_REPLY_COMMAND, desktopVerificationPreflight, evidenceReviewOnlyExplanation, holdDesktopUnavailableAssessment, preflightDesktopA11IsolatedRecovery, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
 import { acceptanceEnvironmentTask, confirmAcceptanceEnvironmentAssessment, recoveryWakeKey } from "../../durable-acceptance-environment.ts";
@@ -45,6 +45,7 @@ interface StageDispatchRoute {
     key: string, taskId?: string, task?: DurableTaskBinding, assignmentTaskId?: string, unassigned?: boolean,
   ): Promise<void>;
   materializeDurableTask(projection: DurableProjection, input: DurableTaskMaterialization): Promise<void>;
+  readRoleDocumentRevisionRejections?: typeof import("../../../../src/pipeline/orchestration/run-role.ts").readRoleDocumentRevisionRejections;
 }
 
 export class FixedWorkflowStageDispatch {
@@ -55,6 +56,7 @@ export class FixedWorkflowStageDispatch {
   private readonly emitDeliveryNote: StageDispatchRoute["emitDeliveryNote"];
   private readonly queueDurablePrompt: StageDispatchRoute["queueDurablePrompt"];
   private readonly materializeDurableTask: StageDispatchRoute["materializeDurableTask"];
+  private readonly readRoleDocumentRevisionRejections: StageDispatchRoute["readRoleDocumentRevisionRejections"];
   private readonly reconcilingA11Dispositions = new Set<string>();
   private readonly closingStandards = new Set<string>();
   private readonly syncingEvidenceHandbacks = new Set<string>();
@@ -76,6 +78,7 @@ export class FixedWorkflowStageDispatch {
     this.emitDeliveryNote = route.emitDeliveryNote;
     this.queueDurablePrompt = route.queueDurablePrompt;
     this.materializeDurableTask = route.materializeDurableTask;
+    this.readRoleDocumentRevisionRejections = route.readRoleDocumentRevisionRejections;
   }
 
   private get sessions(): ReadonlyMap<string, LiveSession> { return this.refs.sessions; }
@@ -431,14 +434,34 @@ export class FixedWorkflowStageDispatch {
         if (revision.task.stage === "readonly" || !view.flowId) break;
         const operationKey = reviewOnly ? await this.documentRevisionAuthorOperation(view, chief, runtime) : revision.task.taskId;
         if (!operationKey) break;
+        let correction = operationKey !== revision.task.taskId ? roleText.dispatch.evidenceRevisionFormatRetry : "";
+        if (operationKey === evidenceRevisionBehaviorLengthRetryPrefix + revision.id) {
+          const repair = revision.behaviorLengthRepair;
+          const draft = repair && store.getEvidence(view.ref, repair.draft) as { content?: string;
+            originalBehaviors?: readonly { index: number; behavior: string }[] } | undefined;
+          if (!repair || typeof draft?.content !== "string") {
+            await this.noteWorkflowException(view, chief, "revision-behavior-length-draft:" + revision.id,
+              roleText.dispatch.evidenceRevisionBehaviorLengthDraftUnavailable, revision.task.taskId);
+            break;
+          }
+          const behaviors = new Map(draft.originalBehaviors?.map(item => [item.index, item.behavior]));
+          const rows = repair.diagnostics.map(item => [item.stage, item.requirementId, "条目 #" + item.index,
+            "behavior " + item.actualLength + " 字符（上限 " + item.limit + "）", JSON.stringify(behaviors.get(item.index))].join(" ").trimEnd());
+          const example = { behaviorEdits: repair.diagnostics.map(({ index }) => ({ index, behavior: roleText.dispatch.evidenceRevisionBehaviorLengthExampleValue })) };
+          correction = "\n" + roleText.dispatch.evidenceRevisionBehaviorLength + "\n" + rows.join("\n")
+            + "\n" + roleText.dispatch.evidenceRevisionBehaviorLengthPayload + "\n" + JSON.stringify(example);
+          if (repair.diagnostics.some(item => !behaviors.has(item.index))) {
+            correction += "\n" + roleText.dispatch.evidenceRevisionBehaviorLengthDraft + "\n" + JSON.stringify(draft.content);
+          }
+        }
         await this.materializeDurableTask(view, {
           ...(operationKey !== revision.task.taskId ? { operationKey } : {}),
           taskId: revision.task.taskId, sourceRoleId: "application", roleId: revision.roleId,
           stage: revision.task.stage, binding: revision.task, sideEffect: "docs", parentTaskId: parent.taskId,
           details: { flowId: view.flowId, actor: "application", text: `${roleText.dispatch.pauseOperationsTaskForRevision[0]}${parent.taskId}${roleText.dispatch.pauseOperationsTaskForRevision[1]}${revision.path}${roleText.dispatch.pauseOperationsTaskForRevision[2]}` +
             `${roleText.dispatch.reviseOriginalGovernanceFileInstruction[0]}${revision.reason}${roleText.dispatch.reviseOriginalGovernanceFileInstruction[1]}` +
-            roleText.dispatch.isolatedRevisionCandidateInstruction + (operationKey !== revision.task.taskId ? roleText.dispatch.evidenceRevisionFormatRetry : "")
-            + (reviewOnly ? roleText.dispatch.evidenceReviewOnlyRevisionAuthor : "") },
+            roleText.dispatch.isolatedRevisionCandidateInstruction + correction + (reviewOnly && !operationKey.startsWith(evidenceRevisionBehaviorLengthRetryPrefix)
+              ? roleText.dispatch.evidenceReviewOnlyRevisionAuthor : "") },
         });
         break;
       }
@@ -476,32 +499,81 @@ export class FixedWorkflowStageDispatch {
     const revision = view.documentRevision!;
     const { ref, projectRoot } = view;
     const store = await this.deps.durableWorkflow!.store();
-    const operationKey = evidenceRevisionFormatRetryPrefix + revision.id;
-    const current = () => evidenceRevisionDispositionKey(store.lookup(ref), operationKey, revision.task);
+    const formatKey = evidenceRevisionFormatRetryPrefix + revision.id;
+    const lengthKey = evidenceRevisionBehaviorLengthRetryPrefix + revision.id;
+    const registration = this.deps.getRegisteredProjectLifecycle?.(projectRoot);
     const session = () => this.sessions.get(this.sessionKey(projectRoot, revision.roleId, runtime));
-    const busy = () => !!(session()?.busy || session()?.origins.running);
-    if (!current() || busy()) return;
+    const busy = () => !!(session()?.busy || session()?.origins.running) || [...this.sessions.values()].some(entry =>
+      entry.projectRoot === projectRoot && entry.roleId === revision.roleId && (entry.busy || entry.origins.running));
+    const current = () => !!registration && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === registration.selectionId
+      && !!evidenceRevisionDispositionKey(store.lookup(ref), formatKey, revision.task) && !busy();
+    if (!current()) return;
     const originalKey = revision.task.taskId;
     const effect = (key: string) => store.listEffects(ref, "model-send").find(row => row.intent.key === "model:" + key);
     const original = effect(originalKey);
     if (!original || original.state === "not-started") return revision.status === "pending" ? originalKey : undefined;
-    const retry = effect(operationKey);
-    const checked = retry ?? original;
-    const turnId = evidenceRevisionAuthorTurn(view, checked, retry ? operationKey : originalKey, runtime);
-    const note = (reason: string) => this.noteWorkflowException(view, chief,
-      "revision-format:" + revision.id + (retry ? ":retry" : ":original"), reason, originalKey);
+    const previous = effect(formatKey);
+    const length = effect(lengthKey);
+    const observed = length ?? previous ?? original;
+    const observedKey = length ? lengthKey : previous ? formatKey : originalKey;
+    const turnId = evidenceRevisionAuthorTurn(view, observed, observedKey, runtime);
+    const note = (reason: string) => this.noteWorkflowException(view, chief, "revision:" + observedKey, reason, originalKey);
     if (!turnId) {
-      await note(checked.result?.evidence || roleText.dispatch.evidenceRevisionFormatUncertain);
+      await note(observed.result?.evidence || roleText.dispatch.evidenceRevisionFormatUncertain);
       return;
     }
     const origin = session()?.origins.byTurn.get(turnId);
-    const ended = origin?.taskId === originalKey && origin.settled ? origin.outcome : undefined;
-    const log = ended ? undefined : await readRoleLog(projectRoot, { roleId: revision.roleId, limit: ROLE_ACTIVITY_MAX_LIMIT });
-    const outcome = ended ?? (log?.ok ? log.entries.findLast(row => row.kind === "turn.end" && row.turnId === turnId)?.status : undefined);
-    if (!current() || busy() || effect(operationKey)?.state !== retry?.state) return;
-    if (retry && outcome) await note(roleText.dispatch.evidenceRevisionFormatNoCandidate + outcome);
-    else if (!retry && (outcome === "completed" || outcome === "aborted")) return operationKey;
-    else if (!retry && outcome) await note(roleText.dispatch.evidenceRevisionFormatOriginalFailed + outcome);
+    const settledOutcome = origin?.taskId === originalKey && origin.settled ? origin.outcome : undefined;
+    const legacyProofNeeded = !!previous && !length && !revision.behaviorLengthRepair && runtime === "claude";
+    const log = !settledOutcome || legacyProofNeeded ? await readRoleLog(projectRoot, { roleId: revision.roleId, limit: ROLE_ACTIVITY_MAX_LIMIT }) : undefined;
+    const ended = log?.ok ? log.entries.findLast(row => row.kind === "turn.end" && row.turnId === turnId) : undefined;
+    const outcome = settledOutcome ?? ended?.status;
+    const unchanged = () => current() && effect(formatKey)?.state === previous?.state && effect(lengthKey)?.state === length?.state;
+    if (!unchanged() || !outcome) return;
+    if (length) {
+      await note(roleText.dispatch.evidenceRevisionBehaviorLengthFinished + outcome);
+      return;
+    }
+    if (outcome !== "completed" && outcome !== "aborted") {
+      await note(roleText.dispatch.evidenceRevisionFormatOriginalFailed + outcome);
+      return;
+    }
+    if (!previous) return formatKey;
+    const repair = revision.behaviorLengthRepair;
+    if (repair?.runtime === runtime && repair.turnId === turnId && repair.diagnostics.length
+      && evidenceRevisionDispositionKey(store.lookup(ref), lengthKey, revision.task)) return lengthKey;
+    if (legacyProofNeeded && ended && await this.importHistoricalRevisionBehaviorLength(view, previous, turnId, ended.at, log, unchanged)) return;
+    if (unchanged()) await note(roleText.dispatch.evidenceRevisionBehaviorLengthProofUnavailable);
+  }
+
+  private async importHistoricalRevisionBehaviorLength(view: DurableProjection, previous: DurableEffectRecord, turnId: string,
+    endedAt: string, log: RoleLogReadResult | undefined, isCurrent: () => boolean): Promise<boolean> {
+    const revision = view.documentRevision!;
+    const { ref, projectRoot } = view;
+    const deliveryInputDigest = previous.intent.expected?.inputDigest;
+    if (!log?.ok || typeof deliveryInputDigest !== "string") return false;
+    const denied = log.entries.findLast(row => row.kind === "tool.denied" && row.tool === "submit_document_revision"
+      && row.turnId === turnId && Date.parse(row.at) <= Date.parse(endedAt)
+      && row.summary.includes(roleText.dispatch.evidenceRevisionLegacyBehaviorLengthRejection));
+    if (!denied || !isCurrent()) return false;
+    const rejections = await this.readRoleDocumentRevisionRejections?.({ projectRoot, roleId: revision.roleId, runtime: "claude",
+      deliveryInputDigest, deniedAt: denied.at, endedAt }).catch(() => undefined);
+    if (!rejections?.length || !isCurrent()) return false;
+    const durable = this.deps.durableWorkflow!;
+    const store = await durable.store();
+    for (const historical of rejections) {
+      if (!isCurrent()) return false;
+      const saved = await store.submitDocumentRevision(ref, { revisionId: revision.id, content: historical.content,
+        source: { roleId: revision.roleId, originId: turnId, parentTaskId: revision.task.taskId } }, isCurrent, {
+        runtime: "claude", nativeSessionId: historical.nativeSessionId, toolUseId: historical.toolUseId,
+        rejectionText: historical.rejectionText, deliveryInputDigest,
+      });
+      if (saved.ok && saved.value.behaviorLengthRepair) {
+        durable.activate();
+        return true;
+      }
+    }
+    return false;
   }
 
   private async closeReportedStandard(view: DurableProjection, chief: string, pending: DurablePendingTask,

@@ -38,6 +38,7 @@ import type { FileGateStage, FileGateFacts, WriteGateOperation } from "../../mod
 import { buildShellJudgeTools } from "../../common/runtime-core/shell-judge/tools.ts";
 import { buildGovernanceJudgeTools } from "../../common/runtime-core/governance-judge/tools.ts";
 import { createRuntimeSessionStore, readRuntimeSessionHistory as readStoredRuntimeSessionHistory,
+  readRuntimeDocumentRevisionRejections as readStoredRuntimeDocumentRevisionRejections,
   verifyClaudeNativeSessionIsolation as verifyStoredClaudeNativeSessionIsolation } from "../../provider/runtime/session-store.ts";
 import { createToolDisplayContext, jsonBytes } from "../../common/runtime-core/tool-display.ts";
 import { listInstalledMcpServers } from "../../common/runtime-core/mcp-declarations.ts";
@@ -130,6 +131,14 @@ function routeRuntimeDisplayEvent(event:SessionEvent,display:ReturnType<typeof c
 /** Pipeline-facing read-only proof for the host-owned Claude session location. */
 export async function verifyClaudeNativeSessionIsolation(projectRoot: string, roleId: string, skillRoot?: string): Promise<string> {
   return verifyStoredClaudeNativeSessionIsolation(projectRoot, roleId, skillRoot);
+}
+
+/** Host-only legacy revision evidence. The caller supplies a settled workflow delivery and original denial. */
+export async function readRuntimeDocumentRevisionRejections(options: {
+  projectRoot: string; roleId: string; runtime: RuntimeKind; deliveryInputDigest: string; deniedAt: string; endedAt: string;
+}): ReturnType<typeof readStoredRuntimeDocumentRevisionRejections> {
+  const { projectRoot, roleId, runtime, deliveryInputDigest, deniedAt, endedAt } = options;
+  return readStoredRuntimeDocumentRevisionRejections({ projectRoot, roleId, runtime, deliveryInputDigest, deniedAt, endedAt });
 }
 
 /** Pipeline-facing history operation. ANS replay never establishes native model restoration. */

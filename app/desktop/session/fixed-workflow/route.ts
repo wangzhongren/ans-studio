@@ -5,6 +5,7 @@
 
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { readRoleDocumentRevisionRejections } from "../../../../src/pipeline/orchestration/run-role.ts";
 import { createDiagnosticLogger } from "../../../../src/common/shared/diagnostics.ts";
 import { extractDispatchReadPaths, planDispatchDelivery, renderDispatchPrompt } from "../../../../src/common/编排/handback.ts";
 import { renderWorkReportPrompt, type TaskHandback } from "../../../../src/common/编排/handback.ts";
@@ -32,7 +33,7 @@ import type { RoleDispatchPurpose } from "../../../../src/model/role.ts";
 import type { DurableBlockedScopeReply, DurableCapabilityEvent, DurableDispatchDetails, DurableEffectIntent, DurableEvidenceRef, DurableFact, DurablePendingTask, DurableProjection, DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { isRuntimeKind } from "../../runtime-config.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice } from "../../durable-workflow.ts";
-import { b3EvidenceDelivery, blockedScopeReplyDeliveryCurrent, closeDesktopGraphCard, evidenceOperatorBinding, evidenceOperatorInstructions, evidenceRevisionAuthorTurn, evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, evidenceRouteDelivery, graphEventAddress, graphTaskProfile, pendingDeliveryBlocksQueue, preflightDesktopEnvironmentOwner, preflightDesktopImplementationOwner, preflightDesktopReviewer, requestEvidenceCollectionFromTurn, requestOperationsChild, workflowRoleDuty, workflowTaskBindingMatches, workflowTaskEffectMatches } from "../../durable-workflow-a.ts";
+import { b3EvidenceDelivery, blockedScopeReplyDeliveryCurrent, closeDesktopGraphCard, evidenceOperatorBinding, evidenceOperatorInstructions, evidenceRevisionDispositionKey, evidenceRevisionRetryExpected, evidenceRouteDelivery, isEvidenceRevisionRetry, graphEventAddress, graphTaskProfile, pendingDeliveryBlocksQueue, preflightDesktopEnvironmentOwner, preflightDesktopImplementationOwner, preflightDesktopReviewer, requestEvidenceCollectionFromTurn, requestOperationsChild, workflowRoleDuty, workflowTaskBindingMatches, workflowTaskEffectMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard } from "../../durable-document-revision.ts";
 import { closeBlockedScopeCard, desktopVerificationPreflight, retireStaleBlockedScopeCard } from "../../durable-blocked-routing.ts";
 import { assessmentHasEnvironmentFact, mirrorAcceptanceEnvironmentClosures } from "../../durable-acceptance-environment.ts";
@@ -98,6 +99,7 @@ export class FixedWorkflowRoute {
       emitDeliveryNote: this.emitDeliveryNote.bind(this),
       queueDurablePrompt: this.queueDurablePrompt.bind(this),
       materializeDurableTask: this.materializeDurableTask.bind(this),
+      readRoleDocumentRevisionRejections,
     }).sync;
   }
 
@@ -526,17 +528,16 @@ export class FixedWorkflowRoute {
     if (admission) dedupKey += admission.dedup;
     const clientMessageId = this.appDispatchClientMessageId(dedupKey);
     const queued = () => this.port.pendingAppTaskDelivery(projectRoot, roleId, runtime, clientMessageId);
-    const formatRetry = key.startsWith(evidenceRevisionFormatRetryPrefix);
-    const retryOriginalTurn = () => {
+    const revisionRetry = isEvidenceRevisionRetry(key);
+    const revisionRetryContext = () => {
       const view = store.lookup(ref);
       if (!view || !task || sourceRoleId !== "application" || task.roleId !== roleId || task.taskId !== taskId
-        || !evidenceRevisionDispositionKey(view, key, task)) return;
-      return evidenceRevisionAuthorTurn(view, store.listEffects(ref, "model-send").find(row =>
-        row.intent.key === "model:" + taskId), taskId, runtime);
+        || view.documentRevision?.behaviorLengthRepair?.key !== projection.documentRevision?.behaviorLengthRepair?.key) return;
+      return evidenceRevisionRetryExpected(view, store.listEffects(ref, "model-send"), key, runtime, task);
     };
     const shouldQueue = () => {
       const existing = store.listEffects(ref, "model-send").find(effect => effect.intent.key === operation);
-      if (formatRetry && (existing || !retryOriginalTurn())) return false;
+      if (revisionRetry && (existing || !revisionRetryContext())) return false;
       if (existing && existing.state !== "not-started" || pendingDeliveryBlocksQueue(projection, key, queued())) return false;
       if (task?.stage === "A12b" && projection.acceptanceEnvironment?.enabled && assessmentHasEnvironmentFact(store, projection, task)) return false;
       const live = store.lookup(ref);
@@ -556,8 +557,8 @@ export class FixedWorkflowRoute {
         ...(assignmentTaskId ? { taskId: assignmentTaskId } : {}) }, false);
       if (!opened.ok || !shouldQueue()) return;
     }
-    const revisionFormatRetryOf = formatRetry ? retryOriginalTurn() : undefined;
-    if (formatRetry && !revisionFormatRetryOf) return;
+    const revisionRetryExpected = revisionRetry ? revisionRetryContext() : undefined;
+    if (revisionRetry && !revisionRetryExpected) return;
     const recoveryDispositionKey = sourceRoleId === "application" && task?.roleId === roleId && task.taskId === (assignmentTaskId ?? taskId)
       ? evidenceRevisionDispositionKey(store.lookup(ref), key, task) : undefined;
     durable.registerDelivery(projectRoot, clientMessageId, {
@@ -567,7 +568,7 @@ export class FixedWorkflowRoute {
       intent: {
         key: operation, kind: "model-send", stepId, attempt, task,
         expected: { roleId, runtime, inputDigest: durableHash(text), clientMessageId,
-          ...(revisionFormatRetryOf ? { revisionFormatRetryOf } : {}), ...admission && admission.expected, ...(parentGeneration !== undefined ? { evidenceAuditParentGeneration: String(parentGeneration) } : {}) },
+          ...revisionRetryExpected, ...admission && admission.expected, ...(parentGeneration !== undefined ? { evidenceAuditParentGeneration: String(parentGeneration) } : {}) },
       },
     });
     if (!queued()) this.enqueueDelivery(projectRoot, roleId, {

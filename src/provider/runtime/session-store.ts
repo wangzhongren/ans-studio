@@ -1,6 +1,6 @@
 // Public ANS session index and readable replay. Owner: 运行时核心.
 import { constants, realpathSync } from "node:fs";
-import { appendFile, link, lstat, mkdir, open, readFile, readdir, unlink } from "node:fs/promises";
+import { appendFile, link, lstat, mkdir, open, opendir, readFile, readdir, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -107,9 +107,10 @@ function isolatedClaudeNativeDirectory(options: RuntimeSessionStoreOptions): str
   return path.join(hostRoot, createHash("sha256").update(JSON.stringify([identity, options.roleId])).digest("hex"));
 }
 
-async function readClaudeTranscript(file: string): Promise<Buffer> {
+async function readClaudeTranscript(file: string, maxBytes?: number): Promise<Buffer> {
   const source = await lstat(file);
   if (!source.isFile() || source.nlink !== 1) throw new Error("Claude 会话 transcript 不是独立的普通文件。");
+  if (maxBytes !== undefined && source.size > maxBytes) throw new Error("Claude 会话 transcript 超出读取上限。");
   const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const before = await handle.stat();
@@ -117,7 +118,17 @@ async function readClaudeTranscript(file: string): Promise<Buffer> {
       && observed.dev === source.dev && observed.ino === source.ino && observed.size === source.size
       && observed.mtimeMs === source.mtimeMs && observed.ctimeMs === source.ctimeMs;
     if (!sameFile(before)) throw new Error("Claude 会话 transcript 在读取前发生变化。");
-    const bytes = await handle.readFile();
+    let bytes: Buffer;
+    if (maxBytes === undefined) bytes = await handle.readFile();
+    else {
+      bytes = Buffer.alloc(before.size);
+      let read = 0;
+      while (read < bytes.length) {
+        const result = await handle.read(bytes, read, bytes.length - read, read);
+        if (result.bytesRead === 0) throw new Error("Claude 会话 transcript 在读取期间缩短。");
+        read += result.bytesRead;
+      }
+    }
     if (!sameFile(await handle.stat()) || !sameFile(await lstat(file)) || bytes.length !== before.size) {
       throw new Error("Claude 会话 transcript 在读取期间发生变化。");
     }
@@ -347,6 +358,133 @@ export async function readRuntimeSessionHistory(options: RuntimeSessionStoreOpti
   const store = createRuntimeSessionStore(options);
   const record = await store.readLatest();
   return { ...(record ? { record } : {}), entries: await store.readReplay() };
+}
+
+const revisionRejectionText = "submit_document_revision：document-revision-candidate-evidence · 独立审计项须明确实际行为、允许的来源及需核对的交付文件。";
+const revisionTranscriptLimit = 32 * 1024 * 1024;
+const revisionDraftLimit = 128 * 1024;
+const revisionRejectionLimit = 16;
+const transcriptProjectLimit = 128;
+const denialTimestampToleranceMs = 2_000;
+
+export interface RuntimeDocumentRevisionRejectionOptions extends RuntimeSessionStoreOptions {
+  deliveryInputDigest: string;
+  deniedAt: string;
+  endedAt: string;
+}
+
+interface RevisionRejection {
+  nativeSessionId: string;
+  toolUseId: string;
+  content: string;
+  rejectionText: string;
+}
+
+async function locateClaudeTranscript(nativeDirectory: string, sessionId: string): Promise<string | undefined> {
+  const projects = path.join(nativeDirectory, "projects");
+  await checkDirectoryChain(path.parse(projects).root, projects);
+  const directory = await opendir(projects).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!directory) return;
+  let visited = 0;
+  let match: string | undefined;
+  for await (const entry of directory) {
+    if (++visited > transcriptProjectLimit) return;
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    const candidate = path.join(projects, entry.name, sessionId + ".jsonl");
+    const stat = await lstat(candidate).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (!stat) continue;
+    if (match || !stat.isFile() || stat.nlink !== 1) return;
+    match = candidate;
+  }
+  return match;
+}
+
+type TranscriptValue = Record<string, unknown>;
+function transcriptObject(value: unknown): TranscriptValue | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as TranscriptValue : undefined;
+}
+
+function revisionPromptDigest(row: TranscriptValue, message: TranscriptValue): string | undefined {
+  if (row.type !== "user" || message.role !== "user" || typeof message.content !== "string" ||
+    row.isCompactSummary || row.isVisibleInTranscriptOnly || typeof row.uuid !== "string" || !nativeSessionIdPattern.test(row.uuid)) return;
+  const prefix = `[ANS_INPUT_CONTEXT:${row.uuid}]\n`;
+  return message.content.startsWith(prefix) ? createHash("sha256").update(message.content.slice(prefix.length)).digest("hex") : undefined;
+}
+
+function revisionRejections(bytes: Buffer, sessionId: string, options: RuntimeDocumentRevisionRejectionOptions): RevisionRejection[] {
+  const ended = Date.parse(options.endedAt);
+  const denied = Date.parse(options.deniedAt);
+  const results: RevisionRejection[] = [];
+  const pending = new Map<string, { assistant: string; content: string; at: number }>();
+  const observed = new Set<string>();
+  let anchors = 0;
+  let active = false;
+  let matchedHostDenial = false;
+  for (const line of bytes.toString("utf8").split("\n")) {
+    if (!line.trim()) continue;
+    let row: TranscriptValue | undefined;
+    try { row = transcriptObject(JSON.parse(line)); } catch { return []; }
+    if (!row || row.sessionId !== sessionId || row.isSidechain !== false || typeof row.cwd !== "string" ||
+      !path.isAbsolute(row.cwd) || path.relative(options.projectRoot, row.cwd) !== "" || typeof row.timestamp !== "string") continue;
+    const at = Date.parse(row.timestamp);
+    const message = transcriptObject(row.message);
+    if (!message || !Number.isFinite(at) || at > ended) continue;
+    const digest = revisionPromptDigest(row, message);
+    if (digest) {
+      if (digest === options.deliveryInputDigest && ++anchors > 1) return [];
+      active = digest === options.deliveryInputDigest && at <= denied;
+      pending.clear();
+      continue;
+    }
+    if (!active || at > denied + denialTimestampToleranceMs || !Array.isArray(message.content)) continue;
+    for (const value of message.content) {
+      const block = transcriptObject(value);
+      if (!block) continue;
+      if (row.type === "assistant" && message.role === "assistant" && block.type === "tool_use" &&
+        block.name === "mcp__ans__submit_document_revision" && typeof block.id === "string" &&
+        typeof row.uuid === "string" && nativeSessionIdPattern.test(row.uuid)) {
+        const input = transcriptObject(block.input);
+        if (!input || Object.keys(input).length !== 1 || typeof input.content !== "string" ||
+          !input.content.trim() || input.content.includes("\0") || Buffer.byteLength(input.content) > revisionDraftLimit) continue;
+        if (observed.has(block.id) || observed.size >= revisionRejectionLimit * 2) return [];
+        observed.add(block.id);
+        pending.set(block.id, { assistant: row.uuid, content: input.content, at });
+      }
+      if (row.type !== "user" || message.role !== "user" || block.type !== "tool_result" || typeof block.tool_use_id !== "string") continue;
+      const toolUseId = block.tool_use_id;
+      const tool = pending.get(toolUseId);
+      if (!tool || row.sourceToolAssistantUUID !== tool.assistant || at < tool.at) continue;
+      pending.delete(toolUseId);
+      if (block.is_error !== true || block.content !== revisionRejectionText) continue;
+      matchedHostDenial ||= Math.abs(at - denied) <= denialTimestampToleranceMs;
+      if (results.length < revisionRejectionLimit) results.push({ nativeSessionId: sessionId, toolUseId, content: tool.content, rejectionText: revisionRejectionText });
+    }
+  }
+  return anchors === 1 && matchedHostDenial ? results : [];
+}
+
+/** Read only a settled legacy revision rejection from the indexed, isolated Claude session. */
+export async function readRuntimeDocumentRevisionRejections(options: RuntimeDocumentRevisionRejectionOptions): Promise<RevisionRejection[]> {
+  const ended = Date.parse(options.endedAt);
+  const denied = Date.parse(options.deniedAt);
+  if (options.runtime !== "claude" || !/^[0-9a-f]{64}$/.test(options.deliveryInputDigest) ||
+    !Number.isFinite(ended) || !Number.isFinite(denied) || denied > ended) return [];
+  const store = createRuntimeSessionStore(options);
+  const sessionId = (await store.readLatest())?.nativeSessionId;
+  if (!sessionId || !nativeSessionIdPattern.test(sessionId)) return [];
+  const file = await locateClaudeTranscript(store.nativeDirectory, sessionId);
+  if (!file) return [];
+  await checkDirectoryChain(path.parse(file).root, path.dirname(file));
+  const bytes = await readClaudeTranscript(file, revisionTranscriptLimit);
+  await checkDirectoryChain(path.parse(file).root, path.dirname(file));
+  if ((await store.readLatest())?.nativeSessionId !== sessionId) return [];
+  return revisionRejections(bytes, sessionId, options);
 }
 
 /** Attest the same planned host path as a real session without preparing or exposing it. */

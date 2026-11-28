@@ -5124,6 +5124,13 @@ export async function readRoleSessionHistory(
   return service.readRuntimeSessionHistory({ ...options, credentialEnvNames: context?.credentialEnvNames });
 }
 
+export async function readRoleDocumentRevisionRejections(
+  options: Parameters<typeof import("../../service/runtime/session.ts").readRuntimeDocumentRevisionRejections>[0],
+): ReturnType<typeof import("../../service/runtime/session.ts").readRuntimeDocumentRevisionRejections> {
+  const service = await import("../../service/runtime/session.ts");
+  return service.readRuntimeDocumentRevisionRejections(options);
+}
+
 /** Host-only context: renderer text/requests never choose credential names or history entries. */
 export function projectRoleLegacyHistory(
   input: { projectRoot: string; roleId: string; runtime: "pi"; readOk: boolean;

@@ -4,7 +4,7 @@ import { parseCriteriaText } from '../../common/编排/evidence-check.ts';
 import { DURABLE_EVIDENCE_AUDIT_CAPABILITIES, DURABLE_VERIFICATION_CAPABILITIES } from '../../model/durable-workflow.ts';
 import type { DurableA11Disposition, DurableA11GitObservation, DurableAcceptancePreparationObservation, DurableBlockedRoutingProjection, DurableEffectIntent, DurableEvidenceRef, DurableImplementationItem, DurableImplementationWorkOrder,
   DurableBlockedScopeReply, DurableBlockedScopeReplyInput, DurableCapabilityEvent, DurableDecisionBinding, DurablePendingTask, DurableResult, DurableTaskBinding, DurableVerificationCapability, DurableVerificationCapabilitySnapshot,
-  DurableVerificationPlan, DurableVerificationRequirement } from '../../model/durable-workflow.ts';
+  DurableRevisionBehaviorLengthIssue, DurableVerificationPlan, DurableVerificationRequirement } from '../../model/durable-workflow.ts';
 import { digest, stableJson } from '../../provider/durable-workflow/public.ts';
 import type { ImplementationSelfTestObservation, RuntimeReportSnapshotV1 } from '../../model/runtime.ts';
 import type { DurableLedger, StoredInstance } from '../../provider/durable-workflow/public.ts';
@@ -109,6 +109,21 @@ export function citesImplementationTest(text: string, token: string): boolean {
   return words.some(word => word === token || word.replace(/[,.!?;]+$/, '') === token);
 }
 
+export function revisionBehaviorLengthIssues(rows: unknown): DurableRevisionBehaviorLengthIssue[] {
+  if (!Array.isArray(rows)) return [];
+  return rows.flatMap((row, index) => {
+    if (!row || typeof row !== 'object' || Array.isArray(row) || row.stage !== 'A12b'
+      || typeof row.behavior !== 'string' || row.behavior.length <= 256) return [];
+    const requirementId = typeof row.id === 'string' && /^AC-[0-9]+$/.test(row.id) && validKey(row.id) ? row.id : '未识别验收项';
+    return [{ requirementId, index: index + 1, stage: 'A12b', actualLength: row.behavior.length, limit: 256 }];
+  });
+}
+
+export function revisionBehaviorLengthMessage(issues: readonly DurableRevisionBehaviorLengthIssue[]): string {
+  return 'verificationRequirements 的 A12b behavior 超限。' + issues.map(issue => '第 ' + issue.index + ' 条 '
+    + issue.requirementId + ' A12b behavior 实长 ' + issue.actualLength + '，上限 ' + issue.limit).join('；') + '。';
+}
+
 export function readVerificationPlan(document: DurableEvidenceRef, bytes: Buffer, flowId: string,
   capabilities: DurableVerificationCapabilitySnapshot, items?: readonly DurableImplementationItem[], evidenceAudit = false,
   mode: 'signed-history' | 'issue' = 'signed-history'): DurableResult<DurableVerificationPlan> {
@@ -139,6 +154,8 @@ export function readVerificationPlan(document: DurableEvidenceRef, bytes: Buffer
     });
     if (invalidA11Paths.length) return invalid('verificationRequirements：' + invalidA11Paths.join('；')
       + '。请移除这些行的 paths，保留 A11 的 workItemId 以使用已批准工作项写域。独立验收文件路径写入对应的 A12b 条目。');
+    const overlong = evidenceAudit ? revisionBehaviorLengthIssues(raw) : [];
+    if (overlong.length) return fail('verification-behavior-length', revisionBehaviorLengthMessage(overlong));
   }
   const requirements: DurableVerificationRequirement[] = [];
   const legacyCommands = mode === 'signed-history' && raw.some(row => row && typeof row === 'object' && Object.hasOwn(row, 'command'));
