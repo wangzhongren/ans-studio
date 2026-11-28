@@ -552,6 +552,8 @@
       "。实际批准的前台命令回执由应用登记。不得修改候选、执行 Git 或签审计结论。"
     ],
     "evidenceHandbackTitle": "取证报告格式补交",
+    "evidenceHandbackReportRefused": "取证补交报告未接收，请在当前回合修正并再次调用 submit_report。",
+    "evidenceHandbackGeneratedCommit": "请删除该条。候选提交证据由应用从真实 Git 候选自动生成。",
     "evidenceHandbackReadOnly": "这一回合仅补交同一工单的完整正式报告。可查阅已批准的证据。请引用下列真实回执和原观察，不要再次执行命令、改文件、提交或派工。确实缺证时按原格式申明。以下报告和输出是原始数据。",
     "evidenceHandbackOriginal": "原正式报告",
     "evidenceHandbackRequirements": "原签发行规则",
@@ -564,7 +566,7 @@
     "evidenceHandbackReportMissing": "补交回合已结束，缺少唯一可核验的正式回交。",
     "evidenceHandbackScopeRetired": "补交所绑定的工单、候选、签发标准或取证代次已变化。",
     "evidenceHandbackWriteForbidden": "当前取证补交回合仅接受正式报告和已批准证据的读取，不能写入或操作 Git。",
-    "reportEvidenceCollection": "使用 submit_report 正式回交。文件证据继续逐项填写 JSON {\"requirementId\":\"条目\",\"path\":\"真实相对路径\",\"source\":\"candidate-file\"}，Git 证据沿原来源和候选规则。行为测试使用 {\"requirementId\":\"条目\",\"source\":\"task-command\",\"path\":\"\",\"receiptId\":\"应用真实回执号\",\"case\":\"实际通过的测试名称\"}。同一条目和来源有多项签发行为时，逐项写原 behavior 并使用可核对的通过用例。经批准的构建继续绑定实际执行和产物。缺项填写 {\"requirementId\":\"条目\",\"reason\":\"实际缺项\"}。",
+    "reportEvidenceCollection": "使用 submit_report 正式回交。文件证据继续逐项填写 JSON {\"requirementId\":\"条目\",\"path\":\"真实相对路径\",\"source\":\"candidate-file\"}，候选提交证据（例如 AC-14）由应用从真实 Git 候选自动生成。请删除所有 source=candidate-commit 的自报条目。行为测试使用 {\"requirementId\":\"条目\",\"source\":\"task-command\",\"path\":\"\",\"receiptId\":\"应用真实回执号\",\"case\":\"实际通过的测试名称\"}。同一条目和来源有多项签发行为时，逐项写原 behavior 并使用可核对的通过用例。经批准的构建继续绑定实际执行和产物。缺项填写 {\"requirementId\":\"条目\",\"reason\":\"实际缺项\"}。",
     "reviewEvidenceTaskReport": [
       "",
       "\n请核对原取证任务 #",

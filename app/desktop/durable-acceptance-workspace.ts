@@ -8,9 +8,12 @@ import type {
   DurableAcceptanceWorkspaceEvidenceReceipt, DurableAcceptanceWorkspaceProjection, DurableAcceptanceWorkspaceRunReceipt, DurableEffectIntent, DurableEvidenceRef,
   DurableEvidenceCollectionArtifact, DurableEvidenceCollectionMissing, DurablePendingTask, DurableProjection, DurableResult, DurableTaskBinding,
 } from "../../src/model/durable-workflow.ts";
+import { EVIDENCE_HANDBACK_MODEL_PREFIX, evidenceHandbackModelKey } from "../../src/model/durable-workflow.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, type DesktopDurableWorkflow } from "./durable-workflow.ts";
 import { prepareAcceptanceEnvironmentDispatch, type VerifiedAcceptanceDependencyProof } from "./durable-acceptance-environment.ts";
-import { blockedScopeReplyDeliveryCurrent, workflowTaskEffectMatches } from "./durable-workflow-a.ts";
+import { blockedScopeReplyDeliveryCurrent, graphTurn, workflowTaskBindingMatches, workflowTaskEffectMatches } from "./durable-workflow-a.ts";
+import type { ReportHandbackMetadata, ReportHandbackPayload } from "../../src/model/runtime.ts";
+import type { LiveSession } from "./session/contracts/session-types.ts";
 import type { SessionManagerDeps } from "./session/contracts/deps.ts";
 import {
   inspectAcceptanceDependencies, readAcceptanceEnvironmentGit, readAcceptanceWorkspaceCandidate,
@@ -641,6 +644,11 @@ export function diagnoseCollectionEvidence(references: readonly string[]): {
     }
     const fields = row as Record<string, unknown>;
     const { requirementId, path, source, receiptId, reason, case: testCase, behavior } = fields;
+    if (source === "candidate-commit") {
+      const id = typeof requirementId === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(requirementId) ? requirementId + " 的 " : "";
+      diagnostics.push({ index, reason: id + "source=candidate-commit。" + roleText.pathA.evidenceHandbackGeneratedCommit });
+      continue;
+    }
     const problems: string[] = [];
     const validId = typeof requirementId === "string" && !!requirementId.trim();
     if (!validId) problems.push("requirementId 必须为非空字符串");
@@ -687,6 +695,45 @@ export function readCollectionEvidence(references: readonly string[]): {
 } | undefined {
   const { artifacts, missing, diagnostics } = diagnoseCollectionEvidence(references);
   return diagnostics.length ? undefined : { artifacts, missing };
+}
+
+export function desktopEvidenceHandbackReportValidator(durable: DesktopDurableWorkflow, session: () => LiveSession | undefined,
+  task: DurablePendingTask, selectionId: () => string | undefined) {
+  const readTurn = graphTurn(durable, session);
+  return async (report: ReportHandbackPayload, metadata: ReportHandbackMetadata | undefined): Promise<string | undefined> => {
+    const entry = session();
+    const origin = entry?.origins.running;
+    const delivery = entry && durable.delivery(entry.projectRoot, origin?.clientMessageId);
+    if (!delivery?.intent.key.startsWith(EVIDENCE_HANDBACK_MODEL_PREFIX)) return;
+    const stale = roleText.pathA.evidenceHandbackScopeRetired;
+    const selected = selectionId();
+    if (!task.evidenceWorkOrder || !selected || delivery.selectionId !== selected || !entry || !origin?.turnId
+      || metadata?.turnId !== origin.turnId || metadata.roleId !== entry.roleId || metadata.runtime !== entry.runtime
+      || task.roleId !== entry.roleId || task.taskId !== entry.assignedTaskId || origin.taskId !== task.taskId
+      || !workflowTaskBindingMatches(delivery.intent.task, task.task)) return stale;
+    const live = await readTurn();
+    const handback = live?.view.evidenceCollectionHandback;
+    if (!live || live.delivery !== delivery || !handback || handback.state !== "pending"
+      || handback.runtime !== entry.runtime || !workflowTaskBindingMatches(handback.task, task.task)
+      || delivery.intent.key !== evidenceHandbackModelKey(task.taskId, handback.basis.generation)) return stale;
+
+    const store = await durable.store();
+    const effect = store.listEffects(live.view.ref, "model-send").find(row =>
+      row.intent.key === delivery.intent.key && row.state === "succeeded" && workflowTaskEffectMatches(row, task)
+      && row.intent.expected?.evidenceHandbackKey === handback.key && row.intent.expected.runtime === entry.runtime
+      && row.intent.expected.roleId === entry.roleId
+      && row.result?.outcome === "succeeded" && row.result.key === row.intent.key && row.result.token === row.token
+      && row.result.result?.turnId === metadata.turnId);
+    if (!effect || store.evidenceAuditAccess(live.view.ref, task.task) !== "collect") return stale;
+    const verified = await store.verifyEvidenceCollectionHandback(live.view.ref, task.task, handback.key);
+    const active = store.lookup(live.view.ref)?.evidenceCollectionHandback;
+    if (!live.current() || selectionId() !== selected || active?.key !== handback.key || active.state !== "pending") return stale;
+    if (!verified.ok) return verified.message;
+
+    const { diagnostics } = diagnoseCollectionEvidence(report.evidence ?? []);
+    if (diagnostics.length) return [roleText.pathA.evidenceHandbackReportRefused,
+      ...diagnostics.map(({ index, reason }) => "第 " + index + " 条：" + reason)].join("\n");
+  };
 }
 
 export function evidenceAuditInstructions(view: DurableProjection): string {

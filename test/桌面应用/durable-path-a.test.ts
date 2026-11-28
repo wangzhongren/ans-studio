@@ -8,7 +8,7 @@ import { stringify } from "yaml";
 import { A11_ISOLATED_RETEST_OPTION, createCustomerInputChannel, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS,
   type DurableCustomerAnswer, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../app/desktop/durable-document-revision.ts";
-import { diagnoseCollectionEvidence, readCollectionEvidence } from "../../app/desktop/durable-acceptance-workspace.ts";
+import { desktopEvidenceHandbackReportValidator, diagnoseCollectionEvidence, readCollectionEvidence } from "../../app/desktop/durable-acceptance-workspace.ts";
 import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, openWorkflowBlockedScopeReply, preflightDesktopA11RetestDelivery, presentBlockedScopeCard,
   verificationAssessmentPrompt, verificationStandardPrompt } from "../../app/desktop/durable-blocked-routing.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, DesktopDurableWorkflow, durableHash, durableTaskId, recordWorkflowNotice } from "../../app/desktop/durable-workflow.ts";
@@ -1299,6 +1299,7 @@ test("v10 same-candidate evidence retries retain the original approved productio
       case: "locks the opened route", behavior: "打开路线后锁定", argv: ["node", "--test", approvedTest] }] } });
   assert.match(caption, /"receiptId":"actual-receipt","case":"locks the opened route","behavior":"打开路线后锁定"/);
   assert.doesNotMatch(caption, /engine\.test\.mjs/);
+  assert.match(caption, /候选提交证据.*由应用从真实 Git 候选自动生成/);
   const command = ["node", "--test", "src/"];
   let view: DurableProjection = { ref, schema: 2, projectRoot: root, definitionName: "Path A", stepId: "implement", stepName: "A11", attempt: 2,
     action: "operations-implementation", status: "waiting", engine: "healthy", pendingFacts: 0, metadata: { runtime: "claude" },
@@ -1406,6 +1407,81 @@ test("collector correction can rebind a persisted queue and denies writes throug
   const commit = await claims.claimTaskGit({ kind: "task-commit", key: "extra-commit", expected: {} });
   assert.equal(!write.ok && write.code, "workflow-evidence-handback-readonly");
   assert.equal(!commit.ok && commit.code, "workflow-evidence-handback-readonly");
+});
+
+test("tool admission describes all malformed rows only in the exact live collector correction", async () => {
+  const projectRoot = path.join(os.tmpdir(), "ans-evidence-report-admission");
+  const ref = { projectId: "project", instanceId: "dw-evidence-report-admission", definitionId: "path-a", definitionVersion: 11,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const task: DurableTaskBinding = { taskId: "dw-collector", roleId: "acceptance-evidence-collector", parentTaskId: "dw-convener",
+    stage: "A11", stageAttempt: 1, executionAttempt: 1 };
+  const parentTask = { ...task, taskId: task.parentTaskId, roleId: "convener", parentTaskId: ref.instanceId };
+  const basis = { branch: "game-candidate", candidateOid: "b".repeat(40), standard: { path: "docs/quality/game-criteria-v1.md", sha256: "c".repeat(64) },
+    generation: 1, approvalDigest: "d".repeat(64) };
+  const order: DurableEvidenceWorkOrder = { task, parentTask, basis, requirementIds: ["AC-14"], writePaths: [] };
+  const pending: DurablePendingTask = { task, taskId: task.taskId, roleId: task.roleId, stepId: "implement", attempt: 1, flowId: "game",
+    capability: "operations-implementation", state: "pending", evidenceWorkOrder: order,
+    dispatch: { actor: "application", flowId: "game", text: "Original evidence collection" } };
+  const handbackKey = "persisted-correction-binding";
+  const originalReport = { path: "ans-evidence/" + "e".repeat(64), sha256: "e".repeat(64) };
+  const view: DurableProjection = { ref, schema: 2, definitionName: "Path A", projectRoot, stepId: pending.stepId, stepName: "A11", attempt: 1,
+    status: "waiting", engine: "healthy", pendingFacts: 0, metadata: { runtime: "pi" }, flowId: "game", pendingTasks: [pending],
+    evidenceCollectionHandback: { state: "pending", key: handbackKey, task, parentTask, basis, originalEffectKey: "model:" + task.taskId,
+      originalReportKey: "report:original", originalReport, originalTurnId: "original-turn", runtime: "pi",
+      diagnostics: [{ index: 1, reason: "Original malformed row." }], executionKeys: [] } };
+  const turnId = "real-correction-turn";
+  const metadata = { roleId: task.roleId, runtime: "pi" as const, turnId };
+  const controller = new AbortController();
+  const session = { projectRoot, roleId: task.roleId, runtime: metadata.runtime, busy: true, assignedTaskId: task.taskId,
+    origins: { running: { taskId: task.taskId, turnId, clientMessageId: "proof-message" } },
+    interactionState: { turn: { signal: controller.signal }, lifetime: controller } } as unknown as LiveSession;
+  const intent = { key: "model:" + task.taskId, kind: "model-send", stepId: view.stepId, attempt: view.attempt, task,
+    expected: { evidenceHandbackKey: handbackKey, runtime: metadata.runtime, roleId: task.roleId } };
+  const delivery = { ref, intent, roleId: metadata.roleId, runtime: metadata.runtime, selectionId: "original-project" };
+  let selection = delivery.selectionId;
+  let recordedTurn = turnId;
+  let verified = 0;
+  let materialIsCurrent = true;
+  const store = {
+    lookup: () => view,
+    evidenceAuditAccess: () => "collect",
+    listEffects: () => [{ intent, state: "succeeded", token: "trusted",
+      result: { outcome: "succeeded", key: intent.key, token: "trusted", result: { turnId: recordedTurn } } }],
+    verifyEvidenceCollectionHandback: async (candidateRef: typeof ref, candidateTask: DurableTaskBinding, key: string) => {
+      assert.deepEqual([candidateRef, candidateTask, key], [ref, task, handbackKey]);
+      verified++;
+      return materialIsCurrent ? { ok: true, value: true } : { ok: false, code: "candidate-drift", message: "Candidate changed." };
+    },
+  };
+  const durable = { delivery: () => delivery, lookup: async () => view, store: async () => store } as unknown as DesktopDurableWorkflow;
+  const validate = desktopEvidenceHandbackReportValidator(durable, () => session, pending, () => selection);
+  const report = { status: "completed" as const, summary: "Evidence report", evidence: [
+    "src/main.ts",
+    '{"requirementId":"AC-10","source":"candidate-file"}',
+    '{"requirementId":"AC-12","path":"src/main.ts","source":"unknown"}',
+    '{"requirementId":"AC-14","path":"","source":"candidate-commit"}',
+  ] };
+  assert.equal(await validate(report, metadata), undefined, "An initial report follows the first handback path");
+  assert.equal(verified, 0);
+  intent.key = evidenceHandbackModelKey(task.taskId, basis.generation);
+  const message = await validate(report, metadata);
+  assert.match(message ?? "", /当前回合修正并再次调用 submit_report/);
+  assert.deepEqual((message ?? "").split("\n").slice(1).map(line => line.match(/^第 (\d+) 条/)?.[1]), ["1", "2", "3", "4"]);
+  assert.match(message!.split("\n")[4]!, /AC-14.*请删除该条.*候选提交证据由应用从真实 Git 候选自动生成/);
+  assert.equal(await validate({ ...report, evidence: ['{"requirementId":"AC-10","path":"src/main.ts","source":"candidate-file"}'] }, metadata), undefined);
+  assert.equal(verified, 2);
+  for (const wrong of [undefined, { ...metadata, turnId: "late" }, { ...metadata, roleId: "other" }, { ...metadata, runtime: "codex" as const }]) {
+    assert.match(await validate(report, wrong) ?? "", /补交所绑定的工单/);
+  }
+  recordedTurn = "other-runtime-turn";
+  assert.match(await validate(report, metadata) ?? "", /补交所绑定的工单/);
+  recordedTurn = turnId;
+  selection = "replacement-project";
+  assert.match(await validate(report, metadata) ?? "", /补交所绑定的工单/);
+  assert.equal(verified, 2);
+  selection = delivery.selectionId;
+  materialIsCurrent = false;
+  assert.equal(await validate(report, metadata), "Candidate changed.");
 });
 
 test("A11 keeps one write lane and resumes the same operations parent from child facts", async () => {

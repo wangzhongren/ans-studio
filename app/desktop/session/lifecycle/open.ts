@@ -87,6 +87,7 @@ import type { InstallMcpFn, InstallMcpPayload, InstallMcpReceipt, UninstallMcpFn
 import type { AssembleOperatorShellGateOptions, AssembleReadonlyShellGateOptions, RoutineShellPolicy } from "../../../../src/pipeline/orchestration/shell-arming.ts";
 import type { AcceptanceReportDisplayV1, DesktopCustomerInputFn, ChiefDecisionBasis, ChiefDecisionHost } from "../../customer-input.ts";
 import { durableChiefDecisionExecutor, executeChiefDecision } from "../../durable-workflow.ts";
+import { desktopEvidenceHandbackReportValidator } from "../../durable-acceptance-workspace.ts";
 import { loadEffectiveConfig as defaultLoadEffectiveConfig, type ConfigSourceKind, type LoadConfigOptions, type LoadedConfig } from "../../../../src/common/shared/config-loader.ts";
 import { RUNTIME_KINDS, type RuntimeKind } from "../../../../src/common/shared/runtime-shared.ts";
 import { buildEffectiveProjectConfig } from "../../project.ts";
@@ -1090,6 +1091,8 @@ export class LifecycleOpen {
         return live.current() && isRegistered() && store.listEffects(live.view.ref, "model-send").some(row =>
           row.intent.key === live.delivery.intent.key && row.state === "succeeded" && row.result?.result?.turnId === live.source.originId);
       });
+      const validateTaskReport = evidenceAuditAccess === "collect" && durable && evidenceTask
+        ? desktopEvidenceHandbackReportValidator(durable, getGraphSession, evidenceTask, selectionId) : undefined;
       const observeCollection = evidenceAuditAccess === "collect" && durable
         ? observeEvidenceCollectionExecution(durable, getGraphSession, selectionId) : undefined;
       const evidenceCommandGuard = observeCollection && durable
@@ -1143,6 +1146,7 @@ export class LifecycleOpen {
           ...(observeAcceptanceEnvironmentShell ? { observeAcceptanceEnvironmentShell } : {}),
           ...(observeCollection || observeSelfTest ? { observeImplementationSelfTest: observeCollection ?? observeSelfTest } : {}),
           ...(evidenceAuditAccess && evidenceAuditIsCurrent ? { evidenceAuditAccess, evidenceAuditIsCurrent } : {}),
+          ...(validateTaskReport ? { validateTaskReport } : {}),
           ...(evidenceReadPaths ? { evidenceAuditReadPaths: evidenceReadPaths } : {}),
           ...(evidenceAuditAccess === "audit" && evidenceTask?.reviewWritePath ? { evidenceAuditReportPath: evidenceTask.reviewWritePath } : {}),
           ...(evidenceAuditAccess === "collect" && evidenceTask?.evidenceWorkOrder

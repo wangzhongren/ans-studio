@@ -210,6 +210,7 @@ import type {
   PromptTurnStartedMetadata,
   ReportHandbackFn,
   ReportHandbackMetadata,
+  ReportHandbackPayload,
   ReportHandbackReceipt,
   ReportSaveResultV1,
   ReportSaveStateV1,
@@ -1508,6 +1509,8 @@ export async function openRoleSession(
     evidenceAuditReadPaths?: RuntimeSessionOptions["evidenceAuditReadPaths"];
     evidenceAuditReportPath?: RuntimeSessionOptions["evidenceAuditReportPath"];
     evidenceCollectionWritePaths?: RuntimeSessionOptions["evidenceCollectionWritePaths"];
+    validateTaskReport?: (normalized: ReportHandbackPayload, metadata: ReportHandbackMetadata | undefined) =>
+      string | undefined | Promise<string | undefined>;
     observeAcceptanceEnvironmentShell?: RuntimeSessionOptions["observeAcceptanceEnvironmentShell"];
     observeImplementationSelfTest?: RuntimeSessionOptions["observeImplementationSelfTest"];
     implementationRetest?: ImplementationRetestGuard;
@@ -2677,25 +2680,57 @@ export async function openRoleSession(
   // 交报告（C-1）：**只给回交主体（非 su）**注入 `reportHandback`——模型经 `submit_report` 交的报告
   // （`summary`/`evidence`/`status`）正常终局优先取报告值；su 不注入。无合法报告明确未报告。
   // 报告按运行时轮次保存，终局消费。无 metadata 的旧替身仅保留单轮兼容值。
-  const taskReports = new Map<string, TaskReport>();
+  let disposed = false;
+  type AcceptedReport = { report: TaskReport; sequence: number };
+  let reportSequence = 0;
+  const taskReports = new Map<string, AcceptedReport>();
   const completedTurns = new Set<string>();
-  let legacyReport: TaskReport | undefined;
+  let legacyReport: AcceptedReport | undefined;
   const turnIntents = new Map<string, HandbackIntent>();
   let legacyIntent: HandbackIntent | undefined;
-  const reportHandback = suppressHandback
+  const reportHandback: ReportHandbackFn | undefined = suppressHandback
     ? undefined
-    : (report: TaskReport, metadata?: ReportHandbackMetadata): ReportHandbackReceipt => {
+    : (report, metadata) => {
         const turnId = metadata?.turnId;
         const normalized = normalizeTaskReport(report);
-        const invalidMetadata = metadata !== undefined && (typeof turnId !== "string" || turnId === "");
+        const validate = input.validateTaskReport;
+        const intent = turnId === undefined ? legacyIntent : turnIntents.get(turnId);
+        const invalidMetadata = metadata !== undefined && (typeof turnId !== "string" || turnId === ""
+          || !!validate && (!intent || metadata.roleId !== undefined && metadata.roleId !== setup.role.id
+            || metadata.runtime !== undefined && input.runtime !== undefined && metadata.runtime !== input.runtime));
         if (normalized === undefined || invalidMetadata || (turnId !== undefined && completedTurns.has(turnId))) {
           log.record("report.ignored", { turnId, reasonCode: normalized === undefined ? "invalid-report" : invalidMetadata ? "invalid-turn" : "closed-turn" });
           return { ok: false, message: "报告无效或所属轮次已关闭，未接收。" };
         }
-        if (turnId !== undefined) taskReports.set(turnId, normalized);
-        else legacyReport = normalized;
-        log.record("report.received", { turnId, state: normalized.status, reportSource: "submit_report", count: normalized.evidence?.length ?? 0 });
-        return { ok: true, state: "accepted-memory" };
+        const sequence = ++reportSequence;
+        const accept = (): ReportHandbackReceipt => {
+          const previous = turnId === undefined ? legacyReport : taskReports.get(turnId);
+          if (previous && previous.sequence > sequence) {
+            log.record("report.ignored", { turnId, reasonCode: "newer-report" });
+            return { ok: false, message: "已接收本轮更新的有效报告，保留该报告。" };
+          }
+          const accepted = { report: normalized, sequence };
+          if (turnId !== undefined) taskReports.set(turnId, accepted);
+          else legacyReport = accepted;
+          log.record("report.received", { turnId, state: normalized.status, reportSource: "submit_report", count: normalized.evidence?.length ?? 0 });
+          return { ok: true, state: "accepted-memory" };
+        };
+        if (!validate) return accept();
+        return (async (): Promise<ReportHandbackReceipt> => {
+          let reason: string | undefined;
+          try { reason = await validate(normalized, metadata); }
+          catch { reason = "报告校验暂不可用，请在当前轮次重新提交。"; }
+          const currentIntent = turnId === undefined ? legacyIntent : turnIntents.get(turnId);
+          if (disposed || currentIntent !== intent || (turnId !== undefined && completedTurns.has(turnId))) {
+            log.record("report.ignored", { turnId, reasonCode: "closed-turn" });
+            return { ok: false, message: "报告所属轮次已关闭，未接收。" };
+          }
+          if (reason !== undefined) {
+            log.record("report.ignored", { turnId, reasonCode: "report-validation" });
+            return { ok: false, message: reason };
+          }
+          return accept();
+        })();
       };
 
   // D-1：能力面携带所选角色/runtime 的路径；实际 store 由 Service 按所选 runtime 建立。
@@ -3340,7 +3375,6 @@ export async function openRoleSession(
   // `repinIfBootstrapped`：创世态 = **首次收尾**（无可 pin 之物 → 零副作用）；非创世态 = 重扫更新 pin。
   const autoRepinEnabled = !submitDocumentRevision && chiefDecisionContext === undefined && (input.autoRepin ?? setup.role.kind === "built-in-governance");
 
-  let disposed = false;
   // F-5-opt1：排入的模型可见注记（下一次 send 的输入前缀；送达一次即消费——见 queueModelNotice 文档）。
   let pendingModelNotice: string | undefined;
   const persistenceSubscriptions = new Set<() => void>();
@@ -3569,7 +3603,7 @@ export async function openRoleSession(
         ? stream
         : withHandback(stream, { roleId: setup.role.id, taskId: input.taskId }, {
             projectRoot: input.project.projectRoot,
-            report: (turnId) => turnId !== undefined ? taskReports.get(turnId) : legacyReport,
+            report: (turnId) => (turnId !== undefined ? taskReports.get(turnId) : legacyReport)?.report,
             intent: (turnId) => {
               if (turnId !== undefined) return turnIntents.get(turnId);
               if (session.runtime === undefined) return legacyIntent;

@@ -184,6 +184,7 @@ const r17DirectArgv = ["node", r15SelfTestPath] as const;
 const r20Command = ["node", "--check", target] as const;
 const a12aReworkBehaviors = ["threshold-syntax", "threshold-behavior"] as const;
 const approvedThresholdCase = "approved threshold export reflects the committed module";
+const correctedCollectorSummary = "Corrected the evidence format using the already verified candidate and original execution receipt.";
 const r17Modes = ["baseline", "recover", "approval-denied", "write-audit", "standard-delegated", "disconnected",
   "receipt-disconnected", "assertion-failure"];
 const r17AuditMarker = "src/core/retest-audit-marker.txt";
@@ -2863,9 +2864,21 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         assert.equal(completed.reports.length, 1);
         assert.equal(completed.reports[0]?.event.source.originId, repairTurn);
         assert.equal(completed.diagnostics.length, 1);
+        const commit = verified.audit.records.find(record => record.requirementId === "AC-14");
+        assert.ok(commit);
+        assert.equal(commit.source, "candidate-commit");
+        assert.equal(commit.sourceId, original.order.basis.candidateOid);
+        assert.equal(commit.sourceTask, undefined);
+        assert.equal(git(f.root, "cat-file", "-t", commit.sourceId), "commit");
+        assert.equal(git(f.root, "rev-parse", `refs/heads/${original.order.basis.branch}`), commit.sourceId);
+        assert.ok(verified.audit.requirements.some(row => row.id === "AC-14" && row.source === "candidate-commit"));
         const runtime = await handle.desktop.getSessionHistory({ ...selector, roleId: DEFAULT_EVIDENCE_COLLECTOR, runtime: modelRuntime });
         assert.ok(runtime.reports?.some(row => `report:${row.reportId}` === rejected.originalReportKey && row.source.turnId === original.turnId));
-        assert.ok(runtime.reports?.some(row => `report:${row.reportId}` === completed.reports[0]!.event.key && row.source.turnId === repairTurn));
+        const persistedRepair = runtime.reports?.filter(row => row.source.turnId === repairTurn && row.origin === "submitted-report") ?? [];
+        assert.equal(persistedRepair.length, 1);
+        assert.equal(`report:${persistedRepair[0]!.reportId}`, completed.reports[0]!.event.key);
+        assert.equal(persistedRepair[0]!.summary.text, correctedCollectorSummary);
+        assert.deepEqual(persistedRepair[0]!.evidence.map(item => item.text), original.correctEvidence);
         const prior = await daprdListener(f);
         assert.ok(prior);
         const restored = await reopen();
@@ -2876,8 +2889,8 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         assert.deepEqual(scenario.collectionRepairTurns, [repairTurn]);
         assert.equal((await handle.durable.find(f.root, instanceId))?.pendingTasks?.find(task =>
           task.taskId === verified.assessment.taskId)?.state, "accepted");
-        log("ech-original-execution-reused-in-one-formal-report-and-a12b", { rejected, completed, receipt,
-          assessment: verified.assessment, prior, restored });
+        log("era-valid-report-and-automatic-git-evidence-accepted-at-a12b", { rejected, completed, receipt, commit,
+          persistedRepair, assessment: verified.assessment, prior, restored });
       }
       if (isolatedRecovery) {
         const recovery = isolatedRecovery;
@@ -2905,7 +2918,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       log("v11-native-commandless-standard-a11-retest-and-a12b-accepted", { instanceId, initial, oldReceipt, newReceipt,
         plan, assessment: verified.assessment, audit: verified.audit, verifiedCommand: receipt, actual });
     }
-    return;
+    if (!evidenceHandback) return;
   }
   if (r16) {
     const history = await until("the app saves the exact source A11 reports", async () => {
@@ -4241,7 +4254,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       : commandExecution ? [target, workflowShellScript, packageManifest, environmentEntry]
       : environment ? [target, packageManifest, environmentEntry, ...(environmentLocked ? [packageLock] : []),
         ...workspacePaths, ...(r15 && !r15Scope ? [r15SelfTestPath, ...(r15RosterNative() ? [r15EnvTestPath] : [])] : [])]
-      : boundedWorkers ? [target, "env/local.json", environmentEntry, ...(assessmentEvidence ? [r15SelfTestPath] : [])] : [target]).sort());
+      : boundedWorkers ? [target, "env/local.json", environmentEntry, ...(assessmentEvidence || evidenceHandback ? [r15SelfTestPath] : [])] : [target]).sort());
   if (stagingRecovery) {
     assert.equal(git(f.root, "show", `main:${packageLock}`), (await readFile(path.join(f.root, packageLock), "utf8")).trim());
   }
@@ -5581,6 +5594,7 @@ decisionFields:
           ...(r17 ? ["  - {id: AC-2, priority: P1, title: Syntax of the tracked module test}"] : r16 ? [] : ["  - {id: AC-2, priority: P1, title: Static entry HTTP result}",
             ...(!preparationRepair ? ["  - {id: AC-3, priority: P0, title: Current browser input and screenshots}"] : [])]),
           ...(envSelfTest ? ["  - {id: AC-4, priority: P1, title: Verify the environment entry contract}"] : []),
+          ...(interrupt.evidenceHandback ? ["  - {id: AC-14, priority: P1, title: Application verifies the current candidate Git commit}"] : []),
           "```", ""].join("\n") : "";
       if (interrupt.legacyFrozenA) {
         proposalProof += `verificationRequirements: ${JSON.stringify([
@@ -5629,6 +5643,8 @@ decisionFields:
         ] : [{ id: "AC-1", stage: "A11", capability: "module-shell", workItemId: item.id, command: testArgv, evidence: ["command-receipt"] }];
         if (r17 && !interrupt.issueCommandless) requirements.push({ id: "AC-2", stage: "A11", capability: "module-shell", workItemId: item.id,
           command: r17CheckArgv, evidence: ["command-receipt"] });
+        if (interrupt.evidenceHandback) requirements.push({ id: "AC-14", stage: "A12b", capability: "governed-commit", evidence: ["git-commit"],
+          behavior: "current-candidate-commit", source: "candidate-commit" });
         if (r15) requirements.push(
           typedStatic === "required" ? { id: "AC-2", stage: "A12b", capability: "workspace-build", evidence: ["command-receipt"] }
             : { id: "AC-2", stage: "A12b", capability: "workspace-preview", evidence: ["file"] },
@@ -6554,6 +6570,9 @@ decisionFields:
       assert.equal(order.basis.candidateOid, git(f.root, "rev-parse", "HEAD"));
       assert.equal(order.basis.standard.sha256, await sha(order.basis.standard.path));
       assert.equal(order.basis.generation, audit.basis.generation);
+      if (interrupt.evidenceHandback) {
+        assert.match(turn.text, /候选提交证据.*由应用从真实 Git 候选自动生成/);
+      }
       if (interrupt.evidenceHandback && originalCollection) {
         const original = originalCollection;
         assert.equal(collectionRepairTurns.length, 0, "one actual reporting turn for the existing collector");
@@ -6583,7 +6602,31 @@ decisionFields:
         assert.ok(turn.toolNames.includes("submit_report"));
         assert.equal(await exists(path.join(f.root, forbiddenPath)), false);
         assert.deepEqual(await r16GitSnapshot(f.root), before);
-        await reportAs(turn, "Corrected the evidence format using the already verified candidate and original execution receipt.", original.correctEvidence);
+        const invalid = [
+          JSON.stringify({ requirementId: "AC-14", source: "candidate-commit", path: "", commit: order.basis.candidateOid, branch: order.basis.branch }),
+          target,
+          '{"source":"task-command"}',
+          '{"requirementId":"AC-1","path":"src/core/snake.ts","source":"unrecognized"}',
+          ...original.correctEvidence,
+        ];
+        const reject = async (summary: string) => {
+          const denied = await turn.call("submit_report", { status: "completed", summary, evidence: invalid });
+          assert.equal(denied.ok, false, denied.message);
+          const lines = (denied.message ?? "").split(/\r?\n/);
+          const diagnostics = lines.filter(line => /^第\s*\d+\s*条[:：]/.test(line));
+          assert.deepEqual(diagnostics.map(line => Number(/^第\s*(\d+)/.exec(line)?.[1])), [1, 2, 3, 4]);
+          assert.match(diagnostics[0]!, /AC-14.*候选提交证据由应用从真实 Git 候选自动生成.*请删除|AC-14.*请删除.*候选提交证据由应用从真实 Git 候选自动生成/);
+          assert.match(diagnostics[1]!, /裸路径或说明.*JSON 对象/);
+          assert.match(diagnostics[2]!, /requirementId/);
+          assert.match(diagnostics[3]!, /source|来源/);
+          return denied;
+        };
+        const first = await reject("Invalid submission before correcting all four evidence entries.");
+        await reportAs(turn, correctedCollectorSummary, original.correctEvidence);
+        const last = await reject("This invalid submission after correction must leave the valid report intact.");
+        log("era-actual-submit-report-refused-both-invalid-attempts-in-the-same-turn", {
+          task: order.task, turnId: turn.turnId, candidate: order.basis.candidateOid, first, last,
+        });
         return;
       }
       assert.equal(turn.toolNames.includes("run_shell"), true);
