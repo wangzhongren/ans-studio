@@ -7,7 +7,7 @@ import test from "node:test";
 import { stringify } from "yaml";
 import { A11_ISOLATED_RETEST_OPTION, BLOCKED_SCOPE_REPLY_OPTION, createCustomerInputChannel, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS,
   type DurableCustomerAnswer, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
-import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../app/desktop/durable-document-revision.ts";
+import { closeDocumentRevisionCard, isDocumentRevisionTurn, presentDocumentRevisionCard } from "../../app/desktop/durable-document-revision.ts";
 import { desktopEvidenceHandbackReportValidator, diagnoseCollectionEvidence, readCollectionEvidence } from "../../app/desktop/durable-acceptance-workspace.ts";
 import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, openWorkflowBlockedScopeReply, preflightDesktopA11RetestDelivery, presentBlockedScopeCard,
   verificationAssessmentPrompt, verificationStandardPrompt } from "../../app/desktop/durable-blocked-routing.ts";
@@ -18,6 +18,7 @@ import type { SessionManagerDeps } from "../../app/desktop/session/contracts/dep
 import type { ActualDispatchSource, LiveSession } from "../../app/desktop/session/contracts/session-types.ts";
 import { FixedWorkflowRoute, type FixedWorkflowPorts, type FixedWorkflowRefs } from "../../app/desktop/session/fixed-workflow/route.ts";
 import { FixedWorkflowStageDispatch } from "../../app/desktop/session/fixed-workflow/stage-dispatch.ts";
+import { sessionKey } from "../../app/desktop/session/shared/keys.ts";
 import { Handback, type HandbackPorts, type HandbackRefs } from "../../app/desktop/session/handback.ts";
 import { createDesktopTaskGitShellPort, createDurableGraphBaselineGitPort, durableBaselineOrigin, observeA11Git, recoverA11Index,
   verifyDurableGraphBaseline, type A11IndexExpectation, type ClaimDurableTaskGit } from "../../app/desktop/workflow-git.ts";
@@ -2069,6 +2070,16 @@ test("the operator shell hook refuses foreground and background commands only fo
     origin.clientMessageId = clientMessageId;
     assert.deepEqual(hook({ ...request, entry: "run_shell" }), { kind: "pass" });
   }
+  const verifier = { ...task, roleId: "verifier", stage: "A12a" as const, taskId: "same-revision-author", parentTaskId: task.taskId };
+  const formatRetry = { ...registered, roleId: verifier.roleId, assignmentTaskId: verifier.taskId, recoveryDispositionKey: "verified-scope",
+    intent: { ...registered.intent, key: "model:revision-format-retry:original-revision", task: verifier,
+      expected: { revisionFormatRetryOf: "original-author-turn" } } };
+  durable.registerDelivery(projectRoot, "formal-format-retry", formatRetry);
+  live = { ...live, roleId: verifier.roleId, assignedTaskId: verifier.taskId,
+    origins: { running: { ...origin, clientMessageId: "formal-format-retry", taskId: verifier.taskId } } } as LiveSession;
+  for (const entry of ["run_shell", "start_background_task"] as const) {
+    assert.equal(hook({ ...request, roleId: verifier.roleId, entry }).kind, "deny");
+  }
   live = undefined;
   assert.deepEqual(hook({ ...request, entry: "start_background_task" }), { kind: "pass" });
 });
@@ -2222,7 +2233,9 @@ test("evidence disposition renders only the verified continuation and binds its 
   closeBlockedScopeCard(durable, view.projectRoot);
 });
 
-test("review-only evidence compromise keeps the human reply and wakes only the original standard roles", async () => {
+test("review-only evidence compromise keeps the human reply and wakes only the original standard roles", async t => {
+  const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "ans-evidence-standard-review-"));
+  t.after(() => fs.rm(projectRoot, { recursive: true, force: true }));
   const ref = { projectId: "project", instanceId: "evidence-standard-review", definitionId: "path-a", definitionDigest: "a".repeat(64),
     definitionVersion: 11, executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
   const owner: DurableTaskBinding = { taskId: "original-operator", roleId: "convener", parentTaskId: ref.instanceId,
@@ -2240,13 +2253,14 @@ test("review-only evidence compromise keeps the human reply and wakes only the o
     evidenceCompromise: { requirementIds: ["AC-15"], paths: [], reviewOnly: true, reasons: missing },
     options: [{ id: "compromise", label: "申请调整签发要求", impact: "等待原文件批准" }],
     replyRequest: { ...binding, requestId: "human-reply" } };
-  let live: DurableProjection = { ref, schema: 2, projectRoot: path.join(os.tmpdir(), "ans-evidence-standard-review"),
+  let live: DurableProjection = { ref, schema: 2, projectRoot,
     flowId: "racing", pendingTasks: [parent], stepId: "implement", attempt: 2, action: "operations-implementation",
     definitionName: "Path A", stepName: "A11", pendingFacts: 0, metadata: { runtime: "claude" },
     status: "waiting", engine: "healthy", blockedRouting: scope,
     evidenceAudit: { basis: { candidateOid, branch: "ans/task/racing", standard, approvalDigest: scope.governanceDigest, generation: 3 },
       state: "blocked", requirements: [], records: [], missing, writePaths: [] } };
-  const durable = { store: async () => ({ lookup: () => live, listEffects: () => [],
+  let effects: DurableEffectRecord[] = [];
+  const durable = { store: async () => ({ lookup: () => live, listEffects: () => effects,
     decideBlockedScopeChange: async (_ref: typeof ref, decision: NonNullable<typeof scope.decision>) => {
       assert.equal(decision.option, "compromise");
       live = { ...live, blockedRouting: { ...scope, decision } };
@@ -2275,6 +2289,64 @@ test("review-only evidence compromise keeps the human reply and wakes only the o
     assert.equal(evidenceRevisionDispositionKey({ ...live, documentRevision: revision }, verifier.taskId, verifier), binding.requestId);
     assert.equal(evidenceRevisionDispositionKey({ ...live, documentRevision: { ...revision, original: { ...standard, sha256: "0".repeat(64) } } },
       verifier.taskId, verifier), undefined);
+    live = { ...live, documentRevision: revision };
+    const retryKey = "revision-format-retry:" + revision.id;
+    assert.equal(evidenceRevisionDispositionKey(live, retryKey, verifier), binding.requestId);
+    const turnId = "exact-original-verifier-turn";
+    const effectKey = "model:" + verifier.taskId;
+    const token = "original-claim";
+    const original: DurableEffectRecord = { intent: { key: effectKey, kind: "model-send", stepId: live.stepId, attempt: live.attempt,
+      task: verifier, expected: { roleId: verifier.roleId, runtime: "claude" } }, token, state: "succeeded",
+      result: { key: effectKey, token, outcome: "succeeded", evidence: "Actual runtime ACK", result: { turnId } } };
+    const authors = new Map<string, LiveSession>();
+    const pending: Array<{ operationKey?: string; taskId: string; text: string }> = [];
+    const stage = new FixedWorkflowStageDispatch({ sessions: authors, evidence: {} as never }, { durableDecisionExecutor: () => undefined },
+      { durableWorkflow: durable, getRegisteredProjectLifecycle: () => ({ selectionId: "racing" }) } as unknown as SessionManagerDeps, {
+        durableRuntime: () => "claude", emitDeliveryNote: () => {},
+        queueDurablePrompt: async () => assert.fail("Use the original assigned verifier task"),
+        materializeDurableTask: async (_view, input) => { pending.push({ operationKey: input.operationKey, taskId: input.taskId, text: input.details.text }); },
+      });
+    const sync = () => stage.sync.syncBlockedScope(live, "chief", "convener");
+    const ended = (endedTurn: string, status: string) => appendRoleLog(projectRoot, verifier.roleId,
+      { kind: "turn.end", turnId: endedTurn, status, summary: "Verifiable runtime turn outcome" });
+    effects = [original];
+    assert.equal((await ended("another-turn", "completed")).ok, true);
+    await sync();
+    assert.equal(pending.length, 0);
+    assert.equal((await ended(turnId, "aborted")).ok, true);
+    const authorKey = sessionKey(projectRoot, verifier.roleId, "claude");
+    authors.set(authorKey, { busy: true, origins: {} } as LiveSession);
+    await sync();
+    assert.equal(pending.length, 0);
+    authors.delete(authorKey);
+    effects = [{ ...original, state: "unknown", result: undefined }];
+    await sync();
+    assert.equal(pending.length, 0);
+    effects = [original];
+    live = { ...live, documentRevision: { ...revision, status: "blocked", blockedReason: "作者审批已真实拒绝" } };
+    assert.equal(isDocumentRevisionTurn(live, verifier.roleId, verifier.taskId), false);
+    await sync();
+    assert.equal(pending.length, 0);
+    const abandoned = { ...revision, status: "blocked" as const, blockedReason: "修订回合已经结束，尚未通过专用入口提交候选。" };
+    live = { ...live, documentRevision: abandoned };
+    assert.equal(isDocumentRevisionTurn(live, verifier.roleId, verifier.taskId), true);
+    const coldStart = { ...live, documentRevision: { ...abandoned, blockedReason: "原修订回合已经结束，尚未通过专用入口提交候选。" } };
+    assert.equal(isDocumentRevisionTurn(coldStart, verifier.roleId, verifier.taskId), true);
+    assert.equal(isDocumentRevisionTurn(live, verifier.roleId, "different-task"), false);
+    await sync();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]?.taskId, verifier.taskId);
+    assert.equal(pending[0]?.operationKey, retryKey);
+    assert.match(pending[0]?.text ?? "", /一次格式重提.*所有条目都不能含 command.*所有 A11 条目都不得写 paths.*module-inspection.*不重复运行测试/s);
+    const retryIntent = { ...original.intent, key: "model:" + retryKey,
+      expected: { ...original.intent.expected, revisionFormatRetryOf: turnId } };
+    effects = [original, { intent: retryIntent, token: "known-not-started", state: "not-started" }];
+    await sync();
+    assert.equal(pending.length, 1);
+    effects = [original];
+    live = { ...live, documentRevision: { ...revision, candidate: standard } };
+    await sync();
+    assert.equal(pending.length, 1);
   } finally {
     closeBlockedScopeCard(durable, live.projectRoot);
   }

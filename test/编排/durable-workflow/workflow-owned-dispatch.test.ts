@@ -36,7 +36,7 @@ async function approve(
 for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclassified', 'evidence', 'rework', 'wrong-owner', 'scope', 'scope-revision',
   'historical-audited', 'historical-pending', 'paired', 'paired-missing', 'paired-failed', 'paired-future', 'paired-candidate', 'paired-refresh',
   'paired-handback', 'paired-handback-invalid', 'paired-handback-unknown', 'paired-handback-disposition',
-  'paired-handback-evidence-review'] as const) {
+  'paired-handback-evidence-review', 'paired-handback-evidence-review-closed'] as const) {
   test(`preset A12b keeps a verified ${scenario} report and gates follow-up on the chief notification`, async t => {
     const { project, dataDir, cleanup } = await fixture(t);
     let service = new DurableWorkflowService(dataDir, process.cwd());
@@ -55,7 +55,8 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     const argv = ['node', '--test', 'src/cli.test.mjs'];
     const secondArgv = ['node', '--test', 'src/core.test.mjs'];
     const repairingHandback = scenario.startsWith('paired-handback');
-    const evidenceReview = scenario === 'paired-handback-evidence-review';
+    const closedRevision = scenario === 'paired-handback-evidence-review-closed';
+    const evidenceReview = scenario === 'paired-handback-evidence-review' || closedRevision;
     const dispositionOnly = scenario === 'paired-handback-disposition' || evidenceReview;
     const refreshPair = scenario === 'paired-refresh' || repairingHandback;
     await writeFile(join(project, argv[2]!), 'import test from "node:test";\n'
@@ -649,6 +650,76 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
                 source: { roleId: parent.roleId, originId: 'approved-revision-request-turn', parentTaskId: parent.taskId } }, current));
               assert.equal(revision.roleId, 'verifier');
               assert.equal(revision.status, 'pending');
+              assert.equal(await readFile(join(project, standard.path), 'utf8'), criteriaText);
+              const firstTurn = 'verifier-original-format-turn';
+              const firstKey = 'model:' + revision.task.taskId;
+              const first = unwrap(service.claimEffect(ref, { ...address, key: firstKey, kind: 'model-send', task: revision.task,
+                expected: { roleId: revision.roleId, runtime: 'claude' } }));
+              const retry = { ...address, key: 'model:revision-format-retry:' + revision.id, kind: 'model-send' as const, task: revision.task,
+                expected: { roleId: revision.roleId, runtime: 'claude', revisionFormatRetryOf: firstTurn } };
+              assert.equal(service.claimEffect(ref, retry).ok, false, 'an unacknowledged original cannot authorize a second delivery');
+              const amended = criteriaText.replace(/, command: \[[^\]\r\n]+\]/g, '').replace('\n---\n', '\n'
+                + ['AC-1', 'AC-2'].map(id => '  - {id: ' + id + ', stage: A11, capability: module-inspection, '
+                  + 'evidence: [file], workItemId: worker, behavior: Inspect current file, source: candidate-file}\n').join('') + '---\n');
+              const sentinel = 'private-candidate-path-must-not-be-echoed';
+              const malformed = amended.replaceAll('source: candidate-file}', 'source: candidate-file, paths: [' + sentinel + ']}');
+              const submit = (content: string, originId: string, selected = true) => service.submitDocumentRevision(ref, { revisionId: revision.id, content,
+                source: { roleId: revision.roleId, originId, parentTaskId: revision.task.taskId } }, () => selected);
+              assert.equal((await submit(malformed, firstTurn)).ok, false, 'the original send has no observed turn yet');
+              unwrap(service.settleEffect(ref, { key: first.key, token: first.token, outcome: 'succeeded', evidence: 'Original verifier opening ack.',
+                result: { turnId: firstTurn } }));
+              const wrong = await submit(malformed, firstTurn);
+              assert.ok(!wrong.ok);
+              assert.equal(wrong.code, 'document-revision-candidate-evidence');
+              assert.match(wrong.message, /AC-1 A11 含不适用的 paths/);
+              assert.match(wrong.message, /AC-2 A11 含不适用的 paths/);
+              assert.match(wrong.message, /workItemId/);
+              assert.ok(!wrong.message.includes(sentinel));
+              assert.equal(service.lookup(ref)?.documentRevision?.candidate, undefined);
+              assert.equal(service.claimEffect(ref, { ...retry, expected: { ...retry.expected, revisionFormatRetryOf: 'stale-turn' } }).ok, false);
+              assert.equal(service.claimEffect(ref, { ...retry, expected: { ...retry.expected, runtime: 'codex' } }).ok, false);
+              assert.equal((await submit(amended, 'unknown-turn')).ok, false);
+              assert.equal(service.failDocumentRevision(ref, { revisionId: revision.id, reason: 'Previous verifier stopped.', turnId: firstTurn }).ok,
+                false, 'the completed original remains available for the one correctly bound correction');
+              const closedKey = 'document-revision:' + revision.id + ':blocked';
+              if (closedRevision) {
+                const history = new DurableLedger(dataDir);
+                try {
+                  const value = history.instance(ref.instanceId)!;
+                  const old = value.graph!.documentRevisions!.find(item => item.id === revision.id)!;
+                  old.status = 'blocked';
+                  old.blockedReason = '本人否决了候选。';
+                  history.save(value);
+                  const fact = { ...address, key: closedKey, kind: 'document-revision' as const, source: 'host' as const,
+                    revisionId: revision.id, state: 'blocked' as const };
+                  history.saveFact(ref.instanceId, storedFact(fact, { key: closedKey, state: 'consumed' }));
+                  assert.equal(service.claimEffect(ref, retry).ok, false, 'an unrelated blocked revision stays blocked');
+                  old.blockedReason = '修订回合已经结束，尚未通过专用入口提交候选。';
+                  history.save(value);
+                  history.saveFact(ref.instanceId, storedFact(fact, { key: closedKey, state: 'ignored' }));
+                  assert.equal(service.claimEffect(ref, retry).ok, false, 'the real old failure requires its consumed host fact');
+                  history.saveFact(ref.instanceId, storedFact(fact, { key: closedKey, state: 'consumed' }));
+                } finally { history.close(); }
+                assert.equal((await submit(amended, firstTurn)).ok, false, 'the stopped source cannot alter the old blocked revision');
+              }
+              const second = unwrap(service.claimEffect(ref, retry));
+              assert.equal(second.execute, true);
+              assert.equal(unwrap(service.claimEffect(ref, retry)).execute, false);
+              assert.equal(service.settleEffect(ref, { key: second.key, token: second.token, outcome: 'succeeded',
+                evidence: 'A duplicate old turn is not an actual new delivery.', result: { turnId: firstTurn } }).ok, false);
+              const fixedTurn = 'verifier-format-only-turn';
+              unwrap(service.settleEffect(ref, { key: second.key, token: second.token, outcome: 'succeeded',
+                evidence: 'Verified new original-verifier format turn.', result: { turnId: fixedTurn } }));
+              assert.equal((await submit(amended, firstTurn)).ok, false, 'the new settled delivery retires the old submit route');
+              assert.equal((await submit(amended, fixedTurn, false)).ok, false, 'obsolete window/turn cannot change the draft');
+              assert.equal((await submit(malformed, fixedTurn)).ok, false);
+              const submitted = unwrap(await submit(amended, fixedTurn));
+              assert.equal(submitted.status, 'awaiting-approval');
+              assert.equal(submitted.blockedReason, undefined);
+              if (closedRevision) assert.equal(service.listFacts(ref).find(row => row.fact.key === closedKey)?.receipt.state, 'consumed');
+              assert.deepEqual(unwrap(await submit(amended, fixedTurn)), submitted);
+              assert.equal(unwrap(service.claimEffect(ref, retry)).execute, false);
+              assert.equal((await service.resumeDocumentRevision(ref)).ok, false, 'a verified format repair is still pending the original approval');
               assert.equal(await readFile(join(project, standard.path), 'utf8'), criteriaText);
             }
             return;

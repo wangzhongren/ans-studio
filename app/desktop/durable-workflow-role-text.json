@@ -359,7 +359,7 @@
     ],
     "evidenceOriginalOwnerRepair": "在既有批准路径内，由原属主补齐候选文件。原任务",
     "evidenceReviewOnlyDisposition": "申请原签发标准的正式修订。请在原处置入口提交这些真实缺项，由原独立质检提出可审查的替代证据或范围候选，随后等待原文件批准、重新签发与独立审计。已保存的执行回执只引用原实际观察，不重复运行测试。此次处置不授予生产文件写入或 Git 提交权限。",
-    "evidenceRevisionNoSubmittedCandidate": "修订回合已经结束，尚未通过专用入口提交候选。",
+    "evidenceRevisionNoSubmittedCandidate": ["修订回合已经结束，尚未通过专用入口提交候选。", "原修订回合已经结束，尚未通过专用入口提交候选。"],
     "evidenceRevisionFormatRetry": "\n这是同一修订工单的一次格式重提。",
     "evidenceRevisionFormatUncertain": "原签发修订的送达结果尚未核实，未启动格式重提。",
     "evidenceRevisionFormatNoCandidate": "本次唯一格式重提回合已结束，原修订还没有受理候选。实际回合结果：",

@@ -148,7 +148,8 @@ export function evidenceRevisionDispositionKey(view: DurableProjection | undefin
   const revision = view.documentRevision;
   if (!revision) return;
   const retry = key === evidenceRevisionFormatRetryPrefix + revision.id && !revision.candidate && !revision.approval;
-  const unsentDraft = revision.status === "blocked" && revision.blockedReason === roleText.dispatch.evidenceRevisionNoSubmittedCandidate;
+  const unsentDraft = revision.status === "blocked"
+    && roleText.dispatch.evidenceRevisionNoSubmittedCandidate.some(reason => reason === revision.blockedReason);
   if ((revision.status === "pending" || retry && unsentDraft) && revision.roleId === "verifier"
     && revision.task.roleId === revision.roleId && revision.task.stage === "A12a"
     && revision.path === scope.document.path && revision.original?.sha256 === scope.document.sha256
