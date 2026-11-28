@@ -1,0 +1,22 @@
+# 正式修订行为字段超长 · B2 独立验收
+
+2026-11-28。ANS 独立验收。最终生产及测试候选 `a614ad970db45cb94879e470aa01f817dda7f798`，树 `be118fbaab5115bc379b5ce930d84766e501a206`。原肉鸽实跑使用 `0ad6b95559a1c8a810ea251915ab6665c70806a5`，后继生产版本专门复验原实盘缩写遗漏。标点边界修正以 `699929141add39d0135e107be2bb792abb6e0244` 的产品及 `6a621c4997aa99aea7f79181c5320ff2f7a13dd0` 的前序夹具为对照。独立核准写集和 `git diff --check`。[B1](2026-11-28_revision-behavior-length-b1.md) [客户确认](../communication/2026-11-28_revision-behavior-length.md) [调度](../scheduling/2026-11-28_revision-behavior-length-task-plan.md)
+
+## 结论
+
+最终版的逐条长度诊断、同一修订定向恢复、条件与文件引用保护及原审批复核通过独立验收。原实例用初版实际审批了 V3，独验发现第 36 条缩写遗漏一项条件后暂停运行。原 V3 和审批保留。原项目需通过正式修订补正该条件，尚未到 A12b，也未合并或送达。
+
+| 检查 | 执行结果 |
+| --- | --- |
+| L1 逐条长度诊断 | 原生真实 `submit_document_revision` 同次返回两条 A12b AC-15 和一条 AC-16，实长 414、303、317，均单列序号和上限 256。256 字符合规值实际接收，257 字符值及不合法的修改不进入候选。原实例三条序号为 36、37、39。 |
+| L2 原修订一次恢复 | 原实例 `dw-addb9d624d5ac97dabb8e7fadde594322f7d` 的事实 153 持久登记读取和复核的超长拒绝，事实 154 只向原质检工单 `dw-a6f44ef63a9068b5d9bd89fd06e7e2` 送达一次，新真实回合 `7fbd6532-ddcc-4ca1-8135-2b98d17216ac`，原通用回合 `40518b42-3e9c-411e-8b9f-272fcbb430d0` 仍可查。原生测试执行保存证据后在送达前重启，再核唯一新效果。信任链的定向验证覆盖非当前投递、未配对工具、非当前项目、伪来源和正常旧会话。 |
+| L3 草案范围与批准 | 新回合仅对已登记的超长条目收短值。应用核其余 YAML 与 Markdown 字节、当前依据、数字和受保护的限定词。原生实际拒绝改稿形状及改变数字门槛的提交，合规草案经原审批得到 `approve`，状态为 `ready`。普通修订沿原审批。原实盘 V3 的三条行为缩至 251、231、252，除三值和应用版本号外 YAML 与正文相同，但第 36 条删除了「若取证方取得核心属主当期回执 ID，应在 receipts.json 引用并补核」。保留正文要求登记已用回执，仍缺该未来触发条件。后继在提交、预览和实际发布前按条目核可识别的条件义务与文件引用，并在原审批显示原值和新值。对真实 V3 原件只读重算，第 36 条现在会被拒，两条其余缩写符合此门。自然语言的业务语义仍需核对审批正文。 |
+| L4 原回执与禁执行 | 原实例 137 条旧业务事实、旧 Dapr 历史和事实 126–129 的原回执身份、摘要及退出码均与基线相同。关窗前核本轮从 12:32 UTC 起角色前台和后台测试执行增量为 0，四个原回执不重跑。 |
+| L5 实际项目和对照 | 原修订事实 155 收到 V3 `32b0cd597852e23c66b5a1f0dacb7cd6a0266e286251d67a0105a39cd4b00058`，156 由委托幕僚批准，158 正式收口，159 恢复原处置，161 发送新取证。发现第 36 条条件遗漏后，通过实际桌面关闭暂停，历史 V3 和批准照常留存。12:41:39 UTC 原实例仍在 A11 entry 14、attempt 2，未达 A12b。Git 候选与主干分别与恢复前一致，送达及 ACK 均 0。 |
+
+## 复核记录
+
+- 前序条件守卫版本独立定向 8/8，最终标点版本追加精确复跑 1/1，覆盖原项目缺失条件的拒绝、文件引用、旧候选到待批准/待发布的复核、原审批并排对照及普通路径。0ad 初版独立定向 7/7。早期编排全套 59 通过，1 项现有 Windows junction 环境跳过。运行时10/10，桌面精准2/2，结构及工具面8/8，类型检查通过。独立较宽筛选曾触发已有父目录 junction 用例在默认沙箱 `EPERM`，本轮定向标题复跑全过，实施运行时套件在有权限的临时环境全过。[编排](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/test/编排/durable-workflow/workflow-owned-dispatch.test.ts>) [桌面](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/test/桌面应用/durable-path-a.test.ts>) [运行时](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/test/runtime-core/session-store.test.ts>)
+- 初版两条真实 Windows Electron、Dapr、SQLite 原生用例各 1/1，0 跳过。长度案的 11 个生产文件和两份实际原生夹具 SHA 分别与生产及测试提交一致。长度日志第 1728、1735 行为实际聚合拒绝，第 1740 行为证据已持久后重启，第 1749 行为边界和只改格式，第 1755 行为唯一送达及实际原审批。SHA-256 `a486e121346ff2bdaf22f5d62fde49deb06a83f9de4111d45bd2e385da8626a0`。普通审批对照第 1707 行，SHA-256 `b0335c9387f2546b532ca9a7393be78158e6d40066084b7327e5781be68265e7`。两条原生均止于本轮验证的修订审批。[长度原生](<C:/Users/51054/AppData/Local/Temp/ans-rbl-t-amNruJ/native-rbl-behavior-length.tap>) [长度原生元数据](<C:/Users/51054/AppData/Local/Temp/ans-rbl-t-amNruJ/native-rbl-behavior-length.json>) [普通原生](<C:/Users/51054/AppData/Local/Temp/ans-rbl-t-lzsiG9/native-rbl-ordinary.tap>)
+- 最终 `a614ad97` 的真实原生 1/1、0 失败、0 跳过。运行开始和结束均为该提交，15 个受核生产及夹具文件 SHA 前后相同并逐项匹配冻结内容。第 1710 行准确报缺条件和另一真实文件替换，保留句末句点前的 `receipts.json` 不误报为丢失。第 1712 行核 256/257，第 1718 行记唯一送达与原批准 `ready`。TAP SHA-256 `4b2ef0f5fb367990851bf34c561e5f61f57977e436211e53f9a26226fe5b15b6`，元数据 SHA-256 `4263ada52537d391763bd953712a1129931653071550610db73f84bf13b55d34`。前序条件案和普通审批对照另各 1/1，15 个运行文件均匹配 `6a621c49` 内容。第 1696 行核普通原审批。两版生产差异为最终句末文件引用边界。[最终原生日志](<C:/Users/51054/AppData/Local/Temp/ans-rbl-terminal-period-oj7dnj/native-rbl-terminal-period.tap>) [最终元数据](<C:/Users/51054/AppData/Local/Temp/ans-rbl-terminal-period-oj7dnj/native-rbl-terminal-period.json>) [前序条件案](<C:/Users/51054/AppData/Local/Temp/ans-rbl-conditional-0iR8bj/native-rbl-conditional.tap>) [普通审批对照](<C:/Users/51054/AppData/Local/Temp/ans-rbl-conditional-rvOCNl/native-rbl-ordinary.tap>)
+- 原项目最终快照 SHA-256 `c97299df1e482fead730daac98d56948c6981786de91bcb458a9d0eae3d56b70`。[原项目末次快照](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/release-output/collector-handback/revision-behavior-length-live-final.json>) [恢复前快照](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/release-output/collector-handback/revision-behavior-length-before.json>) [原用例旧诊断](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/release-output/collector-handback/evidence-disposition-retry-diagnostics.jsonl>)
