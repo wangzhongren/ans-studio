@@ -205,12 +205,23 @@ function blockedRecoveryCandidate(ledger: DurableLedger, value: StoredInstance) 
   return { failed: failed.fact, report, collector, handback };
 }
 
+function recoveryCheckpointMatches(ledger: DurableLedger, value: StoredInstance): boolean {
+  const checkpoint = value.recovery;
+  if (!checkpoint) return true;
+  if (!validKey(checkpoint.key) || !sameInstance(checkpoint.ref, value.ref)) return false;
+  const row = ledger.fact(value.ref.instanceId, checkpoint.key);
+  return row?.receipt.state === 'consumed' && row.fact.kind === 'capability-event'
+    && row.fact.event.input.kind === 'blocked-workflow-recovered' && equal(row.fact.event.input.checkpoint, checkpoint);
+}
+
 function recoveryProjectionFor(ledger: DurableLedger, value: StoredInstance): DurableWorkflowRecovery | undefined {
   const recovery = value.recovery;
   if (!recovery) {
     const eligible = blockedRecoveryCandidate(ledger, value);
     return eligible && { failureFactKey: eligible.failed.key, state: 'eligible' };
   }
+  if (!recoveryCheckpointMatches(ledger, value)) return { failureFactKey: recovery.original.failureFactKey,
+    executionId: recovery.executionId, state: 'failed', message: '活动执行地址缺少匹配的持久恢复检查点。' };
   const message = value.businessReason ?? value.engineReason;
   return { failureFactKey: recovery.original.failureFactKey, executionId: recovery.executionId,
     state: value.status === 'blocked' || value.engine === 'history-missing' || value.engine === 'incompatible' ? 'failed'
@@ -718,7 +729,7 @@ export class DurableWorkflowService {
   }> {
     const value = this.#find(ref);
     const recovery = value && recoveryProjectionFor(this.#ledger, value);
-    if (!value || recovery?.failureFactKey !== failureFactKey)
+    if (!value || recovery?.failureFactKey !== failureFactKey || !recoveryCheckpointMatches(this.#ledger, value))
       return fail('workflow-recovery-source-invalid', '当前实例没有与请求匹配的已终止 A11 取证补交格式失败。');
     return ok({ executionId: value.recovery?.original.executionId ?? ref.instanceId, definition: value.definition,
       ...(value.recovery ? { prepared: recovery } : {}) });
@@ -731,7 +742,8 @@ export class DurableWorkflowService {
     const value = this.#find(ref);
     if (!value || !isCurrent() || ref.instanceId !== executionId) return stale();
     const currentRecovery = recoveryProjectionFor(ledger, value);
-    if (value.recovery) return currentRecovery?.failureFactKey === failureFactKey ? ok(currentRecovery) : stale();
+    if (value.recovery) return currentRecovery?.failureFactKey === failureFactKey && recoveryCheckpointMatches(ledger, value)
+      ? ok(currentRecovery) : stale();
     const source = blockedRecoveryCandidate(ledger, value);
     const activityKey = ledger.blockedActivity(ref.instanceId, value.entry);
     if (!source || source.failed.key !== failureFactKey || !activityKey || ledger.delivery(ref.instanceId)
@@ -798,10 +810,11 @@ export class DurableWorkflowService {
         return ledger.transaction(() => {
           if (!isCurrent()) return stale();
           const current = this.#find(ref);
-          if (current?.recovery) return current.recovery.key === checkpoint.key ? ok(recoveryProjectionFor(ledger, current)!) : stale();
+          if (current?.recovery) return current.recovery.key === checkpoint.key && recoveryCheckpointMatches(ledger, current)
+            ? ok(recoveryProjectionFor(ledger, current)!) : stale();
           const still = current && blockedRecoveryCandidate(ledger, current);
           if (!current || current.entry !== value.entry || still?.failed.key !== failureFactKey || !equal(still.handback, handback)
-            || ledger.effects(ref.instanceId).some(effect => liveEffect(effect.state))) return stale();
+            || ledger.fact(ref.instanceId, key) || ledger.effects(ref.instanceId).some(effect => liveEffect(effect.state))) return stale();
           if (ledger.instancesForRoot(current.projectRoot).some(other => other.ref.instanceId !== ref.instanceId && other.status === 'waiting'))
             return fail('workflow-recovery-owner-conflict', '当前项目已有其他活动工作流。');
           const proposed = { ...owner, projectId: ref.projectId, requestId: current.requestId, fingerprint: key, state: 'reserved' as const };
@@ -2000,13 +2013,14 @@ export class DurableWorkflowService {
     const audit = value && evidenceAuditProjection(this.#ledger, value);
     const handback = audit?.handback;
     const stale = () => fail('evidence-collection-handback-basis-stale', '取证补交的工单、候选、分支、签发标准或取证代次已变化。');
-    if (!value || value.engine !== 'healthy' || !this.#owns(value) || !handback || handback.state === 'failed' || handbackKey !== handback.key
+    if (!value || value.engine !== 'healthy' || !this.#owns(value) || !recoveryCheckpointMatches(this.#ledger, value)
+      || !handback || handback.state === 'failed' || handbackKey !== handback.key
       || !sameTask(handback.task, task) || !equal(audit?.basis, handback.basis)) return stale();
     try {
       if (!await this.#auditMaterialCurrent(value, handback.basis)) return stale();
       const current = this.#find(ref);
       const latest = current && evidenceAuditProjection(this.#ledger, current);
-      return current?.engine === 'healthy' && this.#owns(current) && latest?.handback?.key === handback.key
+      return current?.engine === 'healthy' && this.#owns(current) && recoveryCheckpointMatches(this.#ledger, current) && latest?.handback?.key === handback.key
         && latest.handback.state !== 'failed' && equal(latest.basis, handback.basis) ? ok(true) : stale();
     } catch { return stale(); }
   }
@@ -3143,6 +3157,7 @@ export class DurableWorkflowService {
     const ledger = this.#ledger;
     const value = this.#find(ref);
     if (!value) return fail('workflow-not-found', '作用域与已有实例不匹配。');
+    if (!recoveryCheckpointMatches(ledger, value)) return fail('workflow-recovery-checkpoint-invalid', '当前执行缺少匹配的恢复检查点。');
     const submitted = event;
     const closingStandard = proposalQuestionGroupsEnabled(value) && submitted.input.kind === 'task-closed'
       && submitted.input.task.stage === 'A12a' && submitted.input.outcome === 'accepted';
@@ -3481,6 +3496,7 @@ export class DurableWorkflowService {
         const original = replay(ledger.fact(ref.instanceId, event.key));
         if (original) return original;
         const current = this.#find(ref)!;
+        if (!recoveryCheckpointMatches(ledger, current)) return fail('workflow-recovery-checkpoint-invalid', '当前执行缺少匹配的恢复检查点。');
         if (!this.#owns(current)) return fail('workflow-owner-conflict', '实例缺当前目录或仓库写占用。');
         if (revisionParksNode(current)) return fail('document-revision-node-parked', '当前节点正在处理内置文件修订。');
         const currentDisposition = a11DispositionProjection(ledger, current);
@@ -3824,6 +3840,7 @@ export class DurableWorkflowService {
     return this.#ledger.transaction(() => {
       const value = this.#find(ref);
       if (!value) return fail('workflow-not-found', '作用域与已有实例不匹配。');
+      if (!recoveryCheckpointMatches(this.#ledger, value)) return fail('workflow-recovery-checkpoint-invalid', '当前执行缺少匹配的恢复检查点。');
       if (value.status === 'waiting' && !this.#owns(value)) return fail('workflow-owner-conflict', '当前实例缺仓库持久所有权。');
       const a11 = a11DispositionProjection(this.#ledger, value);
       if (a11?.isolatedRecovery && intent.key === a11ResumeModelKey(a11.key)) {
@@ -3902,7 +3919,9 @@ export class DurableWorkflowService {
   settleEffect(ref: DurableInstanceRef, outcome: DurableEffectOutcome): DurableResult<DurableEffectClaim> {
     return this.#ledger.transaction(() => {
       const value = this.#find(ref);
-      return value ? settleEffect(this.#ledger, value, outcome) : fail('workflow-not-found', '作用域与已有实例不匹配。');
+      if (!value) return fail('workflow-not-found', '作用域与已有实例不匹配。');
+      if (!recoveryCheckpointMatches(this.#ledger, value)) return fail('workflow-recovery-checkpoint-invalid', '当前执行缺少匹配的恢复检查点。');
+      return settleEffect(this.#ledger, value, outcome);
     });
   }
 
@@ -4135,6 +4154,10 @@ export class DurableWorkflowService {
   engineInputs(): { ref: DurableInstanceRef; definition: DurableDefinitionSnapshot; scheduled: boolean; scheduling: boolean;
     executionId: string; recovery?: DurableWorkflowRecoveryCheckpoint }[] {
     return this.#ledger.active().flatMap(value => {
+      if (!recoveryCheckpointMatches(this.#ledger, value)) {
+        this.engineStatus('history-missing', '当前执行缺少匹配的恢复检查点。', value.ref, engineExecutionId(value));
+        return [];
+      }
       if (!this.#owns(value)) {
         this.engineStatus('history-missing', '当前实例缺仓库持久所有权。', value.ref, engineExecutionId(value));
         return [];
@@ -4148,7 +4171,8 @@ export class DurableWorkflowService {
     let current = false;
     this.#ledger.transaction(() => {
       const value = this.#find(ref);
-      if (!value || value.status !== 'waiting' || engineExecutionId(value) !== executionId || !scheduled && value.scheduled) return;
+      if (!value || value.status !== 'waiting' || engineExecutionId(value) !== executionId
+        || !recoveryCheckpointMatches(this.#ledger, value) || !scheduled && value.scheduled) return;
       value.scheduling = !scheduled;
       value.scheduled = scheduled;
       this.#ledger.save(value);
@@ -4159,7 +4183,8 @@ export class DurableWorkflowService {
 
   async prepareA11BlockedReduction(input: ActivityInput): Promise<void> {
     const value = this.#find(input.ref);
-    if (!value || !engineActivityIsCurrent(value, input) || value.status !== 'waiting' || value.engine !== 'healthy' || input.stepId !== value.stepId || input.entry !== value.entry
+    if (!value || !engineActivityIsCurrent(value, input) || !recoveryCheckpointMatches(this.#ledger, value)
+      || value.status !== 'waiting' || value.engine !== 'healthy' || input.stepId !== value.stepId || input.entry !== value.entry
       || activeAction(value) !== 'operations-implementation' || !blockedRoutingEnabled(value) || a11DispositionProjection(this.#ledger, value)?.state === 'parked') return;
     const children = implementationChildren(value).filter(child => !child.outcome);
     if (children.length !== 1 || children[0]?.state !== 'reported') return;
@@ -4197,6 +4222,7 @@ export class DurableWorkflowService {
       const value = this.#find(input.ref);
       if (!value) throw new Error('工作流活动引用未知实例。');
       if (!engineActivityIsCurrent(value, input)) throw new Error('工作流活动的引擎执行已退休。');
+      if (!recoveryCheckpointMatches(ledger, value)) throw new Error('当前执行缺少匹配的恢复检查点。');
       const key = (value.recovery ? 'apply:' + value.recovery.executionId + ':' : 'apply:') + input.entry + ':' + input.turn;
       const existing = ledger.activity<ActivityOutcome>(value.ref.instanceId, key);
       if (existing) return { value, existing };
@@ -4208,7 +4234,7 @@ export class DurableWorkflowService {
     });
     if (next.value.status !== 'waiting') ledger.transaction(() => {
       const value = this.#find(input.ref);
-      if (!value || value.status === 'waiting' || !engineActivityIsCurrent(value, input)) return;
+      if (!value || value.status === 'waiting' || !engineActivityIsCurrent(value, input) || !recoveryCheckpointMatches(ledger, value)) return;
       const owner = { engine: 'dapr' as const, dataDir: ledger.dataDir, instanceId: value.ref.instanceId };
       if (value.definition.schema === 1) releaseOwner(value, owner, ownerSlot(value.definition.id));
       if (value.definition.schema === 2 && !ledger.effects(value.ref.instanceId).some(item => requiresEffectResolution(ledger, value, item))) {
@@ -4225,14 +4251,14 @@ export class DurableWorkflowService {
   pendingOutbox(): OutboxItem[] {
     return this.#ledger.outbox(Date.now()).flatMap(item => {
       const value = this.#ledger.instance(item.instanceId);
-      return value?.status === 'waiting' ? [{ ...item, executionId: engineExecutionId(value) }] : [];
+      return value?.status === 'waiting' && recoveryCheckpointMatches(this.#ledger, value) ? [{ ...item, executionId: engineExecutionId(value) }] : [];
     });
   }
 
   postponeOutbox(item: OutboxItem, accepted: boolean): void {
     this.#ledger.transaction(() => {
       const value = this.#ledger.instance(item.instanceId);
-      if (value?.status === 'waiting' && engineExecutionId(value) === (item.executionId ?? item.instanceId))
+      if (value?.status === 'waiting' && engineExecutionId(value) === (item.executionId ?? item.instanceId) && recoveryCheckpointMatches(this.#ledger, value))
         this.#ledger.postponed(item, accepted);
     });
   }
