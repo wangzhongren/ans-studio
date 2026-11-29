@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { PROJECT_MODULES_SCHEMA_EXAMPLE, PROJECT_ROSTER_SCHEMA_EXAMPLE } from '../../../src/common/编排/workflow-preconditions.ts';
 import { ansGitignoreBlock } from '../../../src/common/编排/workflow-service.ts';
-import { DURABLE_EVIDENCE_AUDIT_CAPABILITIES, DURABLE_VERIFICATION_CAPABILITIES, evidenceHandbackModelKey } from '../../../src/model/durable-workflow.ts';
+import { DURABLE_EVIDENCE_AUDIT_CAPABILITIES, DURABLE_VERIFICATION_CAPABILITIES, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey } from '../../../src/model/durable-workflow.ts';
 import type { DurableA11GitObservation, DurableCapabilityEvent, DurableEvidenceAuditRecord, DurablePendingTask, DurableResult, DurableTaskBinding, DurableVerificationCapabilitySnapshot } from '../../../src/model/durable-workflow.ts';
 import { DurableLedger, digest, releaseOwner, repositoryIdentity, repositoryOwner, reserveOwnerState, stableJson, workspaceOwner } from '../../../src/provider/durable-workflow/public.ts';
 import { storedFact } from '../../../src/service/durable-workflow/facts.ts';
@@ -36,6 +36,7 @@ async function approve(
 for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclassified', 'evidence', 'rework', 'wrong-owner', 'scope', 'scope-revision',
   'historical-audited', 'historical-pending', 'paired', 'paired-missing', 'paired-failed', 'paired-future', 'paired-candidate', 'paired-refresh',
   'paired-handback', 'paired-handback-invalid', 'paired-handback-unknown', 'paired-handback-disposition',
+  'paired-handback-formal-recovery', 'paired-handback-formal-existing',
   'paired-handback-evidence-review', 'paired-handback-evidence-review-closed', 'paired-handback-evidence-review-length'] as const) {
   test(`preset A12b keeps a verified ${scenario} report and gates follow-up on the chief notification`, async t => {
     const { project, dataDir, cleanup } = await fixture(t);
@@ -55,6 +56,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     const argv = ['node', '--test', 'src/cli.test.mjs'];
     const secondArgv = ['node', '--test', 'src/core.test.mjs'];
     const repairingHandback = scenario.startsWith('paired-handback');
+    const formalRecovery = scenario === 'paired-handback-formal-recovery' || scenario === 'paired-handback-formal-existing';
     const lengthRevision = scenario === 'paired-handback-evidence-review-length';
     const closedRevision = scenario === 'paired-handback-evidence-review-closed' || lengthRevision;
     const evidenceReview = scenario === 'paired-handback-evidence-review' || closedRevision;
@@ -445,7 +447,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
             const result = { key: fix.key, token: fix.token, evidence: 'Scoped actual collector fixture delivery.' };
             assert.equal(service.settleEffect(ref, { ...result, outcome: 'succeeded', result: { turnId } }).ok, false);
             usedTurn = 'collector-handback-turn';
-            if (scenario === 'paired-handback-unknown' || scenario === 'paired-handback-invalid' || dispositionOnly) {
+            if (scenario === 'paired-handback-unknown' || scenario === 'paired-handback-invalid' || dispositionOnly || formalRecovery) {
               const unknown = scenario === 'paired-handback-unknown';
               if (unknown) {
                 unwrap(service.settleEffect(ref, { ...result, outcome: 'unknown' }));
@@ -533,6 +535,87 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
               assert.equal(service.lookup(ref)?.blockedWorkflowRecovery?.state, 'running');
               assert.deepEqual(service.apply({ ...address, ref, entry: checkpoint.target.entry, turn: 0, executionId: checkpoint.executionId,
                 recoveryKey: checkpoint.key }), { entry: checkpoint.target.entry });
+              if (formalRecovery) {
+                const executions = () => service.listCapabilityEvents(ref).filter(row => row.event.input.kind === 'evidence-execution-recorded');
+                const originalExecutions = executions();
+                const history = new DurableLedger(dataDir);
+                try {
+                  const value = history.instance(ref.instanceId)!;
+                  const old = value.graph!.tasks.find(item => item.taskId === order.task.taskId)!;
+                  old.state = old.outcome = 'rework';
+                  history.save(value);
+                } finally { history.close(); }
+                unwrap(await service.dispatchEvidenceCollection(ref, { parentTask: parent.task, originId,
+                  roleId: order.task.roleId, requestId: 'new-current-standard-collection' }, current));
+                const collector = service.lookup(ref)!.evidenceAudit!.collector!;
+                assert.notEqual(collector.taskId, order.task.taskId);
+                assert.equal(service.lookup(ref)?.evidenceFormalRecovery, undefined, 'a work order without a settled old send has no grant');
+                const original = { ...address, kind: 'model-send' as const, task: collector, key: 'model:' + collector.taskId,
+                  expected: { roleId: collector.roleId, runtime: 'claude' } };
+                const sent = unwrap(service.claimEffect(ref, original));
+                const originalTurn = 'interrupted-original-collector';
+                unwrap(service.settleEffect(ref, { key: sent.key, token: sent.token, outcome: 'succeeded', evidence: 'Original native ACK.',
+                  result: { turnId: originalTurn } }));
+                const eligible = service.lookup(ref)?.evidenceFormalRecovery;
+                assert.equal(eligible?.state, 'eligible');
+                assert.equal(eligible.originalTurnId, originalTurn);
+                assert.deepEqual(eligible.priorExecutionKeys, [fresh.key]);
+                const request = { task: collector, key: eligible.key };
+                const followUp = { ...original, key: evidenceFormalRecoveryModelKey(eligible.key),
+                  expected: { ...original.expected, evidenceFormalRecoveryKey: eligible.key } };
+                assert.equal(service.claimEffect(ref, followUp).ok, false, 'there is no automatic send before the customer action');
+                const submit = (reportId: string, turn: string, marker?: string, origin: 'terminal-fallback' | 'submitted-report' = 'submitted-report') => {
+                  const report = { ...collectionReport(reportId, turn, []), taskId: collector.taskId, status: 'blocked', origin };
+                  const evidence = unwrap(service.storeEvidence(ref, { report }));
+                  return service.submitCapability(ref, { ...address, key: 'report:' + report.reportId, flowId: 'game',
+                    source: { roleId: collector.roleId, originId: turn, parentTaskId: collector.taskId },
+                    input: { kind: 'task-report', task: collector, evidence, evidenceHandbackKey: marker } }, current);
+                };
+                assert.equal((await submit('inert-terminal-fallback', originalTurn, undefined, 'terminal-fallback')).ok, false);
+                if (scenario === 'paired-handback-formal-existing') {
+                  unwrap(await submit('existing-original-report', originalTurn));
+                  assert.equal((await service.requestEvidenceFormalRecovery(ref, request, current)).ok, false);
+                  assert.equal(service.claimEffect(ref, followUp).ok, false);
+                  return;
+                }
+                assert.equal((await service.requestEvidenceFormalRecovery(ref, request, () => false)).ok, false);
+                assert.equal((await service.requestEvidenceFormalRecovery(ref, { ...request, task: order.task }, current)).ok, false);
+                await writeFile(join(project, standard.path), criteriaText + ' unsigned drift');
+                assert.equal((await service.requestEvidenceFormalRecovery(ref, request, current)).ok, false);
+                await writeFile(join(project, standard.path), criteriaText);
+                git(project, 'switch', '--detach', baselineOid);
+                assert.equal((await service.requestEvidenceFormalRecovery(ref, request, current)).ok, false);
+                git(project, 'switch', branch);
+                const [first, duplicate] = await Promise.all([service.requestEvidenceFormalRecovery(ref, request, current),
+                  service.requestEvidenceFormalRecovery(ref, request, current)]);
+                assert.deepEqual(unwrap(first), unwrap(duplicate));
+                assert.equal(unwrap(first).state, 'granted');
+                assert.equal(service.listCapabilityEvents(ref).filter(row => row.event.input.kind === 'evidence-formal-recovery-granted').length, 1);
+                service.close();
+                service = new DurableWorkflowService(dataDir, process.cwd());
+                assert.equal(service.lookup(ref)?.evidenceFormalRecovery?.state, 'granted');
+                assert.equal(service.taskWriteScope(ref, collector.taskId, collector.roleId), undefined);
+                assert.equal(service.claimEffect(ref, { ...address, key: 'file:formal-recovery', kind: 'task-write', task: collector,
+                  expected: { paths: ['docs/verification/game/' + collector.taskId + '/unchecked-write.md'] } }).ok, false);
+                assert.equal(service.claimEffect(ref, { ...followUp, expected: { ...followUp.expected, runtime: 'codex' } }).ok, false);
+                const recovered = unwrap(service.claimEffect(ref, followUp));
+                assert.equal(recovered.execute, true);
+                assert.equal(unwrap(service.claimEffect(ref, followUp)).execute, false);
+                assert.equal((await submit('late-original-report', originalTurn)).ok, false);
+                const outcome = { key: recovered.key, token: recovered.token, outcome: 'succeeded' as const, evidence: 'New native ACK.' };
+                assert.equal(service.settleEffect(ref, { ...outcome, result: { turnId: originalTurn } }).ok, false);
+                const correctedTurn = 'actual-formal-recovery-turn';
+                unwrap(service.settleEffect(ref, { ...outcome, result: { turnId: correctedTurn } }));
+                assert.equal((await submit('synthetic-new-report', correctedTurn, eligible.key, 'terminal-fallback')).ok, false);
+                const report = unwrap(await submit('actual-new-report', correctedTurn, eligible.key));
+                assert.deepEqual(unwrap(await submit('actual-new-report', correctedTurn, eligible.key)), report);
+                unwrap(await service.recordEvidenceCollection(ref, { task: collector, generation: eligible.basis.generation, artifacts: [],
+                  missing: [{ requirementId: 'AC-1', reason: '原证据保留，当前仍缺可核对的证据。' }] }, current));
+                assert.equal(service.lookup(ref)?.evidenceFormalRecovery?.state, 'reported');
+                assert.ok(service.lookup(ref)?.evidenceAudit?.missing.length);
+                assert.deepEqual(executions(), originalExecutions);
+                return;
+              }
               const resumed = service.lookup(ref)?.evidenceCollectionHandback;
               assert.equal(resumed?.state, 'pending');
               assert.equal(resumed?.originalTurnId, turnId);

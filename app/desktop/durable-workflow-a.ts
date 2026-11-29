@@ -15,7 +15,7 @@ import {
   type CompleteTeamPlanFixedInput, type CompleteTeamPlanFixedResult, type FixedActivateRoleDocumentsDep, type TaskHandback,
 } from "./workflow.ts";
 import type { DurableCapability, DurableCapabilityEvent, DurableDomainOperation, DurableEffectIntent, DurableEffectRecord, DurableEvidenceRef, DurableGraphCard, DurablePendingTask, DurableProjection, DurableResult, DurableReviewPreflight, DurableTaskBinding } from "../../src/model/durable-workflow.ts";
-import { evidenceHandbackModelKey, type DurableEvidenceCollectionHandback, type DurableProposalDecisionValue } from "../../src/model/durable-workflow.ts";
+import { evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableEvidenceCollectionHandback, type DurableEvidenceFormalRecovery, type DurableProposalDecisionValue } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputMetadata, CustomerInputOutcome, CustomerInputRequest, DispatchReceipt, DispatchTaskPayload, GovernedPackageLockGenerator, ImplementationSelfTestObservation, RuntimeReportSnapshotV1, TaskClosedOutcome, WorkflowDocumentRef, WorkflowStage } from "../../src/model/runtime.ts";
 import { normalizeProposalQuestionSelection } from "../../src/model/runtime.ts";
 import { durableDecisionProvenance, type ChiefDecisionExecutor, type ChiefDecisionHost, type DesktopCustomerInputFn, type PersistDurableCustomerAnswer } from "./customer-input.ts";
@@ -188,7 +188,9 @@ export function pendingDeliveryBlocksQueue(view: DurableProjection, key: string,
   const isRetest = disposition?.retest && (key === a11ResumeKey(disposition.key) || key === a11RetestReviewWakeKey(view));
   const handback = view.evidenceCollectionHandback;
   const isCorrection = handback?.state === "pending" && "model:" + key === evidenceHandbackModelKey(handback.task.taskId, handback.basis.generation, handback.recoveryKey);
-  return !!pending && (!pending.queued || !isRetest && !isCorrection && !evidenceRevisionDispositionKey(view, key));
+  const formal = view.evidenceFormalRecovery;
+  const isFormal = formal?.state === "granted" && "model:" + key === evidenceFormalRecoveryModelKey(formal.key);
+  return !!pending && (!pending.queued || !isRetest && !isCorrection && !isFormal && !evidenceRevisionDispositionKey(view, key));
 }
 
 export function isOperationsParentEffect(effect: DurableEffectRecord, parent: DurablePendingTask): boolean {
@@ -313,6 +315,64 @@ export function evidenceCollectionPrompt(task: DurablePendingTask, reuseOnly?: t
   ].join("\n");
 }
 
+export function evidenceFormalRecoveryForDelivery(view: DurableProjection | undefined, key: string,
+  task: DurableTaskBinding | undefined, runtime: string): DurableEvidenceFormalRecovery | undefined {
+  const recovery = view?.evidenceFormalRecovery;
+  if (view?.engine === "healthy" && view.status === "waiting" && view.action === "operations-implementation"
+    && recovery?.state === "granted" && runtime === recovery.runtime && key === evidenceFormalRecoveryModelKey(recovery.key)
+    && workflowTaskBindingMatches(task, recovery.task)) return recovery;
+}
+
+function readBoundEvidenceExecutions(store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>, view: DurableProjection,
+  facts: ReadonlyMap<string, DurableCapabilityEvent["input"]>, executionKeys: readonly string[],
+  matches: (execution: Extract<DurableCapabilityEvent["input"], { kind: "evidence-execution-recorded" }>) => boolean,
+): DurableResult<Record<string, unknown>[]> {
+  const executions: Record<string, unknown>[] = [];
+  for (const receiptId of executionKeys) {
+    const execution = facts.get(receiptId);
+    if (execution?.kind !== "evidence-execution-recorded" || !matches(execution)) {
+      return graphFailure("evidence-handback-receipt-unavailable", roleText.pathA.evidenceHandbackReceiptUnavailable + " " + receiptId);
+    }
+    const observation = store.getEvidence(view.ref, execution.receipt) as ImplementationSelfTestObservation | undefined;
+    if (!observation || observation.turnId !== execution.turnId || observation.toolCallId !== execution.toolCallId
+      || observation.roleId !== execution.task.roleId || observation.outcome?.exitCode !== execution.exitCode
+      || JSON.stringify(observation.argv) !== JSON.stringify(execution.argv)) {
+      return graphFailure("evidence-handback-receipt-unavailable", roleText.pathA.evidenceHandbackReceiptUnavailable + " " + receiptId);
+    }
+    executions.push({ receiptId, sha256: execution.receipt.sha256, argv: execution.argv, exitCode: execution.exitCode,
+      strictAudit: observation.strictAudit, output: observation.output });
+  }
+  return { ok: true, value: executions };
+}
+
+export function evidenceFormalRecoveryDelivery(store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>,
+  view: DurableProjection, recovery: DurableEvidenceFormalRecovery): DurableResult<{ text: string; runtime: RuntimeKind }> {
+  const audit = view.evidenceAudit;
+  const order = view.pendingTasks?.find(row => workflowTaskBindingMatches(row.task, recovery.task) && row.state === "pending")?.evidenceWorkOrder;
+  if (!audit || !order || audit.basis.generation !== recovery.basis.generation || order.basis.generation !== recovery.basis.generation
+    || !workflowTaskBindingMatches(order.parentTask, recovery.parentTask) || !isRuntimeKind(recovery.runtime))
+    return graphFailure("evidence-formal-recovery-work-order", roleText.pathA.evidenceHandbackWorkOrderUnavailable);
+  const facts = new Map(store.listCapabilityEvents(view.ref).filter(row => row.receipt.state !== "ignored")
+    .map(row => [row.event.key, row.event.input]));
+  const executions = readBoundEvidenceExecutions(store, view, facts, recovery.priorExecutionKeys, execution =>
+    execution.basis.candidateOid === recovery.basis.candidateOid && execution.basis.branch === recovery.basis.branch);
+  if (!executions.ok) return executions;
+  const sources = order.sourceReceipts?.flatMap(({ receiptId, requirementId, case: testCase, behavior }) => requirementId && testCase
+    ? [{ requirementId, source: "task-command", path: "", receiptId, case: testCase, ...(behavior ? { behavior } : {}) }] : []) ?? [];
+  const requirements = audit.requirements.filter(rule => order.requirementIds.includes(rule.id));
+  return { ok: true, value: { runtime: recovery.runtime, text: [
+    roleText.pathA.evidenceFormalRecoveryTitle + " #" + recovery.task.taskId,
+    roleText.pathA.evidenceFormalRecoveryReadOnly,
+    JSON.stringify({ task: order.task, parentTask: order.parentTask, basis: recovery.basis, originalTurnId: recovery.originalTurnId }),
+    roleText.pathA.evidenceHandbackRequirements, ...requirements.map(rule => JSON.stringify(rule)),
+    roleText.pathA.evidenceFormalRecoveryCurrentReceipts, ...sources.map(source => JSON.stringify(source)),
+    ...(executions.value.length ? [roleText.pathA.evidenceFormalRecoveryHistoricalReceipts,
+      ...executions.value.map(item => JSON.stringify(item))] : []),
+    ...audit.missing.filter(item => order.requirementIds.includes(item.requirementId)).map(item => JSON.stringify(item)),
+    roleText.pathA.reportEvidenceCollection,
+  ].join("\n") } };
+}
+
 export function evidenceCollectionHandbackDelivery(
   store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>, view: DurableProjection, handback: DurableEvidenceCollectionHandback,
 ): DurableResult<{ key: string; text: string; runtime: RuntimeKind }> {
@@ -345,22 +405,9 @@ export function evidenceCollectionHandbackDelivery(
     sourceReport = report;
     sourceRef = failedReport.evidence;
   }
-  const executions: Record<string, unknown>[] = [];
-  for (const receiptId of handback.executionKeys) {
-    const execution = facts.get(receiptId);
-    if (execution?.kind !== "evidence-execution-recorded" || execution.turnId !== handback.originalTurnId
-      || !workflowTaskBindingMatches(execution.task, handback.task)) {
-      return graphFailure("evidence-handback-receipt-unavailable", roleText.pathA.evidenceHandbackReceiptUnavailable + " " + receiptId);
-    }
-    const observation = store.getEvidence(ref, execution.receipt) as ImplementationSelfTestObservation | undefined;
-    if (!observation || observation.turnId !== execution.turnId || observation.toolCallId !== execution.toolCallId
-      || observation.roleId !== handback.task.roleId || observation.outcome?.exitCode !== execution.exitCode
-      || JSON.stringify(observation.argv) !== JSON.stringify(execution.argv)) {
-      return graphFailure("evidence-handback-receipt-unavailable", roleText.pathA.evidenceHandbackReceiptUnavailable + " " + receiptId);
-    }
-    executions.push({ receiptId, sha256: execution.receipt.sha256, argv: execution.argv, exitCode: execution.exitCode,
-      strictAudit: observation.strictAudit, output: observation.output });
-  }
+  const executions = readBoundEvidenceExecutions(store, view, facts, handback.executionKeys, execution =>
+    execution.turnId === handback.originalTurnId && workflowTaskBindingMatches(execution.task, handback.task));
+  if (!executions.ok) return executions;
   const requirements = audit.requirements.filter(rule => order.requirementIds.includes(rule.id));
   const text = [
     roleText.pathA.evidenceHandbackTitle + " #" + task.taskId,
@@ -374,7 +421,7 @@ export function evidenceCollectionHandbackDelivery(
     roleText.pathA.evidenceHandbackRequirements,
     ...requirements.map(rule => JSON.stringify(rule)),
     roleText.pathA.evidenceHandbackExecutions,
-    ...executions.map(execution => JSON.stringify(execution)),
+    ...executions.value.map(execution => JSON.stringify(execution)),
     roleText.pathA.reportEvidenceCollection,
   ].join("\n");
   return { ok: true, value: { text, runtime: handback.runtime, key: evidenceHandbackModelKey(task.taskId, handback.basis.generation, handback.recoveryKey).slice("model:".length) } };

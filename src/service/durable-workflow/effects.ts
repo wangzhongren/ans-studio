@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DurableCapability, DurableEffectClaim, DurableEffectIntent, DurableEffectOutcome, DurableFact, DurablePendingTask, DurableResult } from '../../model/durable-workflow.ts';
-import { EVIDENCE_HANDBACK_MODEL_PREFIX, evidenceHandbackModelKey } from '../../model/durable-workflow.ts';
+import { EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX, EVIDENCE_HANDBACK_MODEL_PREFIX, evidenceHandbackModelKey } from '../../model/durable-workflow.ts';
 import { digest } from '../../provider/durable-workflow/public.ts';
 import type { DurableLedger, StoredEffect, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { approvalForRelease, storedFact } from './facts.ts';
@@ -12,7 +12,8 @@ import { acceptancePreparationPermit, acceptanceWorkspaceProjection, allowAccept
   verifyAcceptanceWorkspaceEffect } from './acceptance-workspace.ts';
 import { a11DispositionProjection, a11OperationsWakeModelKey, a11RecoveryClaimMatches, a11RecoveryEffectKey, a11ResumeModelKey,
   blockedRoutingEnabled, blockedRoutingProjection, blockedScopeReplyEffectCurrent, blockedScopeReplyModelPrefix } from './blocked-routing.ts';
-import { blockedScopeAuditBasisCurrent, evidenceAuditDeliveryPermit, evidenceAuditProjection, evidenceHandbackFor } from './path-a.ts';
+import { blockedScopeAuditBasisCurrent, evidenceAuditDeliveryPermit, evidenceAuditProjection, evidenceFormalRecoveryIntentMatches,
+  evidenceFormalRecoveryRecorded, evidenceHandbackFor } from './path-a.ts';
 import { activeAction, engineExecutionId, equal, evidenceAuditConfiguration, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 
 function allowedPath(allowed: readonly string[], path: string): boolean {
@@ -116,7 +117,8 @@ function graphPermission(ledger: DurableLedger, instance: StoredInstance, intent
       && intent.expected.runtime === handback.runtime ? ok(true)
       : fail('evidence-collection-handback-delivery-invalid', '补交送达只授权当前绑定的原取证工单和运行时。');
   }
-  if (handback && ['dispatch', 'model-send', 'task-write', 'task-commit', 'environment-install', 'acceptance-check-command'].includes(intent.kind)) {
+  if (['dispatch', 'model-send', 'task-write', 'task-commit', 'environment-install', 'acceptance-check-command'].includes(intent.kind)
+    && (handback || pending?.evidenceWorkOrder && evidenceFormalRecoveryRecorded(ledger, instance, pending))) {
     return fail('evidence-collection-handback-readonly', '补交回合只允许正式报告和必要的只读核对。');
   }
   if (active && pending?.capability === 'independent-assessment' && (intent.kind === 'dispatch' || intent.kind === 'model-send')) {
@@ -300,6 +302,10 @@ function checkPermission(ledger: DurableLedger, instance: StoredInstance, intent
   }
   if (instance.engine === 'incompatible' || instance.engine === 'history-missing') {
     return fail('effect-engine-blocked', '兼容性或历史核验阻止了新的作用。');
+  }
+  if (intent.key.startsWith(EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX)) {
+    return !ledger.effect(id, intent.key) && evidenceFormalRecoveryIntentMatches(ledger, instance, intent) ? ok(true)
+      : fail('evidence-formal-recovery-delivery-invalid', '正式补交只允许一个仍匹配当前原工单与取证角色的实际送达。');
   }
   if (intent.key.startsWith(blockedScopeReplyModelPrefix)) {
     const scope = blockedRoutingProjection(ledger, instance);
@@ -510,6 +516,14 @@ export function settleEffect(ledger: DurableLedger, instance: StoredInstance, ou
       || typeof turnId !== 'string' || !validKey(turnId) || ledger.effects(id).some(prior => prior.intent.key !== effect.intent.key
         && prior.intent.kind === 'model-send' && prior.result?.result?.turnId === turnId)) {
       return fail('document-revision-behavior-length-retry-source', '长度修正须由原质检在独立的实际新回合接收。');
+    }
+  }
+  if (effect.intent.key.startsWith(EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX) && outcome.outcome === 'succeeded') {
+    const turnId = outcome.result?.turnId;
+    if (!evidenceFormalRecoveryIntentMatches(ledger, instance, effect.intent) || typeof turnId !== 'string' || !validKey(turnId)
+      || ledger.effects(id).some(prior => prior.intent.key !== effect.intent.key && prior.intent.kind === 'model-send'
+        && prior.result?.result?.turnId === turnId)) {
+      return fail('evidence-formal-recovery-delivery-invalid', '正式补交须有独立于旧送达的原角色实际新回合。');
     }
   }
   if (effect.intent.kind === 'model-send' && effect.intent.key.startsWith(EVIDENCE_HANDBACK_MODEL_PREFIX)) {

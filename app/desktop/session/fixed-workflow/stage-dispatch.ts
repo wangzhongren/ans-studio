@@ -5,11 +5,11 @@ import { readRoleLog, ROLE_ACTIVITY_MAX_LIMIT, type RoleLogReadResult } from "..
 import { renderWorkReportPrompt, type TaskHandback } from "../../../../src/common/编排/handback.ts";
 import type { WorkflowStage } from "../../../../src/model/runtime.ts";
 import type { RuntimeKind } from "../../../../src/common/shared/runtime-shared.ts";
-import { evidenceHandbackModelKey, type DurableAssessmentDisposition, type DurableDispatchDetails, type DurableEffectRecord, type DurableEvidenceRef, type DurablePendingTask, type DurableProjection, type DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
+import { evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableAssessmentDisposition, type DurableDispatchDetails, type DurableEffectRecord, type DurableEvidenceRef, type DurablePendingTask, type DurableProjection, type DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice, workspacePreparationSummary } from "../../durable-workflow.ts";
-import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, evidenceCollectionHandbackDelivery, evidenceOperatorInstructions, evidenceRevisionAuthorTurn, evidenceRevisionBehaviorLengthRetryPrefix, evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
+import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, evidenceCollectionHandbackDelivery, evidenceFormalRecoveryDelivery, evidenceFormalRecoveryForDelivery, evidenceOperatorInstructions, evidenceRevisionAuthorTurn, evidenceRevisionBehaviorLengthRetryPrefix, evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../durable-document-revision.ts";
-import { BLOCKED_SCOPE_REPLY_COMMAND, desktopVerificationPreflight, evidenceReviewOnlyExplanation, holdDesktopUnavailableAssessment, preflightDesktopA11IsolatedRecovery, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
+import { BLOCKED_SCOPE_REPLY_COMMAND, EVIDENCE_FORMAL_RECOVERY_COMMAND, desktopVerificationPreflight, evidenceReviewOnlyExplanation, holdDesktopUnavailableAssessment, preflightDesktopA11IsolatedRecovery, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
 import { acceptanceEnvironmentTask, confirmAcceptanceEnvironmentAssessment, recoveryWakeKey } from "../../durable-acceptance-environment.ts";
 import { closeDesktopAcceptanceWorkspace, verifyDesktopAcceptanceWorkspaceEvidence } from "../../durable-acceptance-workspace.ts";
 import type { SessionManagerDeps } from "../contracts/deps.ts";
@@ -88,7 +88,7 @@ export class FixedWorkflowStageDispatch {
   }
 
   private async syncGraphTasks(view: DurableProjection, chief: string, convener: string): Promise<void> {
-    if (await this.syncEvidenceCollectionHandback(view)) return;
+    if (await this.syncEvidenceFormalRecovery(view, chief) || await this.syncEvidenceCollectionHandback(view)) return;
     const store = await this.deps.durableWorkflow!.store();
     const profile = graphTaskProfile(view);
     const events = store.listCapabilityEvents(view.ref).filter(row => row.receipt.state === "consumed");
@@ -226,6 +226,45 @@ export class FixedWorkflowStageDispatch {
   }
 
 
+  private async syncEvidenceFormalRecovery(view: DurableProjection, chief: string): Promise<boolean> {
+    const recovery = view.evidenceFormalRecovery;
+    if (!recovery || recovery.state === "reported") return false;
+    const { ref, projectRoot } = view;
+    const { task } = recovery;
+    const busy = () => [...this.sessions.values()].some(entry => entry.projectRoot === projectRoot && entry.roleId === task.roleId
+      && (entry.busy || entry.origins.running));
+    if (recovery.state === "eligible") {
+      if (!view.blockedReason?.startsWith("product-receipt-unverified:") || busy()) return false;
+      await this.noteWorkflowException(view, chief, "formal-report-recovery:" + recovery.key,
+        roleText.pathA.evidenceFormalRecoveryCommandNotice + EVIDENCE_FORMAL_RECOVERY_COMMAND + "。", task.taskId);
+      return true;
+    }
+    const selection = this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
+    if (!selection) return true;
+    const store = await this.deps.durableWorkflow!.store();
+    const modelKey = evidenceFormalRecoveryModelKey(recovery.key);
+    const current = () => this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === selection
+      && !!evidenceFormalRecoveryForDelivery(store.lookup(ref), modelKey, task, recovery.runtime);
+    if (!current()) return true;
+    const effect = store.listEffects(ref, "model-send").find(row => row.intent.key === modelKey);
+    if (effect) {
+      if (effect.state === "unknown" || effect.state === "not-started") await this.noteWorkflowException(view, chief,
+        "formal-report-recovery-delivery:" + recovery.key, effect.result?.evidence ?? roleText.pathA.evidenceHandbackDeliveryUncertain, task.taskId);
+      return true;
+    }
+    if (busy()) return true;
+    const verified = await store.verifyEvidenceFormalRecovery(ref, task, recovery.key);
+    if (!current() || busy()) return true;
+    const delivery = verified.ok ? evidenceFormalRecoveryDelivery(store, view, recovery) : verified;
+    if (!delivery.ok) {
+      await this.noteWorkflowException(view, chief, "formal-report-recovery-verify:" + recovery.key, delivery.message, task.taskId);
+      return true;
+    }
+    await this.queueDurablePrompt(view, task.roleId, "application", delivery.value.text, delivery.value.runtime,
+      modelKey.slice("model:".length), undefined, task, task.taskId);
+    return true;
+  }
+
   private async syncEvidenceCollectionHandback(view: DurableProjection): Promise<boolean> {
     const handback = view.evidenceCollectionHandback;
     if (handback?.state !== "pending") return false;
@@ -351,14 +390,18 @@ export class FixedWorkflowStageDispatch {
         && latest.blockedRouting?.binding.requestId === scope.binding.requestId && latest.blockedRouting.binding.generation === scope.binding.generation
         && latest.blockedRouting.binding.digest === scope.binding.digest && latest.blockedRouting.decision?.option === scope.decision?.option;
     };
-    if (choice === "wait" || choice === "route" || evidenceRepair || view.documentRevision?.status === "resumed") {
+    const revision = view.documentRevision;
+    const scopeRevision = !scope.evidenceAuditKey || revision?.origin.stepId === scope.origin.stepId && revision.origin.entry === scope.origin.entry
+      && revision.origin.attempt === scope.origin.attempt && revision.origin.taskId === scope.origin.task.taskId
+      && revision.path === scope.document.path && revision.original?.sha256 === scope.document.sha256 ? revision : undefined;
+    if (choice === "wait" || choice === "route" || evidenceRepair || scopeRevision?.status === "resumed") {
       const resumed = await store.resumeBlockedScopeChange(ref, scope.binding.requestId,
         choice === "wait" ? desktopVerificationPreflight(this.deps, runtime) : undefined, isCurrent);
       if (resumed.ok && !store.lookup(ref)?.blockedRouting) durable.activate();
       else if (!resumed.ok && (choice === "route" || evidenceRepair)) await this.noteWorkflowException(view, chief, resumed.code, resumed.message, scope.origin.task.taskId);
       return true;
     }
-    if (await this.syncDocumentRevision(view, chief, convener)) return true;
+    if (scopeRevision && await this.syncDocumentRevision(view, chief, convener)) return true;
     const { parent } = operationsTasks(view);
     if (!parent || parent.roleId !== convener || parent.taskId !== scope.origin.task.taskId || !isCurrent()) return true;
     const wake = `a11-scope-revise:${scope.binding.requestId}`;

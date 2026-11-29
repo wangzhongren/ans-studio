@@ -160,6 +160,26 @@ export function evidenceHandbackModelKey(taskId: string, generation: number, rec
   return EVIDENCE_HANDBACK_MODEL_PREFIX + taskId + ':' + generation + (recoveryKey ? ':recovery:' + recoveryKey : '');
 }
 
+export const EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX = 'model:evidence-formal-recovery:';
+export function evidenceFormalRecoveryModelKey(key: string): string {
+  return EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX + key;
+}
+
+export interface DurableEvidenceFormalRecoveryBinding {
+  key: string;
+  task: DurableTaskBinding;
+  parentTask: DurableTaskBinding;
+  basis: DurableEvidenceAuditBasis;
+  originalEffectKey: string;
+  originalTurnId: string;
+  runtime: string;
+  priorExecutionKeys: readonly string[];
+}
+
+export interface DurableEvidenceFormalRecovery extends DurableEvidenceFormalRecoveryBinding {
+  state: 'eligible' | 'granted' | 'reported';
+}
+
 export interface DurableRejectEvidenceCollectionReportInput {
   task: DurableTaskBinding;
   generation: number;
@@ -687,6 +707,7 @@ export type DurableCapabilityInput =
     evidenceAction?: 'route' | 'compromise' | 'rework' }
   | { kind: 'acceptance-preparation-observed'; observation: DurableAcceptancePreparationObservation }
   | { kind: 'evidence-collection-dispatched'; workOrder: DurableEvidenceWorkOrder }
+  | { kind: 'evidence-formal-recovery-granted'; task: DurableTaskBinding; recovery: DurableEvidenceFormalRecoveryBinding }
   | { kind: 'evidence-collection-handback-rejected'; task: DurableTaskBinding; handback: DurableEvidenceCollectionHandbackBinding }
   | { kind: 'evidence-collection-handback-failed'; task: DurableTaskBinding; handbackKey: string; failure: DurableEvidenceHandbackFailure }
   | { kind: 'blocked-workflow-recovered'; checkpoint: DurableWorkflowRecoveryCheckpoint }
@@ -979,6 +1000,7 @@ export interface DurableProjection {
   implementationRepair?: DurableAcceptancePreparationRework;
   evidenceAudit?: DurableEvidenceAuditProjection;
   evidenceCollectionHandback?: DurableEvidenceCollectionHandback;
+  evidenceFormalRecovery?: DurableEvidenceFormalRecovery;
   blockedWorkflowRecovery?: DurableWorkflowRecovery;
   evidenceAuditEnabled?: true;
   assessmentDispositionEnabled?: true;

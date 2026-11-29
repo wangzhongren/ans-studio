@@ -3,11 +3,12 @@ import type {
   DurableAcceptancePreparationRework, DurableImplementationAggregate, DurableImplementationItem,
   DurableEvidenceAuditBasis, DurableEvidenceAuditProjection, DurableEvidenceAuditRecord, DurableEvidenceCollectionMissing,
   DurableEvidenceCollectionHandback, DurableEvidenceCollectionHandbackBinding, DurableRejectEvidenceCollectionReportInput,
+  DurableEffectIntent, DurableEvidenceFormalRecovery, DurableEvidenceFormalRecoveryBinding,
   DurableVerificationRequirement,
   DurableInstanceRef, DurablePendingTask, DurableResult, DurableStandardRework, DurableTaskBinding,
 } from '../../model/durable-workflow.ts';
 import type { RuntimeReportSnapshotV1 } from '../../model/runtime.ts';
-import { evidenceHandbackModelKey } from '../../model/durable-workflow.ts';
+import { evidenceFormalRecoveryModelKey, evidenceHandbackModelKey } from '../../model/durable-workflow.ts';
 import type { DurableLedger, StoredFact, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { digest, stableJson } from '../../provider/durable-workflow/public.ts';
 import { INTENT_DECISION_REQUIREMENTS_AUTHORING, proposalDecisionAnswers, proposalDecisionChoiceId, proposalDecisionValuesValid } from '../../common/编排/workflow-preconditions.ts';
@@ -24,7 +25,7 @@ import { a11DispositionProjection, a11IsolatedRetestAvailable, a11OperationsWake
 import { requiresEffectResolution } from './effects.ts';
 import { b2EvidenceDecisionProjection, currentProposalDecision, proposalDecisionTaskText, storedFact } from './facts.ts';
 import { currentDocumentRevision, revisionParksNode } from './document-revision.ts';
-import { activeAction, applyStep, assessmentDispositionEnabled, changeStep, decisionProvenanceMatches, equal, evidenceAuditConfiguration, fail, hashValid, liveEffect, oidValid, ok, proposalQuestionGroupsEnabled, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
+import { activeAction, applyStep, assessmentDispositionEnabled, changeStep, decisionProvenanceMatches, engineExecutionId, equal, evidenceAuditConfiguration, fail, hashValid, liveEffect, oidValid, ok, proposalQuestionGroupsEnabled, safePath, sameInstance, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 import type { ActivityInput, ActivityOutcome } from './rules.ts';
 
 const preparations = ['product-prepare', 'planning-prepare', 'personnel-prepare'] as const;
@@ -392,6 +393,102 @@ export function evidenceHandbackFor(ledger: DurableLedger, value: StoredInstance
     : { ...handback, state: 'pending' };
 }
 
+export function recoveryCheckpointMatches(ledger: DurableLedger, value: StoredInstance): boolean {
+  const checkpoint = value.recovery;
+  if (!checkpoint) return true;
+  if (!validKey(checkpoint.key) || !sameInstance(checkpoint.ref, value.ref)) return false;
+  const row = ledger.fact(value.ref.instanceId, checkpoint.key);
+  return row?.receipt.state === 'consumed' && row.fact.kind === 'capability-event'
+    && row.fact.event.input.kind === 'blocked-workflow-recovered' && equal(row.fact.event.input.checkpoint, checkpoint);
+}
+
+function formalRecoveryKey(value: StoredInstance, collector: DurablePendingTask): string {
+  return digest(stableJson([value.ref, engineExecutionId(value), collector.bindingKey, collector.task]));
+}
+
+function formalRecoveryBinding(ledger: DurableLedger, value: StoredInstance, collector: DurablePendingTask): DurableEvidenceFormalRecoveryBinding | undefined {
+  const checkpoint = value.recovery;
+  const order = collector.evidenceWorkOrder;
+  if (!checkpoint || !order || !collector.bindingKey || order.task.stage !== 'A11' || !sameTask(collector.task, order.task)
+    || collector.dispatch.actor !== 'application' || collector.flowId !== value.graph?.flowId
+    || !recoveryCheckpointMatches(ledger, value) || evidenceHandbackFor(ledger, value, collector)) return;
+  const id = value.ref.instanceId;
+  const recorded = ledger.fact(id, collector.bindingKey);
+  const dispatch = recorded?.receipt.state !== 'ignored' && recorded?.fact.kind === 'capability-event' ? recorded.fact.event : undefined;
+  if (dispatch?.input.kind !== 'evidence-collection-dispatched' || !equal(dispatch.input.workOrder, order)
+    || dispatch.key !== 'evidence-collection:' + collector.taskId || dispatch.source.roleId !== order.parentTask.roleId
+    || dispatch.source.parentTaskId !== order.parentTask.taskId || dispatch.flowId !== collector.flowId
+    || dispatch.stepId !== collector.stepId || dispatch.attempt !== collector.attempt) return;
+  const originalEffectKey = 'model:' + collector.taskId;
+  const original = ledger.effect(id, originalEffectKey);
+  const originalTurnId = original?.result?.result?.turnId;
+  const runtime = original?.intent.expected?.runtime;
+  if (original?.state !== 'succeeded' || original.executionId !== engineExecutionId(value)
+    || original.intent.kind !== 'model-send' || original.intent.stepId !== collector.stepId || original.intent.attempt !== collector.attempt
+    || !sameTask(original.intent.task, collector.task) || original.intent.expected?.roleId !== collector.roleId
+    || typeof originalTurnId !== 'string' || !validKey(originalTurnId) || typeof runtime !== 'string' || !validKey(runtime)) return;
+  const historical = checkpoint.handback;
+  if (historical.basis.candidateOid !== order.basis.candidateOid || historical.basis.branch !== order.basis.branch
+    || historical.executionKeys.some(key => {
+      const prior = ledger.fact(id, key);
+      const input = prior?.receipt.state !== 'ignored' && prior?.fact.kind === 'capability-event' ? prior.fact.event.input : undefined;
+      if (input?.kind !== 'evidence-execution-recorded' || !sameTask(input.task, historical.task) || !equal(input.basis, historical.basis)
+        || input.turnId !== historical.originalTurnId || input.exitCode !== 0) return true;
+      const observed = readCommandObservation(ledger, value, input.receipt);
+      return !observed || observed.roleId !== historical.task.roleId || observed.turnId !== historical.originalTurnId
+        || observed.toolCallId !== input.toolCallId || !equal(observed.argv, input.argv) || observed.outcome.exitCode !== 0
+        || observed.strictAudit?.status !== 'passed' || !hashValid(observed.strictAudit.digest);
+    })) return;
+  const key = formalRecoveryKey(value, collector);
+  return { key, task: collector.task, parentTask: order.parentTask, basis: order.basis, originalEffectKey, originalTurnId, runtime,
+    priorExecutionKeys: historical.executionKeys };
+}
+
+export function evidenceFormalRecoveryFactKey(key: string): string {
+  return 'evidence-formal-recovery-granted:' + key;
+}
+
+export function evidenceFormalRecoveryRecorded(ledger: DurableLedger, value: StoredInstance, collector: DurablePendingTask): boolean {
+  return !!value.recovery && !!collector.evidenceWorkOrder
+    && !!ledger.fact(value.ref.instanceId, evidenceFormalRecoveryFactKey(formalRecoveryKey(value, collector)));
+}
+
+export function evidenceFormalRecoveryGrant(ledger: DurableLedger, value: StoredInstance,
+  collector: DurablePendingTask, binding = formalRecoveryBinding(ledger, value, collector)): DurableEvidenceFormalRecoveryBinding | undefined {
+  if (!binding) return;
+  const row = ledger.fact(value.ref.instanceId, evidenceFormalRecoveryFactKey(binding.key));
+  const event = row?.receipt.state === 'consumed' && row.fact.kind === 'capability-event' ? row.fact.event : undefined;
+  return event?.input.kind === 'evidence-formal-recovery-granted' && event.source.roleId === 'host'
+    && event.source.originId === value.ref.instanceId && event.source.parentTaskId === value.ref.instanceId
+    && event.stepId === collector.stepId && event.attempt === collector.attempt && event.flowId === collector.flowId
+    && sameTask(event.input.task, collector.task) && equal(event.input.recovery, binding) ? event.input.recovery : undefined;
+}
+
+export function evidenceFormalRecoveryProjection(ledger: DurableLedger, value: StoredInstance,
+  audit = evidenceAuditProjection(ledger, value)): DurableEvidenceFormalRecovery | undefined {
+  if (value.status !== 'waiting' || value.engine !== 'healthy' || !value.recovery || !audit?.reuseOnly
+    || activeAction(value) !== 'operations-implementation' || !audit.collector || revisionParksNode(value)) return;
+  const task = audit.collector;
+  const collector = value.graph?.tasks.find(row => sameTask(row.task, task) && row.stepId === value.stepId && row.attempt === value.attempt);
+  if (!collector) return;
+  const binding = formalRecoveryBinding(ledger, value, collector);
+  if (!binding || audit.collectorRoleId !== binding.task.roleId || !sameAuditBasis(audit.basis, binding.basis)) return;
+  const grant = evidenceFormalRecoveryGrant(ledger, value, collector, binding);
+  if (!grant && evidenceFormalRecoveryRecorded(ledger, value, collector)) return;
+  if (collector.report && grant) return { ...grant, state: 'reported' };
+  const parent = value.graph?.tasks.find(row => sameTask(row.task, binding.parentTask) && row.stepId === value.stepId && row.attempt === value.attempt);
+  if (collector.report || collector.state !== 'pending' || collector.outcome || !parent || parent.state !== 'pending' || parent.report
+    || audit.state !== 'collecting' || !equal(audit.basis, binding.basis) || blockedRoutingProjection(ledger, value)) return;
+  return { ...binding, state: grant ? 'granted' : 'eligible' };
+}
+
+export function evidenceFormalRecoveryIntentMatches(ledger: DurableLedger, value: StoredInstance, intent: DurableEffectIntent): boolean {
+  const grant = evidenceFormalRecoveryProjection(ledger, value);
+  return grant?.state === 'granted' && intent.kind === 'model-send' && intent.key === evidenceFormalRecoveryModelKey(grant.key)
+    && intent.stepId === value.stepId && intent.attempt === value.attempt && sameTask(intent.task, grant.task)
+    && intent.expected?.evidenceFormalRecoveryKey === grant.key && intent.expected.roleId === grant.task.roleId && intent.expected.runtime === grant.runtime;
+}
+
 function reportMatchesCollectionSend(ledger: DurableLedger, value: StoredInstance, collector: DurablePendingTask,
   report: RuntimeReportSnapshotV1 | undefined, expectedRuntime: string | undefined, key: string, handbackKey?: string): report is RuntimeReportSnapshotV1 {
   const send = ledger.effect(value.ref.instanceId, key);
@@ -406,6 +503,16 @@ function reportMatchesCollectionSend(ledger: DurableLedger, value: StoredInstanc
 export function evidenceCollectionReportSource(ledger: DurableLedger, value: StoredInstance, collector: DurablePendingTask,
   evidence: DurableEvidenceRef, handbackKey?: string): RuntimeReportSnapshotV1 | undefined {
   const report = runtimeReportFromEvidence(ledger, value, evidence);
+  const formal = evidenceFormalRecoveryGrant(ledger, value, collector);
+  if (formal) {
+    const key = evidenceFormalRecoveryModelKey(formal.key);
+    const send = ledger.effect(value.ref.instanceId, key);
+    return formal.key === handbackKey && report?.source?.turnId !== formal.originalTurnId
+      && (report?.status === 'completed' || report?.status === 'blocked') && send?.executionId === engineExecutionId(value)
+      && send.intent.expected?.evidenceFormalRecoveryKey === formal.key
+      && reportMatchesCollectionSend(ledger, value, collector, report, formal.runtime, key) ? report : undefined;
+  }
+  if (evidenceFormalRecoveryRecorded(ledger, value, collector)) return;
   const handback = evidenceHandbackFor(ledger, value, collector);
   if (!handback) {
     return handbackKey === undefined && report && reportMatchesCollectionSend(ledger, value, collector, report, report.source?.runtime,
@@ -485,7 +592,8 @@ export function auditCommandReceipt(ledger: DurableLedger, value: StoredInstance
         || !sameAuditBasis(collector.evidenceWorkOrder.basis, basis) || collector.evidenceWorkOrder.basis.generation > basis.generation
         || input?.kind === 'evidence-execution-recorded' && !sameTask(collector.task, input.task)) return;
       const handback = evidenceHandbackFor(ledger, value, collector);
-      const report = evidenceCollectionReportSource(ledger, value, collector, record.collectionReport, record.collectionHandback?.key);
+      const formal = evidenceFormalRecoveryGrant(ledger, value, collector);
+      const report = evidenceCollectionReportSource(ledger, value, collector, record.collectionReport, formal?.key ?? record.collectionHandback?.key);
       if (!report || (handback && (!record.collectionHandback || !equal(record.collectionHandback, {
         key: handback.key, originalReport: handback.originalReport, originalTurnId: handback.originalTurnId, reportTurnId: report.source.turnId,
       }))) || (!handback && record.collectionHandback)
@@ -839,6 +947,8 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
           text: '应用验收取证工单。按真实来源提交原件引用和明确缺项。\n' + JSON.stringify({ ...order, requirements: audit.requirements.map(({ command: _historicalCommand, ...requirement }) => requirement) }) } });
       break;
     }
+    case 'evidence-formal-recovery-granted':
+      return fail('evidence-formal-recovery-source-invalid', '正式回交恢复授权由当前主窗口专用入口登记。');
     case 'evidence-collection-handback-rejected': {
       const audit = evidenceAuditProjection(ledger, instance);
       const handback = input.handback;
@@ -879,7 +989,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       const audit = evidenceAuditProjection(ledger, instance);
       const effect = binding && ledger.effect(id, 'model:' + binding.taskId);
       if (!trustedBlockedRouting || !host || !binding?.evidenceWorkOrder || binding.state !== 'pending' || !audit
-        || evidenceHandbackFor(ledger, instance, binding)
+        || evidenceHandbackFor(ledger, instance, binding) || evidenceFormalRecoveryRecorded(ledger, instance, binding)
         || !equal(audit.basis, input.basis) || !equal(binding.evidenceWorkOrder.basis, input.basis)
         || effect?.state !== 'succeeded' || effect.result?.result?.turnId !== input.turnId
         || key !== 'evidence-execution:' + binding.taskId + ':' + digest(input.toolCallId)) {
@@ -1482,7 +1592,18 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       }
       const operationKey = 'model:' + binding.taskId;
       const handback = evidenceHandbackFor(ledger, instance, binding);
-      if (handback || input.evidenceHandbackKey !== undefined) {
+      const formal = evidenceFormalRecoveryGrant(ledger, instance, binding);
+      if (!formal && evidenceFormalRecoveryRecorded(ledger, instance, binding)) {
+        return fail('evidence-formal-recovery-report-invalid', '正式补交缺可复核的原工单授权事实。');
+      }
+      if (formal) {
+        const active = evidenceFormalRecoveryProjection(ledger, instance);
+        const report = evidenceCollectionReportSource(ledger, instance, binding, input.evidence, input.evidenceHandbackKey);
+        if (!trustedLiveSource || active?.state !== 'granted' || active.key !== formal.key || !report
+          || key !== 'report:' + report.reportId || parentTaskId !== binding.taskId || report.source.turnId !== originId) {
+          return fail('evidence-formal-recovery-report-invalid', '正式补交须由原取证角色从唯一已结算的实际新回合回交。');
+        }
+      } else if (handback || input.evidenceHandbackKey !== undefined) {
         const audit = evidenceAuditProjection(ledger, instance);
         const report = evidenceCollectionReportSource(ledger, instance, binding, input.evidence, input.evidenceHandbackKey);
         if (!handback || handback.state !== 'pending' || !trustedLiveSource || !audit || !sameTask(audit.collector, binding.task)
@@ -1490,12 +1611,19 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
           || parentTaskId !== binding.taskId || report.source.turnId !== originId || !report.evidence?.length) {
           return fail('evidence-collection-handback-report-invalid', '补交须由原角色在当前候选范围内从唯一已结算补交回合正式提交。');
         }
+      } else if (binding.evidenceWorkOrder && instance.recovery) {
+        const eligible = evidenceFormalRecoveryProjection(ledger, instance);
+        if (eligible?.state === 'eligible' && sameTask(eligible.task, binding.task)
+          && !evidenceCollectionReportSource(ledger, instance, binding, input.evidence)) {
+          return fail('evidence-formal-recovery-report-invalid', '原回交须由原取证角色从旧已结算回合正式提交。');
+        }
       }
       if (productDirect(binding.capability) || workflowOwned) {
         const report = runtimeReportFromEvidence(ledger, instance, input.evidence);
         const controller = binding === implementationParent;
-        const effect = controller ? parentEffect() : resumedChild ? resumedModel : ledger.effect(id,
-          handback ? evidenceHandbackModelKey(binding.taskId, handback.basis.generation, handback.recoveryKey) : operationKey);
+        const reportEffectKey = formal ? evidenceFormalRecoveryModelKey(formal.key)
+          : handback ? evidenceHandbackModelKey(binding.taskId, handback.basis.generation, handback.recoveryKey) : operationKey;
+        const effect = controller ? parentEffect() : resumedChild ? resumedModel : ledger.effect(id, reportEffectKey);
         const effectTurnId = effect?.result?.result?.turnId;
         if (!report || key !== 'report:' + report.reportId || parentTaskId !== binding.taskId
           || report.taskId !== binding.taskId || report.source?.roleId !== roleId || report.source.turnId !== originId

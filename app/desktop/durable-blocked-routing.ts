@@ -1,27 +1,68 @@
-import { EVIDENCE_HANDBACK_MODEL_PREFIX } from "../../src/model/durable-workflow.ts";
+import { EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX, EVIDENCE_HANDBACK_MODEL_PREFIX } from "../../src/model/durable-workflow.ts";
 import path from "node:path";
 import { loadEffectiveConfig } from "../../src/common/shared/config-loader.ts";
 import { createTranslator } from "../../src/common/shared/i18n/index.ts";
 import type { RuntimeKind } from "../../src/common/shared/runtime-shared.ts";
 import { DURABLE_EVIDENCE_AUDIT_EXECUTOR } from "../../src/model/durable-workflow.ts";
 import type { DurableA11Disposition, DurableA11GitObservation, DurableA11IsolatedRetestPreflight, DurableImplementationItem, DurablePendingTask, DurableProjection, DurableResult, DurableVerificationCapabilitySnapshot, DurableVerificationPlan, DurableVerificationPreflightFn } from "../../src/model/durable-workflow.ts";
-import type { CustomerInputRequest, ImplementationSelfTestObservation } from "../../src/model/runtime.ts";
+import type { CustomerInputRequest, ImplementationSelfTestObservation, ReportHandbackMetadata, ReportHandbackPayload, RuntimeReportSnapshotV1 } from "../../src/model/runtime.ts";
 import { verifyClaudeNativeSessionIsolation, type ImplementationRetestGuard } from "../../src/pipeline/orchestration/run-role.ts";
 import { implementationTestRulesText } from "../../src/pipeline/orchestration/durable-workflow.ts";
 import { A11_ISOLATED_RETEST_OPTION, BLOCKED_SCOPE_CARD_KIND, BLOCKED_SCOPE_REPLY_OPTION, durableDecisionProvenance, type ChiefDecisionExecutor, type DesktopCustomerInputFn } from "./customer-input.ts";
-import { a11ResumeKey, graphTurn, operationsTasks, preflightDesktopImplementationOwner, workflowTaskEffectMatches } from "./durable-workflow-a.ts";
+import { a11ResumeKey, evidenceFormalRecoveryForDelivery, graphTurn, operationsTasks, preflightDesktopImplementationOwner, workflowTaskEffectMatches } from "./durable-workflow-a.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableFailure, durableHash, workspacePreparationSummary, type DesktopDurableWorkflow } from "./durable-workflow.ts";
 import type { SessionManagerDeps } from "./session/contracts/deps.ts";
 import type { LiveSession } from "./session/contracts/session-types.ts";
 import { isRuntimeKind } from "./runtime-config.ts";
 import { observeA11Git, recoverA11Index, sameA11GitSnapshot, type A11IndexExpectation } from "./workflow-git.ts";
-import { prepareDesktopAcceptanceWorkspace } from "./durable-acceptance-workspace.ts";
+import { diagnoseCollectionEvidence, prepareDesktopAcceptanceWorkspace } from "./durable-acceptance-workspace.ts";
 import { buildEffectiveProjectConfig } from "./project.ts";
 import { mainT, type MainTranslate } from "./i18n.ts";
 import roleText from "./durable-workflow-role-text.json" with { type: "json" };
 
 export const A11_STOP_COMMAND = roleText.blocker.stopCommand;
 export const BLOCKED_SCOPE_REPLY_COMMAND = "/回复当前阻塞";
+export const EVIDENCE_FORMAL_RECOVERY_COMMAND = "/恢复中断回交";
+
+export async function requestDesktopEvidenceFormalRecovery(input: {
+  durable: DesktopDurableWorkflow;
+  projectRoot: string;
+  isCurrent: () => boolean;
+  hasActiveTurn: () => boolean;
+  hasActiveRun: () => Promise<boolean>;
+  readReports: (roleId: string, runtime: RuntimeKind) => Promise<RuntimeReportSnapshotV1[] | undefined>;
+}): Promise<DurableResult<true>> {
+  const { durable, projectRoot, isCurrent, hasActiveTurn, hasActiveRun, readReports } = input;
+  const store = await durable.store();
+  const views = (await store.listProjections(projectRoot)).filter(view =>
+    view.projectRoot === projectRoot && view.status === "waiting" && view.engine === "healthy" && view.evidenceFormalRecovery);
+  const view = views.length === 1 ? views[0] : undefined;
+  const recovery = view?.evidenceFormalRecovery;
+  if (!view || !recovery || !isRuntimeKind(recovery.runtime) || !isCurrent())
+    return durableFailure("evidence-formal-recovery-unavailable", roleText.pathA.evidenceFormalRecoveryUnavailable);
+  if (recovery.state !== "eligible") {
+    durable.activate();
+    return { ok: true, value: true };
+  }
+  const current = () => isCurrent() && !hasActiveTurn();
+  if (!current() || await hasActiveRun()) return durableFailure("evidence-formal-recovery-busy", roleText.pathA.evidenceFormalRecoveryBusy);
+  const reports = await readReports(recovery.task.roleId, recovery.runtime).catch(() => undefined);
+  if (!reports) return durableFailure("evidence-formal-recovery-history", roleText.pathA.evidenceFormalRecoveryHistoryUnavailable);
+  if (!current() || await hasActiveRun() || !current())
+    return durableFailure("evidence-formal-recovery-busy", roleText.pathA.evidenceFormalRecoveryBusy);
+  const originalReports = reports.filter(report => report.origin === "submitted-report" && report.taskId === recovery.task.taskId
+    && report.source.roleId === recovery.task.roleId && report.source.runtime === recovery.runtime
+    && report.source.turnId === recovery.originalTurnId);
+  if (originalReports.length) {
+    durable.activate();
+    return originalReports.length === 1 ? { ok: true, value: true }
+      : durableFailure("evidence-formal-recovery-ambiguous", roleText.pathA.evidenceFormalRecoveryAmbiguous);
+  }
+  const granted = await store.requestEvidenceFormalRecovery(view.ref, { key: recovery.key, task: recovery.task }, current);
+  if (!granted.ok) return granted;
+  durable.activate();
+  return { ok: true, value: true };
+}
 const workflowDecisionT = createTranslator("zh-CN");
 
 function cleanA11RetestCandidate(disposition: DurableA11Disposition, observation: DurableA11GitObservation): boolean {
@@ -339,7 +380,7 @@ function currentEvidenceCollectionTurn(durable: DesktopDurableWorkflow, session:
   const getTurn = graphTurn(durable, session);
   return async (turnId: string) => {
     const live = await getTurn();
-    if (live?.delivery.intent.key.startsWith(EVIDENCE_HANDBACK_MODEL_PREFIX)) return;
+    if (live && [EVIDENCE_HANDBACK_MODEL_PREFIX, EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX].some(prefix => live.delivery.intent.key.startsWith(prefix))) return;
     const task = live?.delivery.intent.task;
     const audit = live?.view.evidenceAudit;
     if (!live || !task || !audit || task.taskId !== live.entry.assignedTaskId || task.taskId !== live.source.parentTaskId
@@ -361,6 +402,39 @@ function currentEvidenceCollectionTurn(durable: DesktopDurableWorkflow, session:
           && row.state === "succeeded" && row.result?.result?.turnId === turnId && workflowTaskEffectMatches(row, pending));
     };
     if (current()) return { live, task, order, audit, store, current };
+  };
+}
+
+export function desktopEvidenceFormalReportValidator(durable: DesktopDurableWorkflow, session: () => LiveSession | undefined,
+  task: DurablePendingTask, selectionId: () => string | undefined) {
+  const readTurn = graphTurn(durable, session);
+  return async (report: ReportHandbackPayload, metadata: ReportHandbackMetadata | undefined): Promise<string | undefined> => {
+    const entry = session();
+    const origin = entry?.origins.running;
+    const delivery = entry && durable.delivery(entry.projectRoot, origin?.clientMessageId);
+    if (!delivery?.intent.key.startsWith(EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX)) return;
+    const stale = roleText.pathA.evidenceHandbackScopeRetired;
+    const selected = selectionId();
+    if (!task.evidenceWorkOrder || !selected || delivery.selectionId !== selected || !entry || !origin?.turnId
+      || origin.taskId !== task.taskId || entry.assignedTaskId !== task.taskId || task.roleId !== entry.roleId
+      || metadata?.turnId !== origin.turnId || metadata.roleId !== entry.roleId || metadata.runtime !== entry.runtime) return stale;
+    const live = await readTurn();
+    if (!live || live.delivery !== delivery) return stale;
+    const store = await durable.store();
+    const currentRecovery = () => evidenceFormalRecoveryForDelivery(store.lookup(live.view.ref), delivery.intent.key, task.task, entry.runtime);
+    const recovery = currentRecovery();
+    if (!recovery || delivery.intent.expected?.evidenceFormalRecoveryKey !== recovery.key
+      || !store.listEffects(live.view.ref, "model-send").some(row =>
+        row.intent.key === delivery.intent.key && row.intent.expected?.evidenceFormalRecoveryKey === recovery.key
+        && row.intent.expected.roleId === entry.roleId && row.intent.expected.runtime === entry.runtime
+        && workflowTaskEffectMatches(row, task) && row.state === "succeeded" && row.result?.outcome === "succeeded"
+        && row.result.key === row.intent.key && row.result.token === row.token && row.result.result?.turnId === metadata.turnId)) return stale;
+    const verified = await store.verifyEvidenceFormalRecovery(live.view.ref, task.task, recovery.key);
+    if (!live.current() || selectionId() !== selected || currentRecovery()?.key !== recovery.key) return stale;
+    if (!verified.ok) return verified.message;
+    const { diagnostics } = diagnoseCollectionEvidence(report.evidence ?? []);
+    if (diagnostics.length) return [roleText.pathA.evidenceHandbackReportRefused,
+      ...diagnostics.map(({ index, reason }) => "第 " + index + " 条：" + reason)].join("\n");
   };
 }
 

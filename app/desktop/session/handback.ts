@@ -37,7 +37,7 @@ import { recordAcceptanceEnvironmentReport, recoveryWakeKey } from "../durable-a
 import { diagnoseCollectionEvidence } from "../durable-acceptance-workspace.ts";
 import { verifyDurableTaskCommit } from "../workflow-git.ts";
 import type { SessionManagerDeps } from "./contracts/deps.ts";
-import { evidenceHandbackModelKey, type DurableEvidenceRef, type DurableFact, type DurablePendingTask, type DurableProjection } from "../../../src/model/durable-workflow.ts";
+import { evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableEvidenceRef, type DurableFact, type DurablePendingTask, type DurableProjection } from "../../../src/model/durable-workflow.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableTaskId, isDirectProductCapability, recordWorkflowNotice } from "../durable-workflow.ts";
 import { isRuntimeKind } from "../runtime-config.ts";
 import type { DeliveryItem, DesktopOrchestrationEvent, LiveSession } from "./contracts/session-types.ts";
@@ -593,11 +593,17 @@ export class Handback {
     const handbackRepair = order && repair && workflowTaskBindingMatches(repair.task, order.task) && repair.basis.generation === order.basis.generation ? repair : undefined;
     if (handbackRepair?.originalReportKey === "report:" + report.reportId && handbackRepair.originalTurnId === report.source.turnId) return true;
     if (handbackRepair?.state === "failed") return false;
+    const formal = view.evidenceFormalRecovery;
+    const formalRecovery = order && formal && formal.state !== "eligible" && workflowTaskBindingMatches(formal.task, order.task)
+      && formal.basis.generation === order.basis.generation ? formal : undefined;
+    const formalModelKey = formalRecovery && evidenceFormalRecoveryModelKey(formalRecovery.key);
     const repairModelKey = handbackRepair && evidenceHandbackModelKey(taskId, handbackRepair.basis.generation, handbackRepair.recoveryKey);
     const effects = store.listEffects(ref, "model-send").filter(effect =>
       effect.intent.task?.taskId === taskId && effect.intent.task.roleId === report.source.roleId
       && effect.intent.expected?.runtime === report.source.runtime && effect.state !== "not-started");
-    const effect = repairModelKey ? effects.find(row => row.intent.key === repairModelKey
+    const effect = formalModelKey ? effects.find(row => row.intent.key === formalModelKey
+      && row.intent.expected?.evidenceFormalRecoveryKey === formalRecovery?.key)
+      : repairModelKey ? effects.find(row => row.intent.key === repairModelKey
       && row.intent.expected?.evidenceHandbackKey === handbackRepair?.key)
       : recovery?.environmentRecovery === "parent" ? effects.find(row => workflowTaskEffectMatches(row, recovery)
       && (row.intent.key === `model:${taskId}` || row.intent.key.startsWith("model:environment-recovery-wake:"))
@@ -625,13 +631,14 @@ export class Handback {
     }
     const auditGeneration = view.evidenceAuditEnabled && pending?.capability === "independent-assessment"
       ? view.evidenceAudit?.basis.generation : undefined;
-    const correctionSelection = handbackRepair && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
+    const correctionSelection = (handbackRepair || formalRecovery) && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
     const currentEvidenceTurn = () => {
       const now = store.lookup(ref);
       return now?.status === "waiting" && now.engine === "healthy" && now.stepId === view.stepId && now.attempt === view.attempt
         && now.evidenceAudit?.basis.generation === (order?.basis.generation ?? auditGeneration ?? view.evidenceAudit?.basis.generation)
-        && (!handbackRepair || !!correctionSelection && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === correctionSelection
-          && now.evidenceCollectionHandback?.key === handbackRepair.key && now.evidenceCollectionHandback.state !== "failed")
+        && (!(handbackRepair || formalRecovery) || !!correctionSelection && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === correctionSelection)
+        && (!handbackRepair || now.evidenceCollectionHandback?.key === handbackRepair.key && now.evidenceCollectionHandback.state !== "failed")
+        && (!formalRecovery || now.evidenceFormalRecovery?.key === formalRecovery.key && now.evidenceFormalRecovery.state !== "eligible")
         && store.listEffects(ref, "model-send").some(row => row.intent.key === effect.intent.key && row.state === "succeeded"
           && row.result?.result?.turnId === report.source.turnId);
     };
@@ -639,6 +646,7 @@ export class Handback {
     const handback = this.durableHandbackOf(report);
     const collection = order && diagnoseCollectionEvidence(report.evidence.map(item => item.text));
     if (order && collection?.diagnostics.length) {
+      if (formalRecovery) return false;
       const selection = this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
       const current = () => !!selection && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === selection && currentEvidenceTurn();
       if (!current()) return false;
@@ -718,7 +726,7 @@ export class Handback {
       source: { roleId: report.source.roleId, originId: report.source.turnId, parentTaskId: taskId },
       input: pending ? { kind: "task-report", task, evidence: evidence.value, ...(resumedOwner ? { recoveryKey: resumedOwner.key } : {}),
         ...(auditGeneration !== undefined ? { evidenceAuditGeneration: auditGeneration } : {}),
-        ...(handbackRepair ? { evidenceHandbackKey: handbackRepair.key } : {}) }
+        ...(formalRecovery || handbackRepair ? { evidenceHandbackKey: (formalRecovery ?? handbackRepair)!.key } : {}) }
         : { kind: "operator-report", parentTaskId: taskId, evidence: evidence.value },
     }, resumedOwnerCurrent || (order || auditGeneration !== undefined ? currentEvidenceTurn : undefined));
     if (operationsParent && report.status === "blocked" && view.blockedRoutingEnabled) {
@@ -939,19 +947,34 @@ export class Handback {
         const repair = item.evidenceWorkOrder && activeRepair && workflowTaskBindingMatches(activeRepair.task, item.task) ? activeRepair : undefined;
         if (repair?.state === "failed") continue;
         const repairModelKey = repair && evidenceHandbackModelKey(item.taskId, repair.basis.generation, repair.recoveryKey);
+        const formal = projection.evidenceFormalRecovery;
+        const formalRecovery = item.evidenceWorkOrder && formal && formal.state !== "eligible"
+          && workflowTaskBindingMatches(formal.task, item.task) ? formal : undefined;
+        const formalModelKey = formalRecovery && evidenceFormalRecoveryModelKey(formalRecovery.key);
         const operationsParent = item.capability === "operations-implementation" && !item.workItemId && !item.evidenceWorkOrder;
         const a11 = projection.a11Disposition;
         const resumedOwner = a11?.state === "resumed" && a11.childTask.taskId === item.taskId ? a11 : undefined;
         const recoveryParent = item.environmentRecovery === "parent";
         const child = recoveryParent && projection.pendingTasks?.find(task => task.taskId === projection.acceptanceEnvironment?.childTask?.taskId);
         const effect = store.listEffects(ref, "model-send").findLast(row => row.state !== "not-started"
-          && (repairModelKey ? row.intent.key === repairModelKey && row.intent.expected?.evidenceHandbackKey === repair?.key
+          && (formalModelKey ? row.intent.key === formalModelKey && row.intent.expected?.evidenceFormalRecoveryKey === formalRecovery?.key
+            : repairModelKey ? row.intent.key === repairModelKey && row.intent.expected?.evidenceHandbackKey === repair?.key
             : operationsParent ? isOperationsParentEffect(row, item) : row.intent.key === `model:${resumedOwner ? a11ResumeKey(resumedOwner.key) : item.taskId}`
             || child && row.intent.key === `model:${recoveryWakeKey(child)}`));
         const runtime = effect?.intent.expected?.runtime;
         if (!effect || !isRuntimeKind(runtime) || roleBusy(item.roleId, runtime)) continue;
 
-        if (repair) {
+        if (formalRecovery && effect.state !== "succeeded") {
+          const live = store.lookup(ref);
+          if (effect.state === "claimed" && registration && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === registration.selectionId
+            && live?.evidenceFormalRecovery?.key === formalRecovery.key && live.evidenceFormalRecovery.state === "granted") {
+            const settled = await store.settleEffect(ref, { key: effect.intent.key, token: effect.token, outcome: "unknown",
+              evidence: "The formal recovery send lacks a live runtime acknowledgement and must not be repeated." });
+            if (settled.ok) durable.activate();
+          }
+          continue;
+        }
+        if (repair && !formalRecovery) {
           const current = () => {
             const live = store.lookup(ref);
             return !!registration && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === registration.selectionId
@@ -1015,12 +1038,20 @@ export class Handback {
         };
         if (isolated && !currentRetest()) continue;
         const directProduct = isDirectProductCapability(item.capability);
-        const matches = (directProduct || resumedOwner?.retest) && typeof turnId !== "string" ? [] : (await read({ projectRoot, runtime, roleId: item.roleId })).filter(report => report.taskId === item.taskId
+        const matches = (formalRecovery || directProduct || resumedOwner?.retest) && typeof turnId !== "string" ? [] : (await read({ projectRoot, runtime, roleId: item.roleId })).filter(report => report.taskId === item.taskId
           && (report.origin === "submitted-report" || !operationsParent && !recoveryParent && !resumedOwner && (directProduct || projection.workflowOwnedDispatch) && report.status !== "completed")
           && (!resumedOwner?.retest || report.source.roleId === item.roleId && report.source.runtime === runtime)
+          && (!formalRecovery || report.origin === "submitted-report" && report.source.roleId === item.roleId && report.source.runtime === runtime)
           && (typeof turnId !== "string" || turnId === report.source.turnId));
         if (isolated && !currentRetest()) continue;
         if (matches.length !== 1) {
+          if (formalRecovery) {
+            const chief = this.chiefTaskRoleIdOf(projectRoot);
+            const summary = roleText.pathA.evidenceHandbackReportMissing;
+            if (chief && await recordWorkflowNotice(projectRoot, chief, { ref: "formal-report-unverified:" + formalRecovery.key, summary,
+              taskId: item.taskId }) === "recorded") this.emitDeliveryNote(projectRoot, runtime, chief, item.roleId, summary);
+            continue;
+          }
           if (resumedOwner?.retest) {
             if (effect.state === "claimed" && currentRetest()) {
               const settled = await store.settleEffect(ref, { key: effect.intent.key, token: effect.token,

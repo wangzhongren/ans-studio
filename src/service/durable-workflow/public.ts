@@ -12,6 +12,7 @@ import type {
   DurableCloseEvidenceCollectionInput, DurableDispatchEvidenceCollectionInput, DurableEvidenceAuditProjection, DurableEvidenceAuditRecord,
   DurableB2EvidenceDecision, DurableEvidenceBlockerInput, DurableEvidenceCollectionArtifact, DurableRecordEvidenceCollectionInput,
   DurableEvidenceCollectionHandback, DurableFailEvidenceCollectionHandbackInput, DurableRejectEvidenceCollectionReportInput,
+  DurableEvidenceFormalRecovery,
   DurableWorkflowRecovery, DurableWorkflowRecoveryCheckpoint,
   DurableA11Disposition, DurableA11GitObservation, DurableA11IsolatedRetestPreflight, DurableStandardRework,
   DurableAcceptanceEnvironmentDispatch, DurableAcceptanceEnvironmentMissing, DurableAcceptanceEnvironmentSettlement,
@@ -51,7 +52,8 @@ import { WorkflowStartActivation } from './activation.ts';
 import { capabilities, graphNeedsWrite, workflowTaskRoles } from './capabilities.ts';
 import { acceptedImplementationCoverage, activeAssessmentRetry, admitCapability, applyGraph, assessmentDispositionProjection, assessmentRetryStep, auditCommandReceipt, capabilityEvidence, graphCardDigest, graphTaskId, implementationAggregate,
   evidenceAuditDeliveryPermit, evidenceAuditProjection, implementationChildren, implementationDispatchItems, implementationHead, implementationItems,
-  evidenceCollectionReportSource, evidenceHandbackExecutionKeys, evidenceHandbackFailureKey, evidenceHandbackFor, evidenceHandbackFormalReport, evidenceHandbackKey, rejectedEvidenceReport,
+  evidenceCollectionReportSource, evidenceFormalRecoveryFactKey, evidenceFormalRecoveryGrant, evidenceFormalRecoveryProjection, evidenceFormalRecoveryRecorded,
+  evidenceHandbackExecutionKeys, evidenceHandbackFailureKey, evidenceHandbackFor, evidenceHandbackFormalReport, evidenceHandbackKey, recoveryCheckpointMatches, rejectedEvidenceReport,
   implementationPreparationRepair, missingAuditEvidence, proposalRevisionContext, runtimeReportFromEvidence, sameAuditBasis,
   standardReworkBasis, standardReworkBudget, standardReworkProjection, validAuditCommandRecords } from './path-a.ts';
 import { graphDocumentRoots, graphImplementationPaths, requiresEffectResolution, takeEffect, settleEffect } from './effects.ts';
@@ -205,15 +207,6 @@ function blockedRecoveryCandidate(ledger: DurableLedger, value: StoredInstance) 
   return { failed: failed.fact, report, collector, handback };
 }
 
-function recoveryCheckpointMatches(ledger: DurableLedger, value: StoredInstance): boolean {
-  const checkpoint = value.recovery;
-  if (!checkpoint) return true;
-  if (!validKey(checkpoint.key) || !sameInstance(checkpoint.ref, value.ref)) return false;
-  const row = ledger.fact(value.ref.instanceId, checkpoint.key);
-  return row?.receipt.state === 'consumed' && row.fact.kind === 'capability-event'
-    && row.fact.event.input.kind === 'blocked-workflow-recovered' && equal(row.fact.event.input.checkpoint, checkpoint);
-}
-
 function recoveryProjectionFor(ledger: DurableLedger, value: StoredInstance): DurableWorkflowRecovery | undefined {
   const recovery = value.recovery;
   if (!recovery) {
@@ -245,6 +238,7 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
   const assessmentWait = activeAction(value) === 'independent-assessment' && assessmentDisposition?.task.stageAttempt === value.attempt
     ? '质检报告已登记，等候幕僚及实际处置。' : undefined;
   const audit = evidenceAuditProjection(ledger, value);
+  const evidenceFormalRecovery = audit && evidenceFormalRecoveryProjection(ledger, value, audit);
   const blockedWorkflowRecovery = recoveryProjectionFor(ledger, value);
   const evidenceCollectionHandback = audit?.handback ?? value.graph?.tasks.filter(task => task.evidenceWorkOrder
     && (value.status === 'blocked' || value.status === 'waiting' && task.stepId === value.stepId && task.attempt === value.attempt))
@@ -275,6 +269,7 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
       assessmentDisposition } : {}),
     ...(audit ? { evidenceAudit: audit } : {}),
     ...(evidenceCollectionHandback ? { evidenceCollectionHandback } : {}),
+    ...(evidenceFormalRecovery ? { evidenceFormalRecovery } : {}),
     ...(blockedWorkflowRecovery ? { blockedWorkflowRecovery } : {}),
     ...(b2Evidence ? { b2EvidenceDecision: b2Evidence } : {}),
     ...(documentRevisionEnabled(value) ? { documentRevisionEnabled: true, documentRevision: revision } : {}),
@@ -1975,6 +1970,45 @@ export class DurableWorkflowService {
     }, false, true, evidence);
   }
 
+  async requestEvidenceFormalRecovery(ref: DurableInstanceRef, input: { task: DurableTaskBinding; key: string },
+    isCurrent: () => boolean): Promise<DurableResult<DurableEvidenceFormalRecovery>> {
+    const invalid = () => fail('evidence-formal-recovery-unavailable', '当前原工单已有正式回交，或缺失可核对的已送达回合、执行回执、候选与签发标准。');
+    const value = this.#find(ref);
+    const selected = value && evidenceFormalRecoveryProjection(this.#ledger, value);
+    if (!isCurrent() || !value || !this.#owns(value) || !selected || selected.key !== input.key || !sameTask(selected.task, input.task)) return invalid();
+    if (selected.state !== 'eligible') return ok(selected);
+    if (!await this.#auditMaterialCurrent(value, selected.basis).catch(() => false)) {
+      return fail('evidence-formal-recovery-basis-stale', '当前候选、分支或签发标准已经变化。');
+    }
+    return this.#ledger.transaction(() => {
+      const live = this.#find(ref);
+      const latest = live && evidenceFormalRecoveryProjection(this.#ledger, live);
+      if (!isCurrent() || !live || !this.#owns(live) || !latest || latest.key !== selected.key) return invalid();
+      if (latest.state !== 'eligible') return ok(latest);
+      const { state: _state, ...recovery } = latest;
+      const key = evidenceFormalRecoveryFactKey(recovery.key);
+      if (this.#ledger.fact(ref.instanceId, key)) return invalid();
+      const event: DurableCapabilityEvent = { key, stepId: live.stepId, attempt: live.attempt, flowId: live.graph!.flowId!,
+        source: { roleId: 'host', originId: ref.instanceId, parentTaskId: ref.instanceId },
+        input: { kind: 'evidence-formal-recovery-granted', task: recovery.task, recovery } };
+      this.#ledger.saveFact(ref.instanceId, storedFact({ kind: 'capability-event', source: 'host', key,
+        stepId: live.stepId, attempt: live.attempt, event }, { key, state: 'consumed' }));
+      return ok({ ...recovery, state: 'granted' });
+    });
+  }
+
+  async verifyEvidenceFormalRecovery(ref: DurableInstanceRef, task: DurableTaskBinding, key: string): Promise<DurableResult<true>> {
+    const current = () => {
+      const value = this.#find(ref);
+      const formal = value && evidenceFormalRecoveryProjection(this.#ledger, value);
+      return value && this.#owns(value) && formal && formal.state !== 'eligible' && formal.key === key && sameTask(formal.task, task)
+        ? { value, formal } : undefined;
+    };
+    const active = current();
+    return active && await this.#auditMaterialCurrent(active.value, active.formal.basis).catch(() => false) && current()
+      ? ok(true) : fail('evidence-formal-recovery-basis-stale', '正式回交恢复缺当前授权、原任务、候选或签发标准。');
+  }
+
   async rejectEvidenceCollectionReport(ref: DurableInstanceRef, input: DurableRejectEvidenceCollectionReportInput,
     isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
     const value = this.#find(ref);
@@ -2268,7 +2302,8 @@ export class DurableWorkflowService {
     const key = 'evidence-collection-recorded:' + pending.taskId + ':' + pending.report.key;
     const existing = this.#ledger.fact(ref.instanceId, key);
     if (existing) return ok(existing.receipt);
-    const report = evidenceCollectionReportSource(this.#ledger, value, pending, pending.report.evidence, audit.handback?.key);
+    const formal = evidenceFormalRecoveryGrant(this.#ledger, value, pending);
+    const report = evidenceCollectionReportSource(this.#ledger, value, pending, pending.report.evidence, formal?.key ?? audit.handback?.key);
     if (!report || (audit.handback && audit.handback.reportKey !== pending.report.key) || input.generation !== audit.basis.generation) return invalid();
     const reported = new Set((report.evidence ?? []).flatMap(evidence => {
       try { return [stableJson(JSON.parse(evidence.text))]; } catch { return []; }
@@ -3308,7 +3343,10 @@ export class DurableWorkflowService {
       const input = event.input;
       let intentPath: string | undefined;
       if (input.kind === 'task-report' && input.evidenceHandbackKey) {
-        const currentHandback = await this.verifyEvidenceCollectionHandback(ref, input.task, input.evidenceHandbackKey);
+        const formal = evidenceFormalRecoveryProjection(ledger, value);
+        const currentHandback = formal?.key === input.evidenceHandbackKey
+          ? await this.verifyEvidenceFormalRecovery(ref, input.task, input.evidenceHandbackKey)
+          : await this.verifyEvidenceCollectionHandback(ref, input.task, input.evidenceHandbackKey);
         if (!currentHandback.ok) return currentHandback;
       }
       const preflight = input.kind === 'environment-missing' && input.missing.origin === 'preflight' ? input.missing : undefined;
@@ -4188,7 +4226,7 @@ export class DurableWorkflowService {
       || value.engine === 'incompatible' || value.engine === 'history-missing') return undefined;
     const retest = a11DispositionProjection(this.#ledger, value);
     if (retest?.retest && retest.childTask.taskId === taskId) return undefined;
-    if (evidenceHandbackFor(this.#ledger, value, task)) return undefined;
+    if (evidenceHandbackFor(this.#ledger, value, task) || evidenceFormalRecoveryRecorded(this.#ledger, value, task)) return undefined;
     if (task.stepId !== value.stepId && (task.capability !== 'independent-standard' || task.baselineOid !== value.baseline?.oid
       || task.bindingKey !== value.graph?.proofs['standard-open'])) return undefined;
     return task.evidenceWorkOrder?.writePaths ?? (task.reviewWritePath ? [task.reviewWritePath] : graphDocumentRoots(task.capability));

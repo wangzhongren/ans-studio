@@ -471,7 +471,7 @@ import {
 } from "./durable-workflow.ts";
 import type { DurableRequestWorkflowStartFn, DurableResult, DurableWorkflowRecovery } from "../../src/model/durable-workflow.ts";
 import { WorkflowChiefStart, type DesktopWorkflowStartProposal } from "./workflow-chief-start.ts";
-import { A11_STOP_COMMAND, BLOCKED_SCOPE_REPLY_COMMAND, openWorkflowBlockedScopeReply, openWorkflowStopConfirmation } from "./durable-blocked-routing.ts";
+import { A11_STOP_COMMAND, BLOCKED_SCOPE_REPLY_COMMAND, EVIDENCE_FORMAL_RECOVERY_COMMAND, openWorkflowBlockedScopeReply, openWorkflowStopConfirmation, requestDesktopEvidenceFormalRecovery } from "./durable-blocked-routing.ts";
 import { MERGE_MAIN_OPTION_IDS } from "./customer-input.ts";
 
 export interface DesktopDeps {
@@ -3212,6 +3212,27 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
         return workflowInput ? { ...customerMetadata, workflowInput } : customerMetadata;
       };
       const rawImages = input && Array.isArray(input.images) ? input.images : [];
+      if (text.trim() === EVIDENCE_FORMAL_RECOVERY_COMMAND) {
+        if (rawImages.length || !isMainFrameCurrent?.()) {
+          return { ok: false, error: "请在当前项目主窗口的幕僚输入框单独输入恢复中断回交指令。" };
+        }
+        const result = await durableCall({ projectRoot: customerTarget.projectRoot }, (durable, projectRoot, _request, isSelected) =>
+          requestDesktopEvidenceFormalRecovery({ durable, projectRoot,
+            isCurrent: () => isSelected() && isMainFrameCurrent(),
+            hasActiveTurn: () => manager.hasActiveRoleTurn(projectRoot),
+            hasActiveRun: async () => {
+              const runs = await manager.activeRunViews(projectRoot);
+              return !runs.ok || runs.runs.length !== 0;
+            },
+            readReports: async (roleId, runtime) => {
+              const history = await getSessionHistory({ projectRoot, roleId, runtime }, {
+                credentialEnvNames: [...(deps.runtimeOptions?.extraCredentialEnvVars ?? []), ...(deps.runtimeOptions?.apiKeyEnvVar ? [deps.runtimeOptions.apiKeyEnvVar] : [])],
+              });
+              return !history.error && !history.reportErrors?.length ? history.reports ?? [] : undefined;
+            },
+          }));
+        return result.ok ? { ok: true } : { ok: false, error: result.message };
+      }
       if (text.trim() === BLOCKED_SCOPE_REPLY_COMMAND) {
         if (rawImages.length || !isMainFrameCurrent?.()) {
           return { ok: false, error: "请在当前项目主窗口的幕僚输入框单独输入回复指令。" };

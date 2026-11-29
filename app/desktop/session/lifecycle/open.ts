@@ -9,6 +9,7 @@
 // 原顺序/条件/工具注册 spread 顺序逐字保留；跨块局部变量提升为**单一** ctx 对象（OpenContext）。
 // 主流程保留原前置校验（1986–1993）并顺序调用 builder。
 // 依赖规则（结构测试 R-c）：lifecycle（L6）只导入 L0（contracts/shared）与白名单下层。
+import { EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX } from "../../../../src/model/durable-workflow.ts";
 import type { SessionEvent, RuntimeTurnOutcome, RuntimePersistenceChangeV1, ReportSaveResultV1, ReportSaveStateV1, DeliverySaveResultV1, DeliveryReceiptQueryV1, RuntimeDeliveryReceiptV1, RuntimeReportSnapshotV1, RuntimeLiveReportViewV1, RuntimeInputProvenanceV1, RuntimeLiveHandbackPresentationV1, GovernanceJudgeContext, BackgroundTaskSnapshot, BackgroundTaskReadOptions, BackgroundTaskReadResult, BackgroundTaskStopOptions, BackgroundTaskStopResult, NetworkGate, NetworkState, DocFormatFn, DocFormatInput } from "../../../../src/model/runtime.ts";
 import type { Acceptance } from "../../../../src/model/boundary.ts";
 import type { ProjectConfig, RoleDispatchPurpose } from "../../../../src/model/role.ts";
@@ -31,7 +32,7 @@ import type {
 import { buildDownloadCardRequest, createRequestDownloadCapability, toDownloadApprovalOutcome } from "../../download-request.ts";
 import { evidenceOperatorBinding, graphTurn, authorizeA11PackageLock, graphRolePorts, isA11PackageLockWorker, preflightDesktopEnvironmentOwner, recoveryDispositionShellDenial } from "../../durable-workflow-a.ts";
 import { acceptanceCommandObserver, acceptanceEnvironmentRestore, acceptanceEnvironmentTask, closeAcceptanceEnvironmentChild } from "../../durable-acceptance-environment.ts";
-import { desktopEvidenceCollectionCommandGuard, desktopImplementationRetestGuard, observeEvidenceCollectionExecution, observeImplementationSelfTest } from "../../durable-blocked-routing.ts";
+import { desktopEvidenceCollectionCommandGuard, desktopEvidenceFormalReportValidator, desktopImplementationRetestGuard, observeEvidenceCollectionExecution, observeImplementationSelfTest } from "../../durable-blocked-routing.ts";
 import { documentRevisionPorts, isDocumentRevisionTurn } from "../../durable-document-revision.ts";
 import { generateDesktopPackageLock } from "../../governed-package-lock.ts";
 import { appendTaskEvent, classifyTaskSideEffect, findTaskByIdempotencyKey, newTaskId, readTaskState, redispatchCountOf, redispatchTaskId, renderTaskCardLines, shortenSummary, taskCardOf, taskCards, taskEvent, taskIdempotencyKey, taskReportStatusOf, type TaskCardView, type TaskReplay } from "../../../../src/common/编排/task-state.ts";
@@ -86,7 +87,7 @@ import type { InstallSkillFn, InstallSkillPayload, InstallSkillReceipt, Uninstal
 import type { InstallMcpFn, InstallMcpPayload, InstallMcpReceipt, UninstallMcpFn } from "../../../../src/model/runtime.ts";
 import type { AssembleOperatorShellGateOptions, AssembleReadonlyShellGateOptions, RoutineShellPolicy } from "../../../../src/pipeline/orchestration/shell-arming.ts";
 import type { AcceptanceReportDisplayV1, DesktopCustomerInputFn, ChiefDecisionBasis, ChiefDecisionHost } from "../../customer-input.ts";
-import { durableChiefDecisionExecutor, executeChiefDecision } from "../../durable-workflow.ts";
+import { durableChiefDecisionExecutor, durableFailure, executeChiefDecision } from "../../durable-workflow.ts";
 import { desktopEvidenceHandbackReportValidator } from "../../durable-acceptance-workspace.ts";
 import { loadEffectiveConfig as defaultLoadEffectiveConfig, type ConfigSourceKind, type LoadConfigOptions, type LoadedConfig } from "../../../../src/common/shared/config-loader.ts";
 import { RUNTIME_KINDS, type RuntimeKind } from "../../../../src/common/shared/runtime-shared.ts";
@@ -1091,8 +1092,12 @@ export class LifecycleOpen {
         return live.current() && isRegistered() && store.listEffects(live.view.ref, "model-send").some(row =>
           row.intent.key === live.delivery.intent.key && row.state === "succeeded" && row.result?.result?.turnId === live.source.originId);
       });
-      const validateTaskReport = evidenceAuditAccess === "collect" && durable && evidenceTask
+      const validateCorrection = evidenceAuditAccess === "collect" && durable && evidenceTask
         ? desktopEvidenceHandbackReportValidator(durable, getGraphSession, evidenceTask, selectionId) : undefined;
+      const validateFormal = evidenceAuditAccess === "collect" && durable && evidenceTask
+        ? desktopEvidenceFormalReportValidator(durable, getGraphSession, evidenceTask, selectionId) : undefined;
+      const validateTaskReport: typeof validateCorrection = validateCorrection && validateFormal
+        ? async (report, metadata) => await validateFormal(report, metadata) ?? validateCorrection(report, metadata) : undefined;
       const observeCollection = evidenceAuditAccess === "collect" && durable
         ? observeEvidenceCollectionExecution(durable, getGraphSession, selectionId) : undefined;
       const evidenceCommandGuard = observeCollection && durable
@@ -1140,7 +1145,12 @@ export class LifecycleOpen {
               } : {}),
             } }
             : {}),
-          ...(effectClaims ? { claimFileWrite: effectClaims.claimFileWrite } : {}),
+          ...(effectClaims ? { claimFileWrite: (input: Parameters<typeof effectClaims.claimFileWrite>[0]) => {
+            const message = getGraphSession()?.origins.running?.clientMessageId;
+            return durable?.delivery(req.projectRoot, message)?.intent.key.startsWith(EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX)
+              ? Promise.resolve(durableFailure("workflow-evidence-formal-recovery-readonly", "中断取证回合只能正式回交，未写入项目文件。"))
+              : effectClaims.claimFileWrite(input);
+          } } : {}),
           ...(governedPackageLock ? { governedPackageLock } : {}),
           ...(durable && recoveryChild ? { restoreAcceptanceEnvironment: acceptanceEnvironmentRestore(durable, getGraphSession, preflightOwner) } : {}),
           ...(observeAcceptanceEnvironmentShell ? { observeAcceptanceEnvironmentShell } : {}),
