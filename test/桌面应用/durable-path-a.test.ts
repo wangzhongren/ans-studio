@@ -9,7 +9,7 @@ import { A11_ISOLATED_RETEST_OPTION, BLOCKED_SCOPE_REPLY_OPTION, createCustomerI
   type DurableCustomerAnswer, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
 import { closeDocumentRevisionCard, isDocumentRevisionTurn, presentDocumentRevisionCard } from "../../app/desktop/durable-document-revision.ts";
 import { desktopEvidenceHandbackReportValidator, diagnoseCollectionEvidence, readCollectionEvidence } from "../../app/desktop/durable-acceptance-workspace.ts";
-import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, openWorkflowBlockedScopeReply, preflightDesktopA11RetestDelivery, presentBlockedScopeCard,
+import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopEvidenceFormalReportValidator, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, openWorkflowBlockedScopeReply, preflightDesktopA11RetestDelivery, presentBlockedScopeCard, requestDesktopEvidenceFormalRecovery,
   verificationAssessmentPrompt, verificationStandardPrompt } from "../../app/desktop/durable-blocked-routing.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, DesktopDurableWorkflow, durableHash, durableTaskId, recordWorkflowNotice } from "../../app/desktop/durable-workflow.ts";
 import { closeDesktopGraphCard, evidenceCollectionHandbackDelivery, evidenceCollectionPrompt, evidenceRevisionDispositionKey, evidenceRouteDelivery, nextOperationsDelivery, pendingDeliveryBlocksQueue, prepareDesktopGraphCard, requestOperationsChild,
@@ -28,7 +28,7 @@ import { appendTaskEvent, readTaskState, taskEvent } from "../../src/common/编�
 import { appendWorkflowEvent } from "../../src/common/编排/workflow-service.ts";
 import { verifyImplementationRetestInputs } from "../../src/pipeline/orchestration/durable-workflow.ts";
 import type { TaskHandback } from "../../src/common/编排/handback.ts";
-import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, evidenceHandbackModelKey, type DurableCapabilityEvent, type DurableEffectRecord,
+import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableCapabilityEvent, type DurableEffectRecord,
   type DurableAssessmentDisposition, type DurableA11IsolatedRetestPreflight, type DurableBlockedScopeDecisionInput, type DurableBlockedScopeReplyInput, type DurableEvidenceRef, type DurableEvidenceWorkOrder, type DurablePendingTask, type DurableProjection, type DurableStandardRework,
   type DurableResult, type DurableTaskBinding } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputRequest, RuntimeReportSnapshotV1, ShellReviewRequest, WorkflowEvent } from "../../src/model/runtime.ts";
@@ -1385,6 +1385,8 @@ test("v10 same-candidate evidence retries retain the original approved productio
   const originalModelKey = intent.key;
   intent.key = evidenceHandbackModelKey(collector.taskId, basis.generation);
   assert.deepEqual(await guard(invocation), { mode: "denied" }, "The same task cannot run shell in its correction turn");
+  intent.key = evidenceFormalRecoveryModelKey("actual-interruption");
+  assert.deepEqual(await guard(invocation), { mode: "denied" }, "Formal recovery cannot launch collection commands");
   intent.key = originalModelKey;
   const activeAudit = view.evidenceAudit!;
   view = { ...view, evidenceAudit: { ...activeAudit, reuseOnly: true } };
@@ -1488,16 +1490,28 @@ test("tool admission describes all malformed rows only in the exact live collect
   const session = { projectRoot, roleId: task.roleId, runtime: metadata.runtime, busy: true, assignedTaskId: task.taskId,
     origins: { running: { taskId: task.taskId, turnId, clientMessageId: "proof-message" } },
     interactionState: { turn: { signal: controller.signal }, lifetime: controller } } as unknown as LiveSession;
-  const intent = { key: "model:" + task.taskId, kind: "model-send", stepId: view.stepId, attempt: view.attempt, task,
+  const intent: DurableEffectRecord["intent"] = { key: "model:" + task.taskId, kind: "model-send", stepId: view.stepId, attempt: view.attempt, task,
     expected: { evidenceHandbackKey: handbackKey, runtime: metadata.runtime, roleId: task.roleId } };
   const delivery = { ref, intent, roleId: metadata.roleId, runtime: metadata.runtime, selectionId: "original-project" };
   let selection = delivery.selectionId;
   let recordedTurn = turnId;
   let verified = 0;
   let materialIsCurrent = true;
+  let grants = 0;
+  let activations = 0;
   const store = {
     lookup: () => view,
+    listProjections: async () => [view],
     evidenceAuditAccess: () => "collect",
+    requestEvidenceFormalRecovery: async (_ref: typeof ref, input: { task: DurableTaskBinding; key: string }, isCurrent: () => boolean) => {
+      const binding = view.evidenceFormalRecovery!;
+      assert.deepEqual(input, { task, key: binding.key });
+      assert.ok(isCurrent());
+      grants++;
+      view.evidenceFormalRecovery = { ...binding, state: "granted" };
+      return { ok: true, value: view.evidenceFormalRecovery };
+    },
+    verifyEvidenceFormalRecovery: async () => materialIsCurrent ? { ok: true, value: true } : { ok: false, message: "Candidate changed." },
     listEffects: () => [{ intent, state: "succeeded", token: "trusted",
       result: { outcome: "succeeded", key: intent.key, token: "trusted", result: { turnId: recordedTurn } } }],
     verifyEvidenceCollectionHandback: async (candidateRef: typeof ref, candidateTask: DurableTaskBinding, key: string) => {
@@ -1506,7 +1520,8 @@ test("tool admission describes all malformed rows only in the exact live collect
       return materialIsCurrent ? { ok: true, value: true } : { ok: false, code: "candidate-drift", message: "Candidate changed." };
     },
   };
-  const durable = { delivery: () => delivery, lookup: async () => view, store: async () => store } as unknown as DesktopDurableWorkflow;
+  const durable = { delivery: () => delivery, lookup: async () => view, store: async () => store,
+    activate: () => { activations++; } } as unknown as DesktopDurableWorkflow;
   const validate = desktopEvidenceHandbackReportValidator(durable, () => session, pending, () => selection);
   const report = { status: "completed" as const, summary: "Evidence report", evidence: [
     "src/main.ts",
@@ -1535,6 +1550,46 @@ test("tool admission describes all malformed rows only in the exact live collect
   selection = delivery.selectionId;
   materialIsCurrent = false;
   assert.equal(await validate(report, metadata), "Candidate changed.");
+  view.evidenceCollectionHandback = undefined;
+  view.action = "operations-implementation";
+  view.evidenceFormalRecovery = { key: "exact-formal-recovery", state: "eligible", task, parentTask, basis,
+    originalEffectKey: "model:" + task.taskId, originalTurnId: "settled-old-turn", runtime: "pi", priorExecutionKeys: [] };
+  const prior = { origin: "submitted-report", taskId: task.taskId,
+    source: { roleId: task.roleId, runtime: "pi", turnId: "settled-old-turn" } } as RuntimeReportSnapshotV1;
+  let reports: RuntimeReportSnapshotV1[] | undefined;
+  let trustedFrame = false;
+  let busy = false;
+  let activeRun = false;
+  const request = () => requestDesktopEvidenceFormalRecovery({ durable, projectRoot, isCurrent: () => trustedFrame,
+    hasActiveTurn: () => busy, hasActiveRun: async () => activeRun, readReports: async () => reports });
+  assert.equal((await request()).ok, false);
+  trustedFrame = true;
+  assert.equal((await request()).ok, false, "Unreadable protected history must not stand in for missing report");
+  reports = [prior];
+  assert.equal((await request()).ok, true);
+  assert.equal(grants, 0, "Existing exact report takes normal recovery path");
+  assert.equal(activations, 1);
+  reports = [];
+  busy = true;
+  assert.equal((await request()).ok, false);
+  busy = false;
+  activeRun = true;
+  assert.equal((await request()).ok, false);
+  activeRun = false;
+  assert.equal((await request()).ok, true);
+  assert.equal((await request()).ok, true);
+  assert.equal(grants, 1);
+  const formalKey = view.evidenceFormalRecovery.key;
+  intent.key = evidenceFormalRecoveryModelKey(formalKey);
+  intent.expected = { evidenceFormalRecoveryKey: formalKey, runtime: "pi", roleId: task.roleId };
+  assert.equal(pendingDeliveryBlocksQueue(view, intent.key.slice("model:".length), { queued: true }), false);
+  const validateFormal = desktopEvidenceFormalReportValidator(durable, () => session, pending, () => selection);
+  assert.equal(await validateFormal(report, metadata), "Candidate changed.");
+  materialIsCurrent = true;
+  assert.match(await validateFormal(report, { ...metadata, turnId: "settled-old-turn" }) ?? "", /补交所绑定的工单/);
+  assert.match(await validateFormal(report, { ...metadata, runtime: "codex" }) ?? "", /补交所绑定的工单/);
+  assert.match(await validateFormal(report, metadata) ?? "", /第 4 条.*候选提交证据/);
+  assert.equal(await validateFormal({ ...report, evidence: [JSON.stringify({ requirementId: "AC-1", reason: "缺对应行为原件" })] }, metadata), undefined);
 });
 
 test("recovered correction describes the exact failed report while retaining the initial execution source", () => {
@@ -2236,6 +2291,10 @@ test("A12b scope choice waits for its report and opens only the approved A11 gov
     reportHash = reportDocument.sha256;
     assert.equal((await choose())?.ok, true);
     assert.equal(saved, 1);
+    live = { ...live, documentRevision: { id: "older-standard-revision", status: "resumed", roleId: "verifier",
+      path: "docs/quality/dungeon-criteria-v0.md", original: { path: "docs/quality/dungeon-criteria-v0.md", sha256: "0".repeat(64) },
+      reason: "Prior independent authorization", task: { ...task, stage: "A12a", taskId: "older-review" },
+      origin: { stepId: "implement", entry: 5, attempt: 2, taskId: parentTask.taskId } } };
     assert.equal(await stage.sync.syncBlockedScope(live, "chief", "convener"), true);
     assert.deepEqual(dispatched, [{ taskId: parentTask.taskId, operation: `a11-scope-revise:${scope.binding.requestId}` }]);
   } finally {

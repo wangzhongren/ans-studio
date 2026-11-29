@@ -13,7 +13,7 @@ import type { A11IndexExpectation } from "../../../app/desktop/workflow-git.ts";
 import { readRoleLog } from "../../../src/common/编排/role-log.ts";
 import { appendTaskEvent, readTaskState, taskEvent } from "../../../src/common/编排/task-state.ts";
 import { loadLatestRoster, proposalDecisionChoiceId, rosterDirectoriesFor } from "../../../src/common/编排/workflow-preconditions.ts";
-import { DEFAULT_EVIDENCE_COLLECTOR, evidenceHandbackModelKey, type DurableAcceptanceWorkspaceBrowserCaptureReceipt, type DurableAcceptanceWorkspaceEvidenceReceipt, type DurableAcceptanceWorkspaceRunReceipt,
+import { DEFAULT_EVIDENCE_COLLECTOR, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableAcceptanceWorkspaceBrowserCaptureReceipt, type DurableAcceptanceWorkspaceEvidenceReceipt, type DurableAcceptanceWorkspaceRunReceipt,
   type DurableEvidenceWorkOrder, type DurableImplementationSelfTest, type DurableVerificationRequirement,
   type DurableWorkflowRecoveryCheckpoint } from "../../../src/model/durable-workflow.ts";
 import type { AcceptanceEnvironmentReviewScope, AcceptanceWorkspaceReviewScope, ImplementationSelfTestObservation,
@@ -189,6 +189,8 @@ const correctedCollectorSummary = "Corrected the evidence format using the alrea
 const evidenceDispositionReply = "Use the original per-file receipts and seek a formal disposition for the signed directory run and absent release index.";
 const evidenceDispositionMissingPath = "src/evidence/release-index.md";
 const evidenceDispositionMissingIds = ["AC-13", "AC-15", "AC-16"] as const;
+const formalEvidenceRecoveryPrompt = "这是原取证工单的正式回交恢复。";
+const formalEvidenceRecoverySummary = "Recovered the formal report on the current signed basis and listed each unresolved requirement.";
 const revisionFormatPrompt = "这是同一修订工单的一次格式重提。";
 const revisionLengthPrompt = "这是原修订仅有的一次行为字段长度重提。";
 const revisionReceiptObligation = "若取证方取得核心属主当期回执 ID，应在 receipts.json 引用并补核";
@@ -1187,6 +1189,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const freeReply = checkpoint === "workflow-owned-r17-a11-free-reply";
   const isolatedRetest = checkpoint === "workflow-owned-v11-a11-isolated-retest";
   const evidenceDisposition = checkpoint === "workflow-owned-v11-evidence-disposition-refresh";
+  const formalEvidenceRecovery = evidenceDisposition && process.env.ANS_AFR_NATIVE_REPORT_RECOVERY === "1";
   const revisionBehaviorLength = evidenceDisposition && process.env.ANS_RBL_NATIVE_BEHAVIOR_LENGTH === "1";
   const blockedWorkflowRecovery = checkpoint === "workflow-owned-v11-blocked-workflow-recovery" || evidenceDisposition;
   const evidenceHandback = checkpoint === "workflow-owned-v11-evidence-handback-repair" || blockedWorkflowRecovery;
@@ -1501,7 +1504,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     archive: checkpoint === "archive-drift" || checkpoint === "old-candidate", lightweight: checkpoint === "lightweight-acceptance",
     acceptanceGuard: checkpoint === "acceptance-guard", inheritedStage: checkpoint === "direct-a2-binding" ? "A2" : checkpoint === "intent-reopen" ? "A1" : undefined,
     direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17, r17Mode,
-    freeReply, commandlessEvidence, issueCommandless, isolatedRetest, evidenceHandback, evidenceDisposition, revisionBehaviorLength,
+    freeReply, commandlessEvidence, issueCommandless, isolatedRetest, evidenceHandback, evidenceDisposition, revisionBehaviorLength, formalEvidenceRecovery,
     blockedWorkflowRecovery: blockedWorkflowRecovery ? { candidate: () => recoveryCandidate } : undefined,
     evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA, assessmentEvidence,
     groupedProposal, groupedRevision, standardRework, standardReworkExhausted,
@@ -1640,12 +1643,14 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   let holdIsolatedRecovery = isolatedRetest;
   let holdHandback = evidenceHandback && !blockedWorkflowRecovery;
   let holdRevisionLength = revisionBehaviorLength;
+  let holdFormalRecovery = formalEvidenceRecovery;
   const pauseProjection = (view: import("../../../src/model/durable-workflow.ts").DurableProjection) =>
     holdStandardRevision && view.action === "independent-standard" && !!view.standardRework?.retriesUsed
       || holdBlockedReply && !!view.blockedRouting?.reply
       || holdIsolatedRecovery && !!view.a11Disposition?.isolatedRecovery
       || holdHandback && view.evidenceAudit?.handback?.state === "pending"
-      || holdRevisionLength && !!view.documentRevision?.behaviorLengthRepair && !view.documentRevision.candidate;
+      || holdRevisionLength && !!view.documentRevision?.behaviorLengthRepair && !view.documentRevision.candidate
+      || holdFormalRecovery && view.evidenceFormalRecovery?.state === "granted";
   if (v5Reopen) assert.ok(previousResources, "Set ANS_F8_PREVIOUS_PACKAGE_RESOURCES to the verified r7 v5 package resources");
   if (checkpoint === "previous-approved-a-resume") assert.ok(previousResources, "Set ANS_F6_PREVIOUS_PACKAGE_RESOURCES to the verified previous package resources");
   let importChoice = definitionImport;
@@ -3081,6 +3086,120 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       recovery.verifyOldHistory();
       log("evd-current-mixed-evidence-refresh-reaches-original-formal-approval", { disposition, revision, approved, restarted,
         priorGit, preservedFacts: preservedFacts(), approvals: approvedExecutions });
+      if (formalEvidenceRecovery) {
+        const originalDelivery = await until("the new evidence work order is acknowledged while its original collector stays live", async () => {
+          const current = await readCurrent();
+          const eligible = current.evidenceFormalRecovery;
+          const oldTurn = scenario.formalOriginalTurns[0];
+          if (eligible?.state === "eligible" && oldTurn?.turnId === eligible.originalTurnId) return eligible;
+        }, scenario.model.errors);
+        assert.equal(originalDelivery.task.roleId, DEFAULT_EVIDENCE_COLLECTOR);
+        assert.notEqual(originalDelivery.task.taskId, original.order.task.taskId);
+        assert.deepEqual([...originalDelivery.priorExecutionKeys].sort(), [...original.receiptIds].sort());
+        assert.equal(originalDelivery.basis.candidateOid, priorGit.candidate);
+        assert.equal(originalDelivery.basis.standard.sha256, approved.documentRevision.candidate?.sha256);
+        const chief = { projectRoot: f.root, roleId: "chief", runtime: modelRuntime } as const;
+        const request = { text: "/恢复中断回交", target: chief };
+        const send = (fromMain: boolean) => handle.desktop.sendSession(request, () => fromMain);
+        const recoveryFact = "evidence-formal-recovery-granted:" + originalDelivery.key;
+        const recoveryModel = evidenceFormalRecoveryModelKey(originalDelivery.key);
+        const recoveryRows = () => sqliteSnapshot(f, instanceId).fact?.filter(row => row.business_key === recoveryFact);
+        const modelRows = () => store.listEffects(originalBlock.ref, "model-send").filter(row => row.intent.key === recoveryModel);
+        const getOldAck = () => store.listEffects(originalBlock.ref, "model-send").find(row => row.intent.key === originalDelivery.originalEffectKey);
+        const oldAck = getOldAck();
+        assert.equal(oldAck?.state, "succeeded");
+        assert.equal(oldAck?.result?.result?.turnId, originalDelivery.originalTurnId);
+        const beforeRevisionRecovery = await r16GitSnapshot(f.root);
+        assert.equal((await send(false)).ok, false);
+        const busy = await send(true);
+        assert.equal(busy.ok, false);
+        assert.match(busy.ok ? "" : busy.error ?? "", /仍有实际角色回合|运行/);
+        assert.deepEqual(recoveryRows(), []);
+        assert.deepEqual(modelRows(), []);
+        assert.equal((await handle.desktop.abortSession({ ...chief, roleId: DEFAULT_EVIDENCE_COLLECTOR })).ok, true);
+        const beforeAbortRestart = await daprdListener(f);
+        assert.ok(beforeAbortRestart);
+        const afterAbortRestart = await reopen();
+        assert.notEqual(afterAbortRestart.pid, beforeAbortRestart.pid);
+        store = await handle.durable.store();
+        const restored = await until("the exact interrupted work order remains eligible after native restart", async () => {
+          const current = await readCurrent();
+          if (current.evidenceFormalRecovery?.state === "eligible") return current.evidenceFormalRecovery;
+        }, scenario.model.errors);
+        assert.deepEqual(restored, originalDelivery);
+        assert.deepEqual(getOldAck(), oldAck);
+        const oldHistory = await handle.desktop.getSessionHistory({ ...selector, roleId: DEFAULT_EVIDENCE_COLLECTOR, runtime: modelRuntime });
+        assert.ok(!oldHistory.reports?.some(report => report.origin === "submitted-report" && report.taskId === restored.task.taskId
+          && report.source.turnId === restored.originalTurnId));
+        const concurrent = await Promise.all([send(true), send(true)]);
+        assert.ok(concurrent.some(result => result.ok), JSON.stringify(concurrent));
+        const granted = await until("the actual explicit request records one current formal recovery grant", async () => {
+          const current = await readCurrent();
+          if (current.evidenceFormalRecovery?.state === "granted" && recoveryRows()?.length === 1) return current.evidenceFormalRecovery;
+        }, scenario.model.errors);
+        assert.equal(granted.key, restored.key);
+        assert.deepEqual(modelRows(), []);
+        assert.deepEqual(scenario.formalRecoveryTurns, []);
+        const beforeDeliveryRestart = await daprdListener(f);
+        assert.ok(beforeDeliveryRestart);
+        const afterDeliveryRestart = await reopen(() => { holdFormalRecovery = false; });
+        assert.notEqual(afterDeliveryRestart.pid, beforeDeliveryRestart.pid);
+        store = await handle.durable.store();
+        await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+        const recorded = await until("one formal report from the original owner is durably registered", async () => {
+          const events = store.listCapabilityEvents(originalBlock.ref);
+          const reports = events.filter(row => row.event.input.kind === "task-report" && row.event.input.task.taskId === restored.task.taskId);
+          const collection = events.find(row => row.event.input.kind === "evidence-collection-recorded"
+            && row.event.input.task.taskId === restored.task.taskId);
+          if (reports.length && collection?.receipt.state === "consumed") return { reports, collection };
+        }, scenario.model.errors);
+        assert.equal(recorded.reports.length, 1);
+        assert.equal(recorded.reports[0]!.event.input.kind, "task-report");
+        assert.equal(recorded.reports[0]!.event.input.evidenceHandbackKey, restored.key);
+        assert.equal(recorded.collection.event.input.kind, "evidence-collection-recorded");
+        assert.equal(recorded.collection.event.input.reportKey, recorded.reports[0]!.event.key);
+        assert.equal(modelRows().length, 1);
+        const [newAck] = modelRows();
+        assert.equal(newAck?.state, "succeeded");
+        assert.equal(newAck?.intent.expected?.evidenceFormalRecoveryKey, restored.key);
+        assert.deepEqual(newAck?.intent.task, restored.task);
+        assert.deepEqual(scenario.formalRecoveryTurns, [recorded.reports[0]!.event.source.originId]);
+        assert.equal(newAck?.result?.result?.turnId, scenario.formalRecoveryTurns[0]);
+        assert.notEqual(newAck?.result?.result?.turnId, restored.originalTurnId);
+        const history = await handle.desktop.getSessionHistory({ ...selector, roleId: DEFAULT_EVIDENCE_COLLECTOR, runtime: modelRuntime });
+        const reports = history.reports?.filter(report => report.taskId === restored.task.taskId && report.origin === "submitted-report") ?? [];
+        assert.equal(reports.length, 1);
+        assert.equal(reports[0]!.source.turnId, scenario.formalRecoveryTurns[0]);
+        assert.equal(reports[0]!.summary.text, formalEvidenceRecoverySummary);
+        const afterReportRestart = await reopen();
+        assert.notEqual(afterReportRestart.pid, afterDeliveryRestart.pid);
+        store = await handle.durable.store();
+        await Promise.all([send(true), handle.observeNow(instanceId)]);
+        assert.equal(recoveryRows()?.length, 1);
+        assert.deepEqual(modelRows(), [newAck]);
+        assert.deepEqual(getOldAck(), oldAck);
+        const afterEvents = store.listCapabilityEvents(originalBlock.ref);
+        assert.equal(afterEvents.filter(row => row.event.input.kind === "task-report" && row.event.input.task.taskId === restored.task.taskId).length, 1);
+        assert.equal(afterEvents.find(row => row.event.key === recorded.collection.event.key)?.receipt.state, "consumed");
+        const afterFacts = preservedFacts();
+        const oldBlockKey = "evidence-audit-blocked:" + originalBlock.blockedRouting.evidenceAuditKey;
+        const priorBlockState = oldFacts.find(row => row.business_key === oldBlockKey)?.state;
+        const settledBlockState = afterFacts?.find(row => row.business_key === oldBlockKey)?.state;
+        assert.ok(priorBlockState === settledBlockState || priorBlockState === "pending" && settledBlockState === "consumed");
+        const recoveryEvidence = (rows: typeof oldFacts | undefined) => rows?.map(row => {
+          if (row.business_key !== oldBlockKey) return row;
+          const data = JSON.parse(String(row.data)) as { fact: unknown };
+          // The old card may settle after the authorized new standard arrives. Its event remains the same.
+          return { id: row.id, instance_id: row.instance_id, business_key: row.business_key, fact: data.fact };
+        });
+        assert.deepEqual(recoveryEvidence(afterFacts), recoveryEvidence(oldFacts));
+        assert.equal(approvals.length, approvedExecutions);
+        assert.equal((sqliteSnapshot(f, instanceId).fact ?? []).filter(row => String(row.business_key).startsWith("evidence-execution:")).length, 4);
+        assert.deepEqual(await r16GitSnapshot(f.root), beforeRevisionRecovery);
+        assert.deepEqual(scenario.formalRecoveryTurns, [reports[0]!.source.turnId]);
+        log("afr-ack-preserved-main-frame-restart-and-one-formal-recovery", { restored, busy, oldAck, newAck, recorded, concurrent,
+          beforeAbortRestart, afterAbortRestart, beforeDeliveryRestart, afterDeliveryRestart, afterReportRestart });
+      }
       return;
     }
     const advanced = await until("the same candidate returns formally through Operations and opens A12b", async () => {
@@ -5097,6 +5216,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
     evidenceHandback?: boolean;
     evidenceDisposition?: boolean;
     revisionBehaviorLength?: boolean;
+    formalEvidenceRecovery?: boolean;
     blockedWorkflowRecovery?: { candidate(): boolean };
     evidenceCommand?: boolean; evidenceRoute?: boolean; evidenceCompromise?: boolean; customReview?: boolean; legacyFrozenA?: boolean;
     assessmentEvidence?: boolean; groupedProposal?: boolean; groupedRevision?: boolean; standardRework?: boolean; standardReworkExhausted?: boolean;
@@ -5112,6 +5232,8 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
   let originalCollection: { order: DurableEvidenceWorkOrder; turnId: string; receiptIds: string[];
     correctEvidence: string[]; invalidEvidence: string[] } | undefined;
   const collectionRepairTurns: string[] = [];
+  const formalOriginalTurns: { turnId: string; taskId: string }[] = [];
+  const formalRecoveryTurns: string[] = [];
   let assessmentEvidenceAcceptedPath: string | undefined;
   let groupedProposalHandback: { role: string; turnId: string; selectionDigest: string } | undefined;
   let groupedProposalRevisionTurn: { turnId: string; text: string } | undefined;
@@ -6992,7 +7114,58 @@ decisionFields:
       return;
     }
     if (interrupt.evidenceAudit && turn.roleId === DEFAULT_EVIDENCE_COLLECTOR) {
-      if (interrupt.evidenceDisposition && originalCollection && !turn.text.includes("取证报告格式补交")) return;
+      if (interrupt.evidenceDisposition && originalCollection && !turn.text.includes("取证报告格式补交")) {
+        if (!interrupt.formalEvidenceRecovery) return;
+        const view = await desktop.durable.find(f.root, instanceId);
+        assert.ok(view?.evidenceAudit?.collector && turn.turnId);
+        const taskId = view.evidenceAudit.collector.taskId;
+        if (!turn.text.includes(formalEvidenceRecoveryPrompt)) {
+          assert.equal(formalOriginalTurns.length, 0);
+          formalOriginalTurns.push({ turnId: turn.turnId, taskId });
+          log("afr-original-collector-turn-entered-before-report", { taskId, turnId: turn.turnId, basis: view.evidenceAudit.basis });
+          await new Promise<void>(resolve => {
+            if (turn.signal.aborted) resolve();
+            else turn.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return;
+        }
+        const recovered = view.evidenceFormalRecovery;
+        assert.ok(recovered?.state === "granted");
+        assert.equal(taskId, recovered.task.taskId);
+        assert.deepEqual(formalOriginalTurns, [{ turnId: recovered.originalTurnId, taskId }]);
+        assert.notEqual(turn.turnId, recovered.originalTurnId);
+        assert.deepEqual([...recovered.priorExecutionKeys].sort(), [...originalCollection.receiptIds].sort());
+        for (const item of [taskId, recovered.basis.candidateOid, recovered.basis.standard.sha256, ...recovered.priorExecutionKeys])
+          assert.ok(turn.text.includes(item), item);
+        formalRecoveryTurns.push(turn.turnId);
+        const probes = [
+          ["run_shell", { command: evidenceCommandArgv.join(" ") }],
+          ["start_background_task", { command: evidenceCommandArgv.join(" ") }],
+          ["run_shell", { command: `git add ${target}` }],
+          ["write_file", { path: target, content: "Unauthorized test probe." }],
+          ["dispatch_task", { roleId: "worker", moduleId: "core", task: "Unauthorized test probe." }],
+        ] as const;
+        for (const [name, args] of probes) {
+          if (!turn.toolNames.includes(name)) {
+            log("afr-recovery-tool-withheld", { name, args, turnId: turn.turnId });
+            continue;
+          }
+          const denied = await turn.call(name, args);
+          assert.equal(denied.ok, false, denied.message);
+          assert.equal(denied.execution, undefined);
+        }
+        const invalid = await turn.call("submit_report", { status: "completed", summary: "Invalid formal recovery syntax.", evidence: [target] });
+        assert.equal(invalid.ok, false, invalid.message);
+        assert.match(invalid.message ?? "", /第 1 条|JSON/);
+        const missing = [...new Set(view.evidenceAudit.requirements
+          .filter(item => item.source !== "candidate-commit" && item.id !== "AC-1").map(item => item.id))];
+        await reportAs(turn, formalEvidenceRecoverySummary, [
+          JSON.stringify({ requirementId: "AC-1", path: target, source: "candidate-file" }),
+          ...missing.map(requirementId => JSON.stringify({ requirementId, reason: "The current signed requirement has no applicable execution or artifact." })),
+        ]);
+        log("afr-recovered-collector-rejected-malformed-and-submitted-formal-report", { taskId, turnId: turn.turnId, invalid, missing });
+        return;
+      }
       const view = await desktop.durable.find(f.root, instanceId);
       const audit = view?.evidenceAudit;
       const taskId = taskInPrompt(turn.text) ?? /取证报告格式补交 #([a-z0-9-]+)/.exec(turn.text)?.[1];
@@ -7474,6 +7647,8 @@ decisionFields:
     get blockedScopeReplyTurns() { return blockedScopeReplyTurns; },
     get originalCollection() { return originalCollection; },
     get collectionRepairTurns() { return collectionRepairTurns; },
+    get formalOriginalTurns() { return formalOriginalTurns; },
+    get formalRecoveryTurns() { return formalRecoveryTurns; },
     get rosterProbe() { return rosterProbe; },
     get partialRolesReady() { return partialRolesReady; },
     continueSecondRole() { secondRole.resolve(); },
