@@ -13,7 +13,7 @@ import type { A11IndexExpectation } from "../../../app/desktop/workflow-git.ts";
 import { readRoleLog } from "../../../src/common/编排/role-log.ts";
 import { appendTaskEvent, readTaskState, taskEvent } from "../../../src/common/编排/task-state.ts";
 import { loadLatestRoster, proposalDecisionChoiceId, rosterDirectoriesFor } from "../../../src/common/编排/workflow-preconditions.ts";
-import { DEFAULT_EVIDENCE_COLLECTOR, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableAcceptanceWorkspaceBrowserCaptureReceipt, type DurableAcceptanceWorkspaceEvidenceReceipt, type DurableAcceptanceWorkspaceRunReceipt,
+import { DEFAULT_EVIDENCE_COLLECTOR, documentRevisionCorrectionModelKey, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableAcceptanceWorkspaceBrowserCaptureReceipt, type DurableAcceptanceWorkspaceEvidenceReceipt, type DurableAcceptanceWorkspaceRunReceipt,
   type DurableEvidenceWorkOrder, type DurableImplementationSelfTest, type DurableVerificationRequirement,
   type DurableWorkflowRecoveryCheckpoint } from "../../../src/model/durable-workflow.ts";
 import type { AcceptanceEnvironmentReviewScope, AcceptanceWorkspaceReviewScope, ImplementationSelfTestObservation,
@@ -194,6 +194,22 @@ const formalEvidenceRecoverySummary = "Recovered the formal report on the curren
 const revisionFormatPrompt = "这是同一修订工单的一次格式重提。";
 const revisionLengthPrompt = "这是原修订仅有的一次行为字段长度重提。";
 const revisionReceiptObligation = "若取证方取得核心属主当期回执 ID，应在 receipts.json 引用并补核";
+const revisionReturnPrompt = "这是原质检修订工单的一次正式退回补正。";
+const revisionReturnReason = "只补回遗漏的核心属主回执条件。其余签发行、命令及正文沿用。";
+const retiredRevisionNote = "The retired draft wrongly adds a candidate-wide conclusion unsupported by the signed standard.";
+
+function revisionReturnFixture(standard: string) {
+  const line = /^verificationRequirements: (.+)$/m.exec(standard);
+  assert.ok(line?.[1]);
+  const requirements = JSON.parse(line[1]) as DurableVerificationRequirement[];
+  const index = requirements.findIndex(item => item.id === "AC-15" && item.stage === "A12b");
+  const originalBehavior = requirements[index]?.behavior;
+  assert.ok(originalBehavior && originalBehavior.endsWith("."));
+  const behavior = `${originalBehavior} ${revisionReceiptObligation}。`;
+  const exact = standard.replace(JSON.stringify(originalBehavior), JSON.stringify(behavior));
+  assert.notEqual(exact, standard);
+  return { index: index + 1, originalBehavior, behavior, exact };
+}
 
 function behaviorLengthRevisionFixture(standard: string) {
   const first = "Independently observe every test case in the src/core/ directory. Check the full case list against the signed source scope, preserve every observed outcome, identify the candidate used for the review, and retain the supporting evidence with the assessment.";
@@ -1190,6 +1206,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const isolatedRetest = checkpoint === "workflow-owned-v11-a11-isolated-retest";
   const evidenceDisposition = checkpoint === "workflow-owned-v11-evidence-disposition-refresh";
   const formalEvidenceRecovery = evidenceDisposition && process.env.ANS_AFR_NATIVE_REPORT_RECOVERY === "1";
+  const revisionReturnCorrection = evidenceDisposition && process.env.ANS_DRC_NATIVE_RETURN_CORRECTION === "1";
   const revisionBehaviorLength = evidenceDisposition && process.env.ANS_RBL_NATIVE_BEHAVIOR_LENGTH === "1";
   const blockedWorkflowRecovery = checkpoint === "workflow-owned-v11-blocked-workflow-recovery" || evidenceDisposition;
   const evidenceHandback = checkpoint === "workflow-owned-v11-evidence-handback-repair" || blockedWorkflowRecovery;
@@ -1505,6 +1522,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     acceptanceGuard: checkpoint === "acceptance-guard", inheritedStage: checkpoint === "direct-a2-binding" ? "A2" : checkpoint === "intent-reopen" ? "A1" : undefined,
     direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17, r17Mode,
     freeReply, commandlessEvidence, issueCommandless, isolatedRetest, evidenceHandback, evidenceDisposition, revisionBehaviorLength, formalEvidenceRecovery,
+    revisionReturnCorrection,
     blockedWorkflowRecovery: blockedWorkflowRecovery ? { candidate: () => recoveryCandidate } : undefined,
     evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA, assessmentEvidence,
     groupedProposal, groupedRevision, standardRework, standardReworkExhausted,
@@ -1644,13 +1662,15 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   let holdHandback = evidenceHandback && !blockedWorkflowRecovery;
   let holdRevisionLength = revisionBehaviorLength;
   let holdFormalRecovery = formalEvidenceRecovery;
+  let holdRevisionCorrection = revisionReturnCorrection;
   const pauseProjection = (view: import("../../../src/model/durable-workflow.ts").DurableProjection) =>
     holdStandardRevision && view.action === "independent-standard" && !!view.standardRework?.retriesUsed
       || holdBlockedReply && !!view.blockedRouting?.reply
       || holdIsolatedRecovery && !!view.a11Disposition?.isolatedRecovery
       || holdHandback && view.evidenceAudit?.handback?.state === "pending"
       || holdRevisionLength && !!view.documentRevision?.behaviorLengthRepair && !view.documentRevision.candidate
-      || holdFormalRecovery && view.evidenceFormalRecovery?.state === "granted";
+      || holdFormalRecovery && view.evidenceFormalRecovery?.state === "granted"
+      || holdRevisionCorrection && view.documentRevision?.status === "pending" && !!view.documentRevision.correction;
   if (v5Reopen) assert.ok(previousResources, "Set ANS_F8_PREVIOUS_PACKAGE_RESOURCES to the verified r7 v5 package resources");
   if (checkpoint === "previous-approved-a-resume") assert.ok(previousResources, "Set ANS_F6_PREVIOUS_PACKAGE_RESOURCES to the verified previous package resources");
   let importChoice = definitionImport;
@@ -3037,6 +3057,123 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       const revision = await cardOf("document-revision");
       assert.notEqual(revision.id, disposition.card.id);
       assert.ok(revision.request.kind === "choice" && revision.request.options.some(option => option.id === "approve-document-revision"));
+      if (revisionReturnCorrection) {
+        assert.equal(revision.request.options.find(option => option.id === "reply-text")?.label, "退回并附纠正");
+        const old = (await readCurrent()).documentRevision;
+        assert.ok(old?.original && old.candidate && old.reviewDigest);
+        assert.equal(old.status, "awaiting-approval");
+        const review = unwrap(await store.readDocumentRevisionReview(originalBlock.ref, old.id));
+        assert.equal(review.requestId, revision.id);
+        assert.equal(review.returnForCorrection?.candidateSha256, old.candidate.sha256);
+        const receipts = () => (sqliteSnapshot(f, instanceId).fact ?? []).filter(row => String(row.business_key).startsWith("evidence-execution:"));
+        const receiptRows = receipts();
+        assert.equal(receiptRows.length, 4);
+        const draftFact = () => (sqliteSnapshot(f, instanceId).fact ?? []).find(row => row.business_key === `document-revision:${old.id}:awaiting-approval`);
+        const draftBytes = (digest: string) => {
+          const content = businessDb(f, db => db.prepare("SELECT content FROM evidence WHERE instance_id=? AND digest=?").get(instanceId, digest)?.content);
+          assert.ok(content instanceof Uint8Array);
+          return Buffer.from(content).toString("utf8");
+        };
+        const initialFact = draftFact();
+        assert.equal(initialFact?.state, "consumed");
+        const retired = draftBytes(old.candidate.sha256);
+        assert.ok(retired.includes(retiredRevisionNote));
+        assert.equal(sha256(retired), old.candidate.sha256);
+        const originalAck = store.listEffects(originalBlock.ref, "model-send").find(row => row.intent.key === `model:${old.task.taskId}`);
+        assert.equal(originalAck?.state, "succeeded");
+        const signed = originalStandard.toString("utf8");
+        const expected = revisionReturnFixture(signed);
+        const reply = (index: number) => ({ kind: "reply", text: `#${index} AC-15 ${revisionReceiptObligation}\n原因：${revisionReturnReason}` });
+        const fullPath = path.join(f.root, old.candidate.path);
+        assert.equal(await exists(fullPath), false);
+        assert.equal((await handle.operatorResponse(revision.id, reply(expected.index), () => false)).ok, false);
+        assert.equal((await handle.operatorResponse(revision.id, reply(expected.index - 1), () => true)).ok, false);
+        assert.deepEqual((await readCurrent()).documentRevision, old);
+        const returned = await handle.operatorResponse(revision.id, reply(expected.index), () => true);
+        assert.equal(returned.ok, true, JSON.stringify(returned));
+        const pending = await until("the formal customer correction retires the exact previous review", async () => {
+          const document = (await readCurrent()).documentRevision;
+          if (document?.status === "pending" && document.correction) return document;
+        }, scenario.model.errors);
+        const correction = pending.correction!;
+        assert.equal(pending.id, old.id);
+        assert.deepEqual(pending.task, old.task);
+        assert.deepEqual(pending.origin, old.origin);
+        assert.equal(pending.candidate, undefined);
+        assert.equal(pending.approval, undefined);
+        assert.deepEqual(correction.retiredCandidate, old.candidate);
+        assert.deepEqual(correction.retiredReview, { requestId: revision.id, generation: review.generation, digest: review.digest });
+        assert.deepEqual(correction.original, old.original);
+        assert.equal(correction.index, expected.index);
+        assert.equal(correction.originalBehavior, expected.originalBehavior);
+        assert.equal(correction.clause, revisionReceiptObligation);
+        assert.equal(correction.reason, revisionReturnReason);
+        assert.equal(correction.originalTurnId, originalAck?.result?.result?.turnId);
+        assert.equal((await handle.respond(revision.id, "approve-document-revision", () => true)).ok, false);
+        assert.equal((await store.readDocumentRevisionReview(originalBlock.ref, old.id)).ok, false);
+        const correctionKey = documentRevisionCorrectionModelKey(correction.key);
+        const effects = () => store.listEffects(originalBlock.ref, "model-send")
+          .filter(row => row.intent.key === correction.originalEffectKey || row.intent.key === correctionKey);
+        assert.deepEqual(effects(), [originalAck]);
+        assert.equal(await exists(fullPath), false);
+        await until("the old verifier turn genuinely ends before the correction can start", async () => {
+          const logs = await readRoleLog(f.root, { roleId: "verifier", limit: 120 });
+          if (logs.ok) return logs.entries.find(event => event.kind === "turn.end" && event.turnId === correction.originalTurnId
+            && (event.status === "completed" || event.status === "aborted"));
+        }, scenario.model.errors);
+        const beforeCorrection = await daprdListener(f);
+        assert.ok(beforeCorrection);
+        const afterCorrection = await reopen(() => { holdRevisionCorrection = false; });
+        assert.notEqual(afterCorrection.pid, beforeCorrection.pid);
+        store = await handle.durable.store();
+        await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+        const correctedCard = await cardOf("document-revision", revision.id);
+        assert.ok(correctedCard.request.kind === "choice");
+        assert.ok(correctedCard.request.preview?.includes(`A12b AC-15 条目 #${expected.index}`));
+        assert.ok(correctedCard.request.preview?.includes(expected.originalBehavior) && correctedCard.request.preview?.includes(expected.behavior));
+        const corrected = (await readCurrent()).documentRevision;
+        assert.ok(corrected?.candidate && corrected.reviewDigest);
+        assert.deepEqual(corrected.correction, correction);
+        assert.equal(corrected.id, old.id);
+        assert.deepEqual(corrected.task, old.task);
+        assert.equal(corrected.roleId, old.roleId);
+        assert.notEqual(corrected.reviewDigest, old.reviewDigest);
+        assert.notEqual(corrected.candidate.sha256, old.candidate.sha256);
+        const exact = expected.exact.replace(/^version: (\d+)$/gm, (_line, version: string) => `version: ${Number(version) + 1}`);
+        assert.equal(draftBytes(corrected.candidate.sha256), exact);
+        assert.equal(sha256(exact), corrected.candidate.sha256);
+        assert.equal(await exists(fullPath), false);
+        assert.deepEqual(await r16GitSnapshot(f.root), priorGit);
+        const sent = effects().find(row => row.intent.key === correctionKey);
+        assert.equal(sent?.state, "succeeded");
+        assert.deepEqual(sent?.intent.task, old.task);
+        assert.equal(sent?.intent.expected?.revisionCorrectionKey, correction.key);
+        assert.deepEqual(scenario.revisionCorrectionTurns, [{ taskId: old.task.taskId, turnId: sent?.result?.result?.turnId }]);
+        const afterCandidate = await reopen();
+        assert.notEqual(afterCandidate.pid, afterCorrection.pid);
+        store = await handle.durable.store();
+        assert.equal((await cardOf("document-revision", revision.id)).id, correctedCard.id);
+        assert.equal((await handle.respond(revision.id, "approve-document-revision", () => true)).ok, false);
+        assert.equal((await handle.respond(correctedCard.id, "approve-document-revision", () => true)).ok, true);
+        const approved = await until("the corrected candidate is approved and its exact native project bytes are published", async () => {
+          const current = (await readCurrent()).documentRevision;
+          if (current?.approval?.decision === "approve" && await exists(fullPath)) return current;
+        }, scenario.model.errors);
+        assert.equal(approved.approval?.requestId, correctedCard.id);
+        assert.equal(await readFile(fullPath, "utf8"), exact);
+        assert.deepEqual(await readFile(path.join(f.root, old.original.path)), originalStandard);
+        assert.deepEqual(draftFact(), initialFact);
+        assert.equal(draftBytes(old.candidate.sha256), retired);
+        assert.deepEqual(effects().sort((left, right) => left.intent.key.localeCompare(right.intent.key)),
+          [originalAck!, sent!].sort((left, right) => left.intent.key.localeCompare(right.intent.key)));
+        assert.equal(scenario.revisionCorrectionTurns.length, 1);
+        assert.deepEqual(receipts(), receiptRows);
+        assert.equal(approvals.length, approvedExecutions);
+        log("drc-native-main-window-retire-restart-exact-correction-and-new-approval", { instanceId, old, retiredReview: review.requestId,
+          correction, sent, corrected, approved, approvedExecutions, receiptKeys: receiptRows.map(row => row.business_key),
+          pids: [beforeCorrection.pid, afterCorrection.pid, afterCandidate.pid] });
+        return;
+      }
       if (revisionBehaviorLength) {
         const preview = revision.request.preview ?? "";
         for (const issue of behaviorLengthRevisionFixture(originalStandard.toString("utf8")).issues) {
@@ -5217,6 +5354,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
     evidenceDisposition?: boolean;
     revisionBehaviorLength?: boolean;
     formalEvidenceRecovery?: boolean;
+    revisionReturnCorrection?: boolean;
     blockedWorkflowRecovery?: { candidate(): boolean };
     evidenceCommand?: boolean; evidenceRoute?: boolean; evidenceCompromise?: boolean; customReview?: boolean; legacyFrozenA?: boolean;
     assessmentEvidence?: boolean; groupedProposal?: boolean; groupedRevision?: boolean; standardRework?: boolean; standardReworkExhausted?: boolean;
@@ -5234,6 +5372,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
   const collectionRepairTurns: string[] = [];
   const formalOriginalTurns: { turnId: string; taskId: string }[] = [];
   const formalRecoveryTurns: string[] = [];
+  const revisionCorrectionTurns: { turnId: string; taskId: string }[] = [];
   let assessmentEvidenceAcceptedPath: string | undefined;
   let groupedProposalHandback: { role: string; turnId: string; selectionDigest: string } | undefined;
   let groupedProposalRevisionTurn: { turnId: string; text: string } | undefined;
@@ -7037,6 +7176,50 @@ decisionFields:
     if ((interrupt.evidenceCompromise || interrupt.evidenceDisposition) && turn.roleId === "verifier" && turn.toolNames.includes("submit_document_revision")) {
       const original = await readFile(path.join(f.root, documents.paths.criteria), "utf8");
       await successful(turn, "read_file", { path: documents.paths.criteria });
+      if (interrupt.revisionReturnCorrection) {
+        if (!turn.text.includes(revisionReturnPrompt)) {
+          await successful(turn, "submit_document_revision", { content: `${original}\n${retiredRevisionNote}\n` });
+          return;
+        }
+        const live = await desktop.durable.find(f.root, instanceId);
+        const revision = live?.documentRevision;
+        const correction = revision?.correction;
+        assert.ok(revision && correction && turn.turnId);
+        assert.ok(turn.text.includes(revision.task.taskId) && turn.text.includes(revisionReceiptObligation) && turn.text.includes(revisionReturnReason));
+        assert.notEqual(turn.turnId, correction.originalTurnId);
+        const earlier = await readRoleLog(f.root, { roleId: "verifier", limit: 120 });
+        assert.ok(earlier.ok && earlier.entries.some(event => event.kind === "turn.end" && event.turnId === correction.originalTurnId
+          && (event.status === "completed" || event.status === "aborted")));
+        revisionCorrectionTurns.push({ turnId: turn.turnId, taskId: revision.task.taskId });
+        const blockedTools = [
+          ["run_shell", { command: evidenceCommandArgv.join(" ") }],
+          ["run_shell", { command: `git add ${target}` }],
+          ["start_background_task", { command: evidenceCommandArgv.join(" ") }],
+          ["write_file", { path: target, content: "Unauthorized correction-time source write." }],
+          ["dispatch_task", { roleId: "worker", moduleId: "core", task: "Unauthorized correction-time dispatch." }],
+        ] as const;
+        for (const [name, args] of blockedTools) {
+          if (!turn.toolNames.includes(name)) { log("drc-tool-withheld", { name, args }); continue; }
+          const denied = await turn.call(name, args);
+          assert.equal(denied.ok, false, denied.message);
+          assert.equal(denied.execution, undefined);
+          log("drc-tool-denied", { name, args, denied });
+        }
+        const { index, originalBehavior, behavior } = revisionReturnFixture(original);
+        assert.equal(correction.index, index);
+        assert.equal(correction.originalBehavior, originalBehavior);
+        const patch = (edits: { index: number; behavior: string }[]) => JSON.stringify({ behaviorEdits: edits });
+        for (const content of [original + retiredRevisionNote, patch([{ index: index - 1, behavior }]), patch([{ index, behavior: originalBehavior }]),
+          patch([{ index, behavior }, { index: index - 1, behavior }])]) {
+          const denied = await turn.call("submit_document_revision", { content });
+          assert.equal(denied.ok, false, denied.message);
+          const pending = (await desktop.durable.find(f.root, instanceId))?.documentRevision;
+          assert.ok(pending && pending.status === "pending" && !pending.candidate && !pending.approval);
+        }
+        await successful(turn, "submit_document_revision", { content: patch([{ index, behavior }]) });
+        log("drc-exact-correction-submitted", { revisionId: revision.id, taskId: revision.task.taskId, oldTurnId: correction.originalTurnId, turnId: turn.turnId });
+        return;
+      }
       if (interrupt.revisionBehaviorLength) {
         const fixture = behaviorLengthRevisionFixture(original);
         for (const name of ["run_shell", "start_background_task", "write_file"]) {
@@ -7649,6 +7832,7 @@ decisionFields:
     get collectionRepairTurns() { return collectionRepairTurns; },
     get formalOriginalTurns() { return formalOriginalTurns; },
     get formalRecoveryTurns() { return formalRecoveryTurns; },
+    get revisionCorrectionTurns() { return revisionCorrectionTurns; },
     get rosterProbe() { return rosterProbe; },
     get partialRolesReady() { return partialRolesReady; },
     continueSecondRole() { secondRole.resolve(); },
