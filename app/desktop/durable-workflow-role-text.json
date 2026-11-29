@@ -51,7 +51,7 @@
     "correctionApprovedOriginal": "已签发标准中的原行为",
     "correctionRequestedClause": "客户指定的纠正条款",
     "returnCorrectionTitle": "这是原质检修订工单的一次正式退回补正。",
-    "returnCorrectionInstruction": "只据已签发原标准调整下列一条行为字段。必要时精简该条原有表述，保留原职责、条件、用例和证据，全条最多 256 字符。把客户明确要求的完整条款原样作为最后一个独立句，句前须有标点或换行。用 submit_document_revision 的 content 参数提交一个 JSON 字符串，其中 behaviorEdits 仅含下列 index 与完整修正 behavior。应用据已签发原件生成下一个完整候选，并继续原审批。该回合只读，不能修改文件、执行命令、启动后台、操作 Git 或派工。",
+    "returnCorrectionInstruction": "只据已签发原标准调整下列一条行为字段。必要时精简该条原有表述，保留原职责、条件、用例和证据，全条最多 256 字符。把客户明确要求的完整条款原样作为最后一个独立句，前一段须以中英文句号、分号、感叹号或问号结尾。用 submit_document_revision 的 content 参数提交一个 JSON 字符串，其中 behaviorEdits 仅含下列 index 与完整修正 behavior。应用据已签发原件生成下一个完整候选，并继续原审批。该回合只读，不能修改文件、执行命令、启动后台、操作 Git 或派工。",
     "returnCorrectionOriginalBehavior": "已签发原标准的行为与客户退回要求",
     "returnCorrectionExampleValue": "在此填写完整修正行为，保留原义务及客户要求的完整末句",
     "returnCorrectionOldTurn": "原质检回合尚无可核对的结束回执，未派发补正。",
