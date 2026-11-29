@@ -19,7 +19,7 @@ export interface DecisionOptionView {
 
 const PROPOSAL_ACTIONS = ["accept", "revise", "reject"] as const;
 type ProposalAction = typeof PROPOSAL_ACTIONS[number];
-const BLOCKED_SCOPE_REPLY_OPTION = "reply-text";
+const REPLY_TEXT_OPTION = "reply-text";
 
 export function blockedScopeReplyPayload(
   replyText: string, selected: readonly string[],
@@ -27,6 +27,19 @@ export function blockedScopeReplyPayload(
   if (selected.length > 0 || replyText.length > 4000 || !replyText.trim()
     || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(replyText)) return null;
   return { kind: "reply", text: replyText };
+}
+
+export function documentRevisionCorrectionPayload(
+  replyText: string, selected: readonly string[],
+): Extract<OperatorDecisionPayload, { kind: "reply" }> | null {
+  const reply = blockedScopeReplyPayload(replyText, selected);
+  if (!reply) return null;
+  const match = reply.text.replaceAll("\r\n", "\n").trim()
+    .match(/^#([1-9]\d*)[ \t]+AC-\d+[ \t]+([^\n]+)\n[ \t]*原因[：:][ \t]*([\s\S]+)$/);
+  if (!match || !Number.isSafeInteger(Number(match[1]))) return null;
+  const clause = match[2]?.trim();
+  const reason = match[3]?.trim();
+  return clause && clause.length <= 256 && reason && reason.length <= 1024 ? reply : null;
 }
 
 export interface ProposalQuestionView {
@@ -118,6 +131,7 @@ export interface DecisionView {
   /** undefined：旧卡；null：题组数据无效，不可作答。 */
   proposalQuestions: ProposalQuestionsView | null | undefined;
   freeReply: boolean;
+  correctionReply?: DecisionOptionView;
   /** C1 对象数组防御读取结果（缺失/非法 ⇒ 空数组 = 旧卡行为）。 */
   acknowledgments: DecisionAcknowledgementView[];
   multiple: boolean;
@@ -312,9 +326,15 @@ export function decisionView(payload: unknown, locale: Locale = DEFAULT_LOCALE):
         .filter((item): item is DecisionOptionView => item !== null)
     : [];
   const blockedScope = kindRaw === "choice" && request.application === true && request.cardKind === "workflow-blocked-scope";
-  const freeReply = blockedScope
-    && parsedOptions.filter(option => option.id === BLOCKED_SCOPE_REPLY_OPTION).length === 1;
-  const options = blockedScope ? parsedOptions.filter(option => option.id !== BLOCKED_SCOPE_REPLY_OPTION) : parsedOptions;
+  const documentRevision = request.cardKind === "document-revision";
+  const replyOptions = parsedOptions.filter(option => option.id === REPLY_TEXT_OPTION);
+  const correctionReply = documentRevision && kindRaw === "choice" && request.application === true
+    && request.sourceRoleId === "application" && request.multiple !== true && parsedOptions.length === 3
+    && replyOptions.length === 1 && ["approve-document-revision", "reject-document-revision"]
+      .every(id => parsedOptions.some(option => option.id === id))
+    ? replyOptions[0] : undefined;
+  const freeReply = !!correctionReply || (blockedScope && replyOptions.length === 1);
+  const options = blockedScope || documentRevision ? parsedOptions.filter(option => option.id !== REPLY_TEXT_OPTION) : parsedOptions;
   const recommended = options.filter((option) => option.recommended);
   const title = text(request.title) || translate(locale, "ui.decisionDialog.titleFallback");
   const cardKind = decisionCardKind(payload);
@@ -336,6 +356,7 @@ export function decisionView(payload: unknown, locale: Locale = DEFAULT_LOCALE):
     options,
     proposalQuestions,
     freeReply,
+    ...(correctionReply ? { correctionReply } : {}),
     multiple: request.multiple === true,
     recommendedId: recommended.length === 1 ? recommended[0]!.id : null,
     judgeNotice: text(asRecord(payload).judgeNotice),

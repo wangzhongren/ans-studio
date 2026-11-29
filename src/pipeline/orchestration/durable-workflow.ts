@@ -264,6 +264,8 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
     requestDocumentRevision: service.requestDocumentRevision.bind(service),
     submitDocumentRevision: service.submitDocumentRevision.bind(service),
     readDocumentRevisionReview: service.readDocumentRevisionReview.bind(service),
+    returnDocumentRevisionForCorrection: service.returnDocumentRevisionForCorrection.bind(service),
+    verifyDocumentRevisionCorrection: service.verifyDocumentRevisionCorrection.bind(service),
     decideDocumentRevision: service.decideDocumentRevision.bind(service),
     resumeDocumentRevision: service.resumeDocumentRevision.bind(service),
     failDocumentRevision: service.failDocumentRevision.bind(service),

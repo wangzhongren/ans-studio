@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { stringify } from "yaml";
 import { A11_ISOLATED_RETEST_OPTION, BLOCKED_SCOPE_REPLY_OPTION, createCustomerInputChannel, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS,
-  type DurableCustomerAnswer, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
+  type DesktopCustomerInputFn, type DurableCustomerAnswer, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
 import { closeDocumentRevisionCard, isDocumentRevisionTurn, presentDocumentRevisionCard } from "../../app/desktop/durable-document-revision.ts";
 import { desktopEvidenceHandbackReportValidator, diagnoseCollectionEvidence, readCollectionEvidence } from "../../app/desktop/durable-acceptance-workspace.ts";
 import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopEvidenceFormalReportValidator, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, openWorkflowBlockedScopeReply, preflightDesktopA11RetestDelivery, presentBlockedScopeCard, requestDesktopEvidenceFormalRecovery,
@@ -28,7 +28,7 @@ import { appendTaskEvent, readTaskState, taskEvent } from "../../src/common/编�
 import { appendWorkflowEvent } from "../../src/common/编排/workflow-service.ts";
 import { verifyImplementationRetestInputs } from "../../src/pipeline/orchestration/durable-workflow.ts";
 import type { TaskHandback } from "../../src/common/编排/handback.ts";
-import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableCapabilityEvent, type DurableEffectRecord,
+import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, documentRevisionCorrectionModelKey, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableCapabilityEvent, type DurableEffectRecord,
   type DurableAssessmentDisposition, type DurableA11IsolatedRetestPreflight, type DurableBlockedScopeDecisionInput, type DurableBlockedScopeReplyInput, type DurableEvidenceRef, type DurableEvidenceWorkOrder, type DurablePendingTask, type DurableProjection, type DurableStandardRework,
   type DurableResult, type DurableTaskBinding } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputRequest, RuntimeReportSnapshotV1, ShellReviewRequest, WorkflowEvent } from "../../src/model/runtime.ts";
@@ -409,6 +409,63 @@ test("revision approval binds exact durable candidate and the current main frame
   assert.equal((await reopened.respondDurable(response, () => true))?.ok, false);
   assert.equal(decisions.length, 1);
   closeDocumentRevisionCard(durable, view.projectRoot);
+});
+
+test("document revision correction is exclusive, trusted-window only, and invalidates the retired approval", async () => {
+  const ref = { projectId: "fixture", instanceId: "dw-correction-card", definitionId: "path-a", definitionVersion: 11,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const original = { path: "docs/quality/fixture-criteria-v3.md", sha256: "c".repeat(64) };
+  const candidate = { path: "docs/quality/fixture-criteria-v4.md", sha256: "d".repeat(64) };
+  const revision: NonNullable<DurableProjection["documentRevision"]> = {
+    id: "same-revision", path: original.path, reason: "Earlier broad revision", roleId: "verifier",
+    origin: { stepId: "implement", entry: 14, attempt: 2, taskId: "original-ops" }, status: "awaiting-approval",
+    reviewDigest: "b".repeat(64), original, candidate,
+    task: { stage: "A12a", taskId: "same-verifier", roleId: "verifier", parentTaskId: "original-ops", executionAttempt: 1, stageAttempt: 2 },
+  };
+  let view: DurableProjection = { ref, engine: "healthy", status: "waiting", schema: 2, definitionName: "Path A",
+    projectRoot: "/fixture", stepId: "implement", stepName: "A11", action: "operations-implementation", attempt: 2,
+    metadata: {}, pendingFacts: 0, documentRevision: revision };
+  const requestId = ["document-revision", revision.id, revision.reviewDigest].join(":");
+  const clause = "需要当期回执时，须在 receipts.json 引用并补核。";
+  const reason = "退回草案，保留签发范围。";
+  const returns: Array<object> = [];
+  const durable = { store: async () => ({ lookup: () => view, readDocumentRevisionReview: async () => ({ ok: true, value: {
+    digest: revision.reviewDigest, requestId, generation: 2, originalContent: "Sole signed source", candidateContent: "Retiring draft",
+    documents: [candidate], previews: [{ original, candidate, content: "Retiring draft" }], returnForCorrection: { candidateSha256: candidate.sha256 },
+  } }), async returnDocumentRevisionForCorrection(_ref: typeof ref, input: object, current: () => boolean) {
+    assert.equal(current(), true);
+    returns.push(input);
+    view = { ...view, documentRevision: { ...revision, status: "pending", candidate: undefined, reviewDigest: undefined } };
+    return { ok: true, value: view.documentRevision };
+  }, decideDocumentRevision() { assert.fail("Old or mixed approval must never reach the store"); } }), activate() {} } as unknown as DesktopDurableWorkflow;
+  const cards: OperatorRequestPayload[] = [];
+  const channel = createCustomerInputChannel({ operatorId: "local-customer", presenter: card => { cards.push(card); } });
+  let persist: Parameters<DesktopCustomerInputFn>[1]["persistWorkflowDecision"];
+  await presentDocumentRevisionCard({ durable, view, revision, chief: "chief", isRegistered: () => true,
+    customer(request, context) { persist = context.persistWorkflowDecision; return channel.customerInput(request, context); } });
+  try {
+    const card = cards[0]!;
+    assert.deepEqual(card.request.kind === "choice" && card.request.options.map(option => option.id), [...DOCUMENT_REVISION_OPTIONS, BLOCKED_SCOPE_REPLY_OPTION]);
+    assert.ok(card.request.kind === "choice" && card.request.options.some(option => option.id === BLOCKED_SCOPE_REPLY_OPTION && option.label === "退回并附纠正"));
+    const text = "#36 AC-15 " + clause + "\n原因：" + reason;
+    const choose = (decision: unknown, frame: boolean) => channel.respondDurable({ id: card.id, decision }, () => frame);
+    assert.equal((await choose({ kind: "reply", text }, false))?.ok, false);
+    assert.equal((await choose({ kind: "reply", text: "#36 AC-15 " + clause }, true))?.ok, false);
+    assert.equal((await choose({ kind: "reply", text, selected: [DOCUMENT_REVISION_OPTIONS[0]] }, true))?.ok, false);
+    assert.equal((await choose({ kind: "choice", selected: [BLOCKED_SCOPE_REPLY_OPTION] }, true))?.ok, false);
+    const forged = await persist?.({ kind: "choice", selected: [BLOCKED_SCOPE_REPLY_OPTION], replyText: text },
+      { isCurrent: () => true } as Parameters<NonNullable<typeof persist>>[1], () => true);
+    assert.equal(forged?.ok, false);
+    assert.equal(returns.length, 0);
+    assert.equal((await choose({ kind: "reply", text }, true))?.ok, true);
+    assert.deepEqual(returns, [{ revisionId: revision.id, requestId, generation: 2, digest: revision.reviewDigest,
+      candidateSha256: candidate.sha256, index: 36, requirementId: "AC-15", clause, reason }]);
+    assert.equal((await choose({ kind: "choice", selected: [DOCUMENT_REVISION_OPTIONS[0]] }, true))?.ok, false);
+    assert.equal((await choose({ kind: "reply", text }, true))?.ok, false);
+    assert.equal(returns.length, 1);
+  } finally {
+    closeDocumentRevisionCard(durable, view.projectRoot);
+  }
 });
 
 test("original revision approval foregrounds exact behavior edits for the customer and delegate", async () => {
@@ -2190,6 +2247,14 @@ test("the operator shell hook refuses foreground and background commands only fo
   for (const entry of ["run_shell", "start_background_task"] as const) {
     assert.equal(hook({ ...request, roleId: verifier.roleId, entry }).kind, "deny");
   }
+  const correctionKey = "original-customer-correction";
+  const documentCorrection = { ...formatRetry, recoveryDispositionKey: correctionKey,
+    intent: { ...formatRetry.intent, key: documentRevisionCorrectionModelKey(correctionKey), expected: { revisionCorrectionKey: correctionKey } } };
+  durable.registerDelivery(projectRoot, "document-correction", documentCorrection);
+  live!.origins.running!.clientMessageId = "document-correction";
+  for (const entry of ["run_shell", "start_background_task"] as const) {
+    assert.equal(hook({ ...request, roleId: verifier.roleId, entry }).kind, "deny");
+  }
   live = undefined;
   assert.deepEqual(hook({ ...request, entry: "start_background_task" }), { kind: "pass" });
 });
@@ -2378,6 +2443,11 @@ test("review-only evidence compromise keeps the human reply and wakes only the o
   const imports: string[] = [];
   let importOriginalDraft: (() => void) | undefined;
   const durable = { store: async () => ({ lookup: () => live, listEffects: () => effects,
+    verifyDocumentRevisionCorrection: async (_ref: typeof ref, revisionId: string, key: string) => {
+      assert.equal(revisionId, live.documentRevision?.id);
+      assert.equal(key, live.documentRevision?.correction?.key);
+      return { ok: true, value: true };
+    },
     getEvidence: () => ({ content: originalDraft, originalBehaviors: [
       { index: 4, behavior: "查".repeat(414) }, { index: 6, behavior: "验".repeat(303) },
       { index: 7, behavior: "核".repeat(317) },
@@ -2430,11 +2500,16 @@ test("review-only evidence compromise keeps the human reply and wakes only the o
     const pending: Array<{ operationKey?: string; taskId: string; text: string }> = [];
     const historicalDigest = "f".repeat(64);
     let historyReads = 0;
+    const corrections: Array<{ roleId: string; runtime: string; key: string; text: string; assignmentTaskId?: string }> = [];
     const originalRejection = "document-revision-candidate-evidence · 独立审计项须明确实际行为、允许的来源及需核对的交付文件。";
     const stage = new FixedWorkflowStageDispatch({ sessions: authors, evidence: {} as never }, { durableDecisionExecutor: () => undefined },
       { durableWorkflow: durable, getRegisteredProjectLifecycle: () => ({ selectionId: "racing" }) } as unknown as SessionManagerDeps, {
         durableRuntime: () => "claude", emitDeliveryNote: () => {},
-        queueDurablePrompt: async () => assert.fail("Use the original assigned verifier task"),
+        queueDurablePrompt: async (_view, roleId, _sourceRoleId, text, runtime, key, taskId, binding, assignmentTaskId) => {
+          assert.equal(taskId, undefined, "A correction uses the original task and creates no new assignment");
+          assert.deepEqual(binding, verifier);
+          corrections.push({ roleId, runtime, key, text, assignmentTaskId });
+        },
         readRoleDocumentRevisionRejections: async query => {
           historyReads++;
           assert.equal(query.roleId, verifier.roleId);
@@ -2533,6 +2608,37 @@ test("review-only evidence compromise keeps the human reply and wakes only the o
     effects = [original, generic, { intent: { ...retryIntent, key: "model:" + lengthKey }, token: "length-claim", state: "unknown" }];
     await sync();
     assert.equal(pending.length, 2);
+    assert.equal(corrections.length, 0);
+
+    const previousAuthorTurn = "old-formal-revision-awaiting-return";
+    const prior = { ...original, result: { ...original.result!, result: { turnId: previousAuthorTurn } } };
+    effects = [prior];
+    const correction = { key: "actual-customer-return", original: standard, index: 6, requirementId: "AC-15",
+      originalBehavior: "当前签发单一行为", clause: "需要取得额外文件时引用原证据。", reason: "只恢复遗漏的行为条件。",
+      retiredCandidate: { path: "docs/quality/retired-draft.md", sha256: "a".repeat(64) },
+      retiredReview: { requestId: "old-card", digest: "f".repeat(64), generation: 2 },
+      originalEffectKey: original.intent.key, originalTurnId: previousAuthorTurn, runtime: "claude",
+      requestedAt: "2026-11-29T00:00:00.000Z", authority: "customer" as const };
+    live = { ...live, documentRevision: { ...revision, reason: "Old unrelated expanded request", correction } };
+    const newModel = documentRevisionCorrectionModelKey(correction.key);
+    await sync();
+    assert.equal(corrections.length, 0);
+    assert.equal((await ended(previousAuthorTurn, "completed")).ok, true);
+    const otherRuntime = sessionKey(projectRoot, verifier.roleId, "pi");
+    authors.set(otherRuntime, { projectRoot, roleId: verifier.roleId, busy: true, origins: {} } as LiveSession);
+    await sync();
+    assert.equal(corrections.length, 0);
+    authors.delete(otherRuntime);
+    await sync();
+    assert.equal(corrections.length, 1);
+    assert.deepEqual({ ...corrections[0], text: undefined }, { text: undefined, roleId: verifier.roleId, runtime: "claude",
+      key: newModel.slice("model:".length), assignmentTaskId: verifier.taskId });
+    assert.match(corrections[0]?.text ?? "", /正式退回补正.*当前签发单一行为.*需要取得额外文件时引用原证据.*只恢复遗漏的行为条件/s);
+    assert.doesNotMatch(corrections[0]?.text ?? "", /Old unrelated expanded request|retired-draft/);
+    effects = [prior, { intent: { ...prior.intent, key: newModel, expected: { revisionCorrectionKey: correction.key } },
+      token: "single-delivery", state: "unknown" }];
+    await sync();
+    assert.equal(corrections.length, 1);
   } finally {
     closeBlockedScopeCard(durable, live.projectRoot);
   }

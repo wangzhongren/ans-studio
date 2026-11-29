@@ -1,7 +1,7 @@
 import { createTranslator } from "../../src/common/shared/i18n/index.ts";
 import type { DurableProjection, DurableResult } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputRequest, RequestDocumentRevisionFn, SubmitDocumentRevisionFn } from "../../src/model/runtime.ts";
-import { DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS, durableDecisionProvenance, type ChiefDecisionExecutor,
+import { BLOCKED_SCOPE_REPLY_OPTION, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS, durableDecisionProvenance, type ChiefDecisionExecutor,
   type DesktopCustomerInputFn } from "./customer-input.ts";
 import { evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphTurn, operationsTasks } from "./durable-workflow-a.ts";
 import type { DesktopDurableWorkflow } from "./durable-workflow.ts";
@@ -70,6 +70,16 @@ export function documentRevisionPorts(durable: DesktopDurableWorkflow, session: 
   };
 }
 
+function readRevisionCorrection(text: string | undefined) {
+  const match = text?.replaceAll("\r\n", "\n").trim().match(/^#([1-9]\d*)[ \t]+(AC-\d+)[ \t]+([^\n]+)\n[ \t]*原因[：:][ \t]*([\s\S]+)$/);
+  if (!match) return;
+  const index = Number(match[1]);
+  const clause = match[3]?.trim();
+  const reason = match[4]?.trim();
+  return Number.isSafeInteger(index) && clause && clause.length <= 256 && reason && reason.length <= 1024
+    ? { index, requirementId: match[2]!, clause, reason } : undefined;
+}
+
 type OpenCard = { requestId: string; controller: AbortController };
 const cards = new WeakMap<DesktopDurableWorkflow, Map<string, OpenCard>>();
 
@@ -124,8 +134,13 @@ export async function presentDocumentRevisionCard(input: {
       release();
       return;
     }
-    const { originalContent, candidateContent, documents, previews, behaviorLengthChanges } = review.value;
-    const changes = behaviorLengthChanges?.length ? [roleText.documentRevision.behaviorLengthReview,
+    const { originalContent, candidateContent, documents, previews, behaviorLengthChanges, returnForCorrection, correction } = review.value;
+    const changes = correction ? [roleText.documentRevision.behaviorLengthReview, [
+      "A12b " + correction.requirementId + " 条目 #" + correction.index,
+      roleText.documentRevision.correctionApprovedOriginal + "\n" + correction.original.path + " SHA-256 " + correction.original.sha256 + "\n" + correction.originalBehavior,
+      roleText.documentRevision.correctionRequestedClause + "\n" + correction.clause,
+      roleText.documentRevision.behaviorAfter + "\n" + correction.candidateBehavior,
+    ].join("\n")] : behaviorLengthChanges?.length ? [roleText.documentRevision.behaviorLengthReview,
       ...behaviorLengthChanges.map(change => [
         [change.stage, change.requirementId, "条目 #" + change.index].join(" "),
         roleText.documentRevision.behaviorBefore + "\n" + change.before,
@@ -143,7 +158,7 @@ export async function presentDocumentRevisionCard(input: {
         title: t("main.durableWorkflow.documentRevision.title"),
         question: t("main.durableWorkflow.documentRevision.approvalQuestion", { roleId: revision.roleId, path: revision.path }),
         preview: [
-          t("main.durableWorkflow.documentRevision.requestReason", { reason: revision.reason }),
+          t("main.durableWorkflow.documentRevision.requestReason", { reason: correction?.reason ?? revision.reason }),
           t("main.durableWorkflow.documentRevision.evidence", { evidence }),
           ...changes,
           t("main.durableWorkflow.documentRevision.currentVersion", {
@@ -159,10 +174,13 @@ export async function presentDocumentRevisionCard(input: {
       };
     };
     const decisionSummary = summary(workflowDecisionT);
+    const customerSummary = summary(mainT);
     const request: CustomerInputRequest = {
       kind: "choice", cardKind: DOCUMENT_REVISION_CARD_KIND, application: true, sourceRoleId: "application",
       ...(view.flowId ? { flowId: view.flowId } : {}),
-      ...summary(mainT),
+      ...customerSummary,
+      options: returnForCorrection ? [...customerSummary.options, { id: BLOCKED_SCOPE_REPLY_OPTION,
+        label: roleText.documentRevision.returnForCorrection, description: roleText.documentRevision.correctionInputFormat }] : customerSummary.options,
     };
     const runtime = isRuntimeKind(view.metadata.runtime) ? view.metadata.runtime : undefined;
     void Promise.resolve(customer(request, {
@@ -195,8 +213,18 @@ export async function presentDocumentRevisionCard(input: {
           return { ok: false, message: mainT("main.durableWorkflow.documentRevision.currentWindowDecisionRequired"), stale };
         }
         const [choice] = answer.selected;
+        if (choice === BLOCKED_SCOPE_REPLY_OPTION) {
+          if (delegated || !returnForCorrection) return { ok: false, message: roleText.documentRevision.correctionCustomerOnly };
+          const correction = readRevisionCorrection(answer.replyText);
+          if (!correction) return { ok: false, message: roleText.documentRevision.correctionInputFormat };
+          const saved = await store.returnDocumentRevisionForCorrection(ref, { revisionId: revision.id, requestId, digest,
+            generation: review.value.generation, candidateSha256: returnForCorrection.candidateSha256, ...correction }, authorized);
+          if (!saved.ok) return { ok: false, message: saved.message, stale: !current() };
+          durable.activate();
+          return { ok: true, decisionId: requestId };
+        }
         const decision = choice === DOCUMENT_REVISION_OPTIONS[0] ? "approve" : choice === DOCUMENT_REVISION_OPTIONS[1] ? "reject" : undefined;
-        if (!decision) return { ok: false, message: mainT("main.durableWorkflow.documentRevision.approvalChoiceRequired") };
+        if (!decision || answer.replyText !== undefined) return { ok: false, message: mainT("main.durableWorkflow.documentRevision.approvalChoiceRequired") };
         const provenance = durableDecisionProvenance(review.value.generation, delegated);
         const saved = await store.decideDocumentRevision(ref, { revisionId: revision.id, digest, decision, authority: provenance.source, provenance }, authorized);
         if (!saved.ok) return { ok: false, message: saved.message, stale: !current() };

@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { DurableCapability, DurableEffectClaim, DurableEffectIntent, DurableEffectOutcome, DurableFact, DurablePendingTask, DurableResult } from '../../model/durable-workflow.ts';
-import { EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX, EVIDENCE_HANDBACK_MODEL_PREFIX, evidenceHandbackModelKey } from '../../model/durable-workflow.ts';
+import { DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX, EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX, EVIDENCE_HANDBACK_MODEL_PREFIX,
+  evidenceHandbackModelKey } from '../../model/durable-workflow.ts';
 import { digest } from '../../provider/durable-workflow/public.ts';
 import type { DurableLedger, StoredEffect, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { approvalForRelease, storedFact } from './facts.ts';
 import { capabilities } from './capabilities.ts';
-import { currentDocumentRevision, revisionBehaviorLengthRetryIntentMatches, revisionBehaviorLengthRetryModelPrefix,
+import { currentDocumentRevision, revisionBehaviorLengthRetryIntentMatches, revisionBehaviorLengthRetryModelPrefix, revisionCorrectionIntentMatches,
   revisionFormatRetryIntentMatches, revisionFormatRetryModelPrefix, revisionParksNode } from './document-revision.ts';
 import { privateInstallClaimMatches, privateInstallReceiptMatches, recoveryBudget, recoveryInstallKey, recoveryMissing, recoveryTasks } from './acceptance-environment.ts';
 import { acceptancePreparationPermit, acceptanceWorkspaceProjection, allowAcceptanceWorkspaceEffect, isAcceptanceWorkspaceEffect,
@@ -314,6 +315,13 @@ function checkPermission(ledger: DurableLedger, instance: StoredInstance, intent
       ? ok(true) : fail('effect-attempt-retired', '直接回复的原卡点、接收任务或已保存内容发生变化。');
   }
   const revision = currentDocumentRevision(instance);
+  if (intent.key.startsWith(DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX)) {
+    return revision && !ledger.effect(id, intent.key) && revisionCorrectionIntentMatches(ledger, instance, revision, intent)
+      ? ok(true) : fail('document-revision-correction-delivery-invalid', '纠正只允许向当前正式修订的原属主派送一次。');
+  }
+  if (revision?.correction && sameTask(intent.task, revision.task)) {
+    return fail('document-revision-correction-readonly', '纠正回合只允许只读核对和通过原专用入口回交。');
+  }
   if (intent.key.startsWith(revisionBehaviorLengthRetryModelPrefix)) {
     return revision && !ledger.effect(instance.ref.instanceId, intent.key)
       && revisionBehaviorLengthRetryIntentMatches(ledger, instance, revision, intent)
@@ -516,6 +524,15 @@ export function settleEffect(ledger: DurableLedger, instance: StoredInstance, ou
       || typeof turnId !== 'string' || !validKey(turnId) || ledger.effects(id).some(prior => prior.intent.key !== effect.intent.key
         && prior.intent.kind === 'model-send' && prior.result?.result?.turnId === turnId)) {
       return fail('document-revision-behavior-length-retry-source', '长度修正须由原质检在独立的实际新回合接收。');
+    }
+  }
+  if (effect.intent.key.startsWith(DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX) && outcome.outcome === 'succeeded') {
+    const revision = currentDocumentRevision(instance);
+    const turnId = outcome.result?.turnId;
+    if (!revision || !revisionCorrectionIntentMatches(ledger, instance, revision, effect.intent)
+      || typeof turnId !== 'string' || !validKey(turnId) || ledger.effects(id).some(prior => prior.intent.key !== effect.intent.key
+        && prior.intent.kind === 'model-send' && prior.result?.result?.turnId === turnId)) {
+      return fail('document-revision-correction-delivery-invalid', '纠正须由原属主在独立的实际新回合接收。');
     }
   }
   if (effect.intent.key.startsWith(EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX) && outcome.outcome === 'succeeded') {

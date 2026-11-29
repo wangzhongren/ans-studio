@@ -44,7 +44,19 @@
     "decisionEvidenceChanged": "原治理依据或修订候选已变化。",
     "behaviorLengthReview": "行为字段改前与改后。请逐项核对触发条件、应做的动作、限制、验收结果及证据要求。仅在这些要求全部保留时批准，发现义务缺失或变化时退回。",
     "behaviorBefore": "拒收草案原文",
-    "behaviorAfter": "本次待批候选"
+    "behaviorAfter": "本次待批候选",
+    "returnForCorrection": "退回并附纠正",
+    "correctionInputFormat": "首行填写 #条目序号 验收编号 完整纠正条款，次行填写 原因：退回原因。",
+    "correctionCustomerOnly": "退回并附纠正须在当前项目主窗口由客户本人提交。",
+    "correctionApprovedOriginal": "已签发标准中的原行为",
+    "correctionRequestedClause": "客户指定的纠正条款",
+    "returnCorrectionTitle": "这是原质检修订工单的一次正式退回补正。",
+    "returnCorrectionInstruction": "只据已签发原标准调整下列一条行为字段。必要时精简该条原有表述，保留原职责、条件、用例和证据，全条最多 256 字符。把客户明确要求的完整条款原样作为最后一个独立句，句前须有标点或换行。用 submit_document_revision 的 content 参数提交一个 JSON 字符串，其中 behaviorEdits 仅含下列 index 与完整修正 behavior。应用据已签发原件生成下一个完整候选，并继续原审批。该回合只读，不能修改文件、执行命令、启动后台、操作 Git 或派工。",
+    "returnCorrectionOriginalBehavior": "已签发原标准的行为与客户退回要求",
+    "returnCorrectionExampleValue": "在此填写完整修正行为，保留原义务及客户要求的完整末句",
+    "returnCorrectionOldTurn": "原质检回合尚无可核对的结束回执，未派发补正。",
+    "returnCorrectionMissingCandidate": "本次唯一补正回合已送达，尚未核实新的正式候选。",
+    "returnCorrectionUncertain": "本次唯一补正送达结果待核对，未再次派发。"
   },
   "workflowStart": {
     "unverifiedProposalEvidence": "无法核验当前客户需求、启用提议或工作流定义。"

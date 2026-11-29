@@ -12,6 +12,7 @@ import {
   confirmDecisionPayload,
   decisionPriority,
   decisionView,
+  documentRevisionCorrectionPayload,
   isDestructiveDecision,
   nextDecisionId,
   orderedDecisionIds,
@@ -378,4 +379,29 @@ test("blocked scope free reply preserves whitespace, paragraphs and Unicode in i
   for (const disallowed of ["", " 　\r\n\t", "回复\u0000", "回复\u000b", "回复\u000c", "回复\u001f", "回复\u007f", "回复\u009f"]) {
     assert.equal(blockedScopeReplyPayload(disallowed, []), null);
   }
+});
+
+test("revision correction requires a targeted clause and a return reason and preserves the customer text", () => {
+  const body = "#36 AC-15 若取得核心属主当期回执 ID，须在 receipts.json 引用并补核\r\n原因：第 36 条遗漏正式验收条件\r\n保留其余验收条目。";
+  assert.deepEqual(documentRevisionCorrectionPayload(body, []), { kind: "reply", text: body });
+  const asciiReason = "#36 AC-15 恢复条件\n\t原因: 条件遗漏";
+  assert.deepEqual(documentRevisionCorrectionPayload(asciiReason, []), { kind: "reply", text: asciiReason });
+  const boundedReply = `#36 AC-15 ${"条".repeat(256)}\n原因：${"因".repeat(1024)}`;
+  assert.deepEqual(documentRevisionCorrectionPayload(boundedReply, []), { kind: "reply", text: boundedReply });
+  assert.equal(documentRevisionCorrectionPayload(body, ["approve-document-revision"]), null);
+  assert.equal(documentRevisionCorrectionPayload(body, ["reject-document-revision"]), null);
+  assert.equal(documentRevisionCorrectionPayload(body + "\u0000", []), null);
+  for (const invalid of [
+    "#36 AC-15 恢复条件",
+    "36 AC-15 恢复条件\n原因：条件遗漏",
+    "#0 AC-15 恢复条件\n原因：条件遗漏",
+    "#999999999999999999999 AC-15 恢复条件\n原因：条件遗漏",
+    "#36 1AC-15 恢复条件\n原因：条件遗漏",
+    "#36 REQ-15 恢复条件\n原因：条件遗漏",
+    `#36 AC-15 ${"条".repeat(257)}\n原因：条件遗漏`,
+    `#36 AC-15 恢复条件\n原因：${"因".repeat(1025)}`,
+    "#36 AC-15\n原因：条件遗漏",
+    "#36 AC-15 恢复条件\n原因： ",
+    "#36 AC-15 恢复条件\n不含原因标记",
+  ]) assert.equal(documentRevisionCorrectionPayload(invalid, []), null);
 });

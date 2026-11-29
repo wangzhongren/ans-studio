@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { PROJECT_MODULES_SCHEMA_EXAMPLE, PROJECT_ROSTER_SCHEMA_EXAMPLE } from '../../../src/common/编排/workflow-preconditions.ts';
 import { ansGitignoreBlock } from '../../../src/common/编排/workflow-service.ts';
-import { DURABLE_EVIDENCE_AUDIT_CAPABILITIES, DURABLE_VERIFICATION_CAPABILITIES, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey } from '../../../src/model/durable-workflow.ts';
+import { DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX, DURABLE_EVIDENCE_AUDIT_CAPABILITIES, DURABLE_VERIFICATION_CAPABILITIES,
+  evidenceFormalRecoveryModelKey, evidenceHandbackModelKey } from '../../../src/model/durable-workflow.ts';
 import type { DurableA11GitObservation, DurableCapabilityEvent, DurableEvidenceAuditRecord, DurablePendingTask, DurableResult, DurableTaskBinding, DurableVerificationCapabilitySnapshot } from '../../../src/model/durable-workflow.ts';
 import { DurableLedger, digest, releaseOwner, repositoryIdentity, repositoryOwner, reserveOwnerState, stableJson, workspaceOwner } from '../../../src/provider/durable-workflow/public.ts';
 import { storedFact } from '../../../src/service/durable-workflow/facts.ts';
@@ -37,7 +38,8 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
   'historical-audited', 'historical-pending', 'paired', 'paired-missing', 'paired-failed', 'paired-future', 'paired-candidate', 'paired-refresh',
   'paired-handback', 'paired-handback-invalid', 'paired-handback-unknown', 'paired-handback-disposition',
   'paired-handback-formal-recovery', 'paired-handback-formal-existing',
-  'paired-handback-evidence-review', 'paired-handback-evidence-review-closed', 'paired-handback-evidence-review-length'] as const) {
+  'paired-handback-evidence-review', 'paired-handback-evidence-review-closed', 'paired-handback-evidence-review-length',
+  'paired-handback-evidence-review-return'] as const) {
   test(`preset A12b keeps a verified ${scenario} report and gates follow-up on the chief notification`, async t => {
     const { project, dataDir, cleanup } = await fixture(t);
     let service = new DurableWorkflowService(dataDir, process.cwd());
@@ -58,8 +60,9 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     const repairingHandback = scenario.startsWith('paired-handback');
     const formalRecovery = scenario === 'paired-handback-formal-recovery' || scenario === 'paired-handback-formal-existing';
     const lengthRevision = scenario === 'paired-handback-evidence-review-length';
+    const correctionReturn = scenario === 'paired-handback-evidence-review-return';
     const closedRevision = scenario === 'paired-handback-evidence-review-closed' || lengthRevision;
-    const evidenceReview = scenario === 'paired-handback-evidence-review' || closedRevision;
+    const evidenceReview = scenario === 'paired-handback-evidence-review' || closedRevision || correctionReturn;
     const dispositionOnly = scenario === 'paired-handback-disposition' || evidenceReview;
     const refreshPair = scenario === 'paired-refresh' || repairingHandback;
     await writeFile(join(project, argv[2]!), 'import test from "node:test";\n'
@@ -74,7 +77,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     const historicalAudited = scenario === 'historical-audited';
     const historical = historicalAudited || scenario === 'historical-pending';
     const accepted = scenario === 'accepted' || scenario === 'paired' || historicalAudited;
-    const criteriaText = '---\nverificationRequirements:\n  - {id: AC-1, stage: A12b, capability: module-shell, evidence: [command-receipt],'
+    const historicalCriteria = '---\nverificationRequirements:\n  - {id: AC-1, stage: A12b, capability: module-shell, evidence: [command-receipt],'
       + ' source: task-command, behavior: Exit with stdin open, command: [node, --test, test/cli.test.mjs]}\n'
       + (refreshPair ? '  - {id: AC-2, stage: A12b, capability: module-shell, evidence: [command-receipt], source: task-command, behavior: Check CLI, command: [node, --test, test/cli.test.mjs]}\n' : '')
       + (paired ? `  - {id: ${refreshPair ? 'AC-2' : 'AC-1'}, stage: A12b, capability: module-shell, evidence: [command-receipt], source: task-command, behavior: Check core, command: [node, --test, test/core.test.mjs]}\n` : '')
@@ -83,6 +86,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
       + '```ans-criteria\nschema: ans-criteria/v1\nflowId: game\nversion: 1\nstatus: final\ncriteria:\n'
       + '  - {id: AC-1, priority: P0, title: Real process exits}\n'
       + (refreshPair ? '  - {id: AC-2, priority: P0, title: Both module tests pass}\n' : '') + '```\n';
+    const criteriaText = correctionReturn ? historicalCriteria.replace(/, command: \[[^\]\r\n]+\]/g, '') : historicalCriteria;
     const quality = 'docs/quality/';
     const standard = { path: quality + 'game-criteria-v1.md', sha256: digest(criteriaText) };
     const type = accepted ? 'verifiedCriteria: [AC-1]\n' : scenario === 'unclassified' ? '' : scenario === 'rework' || scenario === 'wrong-owner'
@@ -908,6 +912,76 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
               assert.equal(unwrap(service.claimEffect(ref, retry)).execute, false);
               assert.equal((await service.resumeDocumentRevision(ref)).ok, false, 'a verified format repair is still pending the original approval');
               assert.equal(await readFile(join(project, standard.path), 'utf8'), criteriaText);
+              if (correctionReturn) {
+                const executions = () => service.listCapabilityEvents(ref).filter(row => row.event.input.kind === 'evidence-execution-recorded');
+                const originalExecutions = executions();
+                const oldReview = unwrap(await service.readDocumentRevisionReview(ref, revision.id));
+                assert.equal(oldReview.returnForCorrection?.candidateSha256, submitted.candidate?.sha256);
+                const clause = 'If the owner provides the original receipt, it must be copied into receipts.json';
+                const request = { revisionId: revision.id, requestId: oldReview.requestId, generation: oldReview.generation, digest: oldReview.digest,
+                  candidateSha256: submitted.candidate!.sha256, index: 1, requirementId: 'AC-1', clause,
+                  reason: 'The draft adds other material.\nPreserve the signed rows and restore the source requirement.' };
+                assert.equal((await service.returnDocumentRevisionForCorrection(ref, request, () => false)).ok, false);
+                assert.equal((await service.returnDocumentRevisionForCorrection(ref, { ...request, index: 2 }, current)).ok, false);
+                assert.equal((await service.returnDocumentRevisionForCorrection(ref, { ...request, candidateSha256: digest('foreign candidate') }, current)).ok, false);
+                const [returned, duplicate] = await Promise.all([service.returnDocumentRevisionForCorrection(ref, request, current),
+                  service.returnDocumentRevisionForCorrection(ref, request, current)]);
+                const pending = unwrap(returned);
+                assert.deepEqual(unwrap(duplicate), pending);
+                const correction = pending.correction!;
+                assert.equal(pending.status, 'pending');
+                assert.equal(pending.candidate, undefined);
+                assert.equal(correction.originalTurnId, fixedTurn);
+                assert.equal(correction.originalBehavior, 'Exit with stdin open');
+                assert.equal(service.getEvidence(ref, correction.retiredCandidate), oldReview.candidateContent);
+                assert.equal((await service.decideDocumentRevision(ref, { ...request, decision: 'approve', authority: 'customer' }, current)).ok, false);
+                assert.equal((await submit(amended, fixedTurn)).ok, false);
+                service.close();
+                service = new DurableWorkflowService(dataDir, process.cwd());
+                assert.deepEqual(service.lookup(ref)?.documentRevision?.correction, correction);
+                assert.equal((await service.verifyDocumentRevisionCorrection(ref, revision.id, correction.key)).ok, true);
+                const delivery = { ...retry, key: DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX + correction.key,
+                  expected: { roleId: revision.roleId, runtime: 'claude', revisionCorrectionKey: correction.key } };
+                assert.equal(service.claimEffect(ref, { ...delivery, expected: { ...delivery.expected, runtime: 'codex' } }).ok, false);
+                const correctionSend = unwrap(service.claimEffect(ref, delivery));
+                assert.equal(correctionSend.execute, true);
+                assert.equal(unwrap(service.claimEffect(ref, delivery)).execute, false);
+                const settlement = { key: correctionSend.key, token: correctionSend.token, outcome: 'succeeded' as const, evidence: 'Actual new verifier delivery.' };
+                assert.equal(service.settleEffect(ref, { ...settlement, result: { turnId: fixedTurn } }).ok, false);
+                const correctionTurn = 'same-verifier-authorized-correction';
+                unwrap(service.settleEffect(ref, { ...settlement, result: { turnId: correctionTurn } }));
+                const edit = (behavior: string, index = 1) => JSON.stringify({ behaviorEdits: [{ index, behavior }] });
+                assert.equal((await submit(amended, correctionTurn)).ok, false);
+                assert.equal((await submit(edit('Exit with stdin open.', 2), correctionTurn)).ok, false);
+                assert.equal((await submit(edit('Exit with stdin open. Read receipts.json.'), correctionTurn)).ok, false);
+                assert.equal((await submit(edit('Exit with stdin open. ' + clause.replace('receipts.json', 'arbitrary.json')), correctionTurn)).ok, false);
+                const candidateBehavior = 'Exit with stdin open. ' + clause + '.';
+                const corrected = unwrap(await submit(edit(candidateBehavior), correctionTurn));
+                const correctedReview = unwrap(await service.readDocumentRevisionReview(ref, revision.id));
+                assert.equal(correctedReview.returnForCorrection, undefined);
+                assert.equal(correctedReview.generation, oldReview.generation + 1);
+                assert.notEqual(correctedReview.digest, oldReview.digest);
+                assert.equal(correctedReview.correction?.candidateBehavior, candidateBehavior);
+                assert.equal(correctedReview.candidateContent, criteriaText.replace('version: 1', 'version: 2')
+                  .replace('behavior: Exit with stdin open', 'behavior: ' + JSON.stringify(candidateBehavior)));
+                assert.equal((await service.resumeDocumentRevision(ref)).ok, false);
+                assert.equal((await service.returnDocumentRevisionForCorrection(ref, request, current)).ok, false);
+                assert.deepEqual(executions(), originalExecutions);
+                assert.equal(corrected.status, 'awaiting-approval');
+                const approvals = service.listFacts(ref).flatMap(row => row.fact.kind === 'document-revision' && row.fact.revisionId === revision.id
+                  && row.fact.state === 'awaiting-approval' ? [row.fact] : []);
+                assert.equal(approvals.length, 2, 'old and new candidate each retain independent facts');
+                assert.deepEqual(approvals[1]?.correctionReview?.candidate, corrected.candidate);
+                await assert.rejects(readFile(join(project, corrected.candidate!.path)), { code: 'ENOENT' });
+                const approved = unwrap(await service.decideDocumentRevision(ref, { revisionId: revision.id, requestId: correctedReview.requestId,
+                  digest: correctedReview.digest, generation: correctedReview.generation, decision: 'approve', authority: 'customer' }, current));
+                assert.equal(approved.status, 'ready');
+                assert.equal(unwrap(await service.resumeDocumentRevision(ref)).status, 'resumed');
+                assert.equal(await readFile(join(project, corrected.candidate!.path), 'utf8'), correctedReview.candidateContent);
+                assert.equal(await readFile(join(project, standard.path), 'utf8'), criteriaText);
+                assert.equal((await service.returnDocumentRevisionForCorrection(ref, request, current)).ok, false);
+                assert.deepEqual(executions(), originalExecutions);
+              }
             }
             return;
           }

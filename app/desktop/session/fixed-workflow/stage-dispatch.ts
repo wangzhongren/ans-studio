@@ -5,9 +5,9 @@ import { readRoleLog, ROLE_ACTIVITY_MAX_LIMIT, type RoleLogReadResult } from "..
 import { renderWorkReportPrompt, type TaskHandback } from "../../../../src/common/编排/handback.ts";
 import type { WorkflowStage } from "../../../../src/model/runtime.ts";
 import type { RuntimeKind } from "../../../../src/common/shared/runtime-shared.ts";
-import { evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableAssessmentDisposition, type DurableDispatchDetails, type DurableEffectRecord, type DurableEvidenceRef, type DurablePendingTask, type DurableProjection, type DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
+import { documentRevisionCorrectionModelKey, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableAssessmentDisposition, type DurableDispatchDetails, type DurableEffectRecord, type DurableEvidenceRef, type DurablePendingTask, type DurableProjection, type DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice, workspacePreparationSummary } from "../../durable-workflow.ts";
-import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, evidenceCollectionHandbackDelivery, evidenceFormalRecoveryDelivery, evidenceFormalRecoveryForDelivery, evidenceOperatorInstructions, evidenceRevisionAuthorTurn, evidenceRevisionBehaviorLengthRetryPrefix, evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
+import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, documentRevisionCorrectionForDelivery, evidenceCollectionHandbackDelivery, evidenceFormalRecoveryDelivery, evidenceFormalRecoveryForDelivery, evidenceOperatorInstructions, evidenceRevisionAuthorTurn, evidenceRevisionBehaviorLengthRetryPrefix, evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../durable-document-revision.ts";
 import { BLOCKED_SCOPE_REPLY_COMMAND, EVIDENCE_FORMAL_RECOVERY_COMMAND, desktopVerificationPreflight, evidenceReviewOnlyExplanation, holdDesktopUnavailableAssessment, preflightDesktopA11IsolatedRecovery, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
 import { acceptanceEnvironmentTask, confirmAcceptanceEnvironmentAssessment, recoveryWakeKey } from "../../durable-acceptance-environment.ts";
@@ -18,6 +18,7 @@ import type { Evidence } from "../evidence.ts";
 import { sessionKey } from "../shared/keys.ts";
 import { shortenText } from "../shared/text.ts";
 import { mainT } from "../../i18n.ts";
+import { isRuntimeKind } from "../../runtime-config.ts";
 import roleText from "../../durable-workflow-role-text.json" with { type: "json" };
 
 export type DurableTaskMaterialization = {
@@ -464,6 +465,10 @@ export class FixedWorkflowStageDispatch {
     switch (revision.status) {
       case "pending":
       case "blocked": {
+        if (revision.correction && revision.status === "pending") {
+          await this.syncDocumentRevisionCorrection(view, chief);
+          break;
+        }
         const retryKey = evidenceRevisionFormatRetryPrefix + revision.id;
         const reviewOnly = evidenceRevisionDispositionKey(view, revision.task.taskId, revision.task)
           ?? evidenceRevisionDispositionKey(view, retryKey, revision.task);
@@ -536,6 +541,56 @@ export class FixedWorkflowStageDispatch {
       }
     }
     return true;
+  }
+
+  private async syncDocumentRevisionCorrection(view: DurableProjection, chief: string): Promise<void> {
+    const { ref, projectRoot } = view;
+    const revision = view.documentRevision!;
+    const correction = revision.correction!;
+    const { task } = revision;
+    const { runtime } = correction;
+    if (!isRuntimeKind(runtime)) return;
+    const durable = this.deps.durableWorkflow!;
+    const store = await durable.store();
+    const selection = this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
+    const modelKey = documentRevisionCorrectionModelKey(correction.key);
+    const current = () => !!selection && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === selection
+      && !!documentRevisionCorrectionForDelivery(store.lookup(ref), modelKey, task, runtime)
+      && ![...this.sessions.values()].some(session => session.projectRoot === projectRoot && session.roleId === task.roleId
+        && (session.busy || session.origins.running));
+    if (!current()) return;
+    const effects = store.listEffects(ref, "model-send");
+    const note = (code: string, reason: string) => this.noteWorkflowException(view, chief, code + ":" + correction.key, reason, task.taskId);
+    const attempt = effects.find(row => row.intent.key === modelKey);
+    if (attempt) {
+      if (attempt.state === "claimed" && current()) {
+        const settled = await store.settleEffect(ref, { key: modelKey, token: attempt.token, outcome: "unknown",
+          evidence: roleText.documentRevision.returnCorrectionUncertain });
+        if (settled.ok) durable.activate();
+      }
+      await note("revision-correction-attempted", attempt.state === "succeeded" ? roleText.documentRevision.returnCorrectionMissingCandidate
+        : attempt.result?.evidence ?? roleText.documentRevision.returnCorrectionUncertain);
+      return;
+    }
+    const prior = effects.find(row => row.intent.key === correction.originalEffectKey);
+    const priorTurn = prior && evidenceRevisionAuthorTurn(view, prior, correction.originalEffectKey.slice("model:".length), runtime);
+    if (priorTurn !== correction.originalTurnId) return note("revision-correction-old-delivery", roleText.documentRevision.returnCorrectionOldTurn);
+    const previous = this.sessions.get(this.sessionKey(projectRoot, task.roleId, runtime))?.origins.byTurn.get(priorTurn);
+    const ended = previous?.taskId === task.taskId && previous.settled ? previous.outcome : undefined;
+    const log = ended ? undefined : await readRoleLog(projectRoot, { roleId: task.roleId, limit: ROLE_ACTIVITY_MAX_LIMIT });
+    const outcome = ended ?? (log?.ok ? log.entries.findLast(row => row.kind === "turn.end" && row.turnId === priorTurn)?.status : undefined);
+    if (!current()) return;
+    if (outcome !== "completed" && outcome !== "aborted") return note("revision-correction-old-turn", roleText.documentRevision.returnCorrectionOldTurn);
+    const verified = await store.verifyDocumentRevisionCorrection(ref, revision.id, correction.key);
+    if (!current()) return;
+    if (!verified.ok) return note("revision-correction-basis", verified.message);
+    const data = { original: correction.original, requirementId: correction.requirementId, index: correction.index,
+      originalBehavior: correction.originalBehavior, requiredFinalClause: correction.clause, customerReason: correction.reason };
+    const example = { behaviorEdits: [{ index: correction.index, behavior: roleText.documentRevision.returnCorrectionExampleValue }] };
+    const text = [roleText.documentRevision.returnCorrectionTitle + " #" + task.taskId,
+      roleText.documentRevision.returnCorrectionInstruction, roleText.documentRevision.returnCorrectionOriginalBehavior,
+      JSON.stringify(data), JSON.stringify(example)].join("\n");
+    await this.queueDurablePrompt(view, task.roleId, "application", text, runtime, modelKey.slice("model:".length), undefined, task, task.taskId);
   }
 
   private async documentRevisionAuthorOperation(view: DurableProjection, chief: string, runtime: RuntimeKind): Promise<string | undefined> {

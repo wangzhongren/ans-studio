@@ -535,7 +535,8 @@ export class FixedWorkflowRoute {
     const revisionRetry = isEvidenceRevisionRetry(key);
     const revisionRetryContext = () => {
       const view = store.lookup(ref);
-      if (!view || !task || sourceRoleId !== "application" || task.roleId !== roleId || task.taskId !== taskId
+      if (!view || !task || sourceRoleId !== "application" || task.roleId !== roleId || task.taskId !== (taskId ?? assignmentTaskId)
+        || view.documentRevision?.correction?.key !== projection.documentRevision?.correction?.key
         || view.documentRevision?.behaviorLengthRepair?.key !== projection.documentRevision?.behaviorLengthRepair?.key) return;
       return evidenceRevisionRetryExpected(view, store.listEffects(ref, "model-send"), key, runtime, task);
     };

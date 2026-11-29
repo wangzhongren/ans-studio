@@ -21,6 +21,7 @@ import {
   confirmDecisionPayload,
   decisionRequestOf,
   decisionView,
+  documentRevisionCorrectionPayload,
   pendingMoreCount,
   proposalDecisionPayload,
   rejectDecisionPayload,
@@ -52,6 +53,11 @@ function optionLabel(option: DecisionOptionView): string {
 const REPLY_COPY = {
   "zh-CN": { label: "直接回复", submit: "提交回复", clear: "清除选择", invalid: "请输入 1–4000 字的回复。可换行，请移除无效控制字符。" },
   "en-US": { label: "Reply directly", submit: "Submit reply", clear: "Clear selection", invalid: "Enter a reply of 1–4000 characters. Line breaks are allowed. Remove any unsupported control characters." },
+};
+
+const CORRECTION_COPY = {
+  "zh-CN": { label: "纠正要求", invalid: "请填写条目序号、AC-数字编号、完整纠正条款（最多 256 字）和退回原因（最多 1024 字）。" },
+  "en-US": { label: "Correction", invalid: "Enter the row number, AC-number ID, complete correction clause (up to 256 characters) and return reason (up to 1024 characters)." },
 };
 
 function ChoiceOption({ option, name, checked, onChange, multiple = false, required = false, disabled = false }: {
@@ -167,9 +173,13 @@ export function DecisionDialog() {
 
   const proposal = view.proposalQuestions;
   const freeReply = view.freeReply && proposal === undefined;
+  const correctionReply = freeReply ? view.correctionReply : undefined;
   const replyCopy = REPLY_COPY[locale];
+  const correctionCopy = CORRECTION_COPY[locale];
   const replyText = replyDraft?.id === activeId ? replyDraft.text : "";
-  const replyDecision = freeReply ? blockedScopeReplyPayload(replyText, selected) : null;
+  const replyDecision = freeReply ? (correctionReply ? documentRevisionCorrectionPayload : blockedScopeReplyPayload)(replyText, selected) : null;
+  const replyInvalid = replyText !== "" && replyDecision === null;
+  const replyDescription = [correctionReply?.description && "dd-reply-format", replyInvalid && "dd-reply-error"].filter(Boolean).join(" ");
   const proposalSelected = proposalAnswers?.id === activeId ? proposalAnswers.answerIds : [];
   const proposalApproval = proposal ? proposalDecisionPayload(proposal, "accept", proposalSelected) : null;
   const selectProposalAnswer = (question: ProposalQuestionView, answer: string | null) => {
@@ -482,16 +492,17 @@ export function DecisionDialog() {
 
         {freeReply ? (
           <div className="dd-options">
-            <label className="dd-option-label font-medium" htmlFor="dd-reply">{replyCopy.label}</label>
+            <label className="dd-option-label font-medium" htmlFor="dd-reply">{correctionReply ? correctionCopy.label : replyCopy.label}</label>
+            {correctionReply?.description ? <p id="dd-reply-format" className="dd-hint">{correctionReply.description}</p> : null}
             <Textarea id="dd-reply" ref={replyInputRef} rows={4} value={replyText} disabled={busy || selected.length > 0}
-              aria-invalid={replyText !== "" && replyDecision === null}
-              aria-describedby={replyText !== "" && replyDecision === null ? "dd-reply-error" : undefined}
+              aria-invalid={replyInvalid}
+              aria-describedby={replyDescription || undefined}
               onChange={(event) => {
                 setReplyDraft({ id: activeId, text: event.target.value });
                 setError("");
               }} />
-            {replyText !== "" && replyDecision === null ? (
-              <p id="dd-reply-error" className="dd-error" role="alert">{replyCopy.invalid}</p>
+            {replyInvalid ? (
+              <p id="dd-reply-error" className="dd-error" role="alert">{correctionReply ? correctionCopy.invalid : replyCopy.invalid}</p>
             ) : null}
           </div>
         ) : null}
@@ -530,6 +541,11 @@ export function DecisionDialog() {
             </>
           ) : freeReply ? (
             <>
+              {correctionReply ? (
+                <button type="button" className="dd-reject" disabled={busy || replyText !== ""} onClick={reject}>
+                  {t("ui.decisionDialog.reject")}
+                </button>
+              ) : null}
               {view.options.length > 0 ? (
                 <Button type="button" className="dd-submit" disabled={!canSubmit || busy} onClick={submitChoice}>
                   {t("ui.decisionDialog.submit")}
@@ -537,7 +553,7 @@ export function DecisionDialog() {
               ) : null}
               <Button type="button" className="dd-submit dd-reply-submit" disabled={!canSubmitReply || busy}
                 onClick={() => { if (replyDecision) void send(replyDecision); }}>
-                {replyCopy.submit}
+                {correctionReply?.label ?? replyCopy.submit}
               </Button>
             </>
           ) : view.kind === "choice" ? (

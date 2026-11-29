@@ -349,6 +349,8 @@ export class DurableWorkflowService {
   }
   submitDocumentRevision(...input: Parameters<DocumentRevisionService['submit']>) { return this.#documentRevisions.submit(...input); }
   readDocumentRevisionReview(...input: Parameters<DocumentRevisionService['review']>) { return this.#documentRevisions.review(...input); }
+  returnDocumentRevisionForCorrection(...input: Parameters<DocumentRevisionService['returnForCorrection']>) { return this.#documentRevisions.returnForCorrection(...input); }
+  verifyDocumentRevisionCorrection(...input: Parameters<DocumentRevisionService['verifyCorrection']>) { return this.#documentRevisions.verifyCorrection(...input); }
   decideDocumentRevision(...input: Parameters<DocumentRevisionService['decide']>) { return this.#documentRevisions.decide(...input); }
   resumeDocumentRevision(...input: Parameters<DocumentRevisionService['resume']>) { return this.#documentRevisions.resume(...input); }
   failDocumentRevision(...input: Parameters<DocumentRevisionService['fail']>) { return this.#documentRevisions.fail(...input); }

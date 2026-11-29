@@ -15,7 +15,7 @@ import {
   type CompleteTeamPlanFixedInput, type CompleteTeamPlanFixedResult, type FixedActivateRoleDocumentsDep, type TaskHandback,
 } from "./workflow.ts";
 import type { DurableCapability, DurableCapabilityEvent, DurableDomainOperation, DurableEffectIntent, DurableEffectRecord, DurableEvidenceRef, DurableGraphCard, DurablePendingTask, DurableProjection, DurableResult, DurableReviewPreflight, DurableTaskBinding } from "../../src/model/durable-workflow.ts";
-import { evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableEvidenceCollectionHandback, type DurableEvidenceFormalRecovery, type DurableProposalDecisionValue } from "../../src/model/durable-workflow.ts";
+import { DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX, documentRevisionCorrectionModelKey, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableEvidenceCollectionHandback, type DurableEvidenceFormalRecovery, type DurableProposalDecisionValue } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputMetadata, CustomerInputOutcome, CustomerInputRequest, DispatchReceipt, DispatchTaskPayload, GovernedPackageLockGenerator, ImplementationSelfTestObservation, RuntimeReportSnapshotV1, TaskClosedOutcome, WorkflowDocumentRef, WorkflowStage } from "../../src/model/runtime.ts";
 import { normalizeProposalQuestionSelection } from "../../src/model/runtime.ts";
 import { durableDecisionProvenance, type ChiefDecisionExecutor, type ChiefDecisionHost, type DesktopCustomerInputFn, type PersistDurableCustomerAnswer } from "./customer-input.ts";
@@ -129,13 +129,21 @@ export const evidenceRevisionFormatRetryPrefix = "revision-format-retry:";
 export const evidenceRevisionBehaviorLengthRetryPrefix = "revision-behavior-length-retry:";
 
 export function isEvidenceRevisionRetry(key: string): boolean {
-  return key.startsWith(evidenceRevisionFormatRetryPrefix) || key.startsWith(evidenceRevisionBehaviorLengthRetryPrefix);
+  return key.startsWith(evidenceRevisionFormatRetryPrefix) || key.startsWith(evidenceRevisionBehaviorLengthRetryPrefix)
+    || ("model:" + key).startsWith(DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX);
 }
 
 export function evidenceRevisionRetryExpected(view: DurableProjection, effects: readonly DurableEffectRecord[], key: string, runtime: string,
-  task: DurableTaskBinding): { revisionFormatRetryOf: string } | { revisionBehaviorLengthRepairKey: string } | undefined {
+  task: DurableTaskBinding): { revisionFormatRetryOf: string } | { revisionBehaviorLengthRepairKey: string } | { revisionCorrectionKey: string } | undefined {
   if (!evidenceRevisionDispositionKey(view, key, task)) return;
   const revision = view.documentRevision!;
+  if (("model:" + key).startsWith(DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX)) {
+    const correction = documentRevisionCorrectionForDelivery(view, "model:" + key, task, runtime);
+    const prior = correction && effects.find(row => row.intent.key === correction.originalEffectKey);
+    if (correction && prior && evidenceRevisionAuthorTurn(view, prior, prior.intent.key.slice("model:".length), runtime) === correction.originalTurnId)
+      return { revisionCorrectionKey: correction.key };
+    return;
+  }
   if (key.startsWith(evidenceRevisionBehaviorLengthRetryPrefix)) {
     const proof = revision.behaviorLengthRepair;
     const originalKey = evidenceRevisionFormatRetryPrefix + revision.id;
@@ -160,7 +168,22 @@ export function evidenceRevisionAuthorTurn(view: DurableProjection, effect: Dura
     && workflowTaskBindingMatches(effect.intent.task, task)) return turnId;
 }
 
+export function documentRevisionCorrectionForDelivery(view: DurableProjection | undefined, modelKey: string,
+  task?: DurableTaskBinding, runtime?: string) {
+  const revision = view?.documentRevision;
+  const correction = revision?.correction;
+  if (view?.status === "waiting" && view.engine === "healthy" && view.action === "operations-implementation"
+    && revision?.status === "pending" && !revision.candidate && !revision.approval && correction && revision.roleId === "verifier"
+    && revision.task.roleId === revision.roleId && revision.task.stage === "A12a"
+    && revision.origin.stepId === view.stepId && revision.origin.attempt === view.attempt
+    && revision.task.parentTaskId === revision.origin.taskId && revision.original?.path === correction.original.path
+    && revision.original.sha256 === correction.original.sha256 && modelKey === documentRevisionCorrectionModelKey(correction.key)
+    && (!task || workflowTaskBindingMatches(task, revision.task)) && (!runtime || runtime === correction.runtime)) return correction;
+}
+
 export function evidenceRevisionDispositionKey(view: DurableProjection | undefined, key: string, task?: DurableTaskBinding): string | undefined {
+  const correction = documentRevisionCorrectionForDelivery(view, "model:" + key, task);
+  if (correction) return correction.key;
   const scope = view?.blockedRouting;
   if (view?.status !== "waiting" || view.engine !== "healthy" || view.action !== "operations-implementation"
     || !scope?.evidenceAuditKey || !scope.evidenceCompromise?.reviewOnly || scope.decision?.option !== "compromise"
@@ -824,7 +847,9 @@ export function recoveryDispositionShellDenial(durable: DesktopDurableWorkflow, 
   const revisionAuthor = task.roleId === "verifier" && task.stage === "A12a"
     && (key === "model:" + task.taskId || key.startsWith("model:" + evidenceRevisionFormatRetryPrefix)
       && typeof delivery.intent.expected?.revisionFormatRetryOf === "string" || key.startsWith("model:" + evidenceRevisionBehaviorLengthRetryPrefix)
-      && typeof delivery.intent.expected?.revisionBehaviorLengthRepairKey === "string");
+      && typeof delivery.intent.expected?.revisionBehaviorLengthRepairKey === "string"
+      || key === documentRevisionCorrectionModelKey(delivery.recoveryDispositionKey)
+      && delivery.intent.expected?.revisionCorrectionKey === delivery.recoveryDispositionKey);
   if (!dispositionReply && !revisionRequest && !revisionAuthor) return;
   return { kind: "deny" as const, reason: roleText.pathA.recoveredEvidenceDispositionShellDenied, targets: [] };
 }

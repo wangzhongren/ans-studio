@@ -4,8 +4,10 @@ import { isMap, isScalar, isSeq, parseDocument, stringify } from 'yaml';
 import { parseCriteriaText } from '../../common/编排/evidence-check.ts';
 import { loadLatestRoster, parseTeamPlan } from '../../common/编排/workflow-preconditions.ts';
 import type { DurableCapabilityEvent, DurableDocumentRevision, DurableDocumentRevisionDecisionInput, DurableDocumentRevisionReview, DurableEvidenceRef,
+  DurableDocumentRevisionReturnInput, DurableDocumentRevisionCorrection,
   DurableEffectIntent, DurableFact, DurableInstanceRef, DurableResult, DurableRevisionBehaviorLengthIssue, DurableRevisionBehaviorLengthRepair,
   DurableRevisionHistoricalLengthRejection, DurableTaskBinding } from '../../model/durable-workflow.ts';
+import { documentRevisionCorrectionModelKey } from '../../model/durable-workflow.ts';
 import { digest, publishRevisionProjectFile, readRevisionProjectFile, stableJson } from '../../provider/durable-workflow/public.ts';
 import type { DurableLedger, StoredDocumentRevision, StoredEffect, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { currentProposalDecision, storedFact } from './facts.ts';
@@ -77,6 +79,42 @@ function revisionModelEffect(ledger: DurableLedger, value: StoredInstance, revis
   return effect?.intent.kind === 'model-send' && effect.intent.stepId === revision.origin.stepId && effect.intent.attempt === revision.origin.attempt
     && sameTask(effect.intent.task, revision.task) && effect.intent.expected?.roleId === revision.roleId
     && (effect.executionId ?? value.ref.instanceId) === engineExecutionId(value) ? effect : undefined;
+}
+
+function submittedRevisionEffect(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision) {
+  const source = revision.submittedBy;
+  if (!source || source.roleId !== revision.roleId || source.parentTaskId !== revision.task.taskId || !validKey(source.originId)) return;
+  return ['model:' + revision.task.taskId, revisionFormatRetryModelPrefix + revision.id, revisionBehaviorLengthRetryModelPrefix + revision.id]
+    .map(key => revisionModelEffect(ledger, value, revision, key)).find(effect => effect?.state === 'succeeded'
+      && effect.result?.result?.turnId === source.originId && typeof effect.intent.expected?.runtime === 'string'
+      && validKey(effect.intent.expected.runtime));
+}
+
+function correctionFactKey(revision: StoredDocumentRevision, status = revision.status): string {
+  return `document-revision:${revision.id}:correction:${revision.correction?.key}:${status}`;
+}
+
+function revisionCorrectionRecorded(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision): boolean {
+  const correction = revision.correction;
+  if (!correction || !reviewOnlyCriteriaRevision(ledger, value, revision) || !equal(revision.original, correction.original)) return false;
+  const row = ledger.fact(value.ref.instanceId, correctionFactKey(revision, 'pending'));
+  const original = revisionModelEffect(ledger, value, revision, correction.originalEffectKey);
+  return row?.receipt.state === 'consumed' && row.fact.kind === 'document-revision' && row.fact.source === 'host'
+    && row.fact.revisionId === revision.id && row.fact.state === 'pending' && row.fact.stepId === revision.origin.stepId
+    && row.fact.attempt === revision.origin.attempt && equal(row.fact.correction, correction)
+    && original?.state === 'succeeded' && original.intent.expected?.runtime === correction.runtime
+    && original.result?.result?.turnId === correction.originalTurnId;
+}
+
+export function revisionCorrectionIntentMatches(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision,
+  intent: DurableEffectIntent): boolean {
+  const correction = revision.correction;
+  return value.status === 'waiting' && value.engine === 'healthy' && revision.status === 'pending' && !revision.candidate && !!correction
+    && revisionCorrectionRecorded(ledger, value, revision) && intent.kind === 'model-send'
+    && intent.key === documentRevisionCorrectionModelKey(correction.key) && intent.stepId === revision.origin.stepId
+    && intent.attempt === revision.origin.attempt && sameTask(intent.task, revision.task)
+    && intent.expected?.roleId === revision.roleId && intent.expected.runtime === correction.runtime
+    && intent.expected.revisionCorrectionKey === correction.key;
 }
 
 function closedWithoutRevisionCandidate(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision): boolean {
@@ -156,7 +194,7 @@ export function documentRevisionProjection(value: StoredInstance): DurableDocume
 }
 
 function revisionBinding(revision: StoredDocumentRevision, digest: string) {
-  return { requestId: `document-revision:${revision.id}:${digest}`, generation: revision.origin.attempt, digest };
+  return { requestId: `document-revision:${revision.id}:${digest}`, generation: revision.origin.attempt + (revision.correction ? 1 : 0), digest };
 }
 
 function revisionApproval(revision: StoredDocumentRevision): DurableDocumentRevision['approval'] {
@@ -168,10 +206,10 @@ function revisionApproval(revision: StoredDocumentRevision): DurableDocumentRevi
 }
 
 function revisionProjection(current: StoredDocumentRevision): DurableDocumentRevision {
-  const { id, path, reason, roleId, task, origin, status, original, candidate, reviewDigest, blockedReason, behaviorLengthRepair } = current;
+  const { id, path, reason, roleId, task, origin, status, original, candidate, reviewDigest, blockedReason, behaviorLengthRepair, correction } = current;
   const approval = revisionApproval(current);
   return { id, path, reason, roleId, task, origin, status, original, candidate, reviewDigest, blockedReason,
-    ...(behaviorLengthRepair ? { behaviorLengthRepair } : {}), ...(approval ? { approval } : {}) };
+    ...(behaviorLengthRepair ? { behaviorLengthRepair } : {}), ...(correction ? { correction } : {}), ...(approval ? { approval } : {}) };
 }
 
 class RevisionBehaviorLengthError extends Error {}
@@ -268,6 +306,14 @@ function sourceOwnsTurn(ledger: DurableLedger, value: StoredInstance, task: Dura
 }
 
 function revisionCandidateSource(ledger: DurableLedger, value: StoredInstance, revision: StoredDocumentRevision, source: Source): boolean {
+  if (revision.correction) {
+    const correction = revision.correction;
+    const send = revisionModelEffect(ledger, value, revision, documentRevisionCorrectionModelKey(correction.key));
+    return revisionCorrectionRecorded(ledger, value, revision) && send?.state === 'succeeded'
+      && send.result?.result?.turnId === source.originId && source.originId !== correction.originalTurnId
+      && send.intent.expected?.runtime === correction.runtime && send.intent.expected.revisionCorrectionKey === correction.key
+      && sourceOwnsTurn(ledger, value, revision.task, source, send.intent.key);
+  }
   const lengthRetry = revisionModelEffect(ledger, value, revision, revisionBehaviorLengthRetryModelPrefix + revision.id);
   const lengthProof = behaviorLengthRepairFact(ledger, value, revision);
   if (lengthRetry) {
@@ -318,7 +364,7 @@ function markdownHeader(text: string): Header | undefined {
   return { original: header[1]!, values: values as Record<string, unknown>, textAfter: text.slice(header[0].length) };
 }
 
-function replaceBehaviorYaml(header: Header, issues: readonly DurableRevisionBehaviorLengthIssue[], replacement: (index: number) => string): string | undefined {
+function replaceBehaviorYaml(header: Header, issues: readonly { index: number }[], replacement: (index: number) => string): string | undefined {
   const doc = parseDocument(header.original, { uniqueKeys: true, strict: true, merge: false });
   const rows = doc.get('verificationRequirements', true);
   if (!isSeq(rows)) return;
@@ -337,7 +383,7 @@ function replaceBehaviorYaml(header: Header, issues: readonly DurableRevisionBeh
   return result + header.original.slice(cursor);
 }
 
-function behaviorLengthCandidate(original: string, input: string, issues: readonly DurableRevisionBehaviorLengthIssue[]): string | undefined {
+function behaviorLengthCandidate(original: string, input: string, issues: readonly { index: number }[]): string | undefined {
   if (!input.trimStart().startsWith('{')) return input;
   const request = JSON.parse(input);
   if (!request || typeof request !== 'object' || Object.keys(request).length !== 1 || !Array.isArray(request.behaviorEdits)
@@ -372,9 +418,10 @@ function behaviorFileReferences(description: string): Set<string> {
   return new Set(description.match(/(?<![\w./\\-])(?:[\w.-]+[/\\])*[\w][\w.-]*\.[a-z][a-z0-9]{0,9}(?![\w/\\-]|\.[\w./\\-])/giu) ?? []);
 }
 
-function behaviorChangeProblem(before: string, after: string, issue: DurableRevisionBehaviorLengthIssue): string | undefined {
+function behaviorChangeProblem(before: string, after: string, issue: Pick<DurableRevisionBehaviorLengthIssue, 'index' | 'requirementId' | 'limit'>,
+  requireShorter = true): string | undefined {
   const at = `第 ${issue.index} 条 ${issue.requirementId} A12b behavior`;
-  if (!validKey(after) || !after.trim() || after.length > issue.limit || after.length >= before.length) return `${at} 须缩至 ${issue.limit} 以内。`;
+  if (!validKey(after) || !after.trim() || after.length > issue.limit || requireShorter && after.length >= before.length) return `${at} 须缩至 ${issue.limit} 以内。`;
   const oldClauses = conditionalObligations(before);
   const nextClauses = conditionalObligations(after);
   const lost = [...oldClauses].filter(([key]) => !nextClauses.has(key));
@@ -423,6 +470,28 @@ function behaviorLengthProblem(original: string, candidate: string, issues: read
   for (const change of changes) rows[change.index - 1]!.behavior = change.before;
   if (!equal(before.values, after.values)) return drift;
   return behaviorChangeProblems(changes, issues);
+}
+
+function selectedBehavior(header: Header | undefined, index: number, requirementId: string): string | undefined {
+  const rows = header?.values.verificationRequirements;
+  const row = Array.isArray(rows) ? rows[index - 1] : undefined;
+  return row?.id === requirementId && row.stage === 'A12b' && typeof row.behavior === 'string' ? row.behavior : undefined;
+}
+
+function correctionBehavior(original: string, candidate: string, correction: DurableDocumentRevisionCorrection): string {
+  const before = selectedBehavior(markdownHeader(original), correction.index, correction.requirementId);
+  const after = selectedBehavior(markdownHeader(candidate), correction.index, correction.requirementId);
+  const at = `第 ${correction.index} 条 ${correction.requirementId} A12b behavior`;
+  if (before !== correction.originalBehavior || !after || !validKey(after)) throw new Error(`${at} 须绑定已签发原行并保留 256 上限。`);
+  const text = after.trimEnd();
+  const ending = text.endsWith(correction.clause) ? text : text.replace(/[。.!！?？]$/u, '');
+  const rest = ending.endsWith(correction.clause) ? ending.slice(0, -correction.clause.length).trimEnd() : '';
+  if (!/[。；;.!！?？]$/u.test(rest) || rest.includes(correction.clause)) {
+    throw new Error(`${at} 须在末尾独立完整保留本人授权的纠正条款「${correction.clause}」。`);
+  }
+  const problem = behaviorChangeProblem(before, rest, { index: correction.index, requirementId: correction.requirementId, limit: 256 }, false);
+  if (problem) throw new Error(problem);
+  return after;
 }
 
 function versionedText(content: string, originalPath: string, targetPath: string): string {
@@ -502,11 +571,13 @@ export class DocumentRevisionService {
 
   #record(value: StoredInstance, revision: StoredDocumentRevision): DurableResult<DurableDocumentRevision> {
     this.ledger.save(value);
-    const key = `document-revision:${revision.id}:${revision.status}`;
+    const key = revision.correction ? correctionFactKey(revision) : `document-revision:${revision.id}:${revision.status}`;
     if (!this.ledger.fact(value.ref.instanceId, key)) {
       const fact: DurableFact = { kind: 'document-revision', source: 'host', key, stepId: revision.origin.stepId,
         attempt: revision.origin.attempt, revisionId: revision.id, state: revision.status,
-        ...(revision.approval ? { approval: revision.approval } : {}) };
+        ...(revision.approval ? { approval: revision.approval } : {}), ...(revision.correction ? { correction: revision.correction } : {}),
+        ...(revision.correction && revision.reviewDigest && revision.candidate
+          ? { correctionReview: { binding: revisionBinding(revision, revision.reviewDigest), candidate: revision.candidate } } : {}) };
       this.ledger.saveFact(value.ref.instanceId, storedFact(fact, { key, state: revision.status === 'resumed' ? 'pending' : 'consumed' }));
     }
     return ok(documentRevisionProjection(value)!);
@@ -529,6 +600,97 @@ export class DocumentRevisionService {
       }
       if (!bytes || digest(bytes) !== ref.sha256) throw new Error(`修订所依据的文件已经漂移：${ref.path}`);
     }
+  }
+
+  #signedCorrectionOriginal(value: StoredInstance, original: DurableEvidenceRef): string {
+    const bytes = this.ledger.evidence(value.ref.instanceId, original.sha256);
+    if (!bytes || digest(bytes) !== original.sha256) throw new Error('纠正缺少已签发标准的原件或摘要不匹配。');
+    return bytes.toString('utf8');
+  }
+
+  #returnSource(value: StoredInstance, revision: StoredDocumentRevision) {
+    const update = revision.updates?.[0];
+    if (revision.status !== 'awaiting-approval' || revision.correction || revisionApproval(revision)
+      || !revision.original || !revision.candidate || revision.updates?.length !== 1 || !revision.reviewDigest
+      || !equal(update?.original, revision.original) || !equal(update?.candidate, revision.candidate)
+      || !reviewOnlyCriteriaRevision(this.ledger, value, revision)) return;
+    const awaiting = this.ledger.fact(value.ref.instanceId, `document-revision:${revision.id}:awaiting-approval`);
+    if (awaiting?.receipt.state !== 'consumed' || awaiting.fact.kind !== 'document-revision' || awaiting.fact.source !== 'host'
+      || awaiting.fact.state !== 'awaiting-approval' || awaiting.fact.revisionId !== revision.id
+      || awaiting.fact.stepId !== revision.origin.stepId || awaiting.fact.attempt !== revision.origin.attempt) return;
+    return submittedRevisionEffect(this.ledger, value, revision);
+  }
+
+  async returnForCorrection(ref: DurableInstanceRef, input: DurableDocumentRevisionReturnInput, isCurrent: () => boolean): Promise<DurableResult<DurableDocumentRevision>> {
+    const invalid = () => fail('document-revision-correction-stale', '退回须绑定当前本人审批卡、同一原修订及待批候选摘要。');
+    const matches = (revision: StoredDocumentRevision) => revision.reviewDigest === input.digest && revision.candidate?.sha256 === input.candidateSha256
+      && revisionBinding(revision, input.digest).requestId === input.requestId && revisionBinding(revision, input.digest).generation === input.generation;
+    const repeated = (revision: StoredDocumentRevision) => {
+      const prior = revision.correction;
+      return revision.status === 'pending' && prior && equal(prior.retiredReview, { requestId: input.requestId, generation: input.generation, digest: input.digest })
+        && prior.retiredCandidate.sha256 === input.candidateSha256 && prior.index === input.index && prior.requirementId === input.requirementId
+        && prior.clause === input.clause && prior.reason === input.reason;
+    };
+    if (!Number.isSafeInteger(input.index) || input.index < 1 || typeof input.requirementId !== 'string' || !/^AC-\d+$/u.test(input.requirementId)
+      || !validKey(input.clause) || input.clause !== input.clause.trim() || typeof input.reason !== 'string' || !input.reason.trim()
+      || input.reason.length > 1024 || /[\x00-\x09\x0b-\x1f]/u.test(input.reason)) {
+      return fail('document-revision-correction-target-invalid', '请提供明确的 A12b 条目序号、验收编号、完整纠正条款和退回原因。');
+    }
+    const active = this.#active(ref, input.revisionId);
+    const revision = active?.revision;
+    if (!active || !revision || !isCurrent()) return invalid();
+    if (repeated(revision) && revisionCorrectionRecorded(this.ledger, active.value, revision)) return ok(revisionProjection(revision));
+    const source = this.#returnSource(active.value, revision);
+    if (!source || !matches(revision)) return invalid();
+    try {
+      const verified = await this.review(ref, revision.id, isCurrent);
+      if (!verified.ok) return verified;
+      const original = revision.original!;
+      const text = this.#signedCorrectionOriginal(active.value, original);
+      const originalBehavior = selectedBehavior(markdownHeader(text), input.index, input.requirementId);
+      if (!originalBehavior || originalBehavior.includes(input.clause)) {
+        return fail('document-revision-correction-target-invalid', '指定条目与已签发标准的 A12b 行不匹配，或已包含该纠正条款。');
+      }
+      const currentGit = await this.verifyResume(active.value);
+      if (!currentGit.ok) return currentGit;
+      return this.ledger.transaction(() => {
+        const live = this.#active(ref, revision.id);
+        const next = live?.revision;
+        if (!live || !next || !isCurrent()) return invalid();
+        if (repeated(next) && revisionCorrectionRecorded(this.ledger, live.value, next)) return ok(revisionProjection(next));
+        if (!matches(next) || !equal(next, revision) || this.#returnSource(live.value, next)?.token !== source.token) return invalid();
+        const retiredReview = revisionBinding(next, input.digest);
+        const key = digest(stableJson([ref, next.id, next.origin, original, next.candidate, retiredReview,
+          input.index, input.requirementId, input.clause, input.reason]));
+        next.correction = { key, original, originalBehavior, index: input.index, requirementId: input.requirementId,
+          clause: input.clause, reason: input.reason, retiredCandidate: next.candidate!, retiredReview,
+          originalEffectKey: source.intent.key, originalTurnId: source.result!.result!.turnId as string, runtime: source.intent.expected!.runtime as string,
+          requestedAt: new Date().toISOString(), authority: 'customer' };
+        next.status = 'pending';
+        delete next.candidate;
+        delete next.updates;
+        delete next.submittedBy;
+        delete next.candidateInputDigest;
+        delete next.reviewDigest;
+        delete next.blockedReason;
+        return this.#record(live.value, next);
+      });
+    } catch (error) { return fail('document-revision-correction-basis-stale', reasonOf(error)); }
+  }
+
+  async verifyCorrection(ref: DurableInstanceRef, revisionId: string, key: string): Promise<DurableResult<true>> {
+    const active = this.#active(ref, revisionId);
+    const revision = active?.revision;
+    const stale = () => fail('document-revision-correction-stale', '纠正的原修订、签发标准或现行地址已变化。');
+    if (!active || !revision || revision.status !== 'pending' || revision.correction?.key !== key
+      || !revisionCorrectionRecorded(this.ledger, active.value, revision)) return stale();
+    try {
+      await this.#verifyBasis(active.value, revision);
+      const git = await this.verifyResume(active.value);
+      if (!git.ok) return git;
+      const live = this.#active(ref, revisionId);
+      return live?.revision && equal(live.revision, revision) && revisionCorrectionRecorded(this.ledger, live.value, live.revision) ? ok(true) : stale();
+    } catch (error) { return fail('document-revision-correction-basis-stale', reasonOf(error)); }
   }
 
   async request(ref: DurableInstanceRef, input: { path: string; reason: string; source: Source }, isCurrent: () => boolean,
@@ -746,7 +908,16 @@ export class DocumentRevisionService {
     try {
       await this.#verifyBasis(active.value, revision);
       let candidate = input.content;
-      if (revisionModelEffect(this.ledger, active.value, revision, revisionBehaviorLengthRetryModelPrefix + revision.id)) {
+      if (revision.correction) {
+        const proof = revision.correction;
+        const verified = await this.verifyResume(active.value);
+        if (!verified.ok) return verified;
+        const original = this.#signedCorrectionOriginal(active.value, proof.original);
+        const edited = input.content.trimStart().startsWith('{') ? behaviorLengthCandidate(original, input.content, [proof]) : undefined;
+        if (!edited) return fail('document-revision-correction-input-invalid', '只接受本次批准条目的单项 behaviorEdits。');
+        correctionBehavior(original, edited, proof);
+        candidate = edited;
+      } else if (revisionModelEffect(this.ledger, active.value, revision, revisionBehaviorLengthRetryModelPrefix + revision.id)) {
         const original = behaviorLengthRepairDraft(this.ledger, active.value, revision);
         const repair = revision.behaviorLengthRepair;
         const edited = original && repair && behaviorLengthCandidate(original, input.content, repair.diagnostics);
@@ -776,7 +947,7 @@ export class DocumentRevisionService {
       draft.candidateInputDigest = digest(input.content);
       draft.status = draft.missingOriginal ? 'ready' : 'awaiting-approval';
       delete draft.blockedReason;
-      draft.reviewDigest = digest(stableJson([ref, draft.id, draft.origin, draft.basis, draft.updates]));
+      draft.reviewDigest = digest(stableJson([ref, draft.id, draft.origin, draft.basis, draft.updates, ...(draft.correction ? [draft.correction.key] : [])]));
       return this.#record(latest.value, draft);
     });
   }
@@ -792,6 +963,22 @@ export class DocumentRevisionService {
     const problem = behaviorChangeProblems(changes, repair.diagnostics);
     if (problem) throw new Error(problem);
     return changes;
+  }
+
+  #reviewCorrection(value: StoredInstance, revision: StoredDocumentRevision, candidateContent: string) {
+    const proof = revision.correction;
+    if (!proof) return;
+    if (!revision.candidate || !revision.submittedBy || !revisionCandidateSource(this.ledger, value, revision, revision.submittedBy)) {
+      throw new Error('纠正候选缺少同一原修订的新正式回合和审批依据。');
+    }
+    const original = this.#signedCorrectionOriginal(value, proof.original);
+    const candidateBehavior = correctionBehavior(original, candidateContent, proof);
+    const edit = JSON.stringify({ behaviorEdits: [{ index: proof.index, behavior: candidateBehavior }] });
+    const expected = behaviorLengthCandidate(original, edit, [proof]);
+    if (!expected || versionedText(expected, proof.original.path, revision.candidate.path) !== candidateContent) {
+      throw new Error('纠正候选必须沿用已签发原件及其余 YAML 和 Markdown 字节。');
+    }
+    return { ...proof, candidateBehavior };
   }
 
   async review(ref: DurableInstanceRef, id: string, isCurrent = () => true): Promise<DurableResult<DurableDocumentRevisionReview>> {
@@ -816,9 +1003,12 @@ export class DocumentRevisionService {
       }
       const candidateContent = previews[0]!.content;
       const changes = this.#reviewBehaviorLength(active.value, revision, candidateContent);
+      const correction = this.#reviewCorrection(active.value, revision, candidateContent);
       return ok({ ...revisionBinding(revision, revision.reviewDigest), originalContent: revision.original
         && this.ledger.evidence(ref.instanceId, revision.original.sha256)?.toString('utf8'), candidateContent,
-        documents: revision.updates.map(item => item.candidate), previews, ...(changes ? { behaviorLengthChanges: changes } : {}) });
+        documents: revision.updates.map(item => item.candidate), previews, ...(changes ? { behaviorLengthChanges: changes } : {}),
+        ...(this.#returnSource(active.value, revision) && revision.candidate ? { returnForCorrection: { candidateSha256: revision.candidate.sha256 } } : {}),
+        ...(correction ? { correction } : {}) });
     } catch (error) { return fail('document-revision-review-drift', reasonOf(error)); }
   }
 
@@ -873,10 +1063,11 @@ export class DocumentRevisionService {
         return fail('document-revision-failure-source', '修订失败未绑定真实的原派发或实际回合。');
       const original = revisionModelEffect(this.ledger, active.value, revision, 'model:' + revision.task.taskId);
       const reviewOnly = reviewOnlyCriteriaRevision(this.ledger, active.value, revision);
-      const retry = reviewOnly && (revisionModelEffect(this.ledger, active.value, revision, revisionBehaviorLengthRetryModelPrefix + revision.id)
+      const correction = revision.correction && revisionModelEffect(this.ledger, active.value, revision, documentRevisionCorrectionModelKey(revision.correction.key));
+      const retry = correction || reviewOnly && (revisionModelEffect(this.ledger, active.value, revision, revisionBehaviorLengthRetryModelPrefix + revision.id)
         ?? revisionModelEffect(this.ledger, active.value, revision, revisionFormatRetryModelPrefix + revision.id));
       const effect = retry || original;
-      if (reviewOnly && original?.state === 'succeeded' && !retry
+      if (revision.correction && !correction || reviewOnly && original?.state === 'succeeded' && !retry
         || !(effect?.state === 'succeeded' && !!input.turnId && effect.result?.result?.turnId === input.turnId
           || retry && retry.state === 'unknown' && effect?.result?.result?.turnId === input.turnId
           || (effect === undefined || effect.state === 'not-started') && !input.turnId)) {
@@ -922,7 +1113,11 @@ export class DocumentRevisionService {
       for (const update of revision.updates) {
         const bytes = this.ledger.evidence(ref.instanceId, update.candidate.sha256);
         if (!bytes || digest(bytes) !== update.candidate.sha256) throw new Error('候选存档与本人确认的摘要不一致。');
-        if (equal(update.candidate, revision.candidate)) this.#reviewBehaviorLength(active.value, revision, bytes.toString('utf8'));
+        if (equal(update.candidate, revision.candidate)) {
+          const content = bytes.toString('utf8');
+          this.#reviewBehaviorLength(active.value, revision, content);
+          this.#reviewCorrection(active.value, revision, content);
+        }
         if (revision.task.stage === 'A12a') validateCriteriaRevision(this.ledger, active.value, update.original,
           bytes.toString('utf8'), update.candidate.path);
         await publishRevisionProjectFile(active.value.projectRoot, update.candidate.path, bytes, revision.status === 'applying');

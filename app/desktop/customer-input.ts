@@ -498,6 +498,11 @@ function offersBlockedScopeReply(request: CustomerInputRequest): boolean {
     && request.options.some(option => option.id === BLOCKED_SCOPE_REPLY_OPTION);
 }
 
+function offersDocumentRevisionCorrection(request: CustomerInputRequest): boolean {
+  return request.kind === "choice" && request.cardKind === DOCUMENT_REVISION_CARD_KIND
+    && isApplicationDecisionReservedForCustomer(request) && request.options.some(option => option.id === BLOCKED_SCOPE_REPLY_OPTION);
+}
+
 const invalidReplyText = "请输入 1 至 4000 个字符的回复，避免使用无效控制字符，并且只提交回复文字。";
 
 export function isApplicationDecisionReservedForCustomer(request: CustomerInputRequest): boolean {
@@ -511,7 +516,9 @@ export function isApplicationDecisionReservedForCustomer(request: CustomerInputR
   if (cardKind === DOCUMENT_REVISION_CARD_KIND) {
     const ids = request.options.map(option => option.id);
     return request.application === true && request.sourceRoleId === "application" && request.multiple !== true
-      && ids.length === DOCUMENT_REVISION_OPTIONS.length && DOCUMENT_REVISION_OPTIONS.every(id => ids.includes(id));
+      && new Set(ids).size === ids.length && DOCUMENT_REVISION_OPTIONS.every(id => ids.includes(id))
+      && (ids.length === DOCUMENT_REVISION_OPTIONS.length
+        || ids.length === DOCUMENT_REVISION_OPTIONS.length + 1 && ids.includes(BLOCKED_SCOPE_REPLY_OPTION));
   }
   if (cardKind === BLOCKED_SCOPE_CARD_KIND) {
     const ids = request.options.map(option => option.id);
@@ -2979,7 +2986,8 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
         if (!ack.ok) return { ok: false, error: ack.error };
         answer = { kind: "confirm", confirmed: decision.confirmed, acknowledged: ack.acknowledged };
       } else if (decision?.kind === "reply") {
-        if (!offersBlockedScopeReply(workflow.request) || workflow.customerOnly || !blockedScopeReplyTextValid(decision.text)
+        if ((!offersBlockedScopeReply(workflow.request) && !offersDocumentRevisionCorrection(workflow.request))
+          || workflow.customerOnly || !blockedScopeReplyTextValid(decision.text)
           || Object.keys(decision).some(field => field !== "kind" && field !== "text")) {
           return { ok: false, error: invalidReplyText };
         }

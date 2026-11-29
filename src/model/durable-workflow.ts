@@ -775,6 +775,37 @@ export interface DurableRevisionHistoricalLengthRejection {
   deliveryInputDigest: string;
 }
 
+export const DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX = 'model:document-revision-correction:';
+export function documentRevisionCorrectionModelKey(key: string): string {
+  return DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX + key;
+}
+
+export interface DurableDocumentRevisionReturnInput extends DurableDecisionBinding {
+  revisionId: string;
+  candidateSha256: string;
+  index: number;
+  requirementId: string;
+  clause: string;
+  reason: string;
+}
+
+export interface DurableDocumentRevisionCorrection {
+  key: string;
+  original: DurableEvidenceRef;
+  originalBehavior: string;
+  index: number;
+  requirementId: string;
+  clause: string;
+  reason: string;
+  retiredCandidate: DurableEvidenceRef;
+  retiredReview: DurableDecisionBinding;
+  originalEffectKey: string;
+  originalTurnId: string;
+  runtime: string;
+  requestedAt: string;
+  authority: 'customer';
+}
+
 export interface DurableDocumentRevision {
   id: string;
   path: string;
@@ -788,6 +819,7 @@ export interface DurableDocumentRevision {
   reviewDigest?: string;
   blockedReason?: string;
   behaviorLengthRepair?: DurableRevisionBehaviorLengthRepair;
+  correction?: DurableDocumentRevisionCorrection;
   approval?: DurableDecisionBinding & { decision: 'approve' | 'reject'; at: string; provenance: DurableDecisionProvenance };
 }
 
@@ -797,6 +829,8 @@ export interface DurableDocumentRevisionReview extends DurableDecisionBinding {
   documents: readonly DurableEvidenceRef[];
   previews: readonly { original: DurableEvidenceRef; candidate: DurableEvidenceRef; content: string }[];
   behaviorLengthChanges?: readonly { stage: 'A12b'; requirementId: string; index: number; before: string; after: string }[];
+  returnForCorrection?: { candidateSha256: string };
+  correction?: DurableDocumentRevisionCorrection & { candidateBehavior: string };
 }
 
 export interface DurableDocumentRevisionDecisionInput {
@@ -858,6 +892,7 @@ export type DurableFact = FactAddress & (
   | { kind: 'effect-settled'; source: 'host'; effectKey: string }
   | { kind: 'document-revision'; source: 'host'; revisionId: string; state: DurableDocumentRevision['status'];
       approval?: DurableDocumentRevision['approval']; behaviorLengthRepair?: DurableRevisionBehaviorLengthRepair;
+      correction?: DurableDocumentRevisionCorrection; correctionReview?: { binding: DurableDecisionBinding; candidate: DurableEvidenceRef };
       historicalLengthRejection?: DurableRevisionHistoricalLengthRejection }
 );
 

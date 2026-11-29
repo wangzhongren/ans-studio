@@ -74,6 +74,36 @@ test("a reply-enabled blocked scope card hides its transport option and remains 
   }
 });
 
+test("an application revision card offers a distinct correction while keeping its approval choices", () => {
+  const approve = { id: "approve-document-revision", label: "批准" };
+  const reject = { id: "reject-document-revision", label: "拒绝" };
+  const correction = { id: "reply-text", label: "退回并附纠正", description: "请注明条目与原因" };
+  const request = {
+    kind: "choice", cardKind: "document-revision", application: true, sourceRoleId: "application",
+    title: "审批正式修订", options: [approve, reject, correction],
+  };
+  const view = decisionView({ ...payload, request });
+  assert.equal(view.freeReply, true);
+  assert.deepEqual(view.correctionReply, { ...correction, recommended: false });
+  assert.deepEqual(view.options.map(option => option.id), [approve.id, reject.id]);
+  assert.equal(view.answerable, true);
+  assert.equal(view.recommendedId, null);
+
+  for (const overrides of [
+    { application: false },
+    { sourceRoleId: "rapporteur" },
+    { multiple: true },
+    { options: [approve, reject] },
+    { options: [approve, reject, correction, correction] },
+    { options: [approve, approve, correction] },
+  ]) {
+    const other = decisionView({ ...payload, request: { ...request, ...overrides } });
+    assert.equal(other.freeReply, false);
+    assert.equal(other.correctionReply, undefined);
+    assert.ok(other.options.every(option => option.id !== correction.id));
+  }
+});
+
 const proposalQuestions = Array.from({ length: 13 }, (_, index) => ({
   id: `question-${index}`,
   label: `Question ${index + 1}`,
