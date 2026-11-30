@@ -351,7 +351,9 @@ test("Native Windows Dapr keeps acknowledged outbox facts pending without resend
   const other = await fixture({ installLegacyPathB: false, nativeProjectSelection: true });
   const log: Log = (event, value) => t.diagnostic(JSON.stringify({ at: new Date().toISOString(), event, value }));
   const model = modelFixture(async () => assert.fail("The read-only outbox scenario must not launch a model or test command."), log);
-  let handle = await app(f, model, log);
+  // Supply controlled business facts through the store while the real desktop controller keeps reconciling.
+  const open = () => app(f, model, log, { pauseProjection: () => true });
+  let handle = await open();
   let store = await handle.durable.store();
   const seen: { instanceId: string; key: string; result: "before-rpc-failure" | "lost-ack" | "ack"; at: number }[] = [];
   const accepted = "native-drh-accepted";
@@ -437,7 +439,7 @@ test("Native Windows Dapr keeps acknowledged outbox facts pending without resend
   const before = await daprdListener(f);
   assert.ok(before);
   await handle.close();
-  handle = await app(f, model, log);
+  handle = await open();
   store = await handle.durable.store();
   const after = await until("reopened Desktop/Dapr on the same SQLite ledgers", async () => {
     if (store.lookup(main)?.engine !== "healthy" || store.lookup(sibling)?.engine !== "healthy") return;
@@ -455,19 +457,26 @@ test("Native Windows Dapr keeps acknowledged outbox facts pending without resend
   assert.ok(quietMs >= 15_000);
   assert.equal(seen.length, 5);
 
+  // Let the existing workflow timer finish so it cannot consume the new fact before its own wake.
+  await until("the inspector's native timer activity is already recorded", async () => businessDb(f, db => db.prepare(
+    "SELECT 1 FROM activity WHERE instance_id=? AND business_key='timer:0'",
+  ).get(main.instanceId)), model.errors);
   const stage = "native-drh-stage-request";
   const dispatch = { text: "Read the already captured isolated report." };
   unwrap(await store.submit(main, { ...address, kind: "stage-request", source: "chief", key: stage, sourceTaskId: "customer",
     requestDigest: createHash("sha256").update(dispatch.text).digest("hex"), dispatch }));
   const state = (ref: typeof main, key: string) => store.listFacts(ref).find(item => item.fact.key === key)?.receipt.state;
   await until("a new wake is consumed independently of old accepted rows", async () =>
-    state(main, stage) === "consumed" && sent(stage).length === 1 || undefined, model.errors);
+    state(main, stage) === "consumed" && history(main, stage).length === 1 || undefined, model.errors);
   assert.deepEqual(sent(stage), ["ack"]);
   unwrap(await store.submit(main, { ...address, kind: "task-bound", source: "host", key: "native-drh-bind", task: binding(accepted) }));
   await until("the original accepted report advances the same instance", async () => store.lookup(main)?.stepId === "review" || undefined, model.errors);
   assert.equal(state(main, accepted), "consumed");
   assert.equal((await submitReport(main, accepted)).state, "consumed");
   assert.equal((await submitReport(main, "native-drh-old-address")).state, "ignored");
+  await until("the review entry's first native activity has already waited for a decision", async () => businessDb(f, db => db.prepare(
+    "SELECT 1 FROM activity WHERE instance_id=? AND business_key='apply:1:0' AND json_extract(data,'$.entry')=1",
+  ).get(main.instanceId)), model.errors);
   const review = "native-drh-review";
   unwrap(await store.submit(main, { kind: "readonly-review", source: "convener", key: review, stepId: "review", attempt: 1,
     reportKey: accepted, outcome: "accepted" }));
@@ -477,5 +486,6 @@ test("Native Windows Dapr keeps acknowledged outbox facts pending without resend
   assert.deepEqual([history(main, accepted), history(main, ambiguous), history(sibling, second)], oldEvents);
   assert.equal(store.lookup(sibling)?.status, "waiting");
   assert.equal(git(f.root, "rev-parse", "HEAD"), f.baselineOid);
-  log("native-dapr-outbox-transport-restart-and-business-progress", { main, sibling, before, after, quietMs, settled, unknown: [...unknown], oldEvents, seen });
+  log("native-dapr-outbox-transport-restart-and-business-progress", { main, sibling, before, after, quietMs, settled,
+    unknown: [...unknown], oldEvents, newEvents: [history(main, stage), history(main, review)], seen });
 });
