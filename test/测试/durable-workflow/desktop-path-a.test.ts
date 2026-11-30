@@ -193,6 +193,8 @@ const formalEvidenceRecoveryPrompt = "这是原取证工单的正式回交恢复
 const formalEvidenceRecoverySummary = "Recovered the formal report on the current signed basis and listed each unresolved requirement.";
 const receiptReuseRequest = "/复核原取证回执";
 const receiptReuseReport = "The current signed standard can only use the exact cases in the original same-candidate receipts.";
+const preservedRouteArtifact = { requirementId: "AC-12", path: r15SelfTestPath, source: "candidate-file" } as const;
+const preservedRouteReport = "Reviewed the newly authorized candidate file. The report adds only its observed evidence.";
 const withdrawRevisionOption = "withdraw-document-revision";
 const withdrawalDraftNote = "This distinct unsigned draft is retained for audit after withdrawal.";
 const revisionFormatPrompt = "这是同一修订工单的一次格式重提。";
@@ -1185,7 +1187,8 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   "release-recovery", "standard-recovery", "archive-drift", "old-candidate", "lightweight-acceptance", "acceptance-guard",
   "intent-stale-snapshot", "intent-revision-limit"] as const) test(`Native Windows external Path A from empty directory: ${checkpoint}`, {
   ...windowsDapr,
-  ...(checkpoint === "workflow-owned-v11-evidence-disposition-refresh" && process.env.ANS_WV6_NATIVE_WITHDRAWAL === "1" ? { timeout: 360_000 } : {}),
+  ...(checkpoint === "workflow-owned-v11-evidence-disposition-refresh"
+    && (process.env.ANS_WV6_NATIVE_WITHDRAWAL === "1" || process.env.ANS_PRE_NATIVE_EVIDENCE_ROUTE === "1") ? { timeout: 360_000 } : {}),
   skip: windowsDapr.skip || (checkpoint === `workflow-owned-environment-${classicBrowserMode}` && !process.env.ANS_R14_CLASSIC_GIT_PROJECT
     && "Set ANS_R14_CLASSIC_GIT_PROJECT to the read-only original classic-script Git source")
     || (checkpoint === `workflow-owned-environment-${r15BrowserMode}` && !process.env.ANS_R15_MISDISPATCH_TASK_STATE
@@ -1212,7 +1215,8 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const evidenceDisposition = checkpoint === "workflow-owned-v11-evidence-disposition-refresh";
   const formalEvidenceRecovery = evidenceDisposition && process.env.ANS_AFR_NATIVE_REPORT_RECOVERY === "1";
   const withdrawRevision = evidenceDisposition && process.env.ANS_WV6_NATIVE_WITHDRAWAL === "1";
-  const receiptReuse = evidenceDisposition && (withdrawRevision || process.env.ANS_RRV_NATIVE_RECEIPT_REUSE === "1");
+  const preserveRoute = evidenceDisposition && process.env.ANS_PRE_NATIVE_EVIDENCE_ROUTE === "1";
+  const receiptReuse = evidenceDisposition && (withdrawRevision || preserveRoute || process.env.ANS_RRV_NATIVE_RECEIPT_REUSE === "1");
   const revisionReturnCorrection = evidenceDisposition && process.env.ANS_DRC_NATIVE_RETURN_CORRECTION === "1";
   const revisionBehaviorLength = evidenceDisposition && process.env.ANS_RBL_NATIVE_BEHAVIOR_LENGTH === "1";
   const blockedWorkflowRecovery = checkpoint === "workflow-owned-v11-blocked-workflow-recovery" || evidenceDisposition;
@@ -1532,7 +1536,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     acceptanceGuard: checkpoint === "acceptance-guard", inheritedStage: checkpoint === "direct-a2-binding" ? "A2" : checkpoint === "intent-reopen" ? "A1" : undefined,
     direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17, r17Mode,
     freeReply, commandlessEvidence, issueCommandless, isolatedRetest, evidenceHandback, evidenceDisposition, revisionBehaviorLength, formalEvidenceRecovery,
-    revisionReturnCorrection, receiptReuse, withdrawRevision,
+    revisionReturnCorrection, receiptReuse, withdrawRevision, preserveRoute,
     blockedWorkflowRecovery: blockedWorkflowRecovery ? { candidate: () => recoveryCandidate } : undefined,
     evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA, assessmentEvidence,
     groupedProposal, groupedRevision, standardRework, standardReworkExhausted,
@@ -1673,6 +1677,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   let holdRevisionLength = revisionBehaviorLength;
   let holdFormalRecovery = formalEvidenceRecovery;
   let holdRevisionCorrection = revisionReturnCorrection;
+  let holdPreservedRoute = preserveRoute;
   const pauseProjection = (view: import("../../../src/model/durable-workflow.ts").DurableProjection) =>
     holdStandardRevision && view.action === "independent-standard" && !!view.standardRework?.retriesUsed
       || holdBlockedReply && !!view.blockedRouting?.reply
@@ -1680,7 +1685,8 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       || holdHandback && view.evidenceAudit?.handback?.state === "pending"
       || holdRevisionLength && !!view.documentRevision?.behaviorLengthRepair && !view.documentRevision.candidate
       || holdFormalRecovery && view.evidenceFormalRecovery?.state === "granted"
-      || holdRevisionCorrection && view.documentRevision?.status === "pending" && !!view.documentRevision.correction;
+      || holdRevisionCorrection && view.documentRevision?.status === "pending" && !!view.documentRevision.correction
+      || holdPreservedRoute && !!view.evidenceAudit?.route;
   if (v5Reopen) assert.ok(previousResources, "Set ANS_F8_PREVIOUS_PACKAGE_RESOURCES to the verified r7 v5 package resources");
   if (checkpoint === "previous-approved-a-resume") assert.ok(previousResources, "Set ANS_F6_PREVIOUS_PACKAGE_RESOURCES to the verified previous package resources");
   let importChoice = definitionImport;
@@ -3195,7 +3201,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       const requestReceiptReuse = (fromMain: boolean, projectRoot = f.root) => handle.desktop.sendSession({
         text: receiptReuseRequest, target: { projectRoot, roleId: "chief", runtime: modelRuntime },
       }, () => fromMain);
-      if (receiptReuse && !withdrawRevision) {
+      if (receiptReuse && !withdrawRevision && !preserveRoute) {
         const awaitingApproval = (await readCurrent()).documentRevision;
         assert.equal(awaitingApproval?.status, "awaiting-approval");
         await reopen(() => { receiptReuseCandidate = true; });
@@ -3256,6 +3262,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       log("evd-current-mixed-evidence-refresh-reaches-original-formal-approval", { disposition, revision, approved, restarted,
         priorGit, preservedFacts: preservedFacts(), approvals: approvedExecutions });
       if (receiptReuse) {
+        const expectedReuseGaps = preserveRoute ? [preservedRouteArtifact.requirementId, ...evidenceDispositionMissingIds] : [...evidenceDispositionMissingIds];
         const persisted = preservedFacts();
         const oldCardFact = "evidence-audit-blocked:" + originalBlock.blockedRouting.evidenceAuditKey;
         assert.equal(persisted?.length, oldFacts?.length);
@@ -3468,7 +3475,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
           assert.equal(row.commandReceipt.executionGeneration, original.order.basis.generation);
           assert.deepEqual(row.commandReceipt.executionStandard, original.order.basis.standard);
         }
-        assert.deepEqual([...new Set(revalidated.audit.missing.map(item => item.requirementId))].sort(), [...evidenceDispositionMissingIds]);
+        assert.deepEqual([...new Set(revalidated.audit.missing.map(item => item.requirementId))].sort(), expectedReuseGaps);
         assert.equal(revalidated.audit.state, "blocked");
         const noticeRef = `workflow-exception:${instanceId}:${revalidated.current.stepId}:${revalidated.current.attempt}:evidence-reverified:${eligible.review.key}`;
         const notice = await until("the actual Chief role activity stream records the remaining gaps", async () => {
@@ -3477,7 +3484,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         }, scenario.model.errors);
         assert.equal(notice.length, 1);
         assert.equal(notice[0]!.kind, "workflow.notice");
-        for (const term of ["AC-2", ...evidenceDispositionMissingIds]) {
+        for (const term of ["AC-2", ...expectedReuseGaps]) {
           assert.ok(notice[0]!.summary.includes(term), term);
         }
         const detailRefs = Array.from({ length: revalidated.audit.missing.length + 1 }, (_, index) =>
@@ -3507,7 +3514,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         assert.notEqual(gap.scope.binding.requestId, disposition.card.id);
         assert.equal(gap.scope.decision, undefined);
         assert.ok(gap.options.length > 0);
-        for (const term of [priorGit.candidate, eligible.review.basis.standard.sha256, ...evidenceDispositionMissingIds, ...accepted.map(row => row.sourceId)]) {
+        for (const term of [priorGit.candidate, eligible.review.basis.standard.sha256, ...expectedReuseGaps, ...accepted.map(row => row.sourceId)]) {
           assert.ok(gap.preview.includes(term), term);
         }
         const afterReport = await reopen();
@@ -3539,6 +3546,100 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         log("rrv-native-approved-unchanged-case-and-remaining-gaps-after-restart", { eligible: eligible.review, duplicate, record: revalidated.record,
           originalReceipts: priorReceipts, accepted, missing: revalidated.audit.missing, notice, details, card: gap.cardId,
           priorScope: preUpgrade.scope.binding.requestId, priorCompromise: priorCompromise.event.key, withdrawal, pids: [priorDapr.pid, restored.pid, afterReport.pid] });
+        if (preserveRoute) {
+          assert.deepEqual(gap.scope.evidenceRoute, { roleId: DEFAULT_EVIDENCE_COLLECTOR, artifacts: [preservedRouteArtifact],
+            fromGeneration: revalidated.audit.basis.generation });
+          const routeCard = await until("the actual route card is re-presented after reopening", async () => handle.cards.get(gap.cardId), scenario.model.errors);
+          assert.ok(routeCard.request.kind === "choice" && routeCard.request.options.some(option => option.id === "route"));
+          assert.equal((await handle.respond(routeCard.id, "route", () => false)).ok, false);
+          const selected = await Promise.all([handle.respond(routeCard.id, "route", () => true), handle.respond(routeCard.id, "route", () => true)]);
+          assert.ok(selected.some(result => result.ok), JSON.stringify(selected));
+          const routedKey = `blocked-scope-resumed:${gap.scope.binding.requestId}`;
+          const routeRows = () => store.listCapabilityEvents(originalBlock.ref).filter(row => row.event.key === routedKey);
+          const readRoutedAudit = async () => {
+            const current = await readCurrent();
+            const audit = current.evidenceAudit;
+            const rows = routeRows();
+            if (audit?.route?.requestId === gap.scope.binding.requestId && rows.length === 1 && rows[0]?.receipt.state === "consumed") {
+              return { current, audit, receipt: rows[0] };
+            }
+          };
+          const routed = await until("the true Dapr route is consumed with its next collector still undispatched", readRoutedAudit, scenario.model.errors);
+          const verifyHeldRoute = (current: typeof routed) => {
+            assert.deepEqual([current.current.ref, current.current.stepId, current.current.attempt],
+              [revalidated.current.ref, revalidated.current.stepId, revalidated.current.attempt]);
+            assert.equal(current.audit.collector, undefined);
+            assert.equal(current.audit.basis.generation, revalidated.audit.basis.generation + 1);
+            assert.deepEqual({ ...current.audit.basis, generation: revalidated.audit.basis.generation }, revalidated.audit.basis);
+            assert.deepEqual(current.audit.route?.artifacts, [preservedRouteArtifact]);
+            const canonical = (rows: typeof current.audit.records) => rows.map(row => ({ ...row,
+              ...(row.commandReceipt ? { commandReceipt: { ...row.commandReceipt, generation: revalidated.audit.basis.generation } } : {}),
+            })).sort((left, right) => left.id.localeCompare(right.id));
+            assert.deepEqual(canonical(current.audit.records), canonical(revalidated.audit.records));
+            assert.deepEqual(current.audit.missing, revalidated.audit.missing);
+          };
+          verifyHeldRoute(routed);
+          const afterRouteRestart = await reopen();
+          assert.notEqual(afterRouteRestart.pid, afterReport.pid);
+          store = await handle.durable.store();
+          const restoredRoute = await until("the same consumed route and prior audit rows survive native restart", readRoutedAudit, scenario.model.errors);
+          verifyHeldRoute(restoredRoute);
+          assert.deepEqual(restoredRoute.receipt, routed.receipt);
+          assert.equal((await handle.respond(routeCard.id, "stop", () => true)).ok, false);
+          holdPreservedRoute = false;
+          await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+          const combined = await until("the original collector formally registers the one newly supplied file", async () => {
+            const current = await readCurrent();
+            const audit = current.evidenceAudit;
+            if (!audit?.collector || audit.collector.taskId === preUpgrade.task.taskId) return;
+            const rows = store.listCapabilityEvents(originalBlock.ref).filter(row => row.event.input.kind === "evidence-collection-recorded"
+              && row.event.input.task.taskId === audit.collector?.taskId);
+            if (rows.length === 1 && rows[0]?.receipt.state === "consumed") return { current, audit, registration: rows[0] };
+          }, scenario.model.errors);
+          assert.equal(combined.registration.event.input.kind, "evidence-collection-recorded");
+          assert.equal(combined.audit.collector?.roleId, DEFAULT_EVIDENCE_COLLECTOR);
+          assert.equal(combined.audit.collector?.parentTaskId, preUpgrade.task.parentTaskId);
+          assert.equal(combined.audit.basis.generation, routed.audit.basis.generation + 1);
+          assert.deepEqual({ ...combined.audit.basis, generation: revalidated.audit.basis.generation }, revalidated.audit.basis);
+          assert.equal(combined.audit.records.length, revalidated.audit.records.length + 1);
+          const retained = (row: typeof combined.audit.records[number]) => [row.requirementId, row.source, row.sourceId, row.artifact,
+            row.case, row.behavior, row.sourceTask, row.collectionTask, row.collectionReport, row.reusedCollection,
+            row.commandReceipt && { ...row.commandReceipt, generation: revalidated.audit.basis.generation }];
+          for (const before of revalidated.audit.records) {
+            const rows = combined.audit.records.filter(row => row.requirementId === before.requirementId && row.sourceId === before.sourceId);
+            assert.deepEqual(rows.map(retained), [retained(before)]);
+          }
+          const newProof = combined.audit.records.find(row => row.requirementId === preservedRouteArtifact.requirementId);
+          assert.equal(newProof?.source, "candidate-file");
+          const gitBlob = execFileSync("git", ["-C", f.root, "show", `${priorGit.candidate}:${preservedRouteArtifact.path}`], { windowsHide: true });
+          assert.deepEqual(newProof?.artifact, { path: preservedRouteArtifact.path, sha256: sha256(gitBlob) });
+          const formalHistory = await handle.desktop.getSessionHistory({ ...selector, roleId: DEFAULT_EVIDENCE_COLLECTOR, runtime: modelRuntime });
+          const newReports = formalHistory.reports?.filter(report => report.taskId === combined.audit.collector?.taskId && report.origin === "submitted-report") ?? [];
+          assert.equal(newReports.length, 1);
+          assert.equal(newReports[0]!.summary.text, preservedRouteReport);
+          assert.deepEqual(newReports[0]!.evidence.map(item => item.text), [JSON.stringify(preservedRouteArtifact)]);
+          assert.deepEqual(combined.audit.missing.map(item => item.requirementId).sort(), [...evidenceDispositionMissingIds]);
+          const residual = await until("the original Chief receives the fresh remaining-gap card", async () => {
+            const current = await readCurrent();
+            const scope = current.blockedRouting;
+            if (!scope || scope.binding.requestId === gap.scope.binding.requestId || scope.evidenceRoute) return;
+            const card = [...handle.cards.values()].find(item => item.id.startsWith(scope.binding.requestId) && item.request.cardKind === "workflow-blocked-scope");
+            const ref = `workflow-exception:${instanceId}:${current.stepId}:${current.attempt}:${scope.binding.requestId}`;
+            const chief = await readRoleLog(f.root, { roleId: "chief", matchNoticeRef: ref, limit: 10 });
+            if (card && chief.ok && chief.entries.length === 1) return { card, chief: chief.entries[0]! };
+          }, scenario.model.errors);
+          for (const id of evidenceDispositionMissingIds) assert.ok(residual.card.request.preview?.includes(id), id);
+          assert.ok(!residual.chief.summary.includes(preservedRouteArtifact.requirementId));
+          assert.equal(routeRows().length, 1);
+          assert.deepEqual(reviewedReceipts(), [revalidated.record]);
+          assert.deepEqual((sqliteSnapshot(f, instanceId).fact ?? []).filter(row => String(row.business_key).startsWith("evidence-execution:")), priorExecutionRows);
+          assert.deepEqual(await implementationTasks(), previousImplementation);
+          assert.equal(approvals.length, approvedExecutions);
+          assert.deepEqual(await r16GitSnapshot(f.root), priorGit);
+          assert.equal((await readTaskState(f.root)).events.some(event => event.kind === "task.created" && event.stage === "A12b"), false);
+          log("pre-native-route-keeps-reverified-evidence-through-restart-and-new-report", { before: revalidated.audit,
+            routed: routed.audit, restored: restoredRoute.audit, combined: combined.audit, residual, selected, newReports, pids: [afterReport.pid, afterRouteRestart.pid] });
+        }
         return;
       }
       if (formalEvidenceRecovery) {
@@ -5675,6 +5776,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
     revisionReturnCorrection?: boolean;
     receiptReuse?: boolean;
     withdrawRevision?: boolean;
+    preserveRoute?: boolean;
     blockedWorkflowRecovery?: { candidate(): boolean };
     evidenceCommand?: boolean; evidenceRoute?: boolean; evidenceCompromise?: boolean; customReview?: boolean; legacyFrozenA?: boolean;
     assessmentEvidence?: boolean; groupedProposal?: boolean; groupedRevision?: boolean; standardRework?: boolean; standardReworkExhausted?: boolean;
@@ -7606,7 +7708,13 @@ decisionFields:
         return;
       }
       if (interrupt.evidenceDisposition) {
-        await successful(turn, "submit_document_revision", { content: original
+        const signedRequirements = interrupt.preserveRoute ? original.replace(/^verificationRequirements: (.+)$/m, (_line, body: string) => {
+          const existing = JSON.parse(body) as DurableVerificationRequirement[];
+          return `verificationRequirements: ${JSON.stringify([...existing, { id: preservedRouteArtifact.requirementId, stage: "A12b",
+            capability: "module-inspection", evidence: ["file"], paths: [preservedRouteArtifact.path], behavior: "inspect-tracked-test-source", source: "candidate-file" }])}`;
+        }).replace(/(\n```ans-criteria\n[\s\S]*?)\n```/, "$1\n  - {id: AC-12, priority: P1, title: Inspect the tracked test source}\n```") : original;
+        if (interrupt.preserveRoute) assert.notEqual(signedRequirements, original);
+        await successful(turn, "submit_document_revision", { content: signedRequirements
           + "\nThe per-file receipts cannot establish the signed directory execution. The absent release index remains required.\n" });
         return;
       }
@@ -7635,6 +7743,14 @@ decisionFields:
             const denied = await turn.call("run_shell", { command: evidenceCommandArgv.join(" ") });
             assert.equal(denied.ok, false, denied.message);
             assert.equal(denied.execution, undefined);
+          }
+          const order = current?.pendingTasks?.find(row => row.taskId === audit.collector?.taskId)?.evidenceWorkOrder;
+          if (interrupt.preserveRoute && order?.approvedArtifacts) {
+            assert.deepEqual(order.approvedArtifacts, [preservedRouteArtifact]);
+            await successful(turn, "read_file", { path: preservedRouteArtifact.path });
+            await reportAs(turn, preservedRouteReport, [JSON.stringify(preservedRouteArtifact)]);
+            log("pre-route-collector-reports-only-new-approved-source", { task: order.task, basis: order.basis, artifact: preservedRouteArtifact, turnId: turn.turnId });
+            return;
           }
           await reportAs(turn, receiptReuseReport, originalCollection.correctEvidence);
           log("rrv-current-formal-collector-references-the-original-executions", { turnId: turn.turnId, task: audit.collector, basis: audit.basis });

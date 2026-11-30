@@ -656,8 +656,7 @@ export function evidenceCollectionReverification(ledger: DurableLedger, value: S
   const old = ledger.fact(id, 'evidence-collection-recorded:' + task.taskId + ':' + reportKey);
   const register = old?.receipt.state === 'consumed' && old.fact.kind === 'capability-event' ? old.fact.event.input : undefined;
   if (register?.kind !== 'evidence-collection-recorded' || !sameAuditBasis(register.basis, audit.basis) || !sameTask(register.task, task)) return;
-  const key = 'evidence-collection-revalidated:' + digest(stableJson([value.ref, value.recovery?.executionId, value.stepId,
-    value.entry, value.attempt, task, register.basis, reportKey]));
+  const key = collectionReverificationKey(value, task, register.basis, reportKey);
   const previous = ledger.fact(id, key);
   const recorded = previous?.fact.kind === 'capability-event' ? previous.fact.event.input : undefined;
   if (recorded?.kind === 'evidence-collection-revalidated' && previous?.receipt.state !== 'ignored'
@@ -669,6 +668,11 @@ export function evidenceCollectionReverification(ledger: DurableLedger, value: S
   const scope = blockedRoutingProjection(ledger, value);
   if (revisionParksNode(value) || !equal(register.basis, audit.basis) || scope?.decision && !['wait', 'compromise'].includes(scope.decision.option)) return;
   return { key, task, basis: audit.basis, reportKey, state: 'eligible' };
+}
+
+function collectionReverificationKey(value: StoredInstance, task: DurableTaskBinding, basis: DurableEvidenceAuditBasis, reportKey: string): string {
+  return 'evidence-collection-revalidated:' + digest(stableJson([value.ref, value.recovery?.executionId, value.stepId,
+    value.entry, value.attempt, task, basis, reportKey]));
 }
 
 const evidenceReverifiedWakeSuffix = ':reverified:';
@@ -846,13 +850,75 @@ export function evidenceAuditProjection(ledger: DurableLedger, value: StoredInst
   return projectAuditCollection(ledger, value, basis, verificationBehaviorGroups(plan.requirements.filter(item => item.stage === 'A12b')), configuration.collectorRoleId, facts, false);
 }
 
+function consumedAuditEvent(ledger: DurableLedger, value: StoredInstance, key: string): DurableCapabilityEvent | undefined {
+  const row = ledger.fact(value.ref.instanceId, key);
+  if (row?.receipt.state === 'consumed' && row.fact.kind === 'capability-event' && row.fact.stepId === value.stepId
+    && row.fact.attempt === value.attempt && row.fact.event.flowId === value.graph?.flowId) return row.fact.event;
+}
+
+function consumedEvidenceRoute(ledger: DurableLedger, value: StoredInstance, basis: DurableEvidenceAuditBasis,
+  scope: DurableBlockedRoutingProjection | undefined, collectorRoleId: string): boolean {
+  const route = scope?.evidenceRoute;
+  if (!scope?.evidenceAuditKey || !route || route.roleId !== collectorRoleId || route.fromGeneration !== scope.binding.generation
+    || scope.origin.entry !== value.entry || scope.origin.stepId !== value.stepId || scope.origin.attempt !== value.attempt
+    || scope.candidateOid !== basis.candidateOid || scope.governanceDigest !== basis.approvalDigest || !equal(scope.document, basis.standard)) return false;
+  const decision = consumedAuditEvent(ledger, value, 'blocked-scope-decided:' + scope.binding.requestId)?.input;
+  const resumed = consumedAuditEvent(ledger, value, 'blocked-scope-resumed:' + scope.binding.requestId)?.input;
+  return decision?.kind === 'blocked-scope-decided' && decision.decision.option === 'route'
+    && equal(scope.binding, { requestId: decision.decision.requestId, generation: decision.decision.generation, digest: decision.decision.digest })
+    && resumed?.kind === 'blocked-scope-resumed' && resumed.evidenceAction === 'route'
+    && resumed.requestId === scope.binding.requestId && equal(resumed.evidence, scope.document);
+}
+
+function routedEvidencePredecessor(ledger: DurableLedger, value: StoredInstance, basis: DurableEvidenceAuditBasis,
+  scope: DurableBlockedRoutingProjection, collectorRoleId: string, successor: DurablePendingTask | undefined) {
+  const route = scope.evidenceRoute!;
+  const id = value.ref.instanceId;
+  if (successor && (!successor.evidenceWorkOrder || !equal(successor.evidenceWorkOrder.approvedArtifacts, route.artifacts)
+    || successor.evidenceWorkOrder.basis.generation !== route.fromGeneration + 1 || !sameTask(successor.evidenceWorkOrder.parentTask, scope.origin.task))) return;
+  const predecessor = value.graph?.tasks.findLast(task => task.evidenceWorkOrder && task.stepId === value.stepId && task.attempt === value.attempt
+    && task.flowId === value.graph?.flowId && task.roleId === collectorRoleId && task.task.stage === 'A11'
+    && sameTask(task.evidenceWorkOrder.parentTask, scope.origin.task) && sameAuditBasis(task.evidenceWorkOrder.basis, basis)
+    && task.evidenceWorkOrder.basis.generation < route.fromGeneration + 1);
+  if (!predecessor?.report || !predecessor.bindingKey || predecessor.outcome !== 'rework' || !predecessor.evidenceWorkOrder) return;
+  const dispatch = consumedAuditEvent(ledger, value, predecessor.bindingKey);
+  const reportKey = predecessor.report.key;
+  const registrationKey = 'evidence-collection-recorded:' + predecessor.taskId + ':' + reportKey;
+  const registered = consumedAuditEvent(ledger, value, registrationKey)?.input;
+  if (dispatch?.input.kind !== 'evidence-collection-dispatched' || dispatch.source.roleId !== scope.origin.task.roleId
+    || dispatch.source.parentTaskId !== scope.origin.task.taskId || !equal(dispatch.input.workOrder, predecessor.evidenceWorkOrder)
+    || registered?.kind !== 'evidence-collection-recorded') return;
+  if (!sameTask(registered.task, predecessor.task) || registered.reportKey !== reportKey || !sameAuditBasis(registered.basis, basis)
+    || registered.basis.generation <= predecessor.evidenceWorkOrder.basis.generation || registered.basis.generation > route.fromGeneration) return;
+  const handback = evidenceHandbackFor(ledger, value, predecessor);
+  const grant = evidenceFormalRecoveryGrant(ledger, value, predecessor);
+  const report = evidenceCollectionReportSource(ledger, value, predecessor, predecessor.report.evidence, grant?.key ?? handback?.key);
+  const reportRow = ledger.fact(id, reportKey);
+  const source = reportRow?.receipt.state !== 'ignored' && reportRow?.fact.kind === 'capability-event' ? reportRow.fact.event : undefined;
+  if (!report || 'report:' + report.reportId !== reportKey || source?.input.kind !== 'task-report'
+    || source.stepId !== value.stepId || source.attempt !== value.attempt || source.flowId !== predecessor.flowId
+    || !sameTask(source.input.task, predecessor.task) || !equal(source.input.evidence, predecessor.report.evidence)
+    || source.source.roleId !== predecessor.roleId || source.source.parentTaskId !== predecessor.taskId || source.source.originId !== report.source.turnId) return;
+  const proofKey = collectionReverificationKey(value, predecessor.task, registered.basis, reportKey);
+  const proof = ledger.fact(id, proofKey);
+  if (!proof && !scope.evidenceReverificationKey) return registered;
+  const rechecked = consumedAuditEvent(ledger, value, proofKey)?.input;
+  if (rechecked?.kind !== 'evidence-collection-revalidated' || scope.evidenceReverificationKey && scope.evidenceReverificationKey !== proofKey) return;
+  if (rechecked.previousKey !== registrationKey || rechecked.reportKey !== reportKey || !sameTask(rechecked.task, predecessor.task)
+    || !equal(rechecked.basis, registered.basis) || scope.evidenceReverificationKey && !equal(rechecked.replacement?.scope?.binding, scope.binding)) return;
+  return rechecked;
+}
+
 function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, basis: DurableEvidenceAuditBasis, requirements: readonly DurableVerificationRequirement[],
   collectorRoleId: string, facts: readonly DurableCapabilityEvent['input'][], completedLegacyB3: boolean): DurableEvidenceAuditProjection {
   const opened = facts.findLast(event => event.kind === 'evidence-audit-blocked' && !event.legacy
     && event.scope.origin.entry === value.entry && sameAuditBasis(event.basis, basis));
   const scope = opened?.kind === 'evidence-audit-blocked' ? revalidatedEvidenceScope(facts, opened.scope) : undefined;
-  const resumed = scope && facts.some(event => event.kind === 'blocked-scope-resumed'
-    && event.evidenceAction === 'route' && event.requestId === scope.binding.requestId) ? scope : undefined;
+  const inA11 = activeAction(value) === 'operations-implementation';
+  const route = scope && ledger.fact(value.ref.instanceId, 'blocked-scope-resumed:' + scope.binding.requestId);
+  const resumed = (inA11 ? consumedEvidenceRoute(ledger, value, basis, scope, collectorRoleId)
+    : route?.receipt.state !== 'ignored' && route?.fact.kind === 'capability-event'
+      && route.fact.event.input.kind === 'blocked-scope-resumed' && route.fact.event.input.evidenceAction === 'route') ? scope : undefined;
   const refresh = facts.findLast(event => event.kind === 'assessment-disposition-recorded'
     && (event.disposition.kind === 'evidence' || event.disposition.kind === 'scope' && event.disposition.scopeRevision)
     && 'assessment-disposition-recorded:' + event.disposition.key === value.graph?.proofs['assessment-disposition']
@@ -871,9 +937,21 @@ function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, ba
   }, 0);
   const generation = Math.max(latest?.basis.generation ?? collector?.evidenceWorkOrder?.basis.generation ?? previousGeneration + 1,
     minimumGeneration, opened?.kind === 'evidence-audit-blocked' ? opened.basis.generation : 1);
-  const records = (latest?.records ?? []).map(({ commandReceipt: _recorded, ...record }) => {
+  const predecessor = !latest && inA11 && resumed ? routedEvidencePredecessor(ledger, value, basis, resumed, collectorRoleId, collector) : undefined;
+  const records = (latest?.records ?? predecessor?.records ?? []).flatMap(({ commandReceipt: _recorded, ...record }) => {
     const commandReceipt = auditCommandReceipt(ledger, value, { ...basis, generation }, record);
-    return commandReceipt ? { ...record, commandReceipt } : record;
+    if (predecessor) {
+      if (!requirements.some(requirement => requirement.id === record.requirementId && requirement.source === record.source
+        && (record.source === 'task-command' ? requirement.behavior === record.behavior : record.source === 'candidate-file'
+          ? !!record.artifact && requirement.paths?.includes(record.artifact.path) : record.source === 'candidate-commit'))) return [];
+      if (record.source === 'task-command' && (!record.case || commandReceipt?.exitCode !== 0)) return [];
+      if (record.source === 'candidate-commit' && record.sourceId !== basis.candidateOid) return [];
+      if (record.source === 'candidate-file') {
+        const artifact = record.artifact;
+        if (!artifact || !hashValid(artifact.sha256) || !safePath(artifact.path) || record.sourceId !== basis.candidateOid + ':' + artifact.path) return [];
+      }
+    }
+    return [commandReceipt ? { ...record, commandReceipt } : record];
   });
   const blocker = scope?.binding.generation === generation;
   const auditor = value.graph?.tasks.findLast(task => task.capability === 'independent-assessment'
@@ -892,7 +970,7 @@ function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, ba
     ...(!collector && resumed?.evidenceRoute ? { route: { ...resumed.evidenceRoute,
       requestId: resumed.binding.requestId, parentTask: resumed.origin.task } } : {}),
     collector: collector?.task, auditTask: auditor?.task, records, missing, writePaths: collector?.evidenceWorkOrder?.writePaths ?? [],
-    ...(value.recovery || collector?.evidenceWorkOrder?.approvedArtifacts ? { reuseOnly: true as const } : {}),
+    ...(value.recovery || collector?.evidenceWorkOrder?.approvedArtifacts || inA11 && resumed?.evidenceRoute ? { reuseOnly: true as const } : {}),
     ...(handback ? { handback } : {}) };
 }
 
@@ -1098,7 +1176,8 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       if (!trustedBlockedRouting || !parentTool() && !b3 || !audit || audit.state !== 'collecting'
         || prior && prior.outcome !== 'rework' || (b3 ? order.parentTask.taskId !== parentTaskId || order.parentTask.roleId !== roleId
           : !implementationParent || !sameTask(order.parentTask, implementationParent.task))
-        || !equal(order.basis, audit.basis) || order.task.roleId !== audit.collectorRoleId || order.task.stage !== (b3 ? 'B3' : 'A11')
+        || !equal(order.basis, audit.basis) || !b3 && !equal(order.approvedArtifacts, audit.route?.artifacts)
+        || order.task.roleId !== audit.collectorRoleId || order.task.stage !== (b3 ? 'B3' : 'A11')
         || order.task.stageAttempt !== attempt || order.task.parentTaskId !== parentTaskId
         || !order.writePaths.length || !order.writePaths.every(path => path.startsWith('docs/verification/' + flowId + '/'))
         || key !== 'evidence-collection:' + order.task.taskId || state.tasks.some(task => task.taskId === order.task.taskId)) {

@@ -2334,6 +2334,8 @@ export class DurableWorkflowService {
       try { return [stableJson(JSON.parse(evidence.text))]; } catch { return []; }
     }));
     if (input.artifacts.some(artifact => !reported.has(stableJson(artifact)))) return invalid();
+    const route = activeAction(value) === 'operations-implementation' && pending.evidenceWorkOrder.approvedArtifacts;
+    if (route && input.artifacts.some(artifact => !route.some(approved => equal(artifact, approved)))) return invalid();
     try {
       if (!await this.#auditMaterialCurrent(value, audit.basis)) return invalid();
       const rows = await Promise.all(input.artifacts.map(artifact => this.#recordAuditArtifact(value, audit, artifact, report.at, pending).catch(() => undefined)));
@@ -2343,7 +2345,17 @@ export class DurableWorkflowService {
       }));
       const records = [...new Map([...rows.flatMap(row => row ? [[row.id, row] as const] : []), ...commits.map(row => [row.id, row] as const)]).values()];
       const refresh = activeAssessmentRetry(this.#ledger, value);
-      if (pending.evidenceWorkOrder.approvedArtifacts || refresh?.kind === 'evidence') {
+      if (route) {
+        for (const record of audit.records) {
+          try {
+            await this.#verifyAuditRecord(value, audit.basis, record);
+            const duplicate = records.findIndex(row => row.requirementId === record.requirementId && row.source === record.source
+              && row.sourceId === record.sourceId && row.case === record.case && row.behavior === record.behavior);
+            if (duplicate === -1) records.push(record);
+            else records[duplicate] = record;
+          } catch { /* Keep the named missing requirement. */ }
+        }
+      } else if (pending.evidenceWorkOrder.approvedArtifacts || refresh?.kind === 'evidence') {
         const prior = this.#ledger.facts(ref.instanceId).findLast(row => row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event'
           && row.fact.event.input.kind === 'evidence-collection-recorded' && sameAuditBasis(row.fact.event.input.basis, audit.basis)
           && row.fact.event.input.basis.generation < audit.basis.generation);
@@ -2566,7 +2578,19 @@ export class DurableWorkflowService {
     const missing = new Set(audit.missing.map(item => item.requirementId));
     const artifacts: DurableEvidenceCollectionArtifact[] = [];
     const verified: DurableEvidenceAuditRecord[] = [];
-    const currentFacts = this.#ledger.facts(value.ref.instanceId).flatMap(row => row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event' ? [{ key: row.fact.key, event: row.fact.event.input }] : []);
+    const currentFacts = this.#ledger.facts(value.ref.instanceId).flatMap(row => row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event'
+      ? [{ key: row.fact.key, state: row.receipt.state, event: row.fact.event.input }] : []);
+    const operations = activeAction(value) === 'operations-implementation';
+    const scopes = currentFacts.flatMap(({ event }) => {
+      const scope = event.kind === 'evidence-audit-blocked' ? event.scope
+        : event.kind === 'evidence-collection-revalidated' ? event.replacement?.scope : undefined;
+      return scope && 'basis' in event && sameAuditBasis(event.basis, audit.basis)
+        && currentFacts.some(row => row.event.kind === 'blocked-scope-resumed' && row.event.evidenceAction === 'route'
+          && row.event.requestId === scope.binding.requestId && (!operations || row.state === 'consumed')) ? [scope] : [];
+    });
+    const attempted = new Set(operations ? scopes.filter(scope => scope.origin.entry === value.entry
+      && scope.origin.stepId === value.stepId && scope.origin.attempt === value.attempt)
+      .flatMap(scope => scope.evidenceRoute?.artifacts.map(artifact => stableJson(artifact)) ?? []) : []);
     try {
       if (!await this.#auditMaterialCurrent(value, audit.basis)) return {};
       const recorded = runtimeReportFromEvidence(this.#ledger, value, collector.report.evidence);
@@ -2580,20 +2604,17 @@ export class DurableWorkflowService {
             requirementId, path: '', source: 'task-command' as const, receiptId, case: name, ...(behavior === undefined ? {} : { behavior }),
           })) : [];
         for (const artifact of proposed) {
+          if (attempted.has(stableJson(artifact))) continue;
+          if (operations && artifact.source === 'candidate-file' && audit.records.some(row => row.source === 'candidate-file'
+            && row.requirementId === artifact.requirementId && row.artifact?.path === artifact.path)) continue;
           const record = await this.#recordAuditArtifact(value, audit, artifact, recorded.at).catch(() => undefined);
           if (record && record.outcome !== 'failed') { artifacts.push(artifact); verified.push(record); }
         }
       }
       const unique = [...new Map(artifacts.map(artifact => [stableJson(artifact), artifact])).values()];
       const unresolved = missingAuditEvidence(audit.requirements, [...audit.records, ...verified]);
-      const operations = activeAction(value) === 'operations-implementation';
-      const evidenceRoute = unique.length && (operations || !unresolved.length) && !currentFacts.some(({ event }) => {
-        const scope = event.kind === 'evidence-audit-blocked' ? event.scope
-          : event.kind === 'evidence-collection-revalidated' ? event.replacement?.scope : undefined;
-        return scope && 'basis' in event && sameAuditBasis(event.basis, audit.basis) && equal(scope.evidenceRoute?.artifacts, unique)
-          && currentFacts.some(row => row.event.kind === 'blocked-scope-resumed' && row.event.evidenceAction === 'route'
-            && row.event.requestId === scope.binding.requestId);
-      })
+      const evidenceRoute = unique.length && (operations || !unresolved.length)
+        && !scopes.some(scope => equal(scope.evidenceRoute?.artifacts, unique))
         ? { roleId: audit.collectorRoleId, artifacts: unique, fromGeneration: audit.basis.generation } : undefined;
       const evidenceRework = operations ? await this.#evidenceFileRework(value, audit, unresolved).catch(() => undefined) : undefined;
       const available = { ...(evidenceRoute ? { evidenceRoute } : {}), ...(evidenceRework ? { evidenceRework } : {}) };

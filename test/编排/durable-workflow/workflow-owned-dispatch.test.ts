@@ -1090,7 +1090,8 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
   });
 }
 
-test('A11 separates the exact approved file repair from reusable and unauthorized candidate paths', async t => {
+for (const routeOnly of [false, true]) test(routeOnly ? 'A11 carries only the exact consumed route predecessor into the successor registration'
+  : 'A11 separates the exact approved file repair from reusable and unauthorized candidate paths', async t => {
   const { project, dataDir, cleanup } = await fixture(t);
   let service = new DurableWorkflowService(dataDir, process.cwd());
   cleanup.push(() => service.close());
@@ -1100,12 +1101,14 @@ test('A11 separates the exact approved file repair from reusable and unauthorize
   git(project, 'switch', '-c', branch);
   const baselineOid = git(project, 'rev-parse', 'HEAD');
   const known = 'src/main.js', missing = 'src/evidence.md', unauthorized = 'docs/verification/game/index.md';
+  const preserved = 'src/preserved.js';
   await mkdir(join(project, 'src'), { recursive: true });
   await writeFile(join(project, known), 'export const ready = true;\n');
-  git(project, 'add', known);
+  if (routeOnly) await writeFile(join(project, preserved), 'export const existing = true;\n');
+  git(project, 'add', known, ...(routeOnly ? [preserved] : []));
   git(project, '-c', 'user.name=ANS test', '-c', 'user.email=ans-test@example.invalid', 'commit', '-m', 'Existing accepted work');
   const candidateOid = git(project, 'rev-parse', 'HEAD');
-  const criteria = [missing, known, unauthorized];
+  const criteria = [missing, known, unauthorized, ...(routeOnly ? [preserved] : [])];
   const signedText = '---\nverificationRequirements:\n' + criteria.map((path, i) =>
     `  - {id: AC-${i + 1}, stage: A12b, capability: module-inspection, evidence: [file], source: candidate-file, behavior: 'Read file ${i + 1}', paths: [${path}]}\n`).join('')
     + '---\n```ans-criteria\nschema: ans-criteria/v1\nflowId: game\nversion: 1\nstatus: final\ncriteria:\n'
@@ -1120,8 +1123,11 @@ test('A11 separates the exact approved file repair from reusable and unauthorize
   const collector = task('acceptance-evidence-collector', 'a11-collector', parent.taskId);
   const verifier = task('verifier', 'standard-author', ref.instanceId, 'A12a');
   const address = { stepId, attempt, flowId };
+  const originalArtifact = { requirementId: 'AC-4', path: preserved, source: 'candidate-file' as const };
+  const dispatchKey = 'evidence-collection:' + collector.taskId;
   const report = unwrap(service.storeEvidence(ref, { report: { version: 1, reportId: 'collector-missing', status: 'blocked',
-    origin: 'submitted-report', summary: { text: 'Some signed files are absent.' }, evidence: [], at: '2026-11-28T00:00:00Z',
+    origin: 'submitted-report', summary: { text: 'Some signed files are absent.' },
+    evidence: routeOnly ? [{ text: JSON.stringify(originalArtifact) }] : [], at: '2026-11-28T00:00:00Z',
     taskId: collector.taskId, source: { roleId: collector.roleId, runtime: 'claude', turnId: 'collector-original-turn' } } }));
   service.close();
   const ledger = new DurableLedger(dataDir);
@@ -1144,17 +1150,29 @@ test('A11 separates the exact approved file repair from reusable and unauthorize
           baseOid: baselineOid, commitOid: candidateOid, report: { key: 'owner-report', evidence: report }, modulePaths: ['src/'],
           workOrder: { schema: 'implementation-work-order/v1', task: owner, digest: digest('original scope'), workItemId: owner.roleId,
             paths: ['src/'], standard, capabilitiesDigest: digest('original capabilities'), requirements: [], deferredChecks: [] } },
-        { ...assign(collector), capability: 'operations-implementation', state: 'reported', report: { key: 'report:collector-missing', evidence: report },
-          evidenceWorkOrder: { basis, task: collector, parentTask: parent, writePaths: ['docs/verification/game/a11-collector/'], requirementIds: ['AC-1', 'AC-2', 'AC-3'] } },
+        { ...assign(collector), capability: 'operations-implementation', state: 'reported', bindingKey: dispatchKey,
+          report: { key: 'report:collector-missing', evidence: report }, evidenceWorkOrder: { basis, task: collector, parentTask: parent,
+            writePaths: ['docs/verification/game/a11-collector/'], requirementIds: criteria.map((_, i) => 'AC-' + (i + 1)) } },
         { ...assign(verifier), stepId: 'open-standard', capability: 'independent-standard', state: 'accepted', outcome: 'accepted', baselineOid,
           documents: [standard], verificationCapabilities: { stage: 'A12a', status: DURABLE_EVIDENCE_AUDIT_CAPABILITIES.map(capability => ({ capability, status: 'available' })) } },
       ];
-      const fact = (key: string, input: DurableCapabilityEvent['input'], atStep = stepId) => {
-        const event = { ...address, stepId: atStep, key, source: { roleId: 'host', originId: ref.instanceId }, input };
+      const fact = (key: string, input: DurableCapabilityEvent['input'], atStep = stepId,
+        source: DurableCapabilityEvent['source'] = { roleId: 'host', originId: ref.instanceId }) => {
+        const event = { ...address, stepId: atStep, key, source, input };
         ledger.saveFact(ref.instanceId, storedFact({ ...address, stepId: atStep, kind: 'capability-event', source: 'host', key, event }, { key, state: 'consumed' }));
       };
       fact('accepted-team', { kind: 'baseline-verified', effectKey: 'baseline', branch, baselineOid, writeSets: graph.writeSets, documents: [standard] });
       fact('accepted-standard', { kind: 'task-closed', task: verifier, reportKey: 'signed', documents: [standard], outcome: 'accepted' }, 'open-standard');
+      if (routeOnly) {
+        fact(dispatchKey, { kind: 'evidence-collection-dispatched', workOrder: graph.tasks[2]!.evidenceWorkOrder! }, stepId,
+          { roleId: parent.roleId, originId: 'slot-owner-turn', parentTaskId: parent.taskId });
+        fact('report:collector-missing', { kind: 'task-report', task: collector, evidence: report }, stepId,
+          { roleId: collector.roleId, originId: 'collector-original-turn', parentTaskId: collector.taskId });
+        const model = 'model:' + collector.taskId;
+        ledger.saveEffect(ref.instanceId, { intent: { ...address, key: model, kind: 'model-send', task: collector,
+          expected: { roleId: collector.roleId, runtime: 'claude' } }, token: 'original-collector', state: 'succeeded',
+          result: { key: model, token: 'original-collector', outcome: 'succeeded', evidence: 'Current fixture collector turn.', result: { turnId: 'collector-original-turn' } } });
+      }
       for (const roleId of graph.expectedRoles) fact('activated:' + roleId, { kind: 'role-activated', roleId, documents: [], proposalRequestId: 'proposal' });
       ledger.saveEvidence(ref.instanceId, standard.sha256, Buffer.from(signedText));
       ledger.saveEffect(ref.instanceId, { intent: { ...address, key: 'owner-commit', kind: 'task-commit', task: owner, expected: { branch, paths: [known] } },
@@ -1169,7 +1187,9 @@ test('A11 separates the exact approved file repair from reusable and unauthorize
     unwrap(service.settleEffect(ref, { key: send.key, token: send.token, outcome: 'succeeded', evidence: 'Current operator turn.', result: { turnId } }));
   };
   turn(parent, attempt, 'slot-owner-turn');
-  unwrap(await service.recordEvidenceBlocker(ref, { parentTask: parent, originId: 'slot-owner-turn', generation: 1, reason: 'Mixed evidence.' }, current));
+  const original = routeOnly ? unwrap(await service.recordEvidenceCollection(ref, { task: collector, generation: 1, artifacts: [originalArtifact] }, current)) : undefined;
+  const initial = service.lookup(ref)!.evidenceAudit!;
+  unwrap(await service.recordEvidenceBlocker(ref, { parentTask: parent, originId: 'slot-owner-turn', generation: initial.basis.generation, reason: 'Mixed evidence.' }, current));
   const scope = service.lookup(ref)!.blockedRouting!;
   assert.deepEqual(scope.evidenceRework?.ownerTask, owner);
   assert.deepEqual(scope.evidenceRework?.paths, [missing]);
@@ -1177,6 +1197,65 @@ test('A11 separates the exact approved file repair from reusable and unauthorize
   assert.equal(scope.evidenceCompromise?.reviewOnly, true);
   assert.match(scope.evidenceCompromise?.reasons?.find(row => row.requirementId === 'AC-3')?.reason ?? '', /不在现有获批候选写域/);
   assert.ok(!scope.options.some(option => option.id === 'wait'));
+  if (routeOnly) {
+    const chosen = { ...scope.binding, option: 'route' as const, provenance: { source: 'customer' as const } };
+    assert.equal((await service.decideBlockedScopeChange(ref, { ...chosen, digest: digest('wrong scope') }, current)).ok, false);
+    unwrap(await service.decideBlockedScopeChange(ref, chosen, current));
+    await writeFile(join(project, known), 'stray direct modification\n');
+    assert.equal((await service.resumeBlockedScopeChange(ref, chosen.requestId, undefined, current)).ok, false);
+    await writeFile(join(project, known), 'export const ready = true;\n');
+    unwrap(await service.resumeBlockedScopeChange(ref, chosen.requestId, undefined, current));
+    assert.equal(service.lookup(ref)?.evidenceAudit?.route, undefined, 'a pending route never opens its successor');
+    assert.deepEqual(service.apply({ ...address, ref, entry, turn: 3 }), { entry });
+    const active = () => service.lookup(ref)!.evidenceAudit!;
+    assert.equal(active().route?.requestId, chosen.requestId);
+    for (const key of [dispatchKey, original!.key, 'blocked-scope-decided:' + chosen.requestId, 'blocked-scope-resumed:' + chosen.requestId]) {
+      assert.equal(service.listFacts(ref).find(row => row.fact.key === key)?.receipt.state, 'consumed', key);
+    }
+    assert.deepEqual(active().records, initial.records);
+    const history = new DurableLedger(dataDir);
+    try {
+      const prior = history.fact(ref.instanceId, original!.key)!;
+      assert.equal(prior.receipt.state, 'consumed');
+      assert.ok(prior.fact.kind === 'capability-event' && prior.fact.event.input.kind === 'evidence-collection-recorded');
+      const event = prior.fact.event;
+      const saved = prior.fact.event.input;
+      for (const basis of [{ ...saved.basis, candidateOid: baselineOid }, { ...saved.basis, branch: 'other-branch' },
+        { ...saved.basis, approvalDigest: digest('other approval') }, { ...saved.basis, standard: { ...standard, sha256: digest('other standard') } }]) {
+        history.saveFact(ref.instanceId, storedFact({ ...prior.fact, event: { ...event, input: { ...saved, basis } } }, prior.receipt));
+        assert.deepEqual(active().records, []);
+      }
+      history.saveFact(ref.instanceId, { ...prior, receipt: { ...prior.receipt, state: 'pending' } });
+      assert.deepEqual(active().records, []);
+      history.saveFact(ref.instanceId, prior);
+    } finally { history.close(); }
+    service.close();
+    service = new DurableWorkflowService(dataDir, process.cwd());
+    const routeTurn = 'direct-approved-route-turn';
+    const key = 'model:evidence-route:' + chosen.requestId;
+    const routeModel = unwrap(service.claimEffect(ref, { ...address, task: parent, kind: 'model-send', key, expected: { roleId: parent.roleId, runtime: 'claude' } }));
+    unwrap(service.settleEffect(ref, { ...routeModel, outcome: 'succeeded', result: { turnId: routeTurn }, evidence: 'Observed parent route turn.' }));
+    unwrap(await service.dispatchEvidenceCollection(ref, { parentTask: parent, roleId: collector.roleId, originId: routeTurn, requestId: 'follow-route' }, current));
+    assert.deepEqual(active().records, initial.records, 'the new pending task retains original identities');
+    const successor = active().collector!;
+    const successorTurn = 'routed-collector-turn';
+    turn(successor, attempt, successorTurn);
+    const added = { requirementId: 'AC-2', path: known, source: 'candidate-file' as const };
+    const successorReport = unwrap(service.storeEvidence(ref, { report: { version: 1, reportId: 'routed', status: 'blocked', origin: 'submitted-report',
+      summary: { text: 'Formal report from the approved replacement collector.' }, taskId: successor.taskId, at: new Date().toISOString(),
+      source: { roleId: successor.roleId, runtime: 'claude', turnId: successorTurn }, evidence: [added, originalArtifact].map(row => ({ text: JSON.stringify(row) })) } }));
+    unwrap(await service.submitCapability(ref, { ...address, key: 'report:routed', source: { roleId: successor.roleId, parentTaskId: successor.taskId, originId: successorTurn },
+      input: { kind: 'task-report', task: successor, evidence: successorReport } }, current));
+    const register = { task: successor, generation: active().basis.generation, artifacts: [added, added] };
+    assert.equal((await service.recordEvidenceCollection(ref, { ...register, artifacts: [added, originalArtifact] }, current)).ok, false,
+      'a formally reported item outside this route cannot be newly admitted');
+    const recorded = unwrap(await service.recordEvidenceCollection(ref, register, current));
+    assert.deepEqual(unwrap(await service.recordEvidenceCollection(ref, register, current)), recorded);
+    assert.deepEqual(active().records.filter(row => row.requirementId === 'AC-4'), initial.records);
+    assert.deepEqual(active().records.map(row => row.requirementId).sort(), ['AC-2', 'AC-4']);
+    assert.deepEqual(active().missing.map(row => row.requirementId), ['AC-1', 'AC-3']);
+    return;
+  }
   const decision = { ...scope.binding, option: 'rework' as const, provenance: { source: 'customer' as const } };
   assert.equal((await service.resumeBlockedScopeChange(ref, decision.requestId, undefined, current)).ok, false);
   unwrap(await service.decideBlockedScopeChange(ref, decision, current));
