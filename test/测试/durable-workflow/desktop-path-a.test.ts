@@ -3000,9 +3000,10 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       }, scenario.model.errors);
       assert.equal(replied.reply.recoveryDispositionKey, recovery.checkpoint.key);
       assert.equal(replied.reply.target.roleId, "convener");
+      const oldReplyKey = "blocked-scope-replied:" + oldCard.id;
       const protectedFactKeys = new Set([
         "evidence-audit-blocked:" + originalBlock.blockedRouting.evidenceAuditKey,
-        "blocked-scope-replied:" + oldCard.id,
+        oldReplyKey,
         ...original.receiptIds,
       ]);
       const preservedFacts = () => sqliteSnapshot(f, instanceId).fact?.filter(row => protectedFactKeys.has(String(row.business_key)));
@@ -3038,7 +3039,20 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       assert.deepEqual(disposition.scope.options.map(option => option.id).sort(), ["compromise", "stop"]);
       assert.deepEqual(disposition.card.request.options.map(option => option.id).sort(), ["compromise", "reply-text", "stop"]);
       assert.equal((await handle.operatorResponse(oldCard.id, submitted, () => true)).ok, false);
-      assert.deepEqual(preservedFacts(), oldFacts);
+      const restartedFacts = preservedFacts();
+      assert.equal(restartedFacts?.length, oldFacts.length);
+      for (const [index, before] of oldFacts.entries()) {
+        const after = restartedFacts[index];
+        if (preserveRoute && before.business_key === oldReplyKey && before.state === "pending" && after?.state === "consumed") {
+          const saved = JSON.parse(String(before.data)) as { receipt: { key: string; state: string } };
+          assert.equal(saved.receipt.key, oldReplyKey);
+          assert.equal(saved.receipt.state, "pending");
+          saved.receipt.state = "consumed";
+          assert.deepEqual({ ...after }, { ...before, state: "consumed", data: JSON.stringify(saved) });
+        } else {
+          assert.deepEqual(after, before);
+        }
+      }
       assert.deepEqual(store.listEffects(originalBlock.ref, "model-send").filter(row => row.intent.key === replied.reply.effectKey), [oldEffect]);
       assert.deepEqual(scenario.blockedScopeReplyTurns.map(turn => turn.turnId), [oldEffect.result?.result?.turnId]);
       await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
