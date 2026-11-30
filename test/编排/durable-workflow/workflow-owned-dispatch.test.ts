@@ -1254,6 +1254,20 @@ for (const routeOnly of [false, true]) test(routeOnly ? 'A11 carries only the ex
     assert.deepEqual(active().records.filter(row => row.requirementId === 'AC-4'), initial.records);
     assert.deepEqual(active().records.map(row => row.requirementId).sort(), ['AC-2', 'AC-4']);
     assert.deepEqual(active().missing.map(row => row.requirementId), ['AC-1', 'AC-3']);
+    const residual = unwrap(await service.recordEvidenceBlocker(ref, { parentTask: parent, originId: routeTurn,
+      generation: active().basis.generation, reason: 'The remaining signed files are still missing.' }, current));
+    const nextScope = service.lookup(ref)!.blockedRouting!;
+    assert.notEqual(nextScope.binding.requestId, chosen.requestId);
+    assert.equal(nextScope.evidenceRoute, undefined);
+    const status = (key: string) => service.listFacts(ref).find(row => row.fact.key === key)?.receipt.state;
+    const successorDispatch = 'evidence-collection:' + successor.taskId;
+    assert.equal(status(successorDispatch), 'pending');
+    assert.equal(status(recorded.key), 'pending');
+    assert.deepEqual(service.apply({ ...address, ref, entry, turn: 4 }), { entry });
+    assert.equal(status(successorDispatch), 'consumed');
+    assert.equal(status(recorded.key), 'consumed');
+    assert.equal(status(residual.key), 'pending');
+    assert.deepEqual(service.lookup(ref)?.blockedRouting?.binding, nextScope.binding);
     return;
   }
   const decision = { ...scope.binding, option: 'rework' as const, provenance: { source: 'customer' as const } };

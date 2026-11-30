@@ -3592,11 +3592,17 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
             const current = await readCurrent();
             const audit = current.evidenceAudit;
             if (!audit?.collector || audit.collector.taskId === preUpgrade.task.taskId) return;
-            const rows = store.listCapabilityEvents(originalBlock.ref).filter(row => row.event.input.kind === "evidence-collection-recorded"
+            const events = store.listCapabilityEvents(originalBlock.ref);
+            const rows = events.filter(row => row.event.input.kind === "evidence-collection-recorded"
               && row.event.input.task.taskId === audit.collector?.taskId);
-            if (rows.length === 1 && rows[0]?.receipt.state === "consumed") return { current, audit, registration: rows[0] };
+            const dispatches = events.filter(row => row.event.input.kind === "evidence-collection-dispatched"
+              && row.event.input.workOrder.task.taskId === audit.collector?.taskId);
+            if (rows.length === 1 && rows[0]?.receipt.state === "consumed" && dispatches.length === 1 && dispatches[0]?.receipt.state === "consumed") {
+              return { current, audit, registration: rows[0], dispatch: dispatches[0] };
+            }
           }, scenario.model.errors);
           assert.equal(combined.registration.event.input.kind, "evidence-collection-recorded");
+          assert.equal(combined.dispatch.event.input.kind, "evidence-collection-dispatched");
           assert.equal(combined.audit.collector?.roleId, DEFAULT_EVIDENCE_COLLECTOR);
           assert.equal(combined.audit.collector?.parentTaskId, preUpgrade.task.parentTaskId);
           assert.equal(combined.audit.basis.generation, routed.audit.basis.generation + 1);
@@ -3638,7 +3644,8 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
           assert.deepEqual(await r16GitSnapshot(f.root), priorGit);
           assert.equal((await readTaskState(f.root)).events.some(event => event.kind === "task.created" && event.stage === "A12b"), false);
           log("pre-native-route-keeps-reverified-evidence-through-restart-and-new-report", { before: revalidated.audit,
-            routed: routed.audit, restored: restoredRoute.audit, combined: combined.audit, residual, selected, newReports, pids: [afterReport.pid, afterRouteRestart.pid] });
+            routed: routed.audit, restored: restoredRoute.audit, combined: combined.audit, residual, selected, newReports,
+            consumedKeys: [combined.dispatch.event.key, combined.registration.event.key], pids: [afterReport.pid, afterRouteRestart.pid] });
         }
         return;
       }

@@ -2187,6 +2187,49 @@ function consume(ledger: DurableLedger, id: string, item: StoredFact, reason?: s
   ledger.saveFact(id, item);
 }
 
+function settleBlockedRouteRegistration(ledger: DurableLedger, value: StoredInstance, blocker: DurableBlockedRoutingProjection): void {
+  if (!blocker.evidenceAuditKey || activeAction(value) !== 'operations-implementation') return;
+  const audit = evidenceAuditProjection(ledger, value);
+  const child = audit?.collector && value.graph?.tasks.find(task => sameTask(task.task, audit.collector!));
+  const order = child?.evidenceWorkOrder;
+  const report = child?.report;
+  if (audit?.state !== 'blocked' || child?.state !== 'reported' || !child.bindingKey || !order?.approvedArtifacts?.length || !report
+    || child.stepId !== value.stepId || child.attempt !== value.attempt || child.flowId !== value.graph?.flowId
+    || !sameTask(order.parentTask, blocker.origin.task) || !sameAuditBasis(order.basis, audit.basis) || !audit.missing.length
+    || blocker.binding.generation !== audit.basis.generation || blocker.candidateOid !== audit.basis.candidateOid
+    || blocker.governanceDigest !== audit.basis.approvalDigest || !equal(blocker.document, audit.basis.standard)) return;
+  const id = value.ref.instanceId;
+  const dispatch = ledger.fact(id, child.bindingKey);
+  const registration = ledger.fact(id, 'evidence-collection-recorded:' + child.taskId + ':' + report.key);
+  if (dispatch?.receipt.state !== 'pending' && registration?.receipt.state !== 'pending') return;
+  const exact = (row: StoredFact | undefined) => row?.receipt.state !== 'ignored' && row?.fact.kind === 'capability-event'
+    && row.fact.stepId === value.stepId && row.fact.attempt === value.attempt && row.fact.event.flowId === child.flowId ? row.fact.event : undefined;
+  const bound = exact(dispatch);
+  const recorded = exact(registration)?.input;
+  if (!dispatch || !registration || bound?.input.kind !== 'evidence-collection-dispatched' || !equal(bound.input.workOrder, order)
+    || bound.source.roleId !== order.parentTask.roleId || bound.source.parentTaskId !== order.parentTask.taskId
+    || recorded?.kind !== 'evidence-collection-recorded' || !sameTask(recorded.task, child.task) || recorded.reportKey !== report.key
+    || !sameAuditBasis(recorded.basis, audit.basis) || recorded.basis.generation !== order.basis.generation + 1
+    || recorded.basis.generation > audit.basis.generation || !sameTask(order.task, child.task)) return;
+  const prefix = 'model:evidence-route:';
+  const effect = ledger.effects(id).find(row => row.intent.key.startsWith(prefix) && row.intent.kind === 'model-send'
+    && row.state === 'succeeded' && row.result?.result?.turnId === bound.source.originId && sameTask(row.intent.task, order.parentTask)
+    && row.intent.expected?.roleId === order.parentTask.roleId && row.intent.expected.runtime === value.metadata.runtime
+    && row.intent.stepId === value.stepId && row.intent.attempt === value.attempt && (row.executionId ?? id) === engineExecutionId(value));
+  if (!effect) return;
+  const requestId = effect.intent.key.slice(prefix.length);
+  const scope = ledger.facts(id).flatMap(row => {
+    const input = row.receipt.state === 'consumed' && row.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
+    if (input?.kind === 'evidence-audit-blocked' && !input.legacy && sameAuditBasis(input.basis, audit.basis)) return [input.scope];
+    if (input?.kind === 'evidence-collection-revalidated' && input.replacement?.scope && sameAuditBasis(input.basis, audit.basis)) return [input.replacement.scope];
+    return [];
+  }).findLast(item => item.binding.requestId === requestId);
+  if (!scope || !sameTask(scope.origin.task, order.parentTask) || scope.binding.generation + 1 !== order.basis.generation
+    || !equal(scope.evidenceRoute?.artifacts, order.approvedArtifacts) || !consumedEvidenceRoute(ledger, value, audit.basis, scope, child.roleId)) return;
+  if (dispatch.receipt.state === 'pending') consume(ledger, id, dispatch);
+  if (registration.receipt.state === 'pending') consume(ledger, id, registration);
+}
+
 function relayExistingRequest(ledger: DurableLedger, instance: StoredInstance): void {
   const event = instance.graph?.existingRequest;
   if (activeAction(instance) !== 'b1-impact-readonly' || instance.attempt !== 1 || event?.input.kind !== 'stage-request') return;
@@ -2337,6 +2380,8 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
     }
     if (blocked.decision?.option !== 'stop' || busy(blocked.a11DispositionKey ? 'a11-index-recovery' : undefined)) {
       for (const item of here) if (item.fact.event.input.kind === 'evidence-collection-revalidated') consume(ledger, id, item);
+      if (here.some(item => item.fact.event.input.kind === 'evidence-collection-recorded'
+        || item.fact.event.input.kind === 'evidence-collection-dispatched')) settleBlockedRouteRegistration(ledger, instance, blocked);
       if (blocked.a11DispositionKey) {
         for (const item of pending) {
           if (item.fact.kind === 'effect-settled' || item.fact.kind === 'capability-event'
