@@ -69,7 +69,7 @@ export async function buildDaprd({ platform, arch, binary, scratch, cache, fetch
   const patchFile = join(overlay, "sqlite.patch");
   await writeFile(patched, originalBytes);
   await writeFile(patchFile, patch);
-  await execute("git", ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply", "--no-index", patchFile], {
+  await execute("git", ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply", "--no-index", "--unidiff-zero", patchFile], {
     cwd: overlay, windowsHide: true, env: { ...process.env, GIT_CEILING_DIRECTORIES: dirname(overlay) },
   });
   // Go does not permit an overlay inside GOMODCACHE. Use a private module copy

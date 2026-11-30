@@ -1,22 +1,87 @@
 --- a/sqlite_dbaccess.go
 +++ b/sqlite_dbaccess.go
-@@ -191,76 +191,111 @@
- 	}, nil
- }
- 
-+// Keep each query comfortably below SQLite's host parameter limit, even on
-+// builds with the legacy 999-variable default. One additional variable holds TTL.
-+const sqliteBulkGetBatchKeys = 900
-+
- func (a *sqliteDBAccess) BulkGet(parentCtx context.Context, req []state.GetRequest) ([]state.BulkGetResponse, error) {
- 	if len(req) == 0 {
- 		return []state.BulkGetResponse{}, nil
- 	}
- 
+@@ -194,72 +194,107 @@
+-func (a *sqliteDBAccess) BulkGet(parentCtx context.Context, req []state.GetRequest) ([]state.BulkGetResponse, error) {
+-	if len(req) == 0 {
+-		return []state.BulkGetResponse{}, nil
+-	}
+-
 -	// SQLite doesn't support passing an array for an IN clause, so we need to build a custom query
 -	inClause := strings.Repeat("?,", len(req))
 -	inClause = inClause[:(len(inClause) - 1)]
 -	params := make([]any, len(req))
+-	for i, r := range req {
+-		params[i] = r.Key
+-	}
+-
+-	// Concatenation is required for table name because sql.DB does not substitute parameters for table names
+-	//nolint:gosec
+-	stmt := `SELECT key, value, is_binary, etag, expiration_time FROM ` + a.metadata.TableName + `
+-		WHERE
+-			key IN (` + inClause + `)
+-			AND (expiration_time IS NULL OR expiration_time > CURRENT_TIMESTAMP)`
+-	ctx, cancel := context.WithTimeout(parentCtx, a.metadata.Timeout)
+-	defer cancel()
+-	rows, err := a.db.QueryContext(ctx, stmt, params...)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	var n int
+-	res := make([]state.BulkGetResponse, len(req))
+-	foundKeys := make(map[string]struct{}, len(req))
+-	for ; rows.Next(); n++ {
+-		if n >= len(req) {
+-			// Sanity check to prevent panics, which should never happen
+-			return nil, fmt.Errorf("query returned more records than expected (expected %d)", len(req))
+-		}
+-
+-		r := state.BulkGetResponse{}
+-		var expireTime *time.Time
+-		r.Key, r.Data, r.ETag, expireTime, err = readRow(rows)
+-		if err != nil {
+-			r.Error = err.Error()
+-		}
+-		if expireTime != nil {
+-			r.Metadata = map[string]string{
+-				state.GetRespMetaKeyTTLExpireTime: expireTime.UTC().Format(time.RFC3339),
+-			}
+-		}
+-		res[n] = r
+-		foundKeys[r.Key] = struct{}{}
+-	}
+-
+-	// Populate missing keys with empty values
+-	// This is to ensure consistency with the other state stores that implement BulkGet as a loop over Get, and with the Get method
+-	if len(foundKeys) < len(req) {
+-		var ok bool
+-		for _, r := range req {
+-			_, ok = foundKeys[r.Key]
+-			if !ok {
+-				if n >= len(req) {
+-					// Sanity check to prevent panics, which should never happen
+-					return nil, fmt.Errorf("query returned more records than expected (expected %d)", len(req))
+-				}
+-				res[n] = state.BulkGetResponse{
+-					Key: r.Key,
+-				}
+-				n++
+-			}
+-		}
+-	}
+-
+-	return res[:n], nil
+-}
+-
++// Keep each query comfortably below SQLite's host parameter limit, even on
++// builds with the legacy 999-variable default. One additional variable holds TTL.
++const sqliteBulkGetBatchKeys = 900
++
++func (a *sqliteDBAccess) BulkGet(parentCtx context.Context, req []state.GetRequest) ([]state.BulkGetResponse, error) {
++	if len(req) == 0 {
++		return []state.BulkGetResponse{}, nil
++	}
++
 +	ctx, cancel := context.WithTimeout(parentCtx, a.metadata.Timeout)
 +	defer cancel()
 +	var db querier = a.db
@@ -75,85 +140,43 @@
 +func (a *sqliteDBAccess) queryBulkGetRows(ctx context.Context, db querier, req []state.GetRequest, cutoff any) ([]state.BulkGetResponse, error) {
 +	inClause := strings.TrimSuffix(strings.Repeat("?,", len(req)), ",")
 +	params := make([]any, len(req)+1)
- 	for i, r := range req {
- 		params[i] = r.Key
- 	}
++	for i, r := range req {
++		params[i] = r.Key
++	}
 +	params[len(req)] = cutoff
- 
- 	// Concatenation is required for table name because sql.DB does not substitute parameters for table names
- 	//nolint:gosec
- 	stmt := `SELECT key, value, is_binary, etag, expiration_time FROM ` + a.metadata.TableName + `
- 		WHERE
- 			key IN (` + inClause + `)
--			AND (expiration_time IS NULL OR expiration_time > CURRENT_TIMESTAMP)`
--	ctx, cancel := context.WithTimeout(parentCtx, a.metadata.Timeout)
--	defer cancel()
--	rows, err := a.db.QueryContext(ctx, stmt, params...)
++
++	// Concatenation is required for table name because sql.DB does not substitute parameters for table names
++	//nolint:gosec
++	stmt := `SELECT key, value, is_binary, etag, expiration_time FROM ` + a.metadata.TableName + `
++		WHERE
++			key IN (` + inClause + `)
 +			AND (expiration_time IS NULL OR expiration_time > COALESCE(?, CURRENT_TIMESTAMP))`
 +	rows, err := db.QueryContext(ctx, stmt, params...)
- 	if err != nil {
- 		return nil, err
- 	}
--
--	var n int
--	res := make([]state.BulkGetResponse, len(req))
--	foundKeys := make(map[string]struct{}, len(req))
--	for ; rows.Next(); n++ {
--		if n >= len(req) {
--			// Sanity check to prevent panics, which should never happen
++	if err != nil {
++		return nil, err
++	}
 +	defer rows.Close()
 +
 +	res := make([]state.BulkGetResponse, 0, len(req))
 +	for rows.Next() {
 +		if len(res) >= len(req) {
- 			return nil, fmt.Errorf("query returned more records than expected (expected %d)", len(req))
- 		}
--
--		r := state.BulkGetResponse{}
--		var expireTime *time.Time
--		r.Key, r.Data, r.ETag, expireTime, err = readRow(rows)
--		if err != nil {
--			r.Error = err.Error()
++			return nil, fmt.Errorf("query returned more records than expected (expected %d)", len(req))
++		}
 +		key, value, etag, expireTime, rowErr := readRow(rows)
 +		r := state.BulkGetResponse{Key: key, Data: value, ETag: etag}
 +		if rowErr != nil {
 +			r.Error = rowErr.Error()
- 		}
- 		if expireTime != nil {
- 			r.Metadata = map[string]string{
- 				state.GetRespMetaKeyTTLExpireTime: expireTime.UTC().Format(time.RFC3339),
- 			}
- 		}
--		res[n] = r
--		foundKeys[r.Key] = struct{}{}
--	}
--
--	// Populate missing keys with empty values
--	// This is to ensure consistency with the other state stores that implement BulkGet as a loop over Get, and with the Get method
--	if len(foundKeys) < len(req) {
--		var ok bool
--		for _, r := range req {
--			_, ok = foundKeys[r.Key]
--			if !ok {
--				if n >= len(req) {
--					// Sanity check to prevent panics, which should never happen
--					return nil, fmt.Errorf("query returned more records than expected (expected %d)", len(req))
--				}
--				res[n] = state.BulkGetResponse{
--					Key: r.Key,
--				}
--				n++
--			}
--		}
--	}
--
--	return res[:n], nil
++		}
++		if expireTime != nil {
++			r.Metadata = map[string]string{
++				state.GetRespMetaKeyTTLExpireTime: expireTime.UTC().Format(time.RFC3339),
++			}
++		}
 +		res = append(res, r)
 +	}
 +	if err := rows.Err(); err != nil {
 +		return nil, err
 +	}
 +	return res, nil
- }
- 
- func readRow(row interface{ Scan(dest ...any) error }) (string, []byte, *string, *time.Time, error) {
++}
++
