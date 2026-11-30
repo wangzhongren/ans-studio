@@ -224,6 +224,9 @@ function recoveryProjectionFor(ledger: DurableLedger, value: StoredInstance): Du
 
 function project(ledger: DurableLedger, value: StoredInstance): DurableProjection {
   const projection = baseProjection(ledger, value);
+  if (!projection.blockedReason && value.status === 'waiting' && ledger.outboxRetrying(value.ref.instanceId)) {
+    projection.blockedReason = 'Dapr 尚未确认业务唤醒。应用按退避继续投递，原业务事实仍已保存。';
+  }
   const revision = documentRevisionProjection(value);
   const acceptanceEnvironment = recoveryProjection(ledger, value);
   const acceptanceWorkspace = acceptanceWorkspaceProjection(ledger, value);
@@ -4374,10 +4377,18 @@ export class DurableWorkflowService {
     return next.existing;
   }
 
-  pendingOutbox(): OutboxItem[] {
-    return this.#ledger.outbox(Date.now()).flatMap(item => {
+  pendingOutbox(instanceIds?: readonly string[]): OutboxItem[] {
+    return this.#ledger.outbox(Date.now(), instanceIds).flatMap(item => {
       const value = this.#ledger.instance(item.instanceId);
       return value?.status === 'waiting' && recoveryCheckpointMatches(this.#ledger, value) ? [{ ...item, executionId: engineExecutionId(value) }] : [];
+    });
+  }
+
+  claimOutbox(item: OutboxItem): OutboxItem | undefined {
+    return this.#ledger.transaction(() => {
+      const value = this.#ledger.instance(item.instanceId);
+      if (value?.status !== 'waiting' || engineExecutionId(value) !== item.executionId || !recoveryCheckpointMatches(this.#ledger, value)) return;
+      return this.#ledger.claimOutbox(item, Date.now());
     });
   }
 

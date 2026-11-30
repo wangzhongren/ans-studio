@@ -136,7 +136,7 @@ function sidecarArgs(ports: DaprHostPorts): string[] {
     "--dapr-listen-addresses", loopback,
     "--dapr-internal-grpc-port", String(ports.internalGrpc), "--dapr-internal-grpc-listen-address", loopback,
     "--scheduler-host-address", `${loopback}:${ports.scheduler}`,
-    "--enable-metrics=false", "--enable-mtls=false", ...logArgs("daprd"),
+    "--enable-metrics=false", "--enable-mtls=false", "--max-body-size", "16Mi", ...logArgs("daprd"),
   ];
 }
 

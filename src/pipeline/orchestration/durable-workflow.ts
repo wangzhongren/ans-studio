@@ -193,17 +193,20 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
         service.engineStatus('offline', '无法核对本地工作流历史：' + (error instanceof Error ? error.message : String(error)), input.ref, input.executionId);
       }
     }
-    for (const item of service.pendingOutbox()) {
+    for (const item of service.pendingOutbox([...resumable.keys()])) {
       const execution = resumable.get(item.instanceId);
       if (!execution || item.executionId !== execution.executionId) continue;
+      const claim = service.claimOutbox(item);
+      if (!claim) continue;
       const { ref, executionId, recovery } = execution;
       try {
         const { wakeEvent } = channel(ref.activityContract);
         await dapr.raiseEvent(executionId, wakeEvent, { ref, key: item.key, ...(recovery ? { executionId } : {}) } satisfies Wake, AbortSignal.timeout(4000));
-        service.postponeOutbox(item, true);
       } catch {
-        service.postponeOutbox(item, false);
+        service.postponeOutbox(claim, false);
+        continue;
       }
+      service.postponeOutbox(claim, true);
     }
   }
 

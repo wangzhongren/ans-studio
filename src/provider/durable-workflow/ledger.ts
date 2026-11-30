@@ -77,7 +77,11 @@ export interface StoredEffect {
   result?: DurableEffectOutcome;
   executionId?: string;
 }
-export interface OutboxItem { instanceId: string; key: string; nextAt: number; attempts: number; phase: 'pending' | 'accepted'; executionId?: string }
+export interface OutboxItem { instanceId: string; key: string; nextAt: number; attempts: number;
+  phase: 'pending' | 'sending' | 'accepted' | 'unknown'; executionId?: string }
+
+const outboxRetryDelay = (attempts: number) => attempts <= 3 ? 500 * 2 ** Math.max(0, attempts - 1)
+  : Math.min(300_000, 30_000 * 2 ** Math.min(attempts - 4, 4));
 
 export interface StoredStartSelection {
   definition: DurableDefinitionSnapshot;
@@ -137,6 +141,7 @@ export class DurableLedger {
         PRIMARY KEY(instance_id, business_key),
         FOREIGN KEY(instance_id,business_key) REFERENCES fact(instance_id,business_key)
       );
+      CREATE INDEX IF NOT EXISTS outbox_wake_due ON outbox(next_at, instance_id, business_key) WHERE phase IN ('pending','sending','unknown');
       CREATE TABLE IF NOT EXISTS effect (
         instance_id TEXT NOT NULL REFERENCES instance(id), business_key TEXT NOT NULL,
         state TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(instance_id, business_key)
@@ -313,15 +318,39 @@ export class DurableLedger {
     this.#db.prepare('INSERT INTO delivery_receipt(delivery_id,delivered_at) VALUES(?,?) ON CONFLICT(delivery_id) DO NOTHING').run(id, at);
   }
 
-  outbox(now: number): OutboxItem[] {
-    return this.#db.prepare(`SELECT instance_id AS instanceId,business_key AS key,
-      next_at AS nextAt,attempts,phase FROM outbox WHERE next_at<=? ORDER BY next_at LIMIT 100`).all(now) as unknown as OutboxItem[];
+  outbox(now: number, instanceIds?: readonly string[]): OutboxItem[] {
+    const filter = instanceIds ? JSON.stringify(instanceIds) : null;
+    return this.#db.prepare(`SELECT o.instance_id AS instanceId,o.business_key AS key,o.next_at AS nextAt,o.attempts,o.phase
+      FROM outbox AS o JOIN instance AS i ON i.id=o.instance_id
+      JOIN fact AS f ON f.instance_id=o.instance_id AND f.business_key=o.business_key
+      WHERE o.phase IN ('pending','sending','unknown') AND o.next_at<=? AND i.status='waiting' AND f.state='pending'
+      AND (? IS NULL OR o.instance_id IN (SELECT value FROM json_each(?)))
+      ORDER BY row_number() OVER (PARTITION BY o.instance_id ORDER BY o.next_at,o.business_key),
+      o.next_at,o.instance_id,o.business_key LIMIT 100`).all(now, filter, filter) as unknown as OutboxItem[];
+  }
+
+  claimOutbox(item: OutboxItem, now: number): OutboxItem | undefined {
+    const attempts = item.attempts + 1;
+    const nextAt = now + 4_000 + outboxRetryDelay(attempts);
+    const claimed = this.#db.prepare(`UPDATE outbox SET next_at=?,attempts=?,phase='sending'
+      WHERE instance_id=? AND business_key=? AND phase=? AND phase IN ('pending','sending','unknown') AND next_at=? AND next_at<=?
+      AND attempts=? AND EXISTS (SELECT 1 FROM fact WHERE instance_id=outbox.instance_id AND business_key=outbox.business_key AND state='pending')`)
+      .run(nextAt, attempts, item.instanceId, item.key, item.phase, item.nextAt, now, item.attempts);
+    return claimed.changes === 1 ? { ...item, nextAt, attempts, phase: 'sending' } : undefined;
   }
 
   postponed(item: OutboxItem, accepted: boolean): void {
-    const nextAt = Date.now() + Math.min(15_000, 500 * 2 ** Math.min(item.attempts, 5));
-    this.#db.prepare('UPDATE outbox SET next_at=?,attempts=attempts+1,phase=? WHERE instance_id=? AND business_key=?')
-      .run(nextAt, accepted || item.phase === 'accepted' ? 'accepted' : 'pending', item.instanceId, item.key);
+    if (item.phase !== 'sending') return;
+    const nextAt = accepted ? item.nextAt : Date.now() + outboxRetryDelay(item.attempts);
+    // A successful Dapr reply settles transport only. The reducer still owns the fact receipt.
+    this.#db.prepare(`UPDATE outbox SET next_at=?,phase=?
+      WHERE instance_id=? AND business_key=? AND phase='sending' AND next_at=? AND attempts=?`)
+      .run(nextAt, accepted ? 'accepted' : 'unknown', item.instanceId, item.key, item.nextAt, item.attempts);
+  }
+
+  outboxRetrying(instanceId: string): boolean {
+    return !!this.#db.prepare(`SELECT 1 FROM outbox AS o JOIN fact AS f ON f.instance_id=o.instance_id AND f.business_key=o.business_key
+      WHERE o.instance_id=? AND o.phase IN ('sending','unknown') AND o.attempts>=4 AND f.state='pending' LIMIT 1`).get(instanceId);
   }
 
   activity<T>(instanceId: string, key: string): T | undefined {

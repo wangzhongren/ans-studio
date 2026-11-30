@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { access, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { DurableResult } from '../../../src/model/durable-workflow.ts';
 import { requestStage } from '../../../src/common/编排/workflow-service.ts';
+import { DurableLedger } from '../../../src/provider/durable-workflow/public.ts';
+import { storedFact } from '../../../src/service/durable-workflow/facts.ts';
 import { DurableWorkflowService, parseDefinition } from '../../../src/service/durable-workflow/public.ts';
 import { fixture, git, legacyPathB } from './fixture.ts';
 
@@ -97,9 +100,35 @@ test('out-of-order reports and closure remain durable until prerequisites and th
   unwrap(await service.submit(ref, request));
   unwrap(await service.submit(ref, { kind: 'readonly-review', source: 'convener', key: 'review', stepId: 'review', attempt: 1, reportKey: 'report', outcome: 'accepted' }));
   assert.equal(service.pendingOutbox().length, 3);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const reportWake = service.pendingOutbox().find(item => item.key === report.key)!;
+  assert.equal(service.claimOutbox({ ...reportWake, executionId: 'expired-execution' }), undefined);
+  const firstClaim = service.claimOutbox(reportWake)!;
+  assert.equal(firstClaim.phase, 'sending');
+  assert.equal(firstClaim.attempts, 1);
+  assert.equal(service.claimOutbox(reportWake), undefined);
+  service.close();
+  service = new DurableWorkflowService(dataDir);
+  assert.ok(!service.pendingOutbox().some(item => item.key === report.key));
+  t.mock.timers.tick(4500);
+  const afterCrash = service.pendingOutbox().find(item => item.key === report.key)!;
+  assert.equal(afterCrash.phase, 'sending');
+  const secondClaim = service.claimOutbox(afterCrash)!;
+  service.postponeOutbox(firstClaim, true);
+  service.postponeOutbox(secondClaim, false);
+  assert.ok(!service.pendingOutbox().some(item => item.key === report.key));
+  t.mock.timers.tick(1000);
+  const afterUnknown = service.pendingOutbox().find(item => item.key === report.key)!;
+  assert.equal(afterUnknown.phase, 'unknown');
+  const acknowledged = service.claimOutbox(afterUnknown)!;
+  service.postponeOutbox(acknowledged, true);
+  service.postponeOutbox(acknowledged, false);
+  t.mock.timers.tick(600_000);
+  assert.ok(!service.pendingOutbox().some(item => item.key === report.key));
+  assert.equal(service.listFacts(ref).find(item => item.fact.key === report.key)?.receipt.state, 'pending');
   const turn0 = { ref, stepId: 'inspect', entry: 0, turn: 0 };
   assert.deepEqual(service.apply(turn0), { entry: 0 });
-  assert.equal(service.pendingOutbox().length, 2);
+  assert.equal(service.pendingOutbox().length, 1);
   service.close();
   service = new DurableWorkflowService(dataDir);
   assert.deepEqual(service.getEvidence(ref, evidence), { report: 'Repository examined' });
@@ -112,4 +141,53 @@ test('out-of-order reports and closure remain durable until prerequisites and th
   assert.equal(service.apply({ ref, stepId: 'review', entry: 1, turn: 0 }).terminal, 'completed');
   assert.equal(service.lookup(ref)?.status, 'completed');
   assert.equal(service.pendingOutbox().length, 0);
+});
+
+test('outbox filters historical ACKs and non-resumable instances before its fair bounded page', async t => {
+  const { project, dataDir, cleanup } = await fixture(t);
+  const service = new DurableWorkflowService(dataDir);
+  const ledger = new DurableLedger(dataDir);
+  const sqlite = new DatabaseSync(join(dataDir, 'ans-workflow.sqlite'));
+  cleanup.push(() => { sqlite.close(); ledger.close(); service.close(); });
+  const start = async (projectRoot: string, requestId: string) => unwrap(await service.start({ projectRoot, definitionId: 'read-only-example', requestId })).ref;
+  const active = await start(project, 'active');
+  const other = await start((await fixture(t)).project, 'other');
+  const offline = await start((await fixture(t)).project, 'offline');
+  const terminal = await start((await fixture(t)).project, 'terminal');
+  const offset = 115;
+  const seed = (instanceId: string, key: string) => ledger.saveFact(instanceId, storedFact({ key, kind: 'stage-request', source: 'chief',
+    stepId: 'inspect', attempt: 1, sourceTaskId: 'original-customer', requestDigest: hash(key), dispatch: { text: 'Read project' } }, { key, state: 'pending' }));
+  ledger.transaction(() => {
+    const old = ledger.instance(terminal.instanceId)!;
+    old.status = 'completed';
+    ledger.save(old);
+    for (let i = 0; i < offset; i++) {
+      seed(active.instanceId, 'known-ack-' + i);
+      seed(offline.instanceId, 'offline-' + i);
+      seed(terminal.instanceId, 'done-' + i);
+      seed(active.instanceId, 'new-' + i);
+    }
+    seed(other.instanceId, 'next-valid');
+  });
+  sqlite.prepare("UPDATE outbox SET phase='accepted', attempts=2000 WHERE business_key LIKE 'known-ack-%'").run();
+  const page = service.pendingOutbox([active.instanceId, other.instanceId, terminal.instanceId]);
+  assert.equal(page.length, 100);
+  assert.ok(page.slice(0, 2).some(item => item.instanceId === other.instanceId));
+  assert.ok(page.every(item => item.key === 'next-valid' || item.key.startsWith('new-')));
+  assert.equal(service.listFacts(active).filter(row => row.fact.key.startsWith('known-ack-') && row.receipt.state === 'pending').length, offset);
+
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const unknown = () => service.pendingOutbox([other.instanceId]).find(item => item.key === 'next-valid');
+  for (const delay of [500, 1000, 2000, 30_000]) {
+    const claim = service.claimOutbox(unknown()!)!;
+    service.postponeOutbox(claim, false);
+    t.mock.timers.tick(delay - 1);
+    assert.equal(unknown(), undefined);
+    t.mock.timers.tick(1);
+    assert.equal(unknown()?.phase, 'unknown');
+  }
+  assert.match(service.lookup(other)?.blockedReason ?? '', /尚未确认业务唤醒/);
+  service.postponeOutbox(service.claimOutbox(unknown()!)!, true);
+  assert.equal(service.lookup(other)?.blockedReason, undefined);
+  assert.equal(service.listFacts(other).find(row => row.fact.key === 'next-valid')?.receipt.state, 'pending');
 });
