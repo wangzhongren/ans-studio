@@ -9,7 +9,7 @@ import type { CustomerInputRequest, ImplementationSelfTestObservation, ReportHan
 import { verifyClaudeNativeSessionIsolation, type ImplementationRetestGuard } from "../../src/pipeline/orchestration/run-role.ts";
 import { implementationTestRulesText } from "../../src/pipeline/orchestration/durable-workflow.ts";
 import { A11_ISOLATED_RETEST_OPTION, BLOCKED_SCOPE_CARD_KIND, BLOCKED_SCOPE_REPLY_OPTION, durableDecisionProvenance, type ChiefDecisionExecutor, type DesktopCustomerInputFn } from "./customer-input.ts";
-import { a11ResumeKey, evidenceFormalRecoveryForDelivery, graphTurn, operationsTasks, preflightDesktopImplementationOwner, workflowTaskEffectMatches } from "./durable-workflow-a.ts";
+import { a11ResumeKey, evidenceFormalRecoveryForDelivery, graphTurn, operationsTasks, preflightDesktopImplementationOwner, workflowTaskBindingMatches, workflowTaskEffectMatches } from "./durable-workflow-a.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableFailure, durableHash, workspacePreparationSummary, type DesktopDurableWorkflow } from "./durable-workflow.ts";
 import type { SessionManagerDeps } from "./session/contracts/deps.ts";
 import type { LiveSession } from "./session/contracts/session-types.ts";
@@ -23,6 +23,46 @@ import roleText from "./durable-workflow-role-text.json" with { type: "json" };
 export const A11_STOP_COMMAND = roleText.blocker.stopCommand;
 export const BLOCKED_SCOPE_REPLY_COMMAND = "/回复当前阻塞";
 export const EVIDENCE_FORMAL_RECOVERY_COMMAND = "/恢复中断回交";
+export const EVIDENCE_REVERIFICATION_COMMAND = "/复核原取证回执";
+
+export async function reverifyDesktopEvidenceCollection(durable: DesktopDurableWorkflow, projectRoot: string,
+  isCurrent: () => boolean): Promise<DurableResult<true>> {
+  const unavailable = () => durableFailure("evidence-collection-reverification-unavailable", "当前项目没有唯一可复核的 A11 原取证回交。");
+  if (!isCurrent()) return unavailable();
+  const store = await durable.store();
+  const available = (await store.listProjections(projectRoot)).filter(view => view.projectRoot === projectRoot
+    && view.status === "waiting" && view.engine === "healthy" && view.action === "operations-implementation"
+    && (view.evidenceCollectionReverification || view.evidenceAudit?.state === "blocked"
+      && (view.blockedRouting?.evidenceAuditKey || view.documentRevision && view.documentRevision.status !== "resumed")));
+  if (available.length !== 1 || !isCurrent()) return unavailable();
+  const view = available[0]!;
+  const revision = view.documentRevision;
+  if (revision && revision.status !== "resumed") return durableFailure("evidence-collection-reverification-revision-pending",
+    "当前正式修订仍待处理（" + (revision.candidate?.path ?? revision.path) + "）。请沿原审批处理，随后按已签发标准复核。");
+  const initial = view.evidenceCollectionReverification;
+  if (!initial) return unavailable();
+  const binding = view.blockedRouting?.binding;
+  const current = () => {
+    const live = store.lookup(view.ref);
+    const proof = live?.evidenceCollectionReverification;
+    const scope = live?.blockedRouting?.binding;
+    return isCurrent() && live?.projectRoot === projectRoot && live.status === "waiting" && live.engine === "healthy"
+      && live.action === view.action && live.stepId === view.stepId && live.attempt === view.attempt
+      && (!live.documentRevision || live.documentRevision.status === "resumed")
+      && proof?.key === initial.key && proof.reportKey === initial.reportKey && workflowTaskBindingMatches(proof.task, initial.task)
+      && (proof.state === "recorded" || !!binding && scope?.requestId === binding.requestId
+        && scope.digest === binding.digest && scope.generation === binding.generation);
+  };
+  if (!current()) return unavailable();
+  if (initial.state === "eligible") {
+    const { task, basis, reportKey, key } = initial;
+    const result = await store.reverifyEvidenceCollection(view.ref, { task, basis, reportKey, key }, current);
+    if (!result.ok) return result;
+    if (result.value.state === "ignored") return unavailable();
+  }
+  durable.activate();
+  return { ok: true, value: true };
+}
 
 export async function requestDesktopEvidenceFormalRecovery(input: {
   durable: DesktopDurableWorkflow;
@@ -660,6 +700,11 @@ export function evidenceReviewOnlyExplanation(scope: NonNullable<DurableProjecti
   ].join("\n");
 }
 
+function evidenceReverificationKey(view: DurableProjection): string | undefined {
+  const review = view.evidenceCollectionReverification;
+  return review?.state === "recorded" ? review.key : undefined;
+}
+
 function evidenceScopePreview(view: DurableProjection, scope: NonNullable<DurableProjection["blockedRouting"]>, t: MainTranslate): string {
   const audit = view.evidenceAudit;
   if (!audit) return "";
@@ -667,12 +712,20 @@ function evidenceScopePreview(view: DurableProjection, scope: NonNullable<Durabl
   const proposed = scope.evidenceCompromise;
   const originalOwner = scope.evidenceRework;
   const review = evidenceReviewOnlyExplanation(scope);
+  const reverified = evidenceReverificationKey(view) ? audit.records.filter(record => record.reusedCollection) : undefined;
   return [
     "",
     t("main.durableWorkflow.blocker.auditEvidenceMissing", {
       generation: audit.basis.generation,
       requirements: audit.missing.map(item => `${item.requirementId}（${item.reason}）`).join("、"),
     }),
+    ...(reverified ? [
+      "现有复核引用 " + reverified.length + " 条历史证据，各条保留其来源和实际执行。",
+      ...reverified.map(record => [record.requirementId, record.behavior ?? record.case, record.sourceId,
+        record.sourceTask && record.sourceTask.roleId + " #" + record.sourceTask.taskId,
+        record.commandReceipt && JSON.stringify(record.commandReceipt.argv) + "，退出 " + record.commandReceipt.exitCode,
+        record.commandReceipt?.receipt.sha256].filter(Boolean).join(" · ")),
+    ] : []),
     ...(sources ? [t("main.durableWorkflow.blocker.equivalentEvidenceRoute", { roleId: String(scope.evidenceRoute?.roleId), sources })] : []),
     ...(originalOwner ? [roleText.dispatch.evidenceOriginalOwnerRepair + " " + originalOwner.ownerTask.roleId + " #" + originalOwner.ownerTask.taskId,
       originalOwner.paths.join("、"), originalOwner.reason] : []),
@@ -722,7 +775,8 @@ export async function presentBlockedScopeCard(input: {
   const { projectRoot, ref } = view;
   const binding = wait ? replyBinding! : scope.binding;
   const { requestId, digest, generation } = binding;
-  const transportId = afterReply ? `${requestId}:options-after-reply` : requestId;
+  const reverified = scope.evidenceAuditKey ? evidenceReverificationKey(view) : undefined;
+  const transportId = (afterReply ? `${requestId}:options-after-reply` : requestId) + (reverified ? ":evidence-reverified:" + reverified : "");
   let registered = cards.get(durable);
   if (!registered) {
     registered = new Map();
@@ -742,6 +796,7 @@ export async function presentBlockedScopeCard(input: {
       const live = store.lookup(ref);
       const liveScope = live?.blockedRouting;
       return live?.status === "waiting" && live.engine === "healthy" && live.stepId === view.stepId && live.attempt === view.attempt
+        && (!scope.evidenceAuditKey || evidenceReverificationKey(live) === reverified)
         && liveScope?.kind === "scope-change" && liveScope.binding.requestId === scope.binding.requestId
         && liveScope.binding.digest === scope.binding.digest && liveScope.binding.generation === scope.binding.generation
         && liveScope.governanceDigest === scope.governanceDigest
@@ -827,7 +882,8 @@ export async function presentBlockedScopeCard(input: {
           }) : "",
         }) + (wait ? "\n原处置：保留原标准并等待。" : "") + replyHint;
       }
-      if (evidence) return basis + evidenceScopePreview(view, scope, t) + replyHint;
+      if (evidence) return basis + evidenceScopePreview(view, scope, t) + replyHint
+        + (view.evidenceCollectionReverification?.state === "eligible" ? "\n可在当前项目幕僚输入框单独输入 " + EVIDENCE_REVERIFICATION_COMMAND + "。" : "");
       return basis + t(scope.options.some(option => option.id === "revise")
         ? "main.durableWorkflow.blocker.requestRevisionNextAction" : "main.durableWorkflow.blocker.originalRevisionEntryUnavailable") + replyHint;
     };
@@ -835,7 +891,10 @@ export async function presentBlockedScopeCard(input: {
       description: "只发送一段给当前责任方的话，将回复原文写入 reason。" };
     const request: CustomerInputRequest = { kind: "choice", cardKind: BLOCKED_SCOPE_CARD_KIND, application: true, sourceRoleId: "application",
       flowId: view.flowId, title: title(mainT),
-      question: preparation ? workspacePreparationSummary(view) ?? scope.reason : mainT("main.durableWorkflow.blocker.decisionRequired", { reason: scope.reason }),
+      question: reverified && evidence ? evidence.missing.length
+        ? "原取证回执已按当前签发标准复核，仍有 " + evidence.missing.length + " 项待处理。"
+        : "原取证回执已按当前签发标准复核，请沿原取证流程核对收口。"
+        : preparation ? workspacePreparationSummary(view) ?? scope.reason : mainT("main.durableWorkflow.blocker.decisionRequired", { reason: scope.reason }),
       preview: preview(mainT),
       options: [...options.map(option => ({ id: option.id, label: option.label, description: option.impact })),
         ...(replyBinding ? [replyOption] : [])] };
@@ -852,7 +911,7 @@ export async function presentBlockedScopeCard(input: {
           if (!await materialsCurrent()) throw new Error(roleText.blocker.decisionEvidenceChanged);
           const documents = assessment ? [scope.document, assessment.reportDocument] : [scope.document];
           return { baseDigest: digest, isCurrent: materialsCurrent, evidenceRefs: documents.map(file => ({ ...file, snapshotId: digest })),
-            context: JSON.stringify({ reason: scope.reason, origin: scope.origin, preview: preview(workflowDecisionT),
+            context: JSON.stringify({ reason: reverified ? request.question : scope.reason, origin: scope.origin, preview: preview(workflowDecisionT),
               options: replyBinding && !evidenceReviewOnly ? [...options, replyOption] : options,
               ...(evidenceReviewOnly ? { guidance: roleText.dispatch.evidenceReviewOnlyDelegatedGuidance } : {}) }) };
         },

@@ -293,6 +293,7 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
     prepareEvidenceAudit: service.prepareEvidenceAudit.bind(service),
     dispatchEvidenceCollection: service.dispatchEvidenceCollection.bind(service),
     recordEvidenceCollection: service.recordEvidenceCollection.bind(service),
+    reverifyEvidenceCollection: service.reverifyEvidenceCollection.bind(service),
     requestEvidenceFormalRecovery: service.requestEvidenceFormalRecovery.bind(service),
     verifyEvidenceFormalRecovery: service.verifyEvidenceFormalRecovery.bind(service),
     rejectEvidenceCollectionReport: service.rejectEvidenceCollectionReport.bind(service),

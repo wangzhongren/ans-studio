@@ -9,7 +9,7 @@ import { A11_ISOLATED_RETEST_OPTION, BLOCKED_SCOPE_REPLY_OPTION, createCustomerI
   type DesktopCustomerInputFn, type DurableCustomerAnswer, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
 import { closeDocumentRevisionCard, isDocumentRevisionTurn, presentDocumentRevisionCard } from "../../app/desktop/durable-document-revision.ts";
 import { desktopEvidenceHandbackReportValidator, diagnoseCollectionEvidence, readCollectionEvidence } from "../../app/desktop/durable-acceptance-workspace.ts";
-import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopEvidenceFormalReportValidator, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, openWorkflowBlockedScopeReply, preflightDesktopA11RetestDelivery, presentBlockedScopeCard, requestDesktopEvidenceFormalRecovery,
+import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopEvidenceFormalReportValidator, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, openWorkflowBlockedScopeReply, preflightDesktopA11RetestDelivery, presentBlockedScopeCard, requestDesktopEvidenceFormalRecovery, reverifyDesktopEvidenceCollection,
   verificationAssessmentPrompt, verificationStandardPrompt } from "../../app/desktop/durable-blocked-routing.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, DesktopDurableWorkflow, durableHash, durableTaskId, recordWorkflowNotice } from "../../app/desktop/durable-workflow.ts";
 import { closeDesktopGraphCard, evidenceCollectionHandbackDelivery, evidenceCollectionPrompt, evidenceRevisionDispositionKey, evidenceRouteDelivery, nextOperationsDelivery, pendingDeliveryBlocksQueue, prepareDesktopGraphCard, requestOperationsChild,
@@ -2255,6 +2255,17 @@ test("the operator shell hook refuses foreground and background commands only fo
   for (const entry of ["run_shell", "start_background_task"] as const) {
     assert.equal(hook({ ...request, roleId: verifier.roleId, entry }).kind, "deny");
   }
+  const reviewKey = "evidence-collection-revalidated:recorded-fact";
+  durable.registerDelivery(projectRoot, "reverified-close", { ...registered, recoveryDispositionKey: reviewKey,
+    intent: { ...registered.intent, key: "model:a11-wake:original-collector:accepted-report:reverified:" + reviewKey } });
+  live = { ...live, roleId: task.roleId, assignedTaskId: task.taskId,
+    origins: { running: { ...origin, clientMessageId: "reverified-close", taskId: task.taskId } } } as LiveSession;
+  for (const entry of ["run_shell", "start_background_task"] as const) assert.equal(hook({ ...request, entry }).kind, "deny");
+  const progress = "a11-progress:original-collector:evidence-collection-closed:original-collector:report:current";
+  durable.registerDelivery(projectRoot, "reverified-progress", { ...registered, recoveryDispositionKey: progress,
+    intent: { ...registered.intent, key: "model:" + progress } });
+  live!.origins.running!.clientMessageId = "reverified-progress";
+  for (const entry of ["run_shell", "start_background_task"] as const) assert.equal(hook({ ...request, entry }).kind, "deny");
   live = undefined;
   assert.deepEqual(hook({ ...request, entry: "start_background_task" }), { kind: "pass" });
 });
@@ -2364,6 +2375,172 @@ test("A12b scope choice waits for its report and opens only the approved A11 gov
     assert.deepEqual(dispatched, [{ taskId: parentTask.taskId, operation: `a11-scope-revise:${scope.binding.requestId}` }]);
   } finally {
     closeBlockedScopeCard(durable, root);
+  }
+});
+
+test("reverification preserves an open revision and refreshes only the exact current chief gap card", async t => {
+  const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "ans-current-evidence-reverification-"));
+  t.after(() => fs.rm(projectRoot, { recursive: true, force: true }));
+  const ref = { projectId: "local-game", instanceId: "dw-a11-reverify", definitionId: "path-a", definitionVersion: 11,
+    definitionDigest: "d".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const parent: DurableTaskBinding = { taskId: "original-ops", roleId: "convener", parentTaskId: ref.instanceId,
+    stage: "A11", stageAttempt: 2, executionAttempt: 1 };
+  const task = { ...parent, taskId: "original-collector", roleId: "acceptance-evidence-collector", parentTaskId: parent.taskId };
+  const basis = { branch: "ans/task/game", candidateOid: "b".repeat(40), generation: 5, approvalDigest: "e".repeat(64),
+    standard: { path: "docs/quality/signed-criteria-v5.md", sha256: "c".repeat(64) } };
+  const review = { key: "actual-reverification", reportKey: "formal-current-report", task, basis };
+  const scope: NonNullable<DurableProjection["blockedRouting"]> = {
+    kind: "scope-change", binding: { requestId: "existing-blocked-card", digest: "f".repeat(64), generation: 5 },
+    origin: { stepId: "implement", entry: 14, attempt: 2, task: parent }, document: basis.standard, candidateOid: basis.candidateOid,
+    governanceDigest: basis.approvalDigest, evidenceAuditKey: "current-audit", reason: "Old per-row estimate",
+    options: [{ id: "wait", label: "等待", impact: "等待核验证据" }],
+  };
+  const audit: NonNullable<DurableProjection["evidenceAudit"]> = { basis, state: "blocked", collector: task, reuseOnly: true,
+    requirements: [], records: [], writePaths: [], missing: [{ requirementId: "AC-4", reason: "Old estimate" }] };
+  const pendingParent: DurablePendingTask = { task: parent, taskId: parent.taskId, roleId: parent.roleId, state: "pending",
+    stepId: "implement", attempt: 2, flowId: "game", capability: "operations-implementation",
+    dispatch: { actor: "application", flowId: "game", text: "Original operations" } };
+  const reportedCollector: DurablePendingTask = { ...pendingParent, taskId: task.taskId, task, roleId: task.roleId, state: "reported",
+    evidenceWorkOrder: { basis: { ...basis, generation: basis.generation - 1 }, task, parentTask: parent, requirementIds: ["AC-4", "AC-15"], writePaths: [] },
+    report: { key: review.reportKey, evidence: { path: "ans-evidence/current-collector", sha256: "1".repeat(64) } } };
+  let live: DurableProjection = { ref, schema: 2, definitionName: "Path A", projectRoot, stepId: "implement", stepName: "A11",
+    action: "operations-implementation", attempt: 2, status: "waiting", engine: "healthy", pendingFacts: 0, metadata: {}, flowId: "game",
+    workflowOwnedDispatch: true, pendingTasks: [pendingParent, reportedCollector], blockedRouting: scope,
+    evidenceAudit: audit, evidenceCollectionReverification: { ...review, state: "eligible" } };
+  live = { ...live, metadata: { runtime: "claude" } };
+  let writes = 0;
+  let activations = 0;
+  let trustedFrame = true;
+  let receiptState: "pending" | "consumed" = "consumed";
+  let formalClose: DurableCapabilityEvent | undefined;
+  const model: DurableEffectRecord[] = [];
+  const store = { lookup: () => live, listProjections: async () => [live],
+    listEffects: () => model,
+    listCapabilityEvents: () => live.evidenceCollectionReverification?.state === "recorded" ? [{
+      receipt: { key: review.key, state: receiptState }, event: { key: review.key, stepId: live.stepId, attempt: live.attempt, flowId: live.flowId,
+        source: { roleId: "host", originId: ref.instanceId, parentTaskId: ref.instanceId },
+        input: { kind: "evidence-collection-revalidated", task, basis, previousKey: "original-registration", reportKey: review.reportKey,
+          records: live.evidenceAudit!.records, missing: live.evidenceAudit!.missing } },
+    }, ...(formalClose ? [{ receipt: { key: formalClose.key, state: "consumed" }, event: formalClose }] : [])] : [],
+    decideBlockedScopeChange() { assert.fail("The stale card may not decide"); },
+    async reverifyEvidenceCollection(receivedRef: typeof ref, input: typeof review, isCurrent: () => boolean) {
+      assert.deepEqual([receivedRef, input], [ref, review]);
+      assert.equal(isCurrent(), true);
+      writes++;
+      live = { ...live, evidenceCollectionReverification: { ...review, state: "recorded" }, evidenceAudit: { ...audit,
+        records: [{ id: "current-reused-case", requirementId: "AC-4", source: "task-command", sourceId: "original-execution",
+          case: "实际敌人用例", reusedCollection: { key: "original-approved-collection", recordId: "prior-case" },
+          commandReceipt: { argv: ["node", "--test", "src/enemies.test.js"], exitCode: 0, candidateOid: basis.candidateOid,
+            generation: basis.generation, receipt: { path: "ans-evidence/original", sha256: "a".repeat(64) } },
+          observedAt: "2026-11-30T00:00:00.000Z", outcome: "executed" }],
+        missing: [{ requirementId: "AC-15", reason: "缺核心属主当期回执" }] } };
+      return { ok: true, value: { key: review.key, state: "consumed" } };
+    },
+  };
+  const durable = { store: async () => store, activate: () => { activations++; } } as unknown as DesktopDurableWorkflow;
+  const request = () => reverifyDesktopEvidenceCollection(durable, projectRoot, () => trustedFrame);
+  const cards: OperatorRequestPayload[] = [];
+  const channel = createCustomerInputChannel({ operatorId: "local-customer", presenter: payload => { cards.push(payload); } });
+  const notices: string[] = [];
+  const wakes: Array<{ key: string; text: string }> = [];
+  const stage = new FixedWorkflowStageDispatch({ sessions: new Map(), evidence: {} as never }, { durableDecisionExecutor: () => undefined },
+    { durableWorkflow: durable, customerInput: channel.customerInput,
+      getRegisteredProjectLifecycle: () => ({ selectionId: "current-game" }) } as unknown as SessionManagerDeps, {
+      durableRuntime: () => "claude", emitDeliveryNote: (_root, _runtime, preferred, fallback, summary) => {
+        assert.deepEqual([preferred, fallback], ["chief", "chief"]);
+        if (summary.includes("原回执已复核")) notices.push(summary);
+      },
+      queueDurablePrompt: async (_view, roleId, source, text, runtime, key, taskId, binding, assigned) => {
+        assert.deepEqual([roleId, source, runtime, taskId, binding, assigned], ["convener", "application", "claude", undefined, parent, parent.taskId]);
+        wakes.push({ key, text });
+        model.push({ state: "claimed", token: "unique", intent: { kind: "model-send", key: "model:" + key, stepId: live.stepId, attempt: live.attempt, task: parent } });
+      },
+      materializeDurableTask: async () => assert.fail("Reverification must keep the original collection"),
+    });
+  try {
+    const parked = live;
+    live = { ...live, evidenceCollectionReverification: undefined, blockedRouting: undefined, documentRevision: { id: "another-revision",
+      task: { ...task, stage: "A12a", roleId: "verifier" }, roleId: "verifier", status: "awaiting-approval",
+      path: basis.standard.path, reason: "Independent later proposal", candidate: { path: "docs/quality/pending-criteria-v6.md", sha256: "9".repeat(64) },
+      origin: { stepId: "implement", entry: 14, attempt: 2, taskId: parent.taskId } } };
+    const pending = await request();
+    assert.equal(!pending.ok && pending.code, "evidence-collection-reverification-revision-pending");
+    assert.match(!pending.ok ? pending.message : "", /pending-criteria-v6/);
+    assert.equal(writes, 0);
+    live = parked;
+    trustedFrame = false;
+    assert.equal((await request()).ok, false);
+    trustedFrame = true;
+    await stage.sync.syncBlockedScope(live, "chief", "convener");
+    const before = cards[0]!;
+    assert.match(before.request.preview ?? "", /Old estimate.*\/复核原取证回执/s);
+    assert.equal((await request()).ok, true);
+    const oldDecision = await channel.respondDurable({ id: before.id, decision: { kind: "choice", selected: ["wait"] } }, () => true);
+    assert.equal(oldDecision?.ok, false);
+    assert.equal((await request()).ok, true);
+    assert.equal(writes, 1);
+    assert.equal(activations, 2);
+    await stage.sync.syncBlockedScope(live, "chief", "convener");
+    await stage.sync.syncBlockedScope(live, "chief", "convener");
+    assert.equal(cards.length, 2);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0]!, /尚缺 1 项（AC-15）.*关联 1 条复核证据（AC-4），涉及 1 份原执行回执/);
+    const after = cards[1]!;
+    assert.notEqual(after.id, before.id);
+    assert.match(after.request.preview ?? "", /AC-15（缺核心属主当期回执）/);
+    assert.match(after.request.preview ?? "", /AC-4.*实际敌人用例.*src\/enemies.test.js.*退出 0/);
+    assert.doesNotMatch(after.request.preview ?? "", /Old estimate|Old per-row estimate/);
+    assert.match(notices[0]!, /AC-15 缺核心属主当期回执.*original-execution node --test src\/enemies.test.js，退出 0/s);
+    const detail = await readRoleLog(projectRoot, { roleId: "chief", matchNoticeRef: "evidence-reverified-detail:" + review.key + ":0" });
+    assert.equal(detail.ok && detail.entries[0]?.summary, "AC-15 缺核心属主当期回执");
+
+    live = { ...live, blockedRouting: undefined, evidenceAudit: { ...live.evidenceAudit!, state: "collecting", missing: [],
+      basis: { ...basis, generation: basis.generation + 1 } } };
+    receiptState = "pending";
+    await stage.sync.syncGraphTasks(live, "chief", "convener");
+    assert.equal(wakes.length, 0);
+    receiptState = "consumed";
+    live = { ...live, pendingTasks: [pendingParent, { ...reportedCollector, evidenceWorkOrder: { ...reportedCollector.evidenceWorkOrder!, basis } }] };
+    await stage.sync.syncGraphTasks(live, "chief", "convener");
+    assert.equal(wakes.length, 0);
+    live = { ...live, pendingTasks: [pendingParent, reportedCollector] };
+    const expectedKey = "a11-wake:" + task.taskId + ":" + review.reportKey + ":reverified:" + review.key;
+    model.push({ state: "not-started", token: "retry-before-run", intent: { kind: "model-send", key: "model:" + expectedKey,
+      stepId: live.stepId, attempt: live.attempt, task: parent } });
+    await stage.sync.syncGraphTasks(live, "chief", "convener");
+    assert.equal(wakes.length, 1);
+    assert.equal(wakes[0]?.key, expectedKey);
+    assert.equal(evidenceRevisionDispositionKey(live, expectedKey, parent), review.key);
+    assert.equal(evidenceRevisionDispositionKey(live, expectedKey, task), undefined);
+    assert.match(wakes[0]?.text ?? "", /close_created_task.*accepted.*结束本回合.*不运行命令或后台任务、不重跑测试/s);
+    await stage.sync.syncGraphTasks(live, "chief", "convener");
+    assert.equal(wakes.length, 1);
+    const closeKey = "evidence-collection-closed:" + task.taskId + ":" + review.reportKey;
+    const progress = "a11-progress:" + task.taskId + ":" + closeKey;
+    live = { ...live, pendingTasks: [pendingParent, { ...reportedCollector, state: "accepted", outcome: "accepted" }],
+      evidenceAudit: { ...live.evidenceAudit!, state: "ready" } };
+    await stage.sync.syncGraphTasks(live, "chief", "convener");
+    assert.equal(wakes.length, 1, "Accepted projection without a consumed close receipt cannot send");
+    formalClose = { key: closeKey, stepId: live.stepId, attempt: live.attempt, flowId: live.flowId!,
+      source: { roleId: parent.roleId, originId: "actual-close-turn", parentTaskId: parent.taskId },
+      input: { kind: "evidence-collection-closed", task, parentTask: parent, reportKey: review.reportKey,
+        outcome: "accepted", basis: live.evidenceAudit!.basis } };
+    await stage.sync.syncGraphTasks(live, "chief", "convener");
+    assert.equal(wakes.length, 1, "Close receipt without a matching original role ACK cannot send");
+    const closeSend = model.find(row => row.intent.key === "model:" + expectedKey && row.state === "claimed")!;
+    closeSend.state = "succeeded";
+    closeSend.result = { key: closeSend.intent.key, token: closeSend.token, outcome: "succeeded",
+      evidence: "original operator runtime ACK", result: { turnId: "actual-close-turn" } };
+    await stage.sync.syncGraphTasks(live, "chief", "convener");
+    assert.equal(wakes.length, 2);
+    assert.equal(wakes[1]?.key, progress);
+    assert.equal(evidenceRevisionDispositionKey(live, progress, parent), progress);
+    assert.match(wakes[1]?.text ?? "", /submit_report.*不运行命令或后台任务、不重跑测试/s);
+    assert.doesNotMatch(wakes[1]?.text ?? "", /close_created_task/);
+    await stage.sync.syncGraphTasks(live, "chief", "convener");
+    assert.equal(wakes.length, 2);
+  } finally {
+    closeBlockedScopeCard(durable, projectRoot);
   }
 });
 

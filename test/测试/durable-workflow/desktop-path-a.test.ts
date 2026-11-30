@@ -191,6 +191,8 @@ const evidenceDispositionMissingPath = "src/evidence/release-index.md";
 const evidenceDispositionMissingIds = ["AC-13", "AC-15", "AC-16"] as const;
 const formalEvidenceRecoveryPrompt = "这是原取证工单的正式回交恢复。";
 const formalEvidenceRecoverySummary = "Recovered the formal report on the current signed basis and listed each unresolved requirement.";
+const receiptReuseRequest = "/复核原取证回执";
+const receiptReuseReport = "The current signed standard can only use the exact cases in the original same-candidate receipts.";
 const revisionFormatPrompt = "这是同一修订工单的一次格式重提。";
 const revisionLengthPrompt = "这是原修订仅有的一次行为字段长度重提。";
 const revisionReceiptObligation = "若取证方取得核心属主当期回执 ID，应在 receipts.json 引用并补核";
@@ -1206,14 +1208,18 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const isolatedRetest = checkpoint === "workflow-owned-v11-a11-isolated-retest";
   const evidenceDisposition = checkpoint === "workflow-owned-v11-evidence-disposition-refresh";
   const formalEvidenceRecovery = evidenceDisposition && process.env.ANS_AFR_NATIVE_REPORT_RECOVERY === "1";
+  const receiptReuse = evidenceDisposition && process.env.ANS_RRV_NATIVE_RECEIPT_REUSE === "1";
   const revisionReturnCorrection = evidenceDisposition && process.env.ANS_DRC_NATIVE_RETURN_CORRECTION === "1";
   const revisionBehaviorLength = evidenceDisposition && process.env.ANS_RBL_NATIVE_BEHAVIOR_LENGTH === "1";
   const blockedWorkflowRecovery = checkpoint === "workflow-owned-v11-blocked-workflow-recovery" || evidenceDisposition;
   const evidenceHandback = checkpoint === "workflow-owned-v11-evidence-handback-repair" || blockedWorkflowRecovery;
   let recoveryCandidate = false;
   let dispositionCandidate = false;
+  let receiptReuseCandidate = !receiptReuse;
   const recoveryLegacyResources = blockedWorkflowRecovery ? process.env.ANS_BWR_LEGACY_RESOURCES : undefined;
   const dispositionLegacyResources = evidenceDisposition ? process.env.ANS_EVD_LEGACY_RESOURCES : undefined;
+  const receiptReuseBaseline = receiptReuse ? process.env.ANS_RRV_LEGACY_RESOURCES : undefined;
+  if (receiptReuse) assert.ok(receiptReuseBaseline, "Set ANS_RRV_LEGACY_RESOURCES to the exact pre-reuse Windows source resources");
   const modelRuntime = isolatedRetest ? "claude" : "pi";
   const commandlessEvidence = checkpoint === "workflow-owned-v11-commandless-evidence" || isolatedRetest || evidenceHandback;
   const issueCommandless = commandlessEvidence || freeReply;
@@ -1522,7 +1528,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     acceptanceGuard: checkpoint === "acceptance-guard", inheritedStage: checkpoint === "direct-a2-binding" ? "A2" : checkpoint === "intent-reopen" ? "A1" : undefined,
     direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17, r17Mode,
     freeReply, commandlessEvidence, issueCommandless, isolatedRetest, evidenceHandback, evidenceDisposition, revisionBehaviorLength, formalEvidenceRecovery,
-    revisionReturnCorrection,
+    revisionReturnCorrection, receiptReuse,
     blockedWorkflowRecovery: blockedWorkflowRecovery ? { candidate: () => recoveryCandidate } : undefined,
     evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA, assessmentEvidence,
     groupedProposal, groupedRevision, standardRework, standardReworkExhausted,
@@ -1746,7 +1752,8 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     await whileStopped?.();
     handle = await app(f, scenario.model, log, { ...shellOptions,
       bundleResources: !recoveryCandidate ? recoveryLegacyResources ?? frozenPresetResources
-        : !dispositionCandidate ? dispositionLegacyResources ?? frozenPresetResources : frozenPresetResources,
+        : !dispositionCandidate ? dispositionLegacyResources ?? frozenPresetResources
+          : !receiptReuseCandidate ? receiptReuseBaseline : frozenPresetResources,
       modelRuntime, ...(standardRework || freeReply || isolatedRetest || evidenceHandback ? { pauseProjection } : {}),
       initialJudgeSwitches: { decision: delegate, approval: automaticShell } });
     scenario.bind(handle);
@@ -3181,6 +3188,27 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         }
       }
       assert.deepEqual(await readFile(path.join(f.root, original.order.basis.standard.path)), originalStandard);
+      const requestReceiptReuse = (fromMain: boolean, projectRoot = f.root) => handle.desktop.sendSession({
+        text: receiptReuseRequest, target: { projectRoot, roleId: "chief", runtime: modelRuntime },
+      }, () => fromMain);
+      if (receiptReuse) {
+        const awaitingApproval = (await readCurrent()).documentRevision;
+        assert.equal(awaitingApproval?.status, "awaiting-approval");
+        await reopen(() => { receiptReuseCandidate = true; });
+        store = await handle.durable.store();
+        await until("the frozen candidate sees an active workflow and the pending independent revision", async () => {
+          const current = await readCurrent();
+          if (current.engine === "healthy" && current.documentRevision?.status === "awaiting-approval") return current;
+        }, scenario.model.errors);
+        const premature = await requestReceiptReuse(true);
+        assert.equal(premature.ok, false, JSON.stringify(premature));
+        assert.match(premature.error ?? "", /正式修订仍待处理/);
+        assert.equal((await readCurrent()).evidenceCollectionReverification?.state, undefined);
+        assert.deepEqual((await readCurrent()).documentRevision, awaitingApproval);
+        await reopen(() => { receiptReuseCandidate = false; });
+        store = await handle.durable.store();
+        assert.equal((await cardOf("document-revision")).id, revision.id);
+      }
       assert.equal((await handle.respond(revision.id, "approve-document-revision", () => false)).ok, false);
       assert.equal((await handle.respond(revision.id, "approve-document-revision", () => true)).ok, true);
       const approved = await until("the actual original document approval is durably accepted", async () => {
@@ -3212,7 +3240,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         assert.equal(sha256(submitted), digest);
         log("rbl-one-specialized-format-delivery-and-original-approval", { revision: approved.documentRevision, effects, digest });
       }
-      assert.deepEqual(preservedFacts(), oldFacts);
+      if (!receiptReuse) assert.deepEqual(preservedFacts(), oldFacts);
       assert.deepEqual(store.listEffects(originalBlock.ref, "model-send").filter(row => row.intent.key === replied.reply.effectKey), [oldEffect]);
       assert.equal(approvals.length, approvedExecutions);
       assert.equal((sqliteSnapshot(f, instanceId).fact ?? []).filter(row => String(row.business_key).startsWith("evidence-execution:")).length, 4);
@@ -3223,6 +3251,190 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       recovery.verifyOldHistory();
       log("evd-current-mixed-evidence-refresh-reaches-original-formal-approval", { disposition, revision, approved, restarted,
         priorGit, preservedFacts: preservedFacts(), approvals: approvedExecutions });
+      if (receiptReuse) {
+        const persisted = preservedFacts();
+        const oldCardFact = "evidence-audit-blocked:" + originalBlock.blockedRouting.evidenceAuditKey;
+        assert.equal(persisted?.length, oldFacts?.length);
+        for (const row of oldFacts ?? []) {
+          const live = persisted?.find(item => item.business_key === row.business_key);
+          if (row.business_key !== oldCardFact) assert.deepEqual(live, row);
+          else {
+            assert.ok(live && (live.state === row.state || row.state === "pending" && live.state === "consumed"));
+            assert.deepEqual([live.id, live.instance_id, JSON.parse(String(live.data)).fact], [row.id, row.instance_id, JSON.parse(String(row.data)).fact]);
+          }
+        }
+        const originalExecutionBytes = (digest: string) => businessDb(f, db => db.prepare("SELECT content FROM evidence WHERE instance_id=? AND digest=?")
+          .get(instanceId, digest)?.content);
+        const priorExecutionRows = (sqliteSnapshot(f, instanceId).fact ?? []).filter(row => original.receiptIds.includes(String(row.business_key)));
+        assert.equal(priorExecutionRows.length, 4);
+        const priorReceipts = store.listCapabilityEvents(originalBlock.ref).flatMap(row => {
+          const input = row.event.input;
+          if (input.kind !== "evidence-execution-recorded" || !original.receiptIds.includes(row.event.key)) return [];
+          assert.deepEqual(input.basis, original.order.basis);
+          assert.deepEqual(input.task, original.order.task);
+          assert.equal(input.turnId, original.turnId);
+          assert.equal(input.exitCode, 0);
+          const evidence = originalExecutionBytes(input.receipt.sha256);
+          assert.ok(evidence instanceof Uint8Array);
+          assert.equal(sha256(Buffer.from(evidence)), input.receipt.sha256);
+          return [{ key: row.event.key, receipt: input.receipt, argv: input.argv, sha256: sha256(Buffer.from(evidence)) }];
+        });
+        assert.equal(priorReceipts.length, 4);
+        const compromiseKey = `blocked-scope-decided:${disposition.card.id}`;
+        const historicalCompromise = () => store.listCapabilityEvents(originalBlock.ref).find(row => row.event.key === compromiseKey);
+        const priorCompromise = historicalCompromise();
+        assert.ok(priorCompromise?.event.input.kind === "blocked-scope-decided");
+        assert.equal(priorCompromise.event.input.decision.option, "compromise");
+        const preUpgrade = await until("the previous release records the current formal report with the old cases still missing", async () => {
+          const current = await readCurrent();
+          const audit = current.evidenceAudit;
+          const task = audit?.collector;
+          const registered = task && store.listCapabilityEvents(originalBlock.ref).find(row => row.receipt.state === "consumed"
+            && row.event.input.kind === "evidence-collection-recorded" && row.event.input.task.taskId === task.taskId);
+          const scope = current.blockedRouting;
+          if (current.documentRevision?.status === "resumed" && audit && task && registered?.event.input.kind === "evidence-collection-recorded"
+            && scope?.evidenceAuditKey) return { audit, task, scope, registered: registered.event.input };
+        }, scenario.model.errors);
+        assert.ok(preUpgrade.audit.missing.some(item => item.requirementId === "AC-2"));
+        assert.equal(preUpgrade.audit.records.some(row => row.source === "task-command"), false);
+        assert.equal(preUpgrade.audit.basis.standard.sha256, approved.documentRevision.candidate?.sha256);
+        const priorDapr = await daprdListener(f);
+        assert.ok(priorDapr);
+        const restored = await reopen(() => { receiptReuseCandidate = true; });
+        assert.notEqual(restored.pid, priorDapr.pid);
+        store = await handle.durable.store();
+        const eligible = await until("a current formal collector report stands on the truly approved revision", async () => {
+          const current = await readCurrent();
+          const review = current.evidenceCollectionReverification;
+          if (review?.state === "eligible" && current.evidenceAudit && current.documentRevision?.status === "resumed") return { review, current, audit: current.evidenceAudit };
+        }, scenario.model.errors);
+        const approval = eligible.current.documentRevision?.approval;
+        assert.deepEqual(approval, approved.documentRevision.approval);
+        assert.equal(eligible.review.basis.candidateOid, priorGit.candidate);
+        assert.equal(eligible.review.basis.standard.sha256, approved.documentRevision.candidate?.sha256);
+        assert.notEqual(eligible.review.basis.standard.sha256, original.order.basis.standard.sha256);
+        assert.notEqual(eligible.review.task.taskId, original.order.task.taskId);
+        assert.equal(eligible.review.task.roleId, DEFAULT_EVIDENCE_COLLECTOR);
+        assert.deepEqual(eligible.review.task, preUpgrade.task);
+        assert.equal(eligible.review.reportKey, preUpgrade.registered.reportKey);
+        assert.ok(eligible.audit.missing.some(item => item.requirementId === "AC-2"));
+        const currentSignedPath = path.join(f.root, eligible.review.basis.standard.path);
+        const currentSigned = await readFile(currentSignedPath);
+        assert.equal(sha256(currentSigned), eligible.review.basis.standard.sha256);
+        const reviewedReceipts = () => store.listCapabilityEvents(originalBlock.ref).filter(row =>
+          row.event.input.kind === "evidence-collection-revalidated");
+        const implementationTasks = async () => (await readTaskState(f.root)).events.filter(event =>
+          event.kind === "task.created" && event.stage === "A11" && event.to === "worker");
+        const previousImplementation = await implementationTasks();
+        assert.deepEqual(reviewedReceipts(), []);
+        assert.equal((await requestReceiptReuse(false)).ok, false);
+        assert.equal((await requestReceiptReuse(true, path.join(f.directory, "unselected-receipt-reuse"))).ok, false);
+        for (const stale of [
+          { ...eligible.review, basis: original.order.basis },
+          { ...eligible.review, task: original.order.task },
+          { ...eligible.review, reportKey: `unsourced:${eligible.review.reportKey}` },
+        ]) assert.equal((await store.reverifyEvidenceCollection(originalBlock.ref, stale, () => true)).ok, false);
+        assert.deepEqual(reviewedReceipts(), []);
+        const formal = store.listCapabilityEvents(originalBlock.ref).find(row => row.event.key === eligible.review.reportKey);
+        assert.ok(formal?.event.input.kind === "task-report");
+        assert.deepEqual(formal.event.input.task, eligible.review.task);
+        const duplicate = await Promise.all([requestReceiptReuse(true), requestReceiptReuse(true)]);
+        assert.ok(duplicate.some(result => result.ok), JSON.stringify(duplicate));
+        const revalidated = await until("the released receipt review is actually recorded only once", async () => {
+          const current = await readCurrent();
+          const rows = reviewedReceipts();
+          if (current.evidenceCollectionReverification?.state === "recorded" && current.evidenceAudit
+            && rows.length === 1 && rows[0]?.receipt.state === "consumed") return { current, audit: current.evidenceAudit, record: rows[0] };
+        }, scenario.model.errors);
+        assert.equal(revalidated.current.evidenceCollectionReverification?.key, eligible.review.key);
+        assert.deepEqual([revalidated.current.stepId, revalidated.current.attempt], [eligible.current.stepId, eligible.current.attempt]);
+        assert.equal(revalidated.record.event.input.kind, "evidence-collection-revalidated");
+        assert.equal(revalidated.record.event.input.reportKey, eligible.review.reportKey);
+        assert.deepEqual(revalidated.record.event.input.task, eligible.review.task);
+        const accepted = revalidated.audit.records.filter(row => row.requirementId === "AC-2" && row.source === "task-command");
+        assert.equal(accepted.length, 1);
+        assert.equal(accepted[0]!.case, approvedThresholdCase);
+        for (const row of accepted) {
+          const originalReceipt = priorReceipts.find(receipt => receipt.key === row.sourceId);
+          assert.ok(originalReceipt && row.reusedCollection && row.commandReceipt);
+          assert.deepEqual(row.sourceTask, original.order.task);
+          assert.deepEqual(row.commandReceipt.receipt, originalReceipt.receipt);
+          assert.deepEqual(row.commandReceipt.argv, originalReceipt.argv);
+          assert.equal(row.commandReceipt.executionGeneration, original.order.basis.generation);
+          assert.deepEqual(row.commandReceipt.executionStandard, original.order.basis.standard);
+        }
+        assert.deepEqual([...new Set(revalidated.audit.missing.map(item => item.requirementId))].sort(), [...evidenceDispositionMissingIds]);
+        assert.equal(revalidated.audit.state, "blocked");
+        const noticeRef = `workflow-exception:${instanceId}:${revalidated.current.stepId}:${revalidated.current.attempt}:evidence-reverified:${eligible.review.key}`;
+        const notice = await until("the actual Chief role activity stream records the remaining gaps", async () => {
+          const result = await readRoleLog(f.root, { roleId: "chief", matchNoticeRef: noticeRef, limit: 10 });
+          if (result.ok && result.entries.length > 0) return result.entries;
+        }, scenario.model.errors);
+        assert.equal(notice.length, 1);
+        assert.equal(notice[0]!.kind, "workflow.notice");
+        for (const term of ["AC-2", ...evidenceDispositionMissingIds]) {
+          assert.ok(notice[0]!.summary.includes(term), term);
+        }
+        const detailRefs = Array.from({ length: revalidated.audit.missing.length + 1 }, (_, index) =>
+          `evidence-reverified-detail:${eligible.review.key}:${index}`);
+        const chiefDetails = () => Promise.all(detailRefs.map(matchNoticeRef => readRoleLog(f.root, { roleId: "chief", matchNoticeRef, limit: 10 })));
+        const details = await until("the Chief has actual durable rows for each missing item and the reused execution", async () => {
+          const logs = await chiefDetails();
+          if (logs.every(log => log.ok && log.entries.length === 1)) return logs.map(log => log.entries[0]!);
+        }, scenario.model.errors);
+        for (const [index, missing] of revalidated.audit.missing.entries()) {
+          assert.equal(details[index]!.kind, "workflow.notice");
+          assert.ok(details[index]!.summary.startsWith(`${missing.requirementId} `));
+          assert.ok(details[index]!.summary.includes(missing.reason));
+        }
+        const executionDetail = details.at(-1)!;
+        assert.equal(executionDetail.kind, "workflow.notice");
+        assert.ok(executionDetail.summary.includes(`${accepted[0]!.commandReceipt!.argv.join(" ")}，退出 0`));
+        const gap = await until("the remaining gaps stay on the actual workflow decision card", async () => {
+          const current = await readCurrent();
+          const scope = current.blockedRouting;
+          const card = scope && handle.cards.get(`${scope.binding.requestId}:evidence-reverified:${eligible.review.key}`);
+          if (scope && card?.request.cardKind === "workflow-blocked-scope" && card.request.kind === "choice") {
+            return { scope, cardId: card.id, options: card.request.options, preview: card.request.preview ?? "" };
+          }
+        }, scenario.model.errors);
+        assert.notEqual(gap.scope.binding.requestId, preUpgrade.scope.binding.requestId);
+        assert.notEqual(gap.scope.binding.requestId, disposition.card.id);
+        assert.equal(gap.scope.decision, undefined);
+        assert.ok(gap.options.length > 0);
+        for (const term of [priorGit.candidate, eligible.review.basis.standard.sha256, ...evidenceDispositionMissingIds, ...accepted.map(row => row.sourceId)]) {
+          assert.ok(gap.preview.includes(term), term);
+        }
+        const afterReport = await reopen();
+        assert.notEqual(afterReport.pid, restored.pid);
+        store = await handle.durable.store();
+        await Promise.all([requestReceiptReuse(true), handle.observeNow(instanceId)]);
+        assert.deepEqual(reviewedReceipts(), [revalidated.record]);
+        assert.deepEqual((await readCurrent()).evidenceAudit?.records, revalidated.audit.records);
+        assert.deepEqual((await readRoleLog(f.root, { roleId: "chief", matchNoticeRef: noticeRef, limit: 10 })).entries, notice);
+        assert.deepEqual((await chiefDetails()).flatMap(result => result.entries), details);
+        assert.deepEqual((sqliteSnapshot(f, instanceId).fact ?? []).filter(row => String(row.business_key).startsWith("evidence-execution:")), priorExecutionRows);
+        for (const receipt of priorReceipts) {
+          const evidence = originalExecutionBytes(receipt.sha256);
+          assert.ok(evidence instanceof Uint8Array);
+          assert.equal(sha256(Buffer.from(evidence)), receipt.sha256);
+        }
+        assert.equal(approvals.length, approvedExecutions);
+        assert.deepEqual(await implementationTasks(), previousImplementation);
+        const finalRevision = (await readCurrent()).documentRevision;
+        assert.equal(finalRevision?.id, approved.documentRevision.id);
+        assert.equal(finalRevision?.status, "resumed");
+        assert.deepEqual(finalRevision?.approval, approval);
+        assert.deepEqual(historicalCompromise()?.event, priorCompromise.event);
+        assert.deepEqual(await readFile(currentSignedPath), currentSigned);
+        assert.deepEqual(await readFile(path.join(f.root, original.order.basis.standard.path)), originalStandard);
+        assert.deepEqual(await r16GitSnapshot(f.root), priorGit);
+        assert.equal((await readTaskState(f.root)).events.some(event => event.kind === "task.created" && event.stage === "A12b"), false);
+        log("rrv-native-approved-unchanged-case-and-remaining-gaps-after-restart", { eligible: eligible.review, duplicate, record: revalidated.record,
+          originalReceipts: priorReceipts, accepted, missing: revalidated.audit.missing, notice, details, card: gap.cardId,
+          priorScope: preUpgrade.scope.binding.requestId, priorCompromise: priorCompromise.event.key, pids: [priorDapr.pid, restored.pid, afterReport.pid] });
+        return;
+      }
       if (formalEvidenceRecovery) {
         const originalDelivery = await until("the new evidence work order is acknowledged while its original collector stays live", async () => {
           const current = await readCurrent();
@@ -5355,6 +5567,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
     revisionBehaviorLength?: boolean;
     formalEvidenceRecovery?: boolean;
     revisionReturnCorrection?: boolean;
+    receiptReuse?: boolean;
     blockedWorkflowRecovery?: { candidate(): boolean };
     evidenceCommand?: boolean; evidenceRoute?: boolean; evidenceCompromise?: boolean; customReview?: boolean; legacyFrozenA?: boolean;
     assessmentEvidence?: boolean; groupedProposal?: boolean; groupedRevision?: boolean; standardRework?: boolean; standardReworkExhausted?: boolean;
@@ -7298,6 +7511,22 @@ decisionFields:
     }
     if (interrupt.evidenceAudit && turn.roleId === DEFAULT_EVIDENCE_COLLECTOR) {
       if (interrupt.evidenceDisposition && originalCollection && !turn.text.includes("取证报告格式补交")) {
+        if (interrupt.receiptReuse) {
+          const current = await desktop.durable.find(f.root, instanceId);
+          const audit = current?.evidenceAudit;
+          assert.ok(audit?.collector && turn.turnId);
+          assert.equal(audit.basis.candidateOid, originalCollection.order.basis.candidateOid);
+          assert.notEqual(audit.basis.standard.sha256, originalCollection.order.basis.standard.sha256);
+          assert.equal(audit.reuseOnly, true);
+          if (turn.toolNames.includes("run_shell")) {
+            const denied = await turn.call("run_shell", { command: evidenceCommandArgv.join(" ") });
+            assert.equal(denied.ok, false, denied.message);
+            assert.equal(denied.execution, undefined);
+          }
+          await reportAs(turn, receiptReuseReport, originalCollection.correctEvidence);
+          log("rrv-current-formal-collector-references-the-original-executions", { turnId: turn.turnId, task: audit.collector, basis: audit.basis });
+          return;
+        }
         if (!interrupt.formalEvidenceRecovery) return;
         const view = await desktop.durable.find(f.root, instanceId);
         assert.ok(view?.evidenceAudit?.collector && turn.turnId);

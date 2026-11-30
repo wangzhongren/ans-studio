@@ -362,6 +362,10 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
         assert.deepEqual(unwrap(await service.dispatchEvidenceCollection(ref, dispatch, current)), sent);
         assert.equal((await service.dispatchEvidenceCollection(ref, { ...dispatch, requestId: 'duplicate-different-key' }, current)).ok, false);
         if (scenario === 'evidence') {
+          const reverifiedKey = 'model:a11-wake:' + order!.task.taskId + ':unrecorded-report:reverified:evidence-collection-revalidated:' + digest('not-admitted');
+          const forgedWake = service.claimEffect(ref, { stepId: parent.stepId, attempt: parent.attempt, task: parent.task,
+            kind: 'model-send', key: reverifiedKey, expected: { roleId: parent.roleId, runtime: 'claude', evidenceAuditParentGeneration: '3' } });
+          assert.equal(forgedWake.ok, false, 'reverified close wake requires a consumed current proof with no remaining gaps');
           unwrap(await service.recordEvidenceBlocker(ref, { parentTask: parent.task, originId,
             generation: next.evidenceAudit!.basis.generation, reason: 'Current frozen evidence gap.' }, current));
           const scope = service.lookup(ref)!.blockedRouting!;

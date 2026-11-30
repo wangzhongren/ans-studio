@@ -12,6 +12,7 @@ import type {
   DurableCloseEvidenceCollectionInput, DurableDispatchEvidenceCollectionInput, DurableEvidenceAuditProjection, DurableEvidenceAuditRecord,
   DurableB2EvidenceDecision, DurableEvidenceBlockerInput, DurableEvidenceCollectionArtifact, DurableRecordEvidenceCollectionInput,
   DurableEvidenceCollectionHandback, DurableFailEvidenceCollectionHandbackInput, DurableRejectEvidenceCollectionReportInput,
+  DurableEvidenceCollectionReverification,
   DurableEvidenceFormalRecovery,
   DurableWorkflowRecovery, DurableWorkflowRecoveryCheckpoint,
   DurableA11Disposition, DurableA11GitObservation, DurableA11IsolatedRetestPreflight, DurableStandardRework,
@@ -43,8 +44,8 @@ import { acceptancePreparationEffectIdentity, acceptancePreparationEnabled, acce
   workspaceWasPrepared } from './acceptance-workspace.ts';
 import { a11DispositionProjection, a11IsolatedRetestAvailable, a11ObservationValid, a11RecoveryClaimMatches, a11RecoveryEffectKey, a11RecoveryProof,
   a11ResumeModelKey, blockedRoutingEnabled, blockedRoutingProjection, blockedScopeEvent, blockedScopeReplyFactKey, blockedScopeReplyModelPrefix,
-  blockedScopeReplyRecord, blockedScopeReplyTextValid, cleanRetestObservation, commandClaimMatches, currentVerificationPlan, implementationNodeFiles, implementationTestCommand, implementationTestMatches,
-  implementationWorkOrderMatches, newBlockedScope, newBlockedScopeReply, newEvidenceAuditScope, readCommandObservation, readVerificationPlan, scopeGovernanceDigest,
+  blockedScopeReplyRecord, blockedScopeReplyTextValid, cleanRetestObservation, commandClaimMatches, currentVerificationPlan, historicalNodeTestScope, implementationNodeFiles, implementationTestCommand, implementationTestMatches,
+  implementationWorkOrderMatches, newBlockedScope, newBlockedScopeReply, newEvidenceAuditScope, readCommandObservation, readVerificationPlan, replaceableEvidenceScope, scopeGovernanceDigest,
   unavailableVerification, verificationCapabilitiesValid } from './blocked-routing.ts';
 import { DocumentRevisionService, documentRevisionEnabled, documentRevisionOwner, documentRevisionProjection, effectiveRevisionEvidence,
   revisionParksNode } from './document-revision.ts';
@@ -52,9 +53,9 @@ import { WorkflowStartActivation } from './activation.ts';
 import { capabilities, graphNeedsWrite, workflowTaskRoles } from './capabilities.ts';
 import { acceptedImplementationCoverage, activeAssessmentRetry, admitCapability, applyGraph, assessmentDispositionProjection, assessmentRetryStep, auditCommandReceipt, capabilityEvidence, graphCardDigest, graphTaskId, implementationAggregate,
   evidenceAuditDeliveryPermit, evidenceAuditProjection, implementationChildren, implementationDispatchItems, implementationHead, implementationItems,
-  evidenceCollectionReportSource, evidenceFormalRecoveryFactKey, evidenceFormalRecoveryGrant, evidenceFormalRecoveryProjection, evidenceFormalRecoveryRecorded,
+  evidenceCollectionReportSource, evidenceCollectionReverification, evidenceFormalRecoveryFactKey, evidenceFormalRecoveryGrant, evidenceFormalRecoveryProjection, evidenceFormalRecoveryRecorded,
   evidenceHandbackExecutionKeys, evidenceHandbackFailureKey, evidenceHandbackFor, evidenceHandbackFormalReport, evidenceHandbackKey, recoveryCheckpointMatches, rejectedEvidenceReport,
-  implementationPreparationRepair, missingAuditEvidence, proposalRevisionContext, runtimeReportFromEvidence, sameAuditBasis,
+  implementationPreparationRepair, missingAuditEvidence, previousCollectorReceipt, proposalRevisionContext, runtimeReportFromEvidence, sameAuditBasis,
   standardReworkBasis, standardReworkBudget, standardReworkProjection, validAuditCommandRecords } from './path-a.ts';
 import { graphDocumentRoots, graphImplementationPaths, requiresEffectResolution, takeEffect, settleEffect } from './effects.ts';
 import { acceptancePreparationArchitecture, admitFact, b2EvidenceDecisionProjection, currentProposalDecision, deliveryFor, evidenceRequirementsFromB1, scopeDecisionFor, storedFact } from './facts.ts';
@@ -242,6 +243,7 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
     ? '质检报告已登记，等候幕僚及实际处置。' : undefined;
   const audit = evidenceAuditProjection(ledger, value);
   const evidenceFormalRecovery = audit && evidenceFormalRecoveryProjection(ledger, value, audit);
+  const reverification = evidenceCollectionReverification(ledger, value, audit);
   const blockedWorkflowRecovery = recoveryProjectionFor(ledger, value);
   const evidenceCollectionHandback = audit?.handback ?? value.graph?.tasks.filter(task => task.evidenceWorkOrder
     && (value.status === 'blocked' || value.status === 'waiting' && task.stepId === value.stepId && task.attempt === value.attempt))
@@ -273,6 +275,7 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
     ...(audit ? { evidenceAudit: audit } : {}),
     ...(evidenceCollectionHandback ? { evidenceCollectionHandback } : {}),
     ...(evidenceFormalRecovery ? { evidenceFormalRecovery } : {}),
+    ...(reverification ? { evidenceCollectionReverification: reverification } : {}),
     ...(blockedWorkflowRecovery ? { blockedWorkflowRecovery } : {}),
     ...(b2Evidence ? { b2EvidenceDecision: b2Evidence } : {}),
     ...(documentRevisionEnabled(value) ? { documentRevisionEnabled: true, documentRevision: revision } : {}),
@@ -2175,6 +2178,19 @@ export class DurableWorkflowService {
       if (record.sourceId !== basis.candidateOid) throw new Error('candidate commit drift');
       return;
     }
+    if (record.reusedCollection) {
+      const receipt = auditCommandReceipt(this.#ledger, value, basis, record);
+      if (!receipt || receipt.exitCode !== 0) throw new Error('original collector receipt or current case claim has changed');
+      await this.#capture(value, receipt.receipt);
+      for (const witness of receipt.revalidatedScope ?? []) {
+        await this.#capture(value, witness.receipt);
+        await readCandidateBlob(value.projectRoot, basis.candidateOid, witness.argv[2]!, MaxEvidenceBytes);
+      }
+      for (const path of implementationNodeFiles(receipt.argv) ?? []) {
+        await readCandidateBlob(value.projectRoot, basis.candidateOid, path, MaxEvidenceBytes);
+      }
+      return;
+    }
     const row = this.#ledger.fact(value.ref.instanceId, record.sourceId);
     const source = row?.receipt.state !== 'ignored' && row?.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
     const ref = source?.kind === 'evidence-execution-recorded' && sameAuditBasis(source.basis, basis) && sameTask(record.sourceTask, source.task)
@@ -2345,11 +2361,110 @@ export class DurableWorkflowService {
           }
         }
       }
-      const covered = validAuditCommandRecords(records);
+      const reused = await this.#reusedCollectorRecords(value, audit, pending, input.artifacts);
+      const covered = validAuditCommandRecords([...records, ...reused]);
       const missing = missingAuditEvidence(audit.requirements, covered);
       return this.#submitAuditEvent(value, key, { kind: 'evidence-collection-recorded', task: input.task, reportKey: pending.report.key,
         basis: { ...audit.basis, generation: audit.basis.generation + 1 }, records: covered, missing }, isCurrent);
     } catch { return invalid(); }
+  }
+
+  async #reusedCollectorRecords(value: StoredInstance, audit: DurableEvidenceAuditProjection, collector: DurablePendingTask,
+    artifacts: readonly DurableEvidenceCollectionArtifact[]): Promise<DurableEvidenceAuditRecord[]> {
+    if (activeAction(value) !== 'operations-implementation' || !audit.reuseOnly || !collector.report || revisionParksNode(value)) return [];
+    const prior = this.#ledger.facts(value.ref.instanceId).flatMap(row => row.receipt.state === 'consumed' && row.fact.kind === 'capability-event'
+      && row.fact.event.input.kind === 'evidence-collection-recorded' && row.fact.event.input.basis.generation < audit.basis.generation
+      ? [{ key: row.fact.key, records: row.fact.event.input.records }] : []).reverse();
+    const reused: DurableEvidenceAuditRecord[] = [];
+    for (const requirement of audit.requirements.filter(row => row.source === 'task-command' && row.capability === 'module-shell' && row.behavior)) {
+      const claims = artifacts.filter(artifact => artifact.source === 'task-command' && artifact.path === '' && artifact.case && artifact.receiptId
+        && commandClaimMatches(audit.requirements, requirement, { requirementId: artifact.requirementId, receiptId: artifact.receiptId,
+          case: artifact.case, behavior: artifact.behavior }));
+      if (!claims.length) continue;
+      for (const collection of prior) {
+        const former = collection.records.filter(row => row.source === 'task-command' && row.outcome === 'executed'
+          && row.requirementId === requirement.id && row.case && !row.reusedCollection && (row.behavior === requirement.behavior
+            || historicalNodeTestScope(row.behavior, requirement.behavior, row.sourceTask?.roleId ?? '')));
+        if (!former.length || former.some(row => !claims.some(claim => claim.receiptId === row.sourceId && claim.case === row.case))) continue;
+        const records = former.map((old): DurableEvidenceAuditRecord => ({ ...old,
+          id: digest(stableJson([audit.basis, requirement, collection.key, old.id])), collectionTask: collector.task, behavior: requirement.behavior,
+          collectionReport: collector.report!.evidence, collectionHandback: undefined, reusedCollection: { key: collection.key, recordId: old.id },
+          commandReceipt: undefined,
+        }));
+        const verified = await Promise.all(records.map(async record => {
+          const receipt = previousCollectorReceipt(this.#ledger, value, audit.basis, record);
+          const paths = receipt?.argv[1] === '--test' ? implementationNodeFiles(receipt.argv) : undefined;
+          if (receipt?.exitCode !== 0 || !paths?.length) return;
+          try {
+            const source = await Promise.all(paths.map(path => readCandidateBlob(value.projectRoot, audit.basis.candidateOid, path, MaxEvidenceBytes)));
+            const name = record.case!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const declaration = new RegExp('\\b(?:test|it)\\s*\\(\\s*([\'"`])' + name + '\\1\\s*,', 'u');
+            if (!source.some(bytes => {
+              const text = bytes.toString('utf8');
+              const match = declaration.exec(text);
+              if (!match) return false;
+              const body = text.slice(match.index + match[0].length).split(/\r?\n\s*(?:test|it)\s*\(/u, 1)[0]!;
+              return /\bassert\s*(?:\.[a-z]+)?\s*\(/iu.test(body);
+            })) return;
+            for (const witness of receipt.revalidatedScope ?? []) {
+              if (!paths.includes(witness.argv[2]!)) await readCandidateBlob(value.projectRoot, audit.basis.candidateOid, witness.argv[2]!, MaxEvidenceBytes);
+            }
+            const commandReceipt = auditCommandReceipt(this.#ledger, value, audit.basis, record);
+            return commandReceipt ? { ...record, commandReceipt } : undefined;
+          } catch { return; }
+        }));
+        if (verified.every(row => row !== undefined)) {
+          const cases = new Map<string, DurableEvidenceAuditRecord>();
+          for (const row of verified) {
+            const key = stableJson([row.case, row.commandReceipt?.argv]);
+            if (!cases.has(key)) cases.set(key, row);
+          }
+          reused.push(...cases.values());
+          break;
+        }
+      }
+    }
+    return reused;
+  }
+
+  async reverifyEvidenceCollection(ref: DurableInstanceRef, input: Omit<DurableEvidenceCollectionReverification, 'state'>,
+    isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
+    const invalid = () => fail('evidence-collection-reverification-stale', '复核缺当前签发标准、同一候选、原正式取证回交或当前本人授权。');
+    const value = this.#find(ref);
+    const audit = value && evidenceAuditProjection(this.#ledger, value);
+    const eligible = value && evidenceCollectionReverification(this.#ledger, value, audit);
+    const collector = value?.graph?.tasks.find(row => sameTask(row.task, input.task));
+    if (!value || !audit || !eligible || !collector?.report || !this.#owns(value) || !isCurrent()
+      || eligible.key !== input.key || !equal(eligible.basis, input.basis) || !sameTask(eligible.task, input.task) || eligible.reportKey !== input.reportKey) return invalid();
+    const prior = this.#ledger.fact(ref.instanceId, input.key);
+    if (prior) return ok(prior.receipt);
+    const handback = evidenceHandbackFor(this.#ledger, value, collector);
+    const formal = evidenceFormalRecoveryGrant(this.#ledger, value, collector);
+    const report = evidenceCollectionReportSource(this.#ledger, value, collector, collector.report.evidence, formal?.key ?? handback?.key);
+    if (!report || !await this.#auditMaterialCurrent(value, audit.basis).catch(() => false)) return invalid();
+    const artifacts = (report.evidence ?? []).slice(0, 96).flatMap(item => {
+      try {
+        const row = JSON.parse(item.text) as DurableEvidenceCollectionArtifact;
+        return row?.source === 'task-command' ? [row] : [];
+      } catch { return []; }
+    });
+    const reused = await this.#reusedCollectorRecords(value, audit, collector, artifacts);
+    const all = new Map<string, DurableEvidenceAuditRecord>();
+    for (const row of [...audit.records, ...reused]) {
+      const identity = row.source === 'task-command' ? stableJson([row.requirementId, row.behavior, row.case, row.sourceId]) : row.id;
+      if (!all.has(identity)) all.set(identity, row);
+    }
+    const records = validAuditCommandRecords([...all.values()]);
+    const previousKey = 'evidence-collection-recorded:' + collector.taskId + ':' + input.reportKey;
+    const missing = missingAuditEvidence(audit.requirements, records);
+    const previousScope = replaceableEvidenceScope(value, blockedRoutingProjection(this.#ledger, value), audit.basis, collector.evidenceWorkOrder?.parentTask);
+    const actions = previousScope && missing.length ? await this.#evidenceBlockerActions(value, { ...audit, records, missing }) : undefined;
+    const scope = previousScope && actions ? newEvidenceAuditScope(value, previousScope.origin.task, audit.basis,
+      '已复核原取证回执，仍缺签发证据：' + [...new Set(missing.map(row => row.requirementId))].join('、') + '。', actions, input.key) : undefined;
+    const replacement = previousScope ? { scopeKey: previousScope.evidenceAuditKey, ...(scope ? { scope } : {}) } : undefined;
+    if (!await this.#auditMaterialCurrent(value, audit.basis).catch(() => false)) return invalid();
+    return this.#submitAuditEvent(value, input.key, { kind: 'evidence-collection-revalidated', task: input.task, basis: input.basis,
+      previousKey, reportKey: input.reportKey, records, missing, ...(replacement ? { replacement } : {}) }, isCurrent);
   }
 
   async closeEvidenceCollection(ref: DurableInstanceRef, input: DurableCloseEvidenceCollectionInput,
@@ -2399,8 +2514,11 @@ export class DurableWorkflowService {
     const facts = this.listCapabilityEvents(value.ref).filter(row => row.receipt.state !== 'ignored');
     const resumed = new Set(facts.flatMap(({ event }) => event.input.kind === 'blocked-scope-resumed' && event.input.evidenceAction === 'rework'
       ? [event.input.requestId] : []));
-    const attempted = new Set(facts.flatMap(({ event }) => event.input.kind === 'evidence-audit-blocked'
-      && resumed.has(event.input.scope.binding.requestId) ? event.input.scope.evidenceRework?.paths ?? [] : []));
+    const attempted = new Set(facts.flatMap(({ event }) => {
+      const scope = event.input.kind === 'evidence-audit-blocked' ? event.input.scope
+        : event.input.kind === 'evidence-collection-revalidated' ? event.input.replacement?.scope : undefined;
+      return scope && resumed.has(scope.binding.requestId) ? scope.evidenceRework?.paths ?? [] : [];
+    }));
     for (const requirement of audit.requirements.filter(item => item.source === 'candidate-file'
       && missing.some(gap => gap.requirementId === item.id))) {
       for (const path of requirement.paths ?? []) {
@@ -2465,10 +2583,13 @@ export class DurableWorkflowService {
       const unique = [...new Map(artifacts.map(artifact => [stableJson(artifact), artifact])).values()];
       const unresolved = missingAuditEvidence(audit.requirements, [...audit.records, ...verified]);
       const operations = activeAction(value) === 'operations-implementation';
-      const evidenceRoute = unique.length && (operations || !unresolved.length) && !currentFacts.some(({ event }) => event.kind === 'evidence-audit-blocked'
-        && sameAuditBasis(event.basis, audit.basis) && equal(event.scope.evidenceRoute?.artifacts, unique)
-        && currentFacts.some(row => row.event.kind === 'blocked-scope-resumed' && row.event.evidenceAction === 'route'
-          && row.event.requestId === event.scope.binding.requestId))
+      const evidenceRoute = unique.length && (operations || !unresolved.length) && !currentFacts.some(({ event }) => {
+        const scope = event.kind === 'evidence-audit-blocked' ? event.scope
+          : event.kind === 'evidence-collection-revalidated' ? event.replacement?.scope : undefined;
+        return scope && 'basis' in event && sameAuditBasis(event.basis, audit.basis) && equal(scope.evidenceRoute?.artifacts, unique)
+          && currentFacts.some(row => row.event.kind === 'blocked-scope-resumed' && row.event.evidenceAction === 'route'
+            && row.event.requestId === scope.binding.requestId);
+      })
         ? { roleId: audit.collectorRoleId, artifacts: unique, fromGeneration: audit.basis.generation } : undefined;
       const evidenceRework = operations ? await this.#evidenceFileRework(value, audit, unresolved).catch(() => undefined) : undefined;
       const available = { ...(evidenceRoute ? { evidenceRoute } : {}), ...(evidenceRework ? { evidenceRework } : {}) };
@@ -2544,7 +2665,7 @@ export class DurableWorkflowService {
     const action = activeAction(value);
     if (current?.state === 'blocked' && !current.legacy) {
       const scope = blockedRoutingProjection(this.#ledger, value);
-      if (!scope?.evidenceAuditKey || scope.decision && scope.decision.option !== 'wait') return ok(current);
+      if (!scope?.evidenceAuditKey || scope.evidenceReverificationKey || scope.decision && scope.decision.option !== 'wait') return ok(current);
       const actions = await this.#evidenceBlockerActions(value, current);
       if (equal(actions.evidenceRoute, scope.evidenceRoute) && equal(actions.evidenceCompromise, scope.evidenceCompromise)
         && equal(actions.evidenceRework, scope.evidenceRework)) return ok(current);

@@ -14,7 +14,7 @@ import {
   loadLatestRoster, parseTeamPlan, prepareIntent, readBasisLedger, readTaskState, taskBranchName, taskEvent,
   type CompleteTeamPlanFixedInput, type CompleteTeamPlanFixedResult, type FixedActivateRoleDocumentsDep, type TaskHandback,
 } from "./workflow.ts";
-import type { DurableCapability, DurableCapabilityEvent, DurableDomainOperation, DurableEffectIntent, DurableEffectRecord, DurableEvidenceRef, DurableGraphCard, DurablePendingTask, DurableProjection, DurableResult, DurableReviewPreflight, DurableTaskBinding } from "../../src/model/durable-workflow.ts";
+import type { DurableCapability, DurableCapabilityEvent, DurableDomainOperation, DurableEffectIntent, DurableEffectRecord, DurableEvidenceAuditBasis, DurableEvidenceRef, DurableGraphCard, DurablePendingTask, DurableProjection, DurableResult, DurableReviewPreflight, DurableTaskBinding } from "../../src/model/durable-workflow.ts";
 import { DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX, documentRevisionCorrectionModelKey, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableEvidenceCollectionHandback, type DurableEvidenceFormalRecovery, type DurableProposalDecisionValue } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputMetadata, CustomerInputOutcome, CustomerInputRequest, DispatchReceipt, DispatchTaskPayload, GovernedPackageLockGenerator, ImplementationSelfTestObservation, RuntimeReportSnapshotV1, TaskClosedOutcome, WorkflowDocumentRef, WorkflowStage } from "../../src/model/runtime.ts";
 import { normalizeProposalQuestionSelection } from "../../src/model/runtime.ts";
@@ -118,6 +118,48 @@ export const a11ResumeKey = (key: string): string => `a11-resume:${key}`;
 export const operationsWakeKey = (taskId: string, reportKey: string, reviewGeneration?: number): string =>
   `a11-wake:${taskId}:${reportKey}${reviewGeneration === undefined ? "" : `:review:${reviewGeneration}`}`;
 
+const evidenceReverifiedWakeSuffix = ":reverified:";
+
+function matchingReverifiedEvidenceBasis(actual: DurableEvidenceAuditBasis, recorded: DurableEvidenceAuditBasis): boolean {
+  return actual.candidateOid === recorded.candidateOid && actual.branch === recorded.branch && actual.approvalDigest === recorded.approvalDigest
+    && actual.standard.path === recorded.standard.path && actual.standard.sha256 === recorded.standard.sha256;
+}
+
+export function consumedEvidenceReverification(store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>, view: DurableProjection) {
+  const proof = view.evidenceCollectionReverification;
+  if (proof?.state !== "recorded") return;
+  return store.listCapabilityEvents(view.ref).find(({ event, receipt }) => receipt.state === "consumed"
+    && event.key === proof.key && event.stepId === view.stepId && event.attempt === view.attempt && event.flowId === view.flowId
+    && event.source.roleId === "host" && event.source.originId === view.ref.instanceId && event.source.parentTaskId === view.ref.instanceId
+    && event.input.kind === "evidence-collection-revalidated" && event.input.reportKey === proof.reportKey
+    && event.input.basis.generation === proof.basis.generation && matchingReverifiedEvidenceBasis(event.input.basis, proof.basis)
+    && workflowTaskBindingMatches(event.input.task, proof.task));
+}
+
+export function evidenceReverifiedOperationsWake(view: DurableProjection | undefined, state: "reported" | "accepted" = "reported") {
+  const proof = view?.evidenceCollectionReverification;
+  const audit = view?.evidenceAudit;
+  if (view?.status !== "waiting" || view.engine !== "healthy" || view.action !== "operations-implementation"
+    || !view.workflowOwnedDispatch || !view.flowId || view.blockedRouting || view.a11Disposition?.state === "parked"
+    || view.documentRevision && view.documentRevision.status !== "resumed"
+    || proof?.state !== "recorded" || !audit?.reuseOnly || audit.missing.length || !workflowTaskBindingMatches(audit.collector, proof.task)
+    || !isRuntimeKind(view.metadata.runtime)
+    || state === "accepted" && (audit.state !== "ready" || !audit.records.some(row => row.reusedCollection && row.commandReceipt?.exitCode === 0))) return;
+  const { basis } = proof;
+  if (audit.basis.generation < basis.generation || !matchingReverifiedEvidenceBasis(audit.basis, basis)) return;
+  const { parent, children } = operationsTasks(view);
+  const collector = children.find(row => row.state === state && row.report?.key === proof.reportKey
+    && row.flowId === view.flowId && workflowTaskBindingMatches(row.task, proof.task));
+  if (!parent || parent.state !== "pending" || parent.task.stage !== "A11" || parent.task.stageAttempt !== view.attempt
+    || parent.flowId !== view.flowId || !collector?.evidenceWorkOrder
+    || collector.evidenceWorkOrder.basis.generation + 1 !== basis.generation || !matchingReverifiedEvidenceBasis(collector.evidenceWorkOrder.basis, basis)
+    || !workflowTaskBindingMatches(collector.evidenceWorkOrder.parentTask, parent.task)) return;
+  const closeKey = "evidence-collection-closed:" + collector.taskId + ":" + proof.reportKey;
+  const key = state === "accepted" ? "a11-progress:" + collector.taskId + ":" + closeKey
+    : operationsWakeKey(collector.taskId, proof.reportKey) + evidenceReverifiedWakeSuffix + proof.key;
+  return { key, closeKey, runtime: view.metadata.runtime, parent, collector, proof };
+}
+
 export function a11RetestReviewWakeKey(view: DurableProjection | undefined): string | undefined {
   const disposition = view?.a11Disposition;
   if (view?.status !== "waiting" || view.engine !== "healthy" || !disposition?.retest || disposition.state !== "resumed") return undefined;
@@ -182,6 +224,9 @@ export function documentRevisionCorrectionForDelivery(view: DurableProjection | 
 }
 
 export function evidenceRevisionDispositionKey(view: DurableProjection | undefined, key: string, task?: DurableTaskBinding): string | undefined {
+  const progress = key.startsWith("a11-progress:");
+  const reverified = evidenceReverifiedOperationsWake(view, progress ? "accepted" : "reported");
+  if (reverified?.key === key && (!task || workflowTaskBindingMatches(task, reverified.parent.task))) return progress ? key : reverified.proof.key;
   const correction = documentRevisionCorrectionForDelivery(view, "model:" + key, task);
   if (correction) return correction.key;
   const scope = view?.blockedRouting;
@@ -485,6 +530,11 @@ export async function requestOperationsChild(
   const turnId = source.origin.turnId;
   if (!parent || parent.state !== "pending" || actorRoleId !== parent.roleId || source.entry.assignedTaskId !== parent.taskId
     || source.origin.taskId !== parent.taskId || !turnId || !isCurrent()) return reject(roleText.pathA.dispatchNeedsCurrentOperationsTurn);
+  const reverifiedProgress = evidenceReverifiedOperationsWake(view, "accepted");
+  if (store.listEffects(view.ref, "model-send").some(row => row.state === "succeeded" && workflowTaskEffectMatches(row, parent)
+    && (row.intent.key.startsWith("model:a11-wake:") && row.intent.key.includes(evidenceReverifiedWakeSuffix)
+      || reverifiedProgress && row.intent.key === "model:" + reverifiedProgress.key)
+    && row.result?.result?.turnId === turnId)) return reject("本回合只负责复核收口，请使用原正式结案与回交。");
   if (request.moduleId === "acceptance-evidence" && view.evidenceAuditEnabled) {
     return requestEvidenceCollectionFromTurn(store, view, actorRoleId, request, targetRoleId, source, isCurrent);
   }
@@ -835,11 +885,15 @@ export function recoveryDispositionShellDenial(durable: DesktopDurableWorkflow, 
   if (!entry || !origin || origin.settled) return;
   const delivery = durable.delivery(entry.projectRoot, origin.clientMessageId);
   const task = delivery?.intent.task;
-  if (!delivery?.recoveryDispositionKey || !delivery.selectionId || !task || delivery.roleId !== entry.roleId
+  const key = delivery?.intent.key;
+  const evidenceClose = task?.roleId === "convener" && task.stage === "A11" && delivery?.assignmentTaskId === task.taskId
+    && delivery.recoveryDispositionKey && (key?.startsWith("model:a11-wake:")
+      && key.endsWith(evidenceReverifiedWakeSuffix + delivery.recoveryDispositionKey)
+      || delivery.recoveryDispositionKey.startsWith("a11-progress:") && key === "model:" + delivery.recoveryDispositionKey);
+  if (!delivery?.recoveryDispositionKey || !delivery.selectionId && !evidenceClose || !key || !task || delivery.roleId !== entry.roleId
     || delivery.runtime !== entry.runtime || task.roleId !== entry.roleId
     || task.taskId !== origin.taskId || task.taskId !== entry.assignedTaskId || task.stageAttempt !== delivery.intent.attempt
     || delivery.assignmentTaskId !== undefined && delivery.assignmentTaskId !== task.taskId) return;
-  const key = delivery.intent.key;
   const dispositionReply = task.roleId === "convener" && task.stage === "A11"
     && key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX) && delivery.assignmentTaskId === task.taskId;
   const revisionRequest = task.roleId === "convener" && task.stage === "A11"
@@ -850,7 +904,7 @@ export function recoveryDispositionShellDenial(durable: DesktopDurableWorkflow, 
       && typeof delivery.intent.expected?.revisionBehaviorLengthRepairKey === "string"
       || key === documentRevisionCorrectionModelKey(delivery.recoveryDispositionKey)
       && delivery.intent.expected?.revisionCorrectionKey === delivery.recoveryDispositionKey);
-  if (!dispositionReply && !revisionRequest && !revisionAuthor) return;
+  if (!dispositionReply && !revisionRequest && !revisionAuthor && !evidenceClose) return;
   return { kind: "deny" as const, reason: roleText.pathA.recoveredEvidenceDispositionShellDenied, targets: [] };
 }
 

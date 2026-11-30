@@ -14,7 +14,7 @@ import { acceptancePreparationPermit, acceptanceWorkspaceProjection, allowAccept
 import { a11DispositionProjection, a11OperationsWakeModelKey, a11RecoveryClaimMatches, a11RecoveryEffectKey, a11ResumeModelKey,
   blockedRoutingEnabled, blockedRoutingProjection, blockedScopeReplyEffectCurrent, blockedScopeReplyModelPrefix } from './blocked-routing.ts';
 import { blockedScopeAuditBasisCurrent, evidenceAuditDeliveryPermit, evidenceAuditProjection, evidenceFormalRecoveryIntentMatches,
-  evidenceFormalRecoveryRecorded, evidenceHandbackFor } from './path-a.ts';
+  evidenceFormalRecoveryRecorded, evidenceHandbackFor, evidenceReverifiedOperationsWake, isEvidenceReverifiedOperationsWake } from './path-a.ts';
 import { activeAction, engineExecutionId, equal, evidenceAuditConfiguration, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 
 function allowedPath(allowed: readonly string[], path: string): boolean {
@@ -108,6 +108,12 @@ function graphPermission(ledger: DurableLedger, instance: StoredInstance, intent
   const workflowOwned = workflowOwnsDispatch(instance);
   const pending = task && graph.tasks.find(item => item.stepId === intent.stepId && item.attempt === intent.attempt &&
     sameTask(item.task, task) && currentGraphTask(instance, item));
+  if (isEvidenceReverifiedOperationsWake(intent.key)) {
+    const wake = active && intent.kind === 'model-send' ? evidenceReverifiedOperationsWake(ledger, instance, pending) : undefined;
+    return wake?.key === intent.key && intent.expected?.roleId === 'convener' && intent.expected.runtime === instance.metadata.runtime
+      && intent.expected.evidenceAuditParentGeneration === String(wake.generation) ? ok(true)
+      : fail('effect-graph-context-mismatch', '收口送达须绑定同一运营、正式取证回交和已消费的无缺项复核。');
+  }
   const handback = pending && evidenceHandbackFor(ledger, instance, pending);
   if (intent.kind === 'model-send' && intent.key.startsWith(EVIDENCE_HANDBACK_MODEL_PREFIX)) {
     const audit = evidenceAuditProjection(ledger, instance);

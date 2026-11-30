@@ -9,7 +9,8 @@ import type { DurableCapabilityEvent, DurableResult, DurableTaskBinding, Durable
 import type { ProjectConfig } from '../../../src/model/role.ts';
 import { preflightDurableImplementationOwner } from '../../../src/pipeline/orchestration/run-role.ts';
 import { DurableLedger, digest } from '../../../src/provider/durable-workflow/public.ts';
-import { commandCaseSourcesOverlap, implementationWorkOrder, implementationWorkOrderMatches, observedCommandCase, readVerificationPlan } from '../../../src/service/durable-workflow/blocked-routing.ts';
+import { claimsHistoricalNodeTestScope, collectHistoricalNodeTestScope, commandCaseSourcesOverlap, historicalBundledNodeMajor, historicalNodeTestScope,
+  implementationWorkOrder, implementationWorkOrderMatches, observedCommandCase, readVerificationPlan } from '../../../src/service/durable-workflow/blocked-routing.ts';
 import { DurableWorkflowService, parseDefinition, verifyImplementationRetestInputs } from '../../../src/service/durable-workflow/public.ts';
 import { blockedReplyEffect, fixture, git, pathAV8Source, pinPathAV8 } from './fixture.ts';
 
@@ -17,6 +18,45 @@ const current = () => true;
 const standard = '---\nverificationRequirements:\n  - {id: AC-1, stage: A12b, capability: workspace-browser, evidence: [browser-input, browser-screenshot]}\n---\n'
   + '```ans-criteria\nschema: ans-criteria/v1\nflowId: tool\nversion: 1\nstatus: final\ncriteria:\n  - {id: AC-1, priority: P0, title: Use the actual page}\n```\n';
 const refFor = (text = standard) => ({ path: 'docs/quality/tool-criteria-v1.md', sha256: digest(text) });
+
+test('historical Node report wrappers preserve exact assertions and require explicit separate passed files', () => {
+  const old = '独立运行模块自测，验证每次配置产生相同报告。';
+  const signed = '以文件级 argv `node --test src/a.test.js src/b.test.js` 运行实际 Node 24 进程，exit 0，tests 5 / pass 5 / fail 0（分文件回执 R1 2/2、R2 3/3）；验证每次配置产生相同报告。';
+  assert.deepEqual(historicalNodeTestScope(old, signed, 'collector'), [{ path: 'src/a.test.js', tests: 2, nodeMajor: '24' }, { path: 'src/b.test.js', tests: 3, nodeMajor: '24' }]);
+  assert.deepEqual(historicalNodeTestScope(old, signed.replace('Node 24', 'Node'), 'collector'), [{ path: 'src/a.test.js', tests: 2 }, { path: 'src/b.test.js', tests: 3 }]);
+  assert.equal(historicalBundledNodeMajor(undefined, '2026-11-28T00:00:00.000Z', '24'), false);
+  for (const drift of [signed.replace('相同', '不同'), signed.replace('分文件回执 R1 2/2、R2 3/3', '回执 R1'),
+    signed.replace('R2 3/3', 'R2 3/2'), signed.replace('R2 3/3', 'R1 3/3'), signed.replace('tests 5 / pass 5', 'tests 6 / pass 6'),
+    signed.replace('src/b.test.js', 'src/a.test.js'), '责任 wrong-role：' + signed]) {
+    assert.equal(historicalNodeTestScope(old, drift, 'collector'), undefined);
+  }
+});
+
+test('unchanged explicit Node evidence still needs every signed file receipt at the signed count and major', () => {
+  const signed = '以文件级 argv `node --test src/a.test.js src/b.test.js src/c.test.js` 运行实际 Node 24 进程，exit 0，tests 9 / pass 9 / fail 0（分文件回执 E2 2/2、E3 3/3、E4 4/4）；验证生成相同结果。';
+  const scope = historicalNodeTestScope(signed, signed, 'collector');
+  assert.ok(scope);
+  const observed = new Map([
+    ['src/a.test.js', { id: 'E2', tests: 2, nodeMajor: '24' }],
+    ['src/b.test.js', { id: 'E3', tests: 3, nodeMajor: '24' }],
+    ['src/c.test.js', { id: 'E4', tests: 4, nodeMajor: '24' }],
+  ]);
+  const verify = () => collectHistoricalNodeTestScope(scope, ({ path, tests, nodeMajor }) => {
+    const receipt = observed.get(path);
+    return receipt?.tests === tests && receipt.nodeMajor === nodeMajor ? receipt.id : undefined;
+  });
+  assert.deepEqual(verify(), ['E2', 'E3', 'E4']);
+  observed.set('src/c.test.js', { id: 'E4', tests: 5, nodeMajor: '24' });
+  assert.equal(verify(), undefined);
+  observed.set('src/c.test.js', { id: 'E4', tests: 4, nodeMajor: '22' });
+  assert.equal(verify(), undefined);
+  observed.delete('src/c.test.js');
+  assert.equal(verify(), undefined);
+  const unsupported = signed.replace('exit 0', 'exit 1');
+  assert.equal(claimsHistoricalNodeTestScope(unsupported), true);
+  assert.equal(historicalNodeTestScope(unsupported, unsupported, 'collector'), undefined);
+  assert.equal(claimsHistoricalNodeTestScope('独立运行模块自测，验证产生相同结果。'), false);
+});
 
 function unwrap<T>(result: DurableResult<T>): T {
   if (!result.ok) assert.fail(result.code + ': ' + result.message);

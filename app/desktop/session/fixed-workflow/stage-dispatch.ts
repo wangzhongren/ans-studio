@@ -7,7 +7,7 @@ import type { WorkflowStage } from "../../../../src/model/runtime.ts";
 import type { RuntimeKind } from "../../../../src/common/shared/runtime-shared.ts";
 import { documentRevisionCorrectionModelKey, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableAssessmentDisposition, type DurableDispatchDetails, type DurableEffectRecord, type DurableEvidenceRef, type DurablePendingTask, type DurableProjection, type DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice, workspacePreparationSummary } from "../../durable-workflow.ts";
-import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, documentRevisionCorrectionForDelivery, evidenceCollectionHandbackDelivery, evidenceFormalRecoveryDelivery, evidenceFormalRecoveryForDelivery, evidenceOperatorInstructions, evidenceRevisionAuthorTurn, evidenceRevisionBehaviorLengthRetryPrefix, evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphCardProfile, graphImplementationTip, graphTaskProfile, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
+import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, consumedEvidenceReverification, documentRevisionCorrectionForDelivery, evidenceCollectionHandbackDelivery, evidenceFormalRecoveryDelivery, evidenceFormalRecoveryForDelivery, evidenceOperatorInstructions, evidenceReverifiedOperationsWake, evidenceRevisionAuthorTurn, evidenceRevisionBehaviorLengthRetryPrefix, evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphCardProfile, graphImplementationTip, graphTaskProfile, isOperationsParentEffect, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../durable-document-revision.ts";
 import { BLOCKED_SCOPE_REPLY_COMMAND, EVIDENCE_FORMAL_RECOVERY_COMMAND, desktopVerificationPreflight, evidenceReviewOnlyExplanation, holdDesktopUnavailableAssessment, preflightDesktopA11IsolatedRecovery, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
 import { acceptanceEnvironmentTask, confirmAcceptanceEnvironmentAssessment, recoveryWakeKey } from "../../durable-acceptance-environment.ts";
@@ -364,7 +364,28 @@ export class FixedWorkflowStageDispatch {
     }
     const scope = view.blockedRouting;
     if (!scope) return false;
-    if (scope.a12bPrepareKey || scope.evidenceAuditKey) await this.noteWorkflowException(view, chief, scope.binding.requestId, workspacePreparationSummary(view) ?? scope.reason, scope.origin.task.taskId);
+    const store = await durable.store();
+    const reverification = scope.evidenceAuditKey ? view.evidenceCollectionReverification : undefined;
+    if (reverification?.state === "recorded" && view.evidenceAudit?.missing.length && consumedEvidenceReverification(store, view)) {
+      const { basis } = reverification;
+      const missing = [...new Set(view.evidenceAudit.missing.map(item => item.requirementId))].join("、");
+      const reused = view.evidenceAudit.records.filter(item => item.reusedCollection);
+      const covered = [...new Set(reused.map(item => item.requirementId))].join("、");
+      const receipts = new Map(reused.flatMap(item => item.commandReceipt ? [[item.sourceId, item.commandReceipt] as const] : []));
+      const details = [
+        ...view.evidenceAudit.missing.map(item => item.requirementId + " " + shortenText(item.reason, 160)),
+        ...[...receipts].map(([id, receipt]) => shortenText(id, 90) + " " + shortenText(receipt.argv.join(" "), 70) + "，退出 " + receipt.exitCode),
+      ];
+      await this.noteWorkflowException(view, chief, "evidence-reverified:" + reverification.key,
+        "原回执已复核。尚缺 " + view.evidenceAudit.missing.length + " 项（" + missing + "）。关联 " + reused.length
+        + " 条复核证据" + (covered ? "（" + covered + "）" : "") + "，涉及 " + receipts.size + " 份原执行回执。候选 " + basis.candidateOid
+        + "，签发标准 SHA-256 " + basis.standard.sha256 + "。\n" + details.join("\n"), reverification.task.taskId);
+      await Promise.all(details.map((summary, index) => recordWorkflowNotice(projectRoot, chief, {
+        ref: "evidence-reverified-detail:" + reverification.key + ":" + index, summary, taskId: reverification.task.taskId,
+      })));
+    } else if (scope.a12bPrepareKey || scope.evidenceAuditKey) {
+      await this.noteWorkflowException(view, chief, scope.binding.requestId, workspacePreparationSummary(view) ?? scope.reason, scope.origin.task.taskId);
+    }
     const registration = this.deps.getRegisteredProjectLifecycle?.(projectRoot);
     const isRegistered = () => !!registration && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === registration.selectionId;
     if (!scope.decision) {
@@ -383,7 +404,6 @@ export class FixedWorkflowStageDispatch {
     const choice = scope.decision.option;
     const evidenceRepair = !!scope.evidenceAuditKey && choice === "rework" && !!scope.evidenceRework;
     if (scope.evidenceAuditKey && choice !== "route" && !evidenceRepair && (choice !== "compromise" || !scope.evidenceCompromise)) return true;
-    const store = await durable.store();
     const runtime = this.durableRuntime(view);
     const isCurrent = () => {
       const latest = store.lookup(ref);
@@ -714,6 +734,45 @@ export class FixedWorkflowStageDispatch {
       }
       const durable = this.deps.durableWorkflow!;
       const store = await durable.store();
+      const restored = evidenceReverifiedOperationsWake(view) ?? evidenceReverifiedOperationsWake(view, "accepted");
+      if (restored) {
+        const { parent, collector, proof, key, closeKey } = restored;
+        const progress = collector.state === "accepted";
+        const selection = this.deps.getRegisteredProjectLifecycle?.(view.projectRoot)?.selectionId;
+        const latest = store.lookup(view.ref);
+        const live = evidenceReverifiedOperationsWake(latest, progress ? "accepted" : "reported");
+        const prior = consumedEvidenceReverification(store, view)?.event.input;
+        if (!selection || parent.roleId !== convener || prior?.kind !== "evidence-collection-revalidated" || prior.missing.length
+          || live?.key !== key
+          || !workflowTaskBindingMatches(live.parent.task, parent.task) || live.runtime !== restored.runtime
+          || store.listEffects(view.ref, "model-send").some(row => row.intent.key === "model:" + key && row.state !== "not-started")
+          || [...this.sessions.values()].some(row => row.projectRoot === view.projectRoot && row.roleId === parent.roleId
+            && (row.busy || row.origins.running))) return;
+        const effects = store.listEffects(view.ref, "model-send");
+        if (progress && !store.listCapabilityEvents(view.ref).some(({ event, receipt }) => receipt.state === "consumed"
+          && event.key === closeKey && event.stepId === view.stepId && event.attempt === view.attempt && event.flowId === view.flowId
+          && event.source.roleId === parent.roleId && event.source.parentTaskId === parent.taskId
+          && event.input.kind === "evidence-collection-closed" && event.input.outcome === "accepted"
+          && event.input.reportKey === proof.reportKey && workflowTaskBindingMatches(event.input.task, collector.task)
+          && workflowTaskBindingMatches(event.input.parentTask, parent.task)
+          && effects.some(row => row.state === "succeeded" && isOperationsParentEffect(row, parent)
+            && row.result?.result?.turnId === event.source.originId))) return;
+        const text = progress ? [
+          "原取证任务已正式关门，证据复核已收口。只读核对后用 submit_report 完成原 A11 运营汇总。",
+          JSON.stringify({ closeKey, basis: proof.basis, workItems: operationsTasks(view).children
+            .filter(row => row.state === "accepted" && row.workItemId).map(row => ({
+              workItemId: row.workItemId, taskId: row.taskId, commitOid: row.commitOid, reportKey: row.report?.key,
+            })), inherited: view.implementationRepair?.inherited }),
+          "请引用原已接受的工作项、候选提交和取证关门回执。不修改项目、不运行命令或后台任务、不重跑测试、不重新派工。",
+        ].join("\n") : [
+          "原取证报告已按当前签发标准正式复核，证据全部覆盖。请只读核对同一候选与原回执，并通过正式入口收口。",
+          JSON.stringify({ operation: proof.key, taskId: collector.taskId, reportKey: proof.reportKey, basis: proof.basis }),
+          "对原取证任务 #" + collector.taskId + " 调用 close_created_task，outcome 选 accepted。收到正式关门回执后结束本回合，由原流程继续唤起 A11 运营汇总。",
+          "不修改项目、不运行命令或后台任务、不重跑测试、不重新派工。A12b 由应用等正式收口后按原门派发。",
+        ].join("\n");
+        await this.queueDurablePrompt(view, parent.roleId, "application", text, restored.runtime, key, undefined, parent.task, parent.taskId);
+        return;
+      }
       const next = nextOperationsDelivery(store, view, this.sessions.get(this.sessionKey(view.projectRoot, convener, runtime))?.busy ?? false);
       if (!next) return;
       const { task, text, wake } = next;

@@ -3,7 +3,7 @@ import type {
   DurableAcceptancePreparationRework, DurableImplementationAggregate, DurableImplementationItem,
   DurableEvidenceAuditBasis, DurableEvidenceAuditProjection, DurableEvidenceAuditRecord, DurableEvidenceCollectionMissing,
   DurableEvidenceCollectionHandback, DurableEvidenceCollectionHandbackBinding, DurableRejectEvidenceCollectionReportInput,
-  DurableEffectIntent, DurableEvidenceFormalRecovery, DurableEvidenceFormalRecoveryBinding,
+  DurableEffectIntent, DurableEvidenceCollectionReverification, DurableEvidenceFormalRecovery, DurableEvidenceFormalRecoveryBinding,
   DurableVerificationRequirement,
   DurableInstanceRef, DurablePendingTask, DurableResult, DurableStandardRework, DurableTaskBinding,
 } from '../../model/durable-workflow.ts';
@@ -19,12 +19,13 @@ import { acceptancePreparationEffectIdentity, acceptancePreparationEnabled, acce
   acceptancePreparationReworkStep, acceptanceWorkspaceProjection, isPreparationBlocker } from './acceptance-workspace.ts';
 import { a11DispositionProjection, a11IsolatedRetestAvailable, a11OperationsWakeModelKey, a11RecoveryEffectKey, a11ResumeModelKey, blockedRoutingEnabled, blockedRoutingProjection,
   blockedScopeReplyFactKey, blockedScopeReplyModelPrefix, citesImplementationTest, currentVerificationPlan, implementationTestMatches,
-  commandCaseSourcesOverlap, commandEvidenceClaim, implementationCoverage, implementationTestRulesText, implementationWorkOrder, missingImplementationTests, newBlockedScopeReply,
-  observedCommandCase, readCommandObservation, verificationBehaviorGroups,
+  claimsHistoricalNodeTestScope, collectHistoricalNodeTestScope, commandCaseSourcesOverlap, commandEvidenceClaim, historicalBundledNodeMajor, historicalNodeTestScope,
+  implementationCoverage, implementationTestRulesText, implementationWorkOrder, missingImplementationTests, newBlockedScopeReply,
+  newEvidenceAuditScope, observedCommandCase, readCommandObservation, replaceableEvidenceScope, revalidatedEvidenceScope, verificationBehaviorGroups,
   scopeGovernanceDigest, verificationCapabilitiesValid, workOrderText } from './blocked-routing.ts';
 import { requiresEffectResolution } from './effects.ts';
 import { b2EvidenceDecisionProjection, currentProposalDecision, proposalDecisionTaskText, storedFact } from './facts.ts';
-import { currentDocumentRevision, revisionParksNode } from './document-revision.ts';
+import { currentDocumentRevision, effectiveRevisionEvidence, revisionParksNode } from './document-revision.ts';
 import { activeAction, applyStep, assessmentDispositionEnabled, changeStep, decisionProvenanceMatches, engineExecutionId, equal, evidenceAuditConfiguration, fail, hashValid, liveEffect, oidValid, ok, proposalQuestionGroupsEnabled, safePath, sameInstance, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 import type { ActivityInput, ActivityOutcome } from './rules.ts';
 
@@ -321,8 +322,11 @@ export function implementationPreparationRepair(ledger: DurableLedger, value: St
   const evidenceKey = value.graph?.proofs['evidence-file-rework'];
   const evidence = evidenceKey ? ledger.fact(value.ref.instanceId, evidenceKey) : undefined;
   if (evidence?.receipt.state === 'consumed' && evidence.fact.kind === 'capability-event'
-    && evidence.fact.event.input.kind === 'evidence-audit-blocked' && evidence.fact.stepId === value.stepId
-    && evidence.fact.attempt + 1 === value.attempt) return evidence.fact.event.input.scope.evidenceRework;
+    && evidence.fact.stepId === value.stepId && evidence.fact.attempt + 1 === value.attempt) {
+    const input = evidence.fact.event.input;
+    if (input.kind === 'evidence-audit-blocked') return input.scope.evidenceRework;
+    if (input.kind === 'evidence-collection-revalidated') return input.replacement?.scope?.evidenceRework;
+  }
   const assessment = activeAssessmentRetry(ledger, value);
   if (assessment?.kind === 'rework') return assessment.rework;
   const retry = acceptancePreparationReworkStep(value, 'assess');
@@ -554,10 +558,167 @@ export function evidenceHandbackExecutionKeys(ledger: DurableLedger, value: Stor
   });
 }
 
+function revisedAuditBasis(ledger: DurableLedger, value: StoredInstance, previous: DurableEvidenceAuditBasis, current: DurableEvidenceAuditBasis): boolean {
+  if (equal(previous.standard, current.standard) || previous.candidateOid !== current.candidateOid || previous.branch !== current.branch
+    || previous.approvalDigest !== current.approvalDigest || previous.generation >= current.generation) return false;
+  const id = value.ref.instanceId;
+  const bytes = ledger.evidence(id, previous.standard.sha256);
+  const signed = value.graph?.proofs['standard-open'];
+  const origin = signed ? ledger.fact(id, signed) : undefined;
+  const closure = origin?.receipt.state === 'consumed' && origin.fact.kind === 'capability-event' ? origin.fact.event : undefined;
+  if (!bytes || digest(bytes) !== previous.standard.sha256 || closure?.input.kind !== 'task-closed' || closure.input.outcome !== 'accepted'
+    || closure.flowId !== value.graph?.flowId || closure.input.task.stage !== 'A12a' || closure.input.task.roleId !== 'verifier'
+    || !closure.input.documents?.some(doc => equal(effectiveRevisionEvidence(value, doc), current.standard))) return false;
+  let standard = previous.standard;
+  for (const revision of value.graph?.documentRevisions ?? []) {
+    const next = revision.updates?.find(update => equal(update.original, standard));
+    if (revision.status !== 'resumed' || !next) continue;
+    const suffix = revision.correction ? ':correction:' + revision.correction.key : '';
+    const row = ledger.fact(id, 'document-revision:' + revision.id + suffix + ':resumed');
+    if (revision.roleId !== 'verifier' || revision.approval?.decision !== 'approve' || row?.receipt.state !== 'consumed'
+      || row.fact.kind !== 'document-revision' || !equal(row.fact.approval, revision.approval)) return false;
+    standard = next.candidate;
+    if (equal(standard, current.standard)) return true;
+  }
+  return false;
+}
+
+function originalCollectorReceipt(ledger: DurableLedger, value: StoredInstance,
+  prior: Extract<DurableCapabilityEvent['input'], { kind: 'evidence-collection-recorded' }>, original: DurableEvidenceAuditRecord) {
+  const id = value.ref.instanceId;
+  if (original.reusedCollection || !original.case || original.source !== 'task-command' || original.outcome !== 'executed'
+    || !sameTask(original.sourceTask, prior.task) || !sameTask(original.collectionTask, prior.task)) return;
+  const execution = ledger.fact(id, original.sourceId);
+  const executed = execution?.receipt.state === 'consumed' && execution.fact.kind === 'capability-event' ? execution.fact.event.input : undefined;
+  const oldTask = value.graph?.tasks.find(task => sameTask(task.task, prior.task));
+  const work = oldTask?.bindingKey ? ledger.fact(id, oldTask.bindingKey) : undefined;
+  const oldOrder = work?.receipt.state === 'consumed' && work.fact.kind === 'capability-event' ? work.fact.event : undefined;
+  const ack = ledger.effect(id, 'model:' + prior.task.taskId);
+  if (executed?.kind !== 'evidence-execution-recorded' || !oldTask?.evidenceWorkOrder || oldTask.task.stage !== 'A11'
+    || oldTask.flowId !== value.graph?.flowId || oldOrder?.input.kind !== 'evidence-collection-dispatched'
+    || !equal(oldOrder.input.workOrder, oldTask.evidenceWorkOrder) || !equal(executed.basis, oldTask.evidenceWorkOrder.basis)
+    || !sameTask(executed.task, oldTask.task) || ack?.state !== 'succeeded' || ack.intent.kind !== 'model-send'
+    || !sameTask(ack.intent.task, oldTask.task) || ack.intent.stepId !== oldTask.stepId || ack.intent.attempt !== oldTask.attempt
+    || ack.intent.expected?.roleId !== oldTask.roleId || typeof ack.intent.expected.runtime !== 'string'
+    || ack.result?.result?.turnId !== executed.turnId) return;
+  const receipt = auditCommandReceipt(ledger, value, prior.basis, original);
+  return receipt && { receipt: { ...receipt, executionStandard: executed.basis.standard }, observedAt: executed.observedAt };
+}
+
+export function previousCollectorReceipt(ledger: DurableLedger, value: StoredInstance, basis: DurableEvidenceAuditBasis,
+  record: DurableEvidenceAuditRecord): DurableEvidenceAuditRecord['commandReceipt'] {
+  const reuse = record.reusedCollection;
+  const sourceTask = record.sourceTask;
+  if (!reuse || !record.case || !sourceTask || record.source !== 'task-command' || record.outcome !== 'executed') return;
+  const row = ledger.fact(value.ref.instanceId, reuse.key);
+  const prior = row?.receipt.state === 'consumed' && row.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
+  if (prior?.kind !== 'evidence-collection-recorded' || !revisedAuditBasis(ledger, value, prior.basis, basis)) return;
+  const original = prior.records.find(item => item.id === reuse.recordId && item.sourceId === record.sourceId && item.requirementId === record.requirementId
+    && item.case === record.case && sameTask(item.sourceTask, sourceTask));
+  const proof = original && originalCollectorReceipt(ledger, value, prior, original);
+  if (!original || !proof) return;
+  const { receipt } = proof;
+  const scope = historicalNodeTestScope(original.behavior, record.behavior, sourceTask.roleId);
+  if (!scope) return original.behavior === record.behavior && !claimsHistoricalNodeTestScope(record.behavior)
+    ? { ...receipt, generation: basis.generation } : undefined;
+  const certified = collectHistoricalNodeTestScope(scope, ({ path, tests, nodeMajor }) => {
+    const match = prior.records.find(item => item.commandReceipt?.argv.length === 3 && item.commandReceipt.argv[1] === '--test'
+      && item.commandReceipt.argv[2] === path && item.commandReceipt.exitCode === 0);
+    const proof = match && originalCollectorReceipt(ledger, value, prior, match);
+    const observed = proof?.receipt;
+    return match && proof && observed && observed.argv.length === 3 && observed.argv[1] === '--test' && observed.argv[2] === path
+      && (!nodeMajor || historicalBundledNodeMajor(readCommandObservation(ledger, value, observed.receipt), proof.observedAt, nodeMajor))
+      && observed.testSummary?.split('\n').every(line => !/\b(?:tests|pass|fail)\b/u.test(line)
+        || line.endsWith('tests ' + tests) || line.endsWith('pass ' + tests) || line.endsWith('fail 0'))
+      ? { sourceId: match.sourceId, receipt: observed.receipt, argv: observed.argv, tests } : undefined;
+  });
+  if (!certified?.some(row => row.sourceId === record.sourceId)) return;
+  const mentionsSnapshot = (text: string | undefined) => /(?:快照|\bsnapshot\b)/iu.test(text ?? '');
+  if (mentionsSnapshot(record.behavior) && !prior.records.some(item => {
+    if (item.requirementId !== original.requirementId || item.behavior !== original.behavior || !mentionsSnapshot(item.case)
+      || !certified.some(witness => witness.sourceId === item.sourceId && equal(witness.argv, receipt.argv))) return false;
+    const snapshot = originalCollectorReceipt(ledger, value, prior, item)?.receipt;
+    return snapshot?.exitCode === 0 && equal(snapshot.argv, receipt.argv);
+  })) return;
+  return { ...receipt, generation: basis.generation, revalidatedScope: certified };
+}
+
+export function evidenceCollectionReverification(ledger: DurableLedger, value: StoredInstance,
+  audit: DurableEvidenceAuditProjection | undefined): DurableEvidenceCollectionReverification | undefined {
+  if (value.status !== 'waiting' || value.engine !== 'healthy' || activeAction(value) !== 'operations-implementation'
+    || !audit?.collector || !audit.reuseOnly || audit.legacy) return;
+  const task = audit.collector;
+  const collector = value.graph?.tasks.find(row => sameTask(row.task, task) && row.stepId === value.stepId && row.attempt === value.attempt);
+  if (!collector?.report || !collector.evidenceWorkOrder
+    || collector.state !== 'reported' && (collector.state !== 'accepted' || collector.outcome !== 'accepted')) return;
+  const reportKey = collector.report.key;
+  const id = value.ref.instanceId;
+  const old = ledger.fact(id, 'evidence-collection-recorded:' + task.taskId + ':' + reportKey);
+  const register = old?.receipt.state === 'consumed' && old.fact.kind === 'capability-event' ? old.fact.event.input : undefined;
+  if (register?.kind !== 'evidence-collection-recorded' || !sameAuditBasis(register.basis, audit.basis) || !sameTask(register.task, task)) return;
+  const key = 'evidence-collection-revalidated:' + digest(stableJson([value.ref, value.recovery?.executionId, value.stepId,
+    value.entry, value.attempt, task, register.basis, reportKey]));
+  const previous = ledger.fact(id, key);
+  const recorded = previous?.fact.kind === 'capability-event' ? previous.fact.event.input : undefined;
+  if (recorded?.kind === 'evidence-collection-revalidated' && previous?.receipt.state !== 'ignored'
+    && (collector.state === 'reported' || previous?.receipt.state === 'consumed')
+    && recorded.reportKey === reportKey && sameTask(recorded.task, task) && equal(recorded.basis, register.basis)) {
+    return { key, task, basis: register.basis, reportKey, state: 'recorded' };
+  }
+  if (collector.state !== 'reported') return;
+  const scope = blockedRoutingProjection(ledger, value);
+  if (revisionParksNode(value) || !equal(register.basis, audit.basis) || scope?.decision && !['wait', 'compromise'].includes(scope.decision.option)) return;
+  return { key, task, basis: audit.basis, reportKey, state: 'eligible' };
+}
+
+const evidenceReverifiedWakeSuffix = ':reverified:';
+export function isEvidenceReverifiedOperationsWake(key: string): boolean {
+  return key.startsWith('model:a11-wake:') && key.includes(evidenceReverifiedWakeSuffix);
+}
+
+export function evidenceReverifiedOperationsWake(ledger: DurableLedger, value: StoredInstance, parent: DurablePendingTask | undefined) {
+  const flowId = value.graph?.flowId;
+  if (!parent || parent.state !== 'pending' || parent.outcome || parent.report || parent.evidenceWorkOrder || parent.workItemId
+    || parent.capability !== 'operations-implementation' || parent.roleId !== 'convener' || parent.task.stage !== 'A11'
+    || parent.stepId !== value.stepId || parent.attempt !== value.attempt || !flowId || parent.flowId !== flowId
+    || !workflowOwnsDispatch(value) || blockedRoutingProjection(ledger, value) || a11DispositionProjection(ledger, value)?.state === 'parked') return;
+  if (revisionParksNode(value)) return;
+  const audit = evidenceAuditProjection(ledger, value);
+  const proof = evidenceCollectionReverification(ledger, value, audit);
+  if (!audit || audit.missing.length || proof?.state !== 'recorded' || !sameAuditBasis(proof.basis, audit.basis)
+    || audit.basis.generation < proof.basis.generation) return;
+  const collector = value.graph?.tasks.find(task => sameTask(task.task, proof.task) && task.flowId === flowId
+    && task.stepId === value.stepId && task.attempt === value.attempt && task.state === 'reported' && task.report?.key === proof.reportKey);
+  if (!collector?.evidenceWorkOrder || !sameTask(collector.evidenceWorkOrder.parentTask, parent.task)
+    || !sameAuditBasis(collector.evidenceWorkOrder.basis, proof.basis) || collector.evidenceWorkOrder.basis.generation + 1 !== proof.basis.generation) return;
+  const row = ledger.fact(value.ref.instanceId, proof.key);
+  if (row?.receipt.state !== 'consumed' || row.fact.kind !== 'capability-event' || row.fact.stepId !== value.stepId
+    || row.fact.attempt !== value.attempt || row.fact.event.flowId !== flowId || row.fact.event.source.roleId !== 'host'
+    || row.fact.event.source.originId !== value.ref.instanceId || row.fact.event.source.parentTaskId !== value.ref.instanceId) return;
+  const revalidated = row.fact.event.input;
+  if (revalidated.kind !== 'evidence-collection-revalidated' || revalidated.missing.length
+    || revalidated.reportKey !== proof.reportKey || !sameTask(revalidated.task, collector.task) || !equal(revalidated.basis, proof.basis)) return;
+  return { key: a11OperationsWakeModelKey(collector) + evidenceReverifiedWakeSuffix + proof.key, generation: audit.basis.generation };
+}
+
 /** Rehydrate the display receipt from the immutable execution original, including older recorded rows. */
 export function auditCommandReceipt(ledger: DurableLedger, value: StoredInstance, basis: DurableEvidenceAuditBasis,
   record: DurableEvidenceAuditRecord): DurableEvidenceAuditRecord['commandReceipt'] {
   if (record.source !== 'task-command') return;
+  if (record.reusedCollection) {
+    const collector = value.graph?.tasks.find(task => sameTask(record.collectionTask, task.task));
+    if (!collector?.evidenceWorkOrder || !record.collectionReport || !equal(collector.report?.evidence, record.collectionReport)
+      || !sameAuditBasis(collector.evidenceWorkOrder.basis, basis) || collector.evidenceWorkOrder.basis.generation > basis.generation) return;
+    const handback = evidenceHandbackFor(ledger, value, collector);
+    const formal = evidenceFormalRecoveryGrant(ledger, value, collector);
+    const report = evidenceCollectionReportSource(ledger, value, collector, record.collectionReport, formal?.key ?? handback?.key);
+    if (!report?.evidence?.some(item => {
+      const claim = commandEvidenceClaim(item.text) as (ReturnType<typeof commandEvidenceClaim> & { source?: string; path?: string });
+      return claim?.source === 'task-command' && claim.path === '' && claim.requirementId === record.requirementId
+        && claim.receiptId === record.sourceId && claim.case === record.case && (claim.behavior === undefined || claim.behavior === record.behavior);
+    })) return;
+    return previousCollectorReceipt(ledger, value, basis, record);
+  }
   const row = ledger.fact(value.ref.instanceId, record.sourceId);
   const input = row?.receipt.state !== 'ignored' && row?.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
   const command = input?.kind === 'evidence-execution-recorded' && sameAuditBasis(input.basis, basis) && input.basis.generation <= basis.generation
@@ -689,19 +850,20 @@ function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, ba
   collectorRoleId: string, facts: readonly DurableCapabilityEvent['input'][], completedLegacyB3: boolean): DurableEvidenceAuditProjection {
   const opened = facts.findLast(event => event.kind === 'evidence-audit-blocked' && !event.legacy
     && event.scope.origin.entry === value.entry && sameAuditBasis(event.basis, basis));
-  const resumed = opened?.kind === 'evidence-audit-blocked' && facts.some(event => event.kind === 'blocked-scope-resumed'
-    && event.evidenceAction === 'route' && event.requestId === opened.scope.binding.requestId) ? opened : undefined;
+  const scope = opened?.kind === 'evidence-audit-blocked' ? revalidatedEvidenceScope(facts, opened.scope) : undefined;
+  const resumed = scope && facts.some(event => event.kind === 'blocked-scope-resumed'
+    && event.evidenceAction === 'route' && event.requestId === scope.binding.requestId) ? scope : undefined;
   const refresh = facts.findLast(event => event.kind === 'assessment-disposition-recorded'
     && (event.disposition.kind === 'evidence' || event.disposition.kind === 'scope' && event.disposition.scopeRevision)
     && 'assessment-disposition-recorded:' + event.disposition.key === value.graph?.proofs['assessment-disposition']
     && sameAuditBasis(event.disposition.basis, basis));
-  const minimumGeneration = Math.max(resumed ? resumed.basis.generation + 1 : 1,
+  const minimumGeneration = Math.max(resumed ? resumed.binding.generation + 1 : 1,
     refresh?.kind === 'assessment-disposition-recorded' ? refresh.disposition.basis.generation + 1 : 1);
   const collector = value.graph?.tasks.findLast(task => !!task.evidenceWorkOrder && task.evidenceWorkOrder.basis.generation >= minimumGeneration
     && sameAuditBasis(task.evidenceWorkOrder.basis, basis));
-  const recorded = collector && facts.findLast(event => event.kind === 'evidence-collection-recorded'
+  const recorded = collector && facts.findLast(event => (event.kind === 'evidence-collection-recorded' || event.kind === 'evidence-collection-revalidated')
     && sameTask(event.task, collector.task) && sameAuditBasis(event.basis, basis));
-  const latest = recorded?.kind === 'evidence-collection-recorded' ? recorded : undefined;
+  const latest = recorded?.kind === 'evidence-collection-recorded' || recorded?.kind === 'evidence-collection-revalidated' ? recorded : undefined;
   const previousGeneration = facts.reduce((highest, event) => {
     const previous = event.kind === 'evidence-collection-dispatched' ? event.workOrder.basis
       : event.kind === 'evidence-collection-recorded' || event.kind === 'evidence-audit-blocked' && !event.legacy ? event.basis : undefined;
@@ -713,8 +875,7 @@ function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, ba
     const commandReceipt = auditCommandReceipt(ledger, value, { ...basis, generation }, record);
     return commandReceipt ? { ...record, commandReceipt } : record;
   });
-  const blocker = facts.findLast(event => event.kind === 'evidence-audit-blocked' && !event.legacy
-    && event.scope.origin.entry === value.entry && sameAuditBasis(event.basis, basis) && event.basis.generation === generation);
+  const blocker = scope?.binding.generation === generation;
   const auditor = value.graph?.tasks.findLast(task => task.capability === 'independent-assessment'
     && (activeAction(value) === 'independent-assessment' ? task.stepId === value.stepId && task.attempt === value.attempt
       : task.evidenceAuditGeneration === generation && task.outcome === 'accepted'));
@@ -728,8 +889,8 @@ function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, ba
   return { basis: { ...basis, generation }, requirements, collectorRoleId,
     state: completed ? 'audited' : ready ? 'ready' : blocker ? 'blocked' : 'collecting',
     ...(historicalCompletion ? { historicalCompletion: true as const } : {}),
-    ...(!collector && resumed?.scope.evidenceRoute ? { route: { ...resumed.scope.evidenceRoute,
-      requestId: resumed.scope.binding.requestId, parentTask: resumed.scope.origin.task } } : {}),
+    ...(!collector && resumed?.evidenceRoute ? { route: { ...resumed.evidenceRoute,
+      requestId: resumed.binding.requestId, parentTask: resumed.origin.task } } : {}),
     collector: collector?.task, auditTask: auditor?.task, records, missing, writePaths: collector?.evidenceWorkOrder?.writePaths ?? [],
     ...(value.recovery || collector?.evidenceWorkOrder?.approvedArtifacts ? { reuseOnly: true as const } : {}),
     ...(handback ? { handback } : {}) };
@@ -844,6 +1005,8 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
   };
   const retiredParentReport = currentResume?.parentReport && runtimeReportFromEvidence(ledger, instance, currentResume.parentReport.evidence);
   const resumedParentOperation = (operation: string) => {
+    if (isEvidenceReverifiedOperationsWake(operation)) return input.kind === 'evidence-collection-closed' && input.outcome === 'accepted'
+      && operation === evidenceReverifiedOperationsWake(ledger, instance, implementationParent)?.key;
     if (!currentResume) return true;
     const children = implementationChildren(instance);
     const collector = evidenceAuditProjection(ledger, instance)?.collector;
@@ -871,10 +1034,10 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
     && !effect.intent.key.startsWith(blockedScopeReplyModelPrefix)
     && sameTask(effect.intent.task, implementationParent.task)
     && effect.intent.stepId === stepId && effect.intent.attempt === attempt
-    && resumedParentOperation(effect.intent.key)
     && (!retiredParentReport || retiredParentReport.source.turnId !== originId)
     && (effect.state === 'succeeded' && effect.result?.result?.turnId === originId
-      || effect.state === 'claimed' && trustedLiveSource && !effect.result));
+      || effect.state === 'claimed' && trustedLiveSource && !effect.result)
+    && resumedParentOperation(effect.intent.key));
   const parentTool = () => workflowOwned && roleId === 'convener' && trustedLiveSource && !!implementationParent
     && parentTaskId === implementationParent.taskId && !implementationParent.report && !!parentEffect();
   const b3ParentTool = () => workflowOwned && roleId === 'convener' && trustedLiveSource && step.action === 'b3-implement-and-accept'
@@ -1019,6 +1182,25 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         || !sameAuditBasis(audit.basis, input.basis) || input.basis.generation !== audit.basis.generation + 1
         || key !== 'evidence-collection-recorded:' + binding.taskId + ':' + input.reportKey) {
         return fail('evidence-collection-record-stale', '证据登记缺当前真实取证回交或代次。');
+      }
+      break;
+    }
+    case 'evidence-collection-revalidated': {
+      const audit = evidenceAuditProjection(ledger, instance);
+      const eligible = evidenceCollectionReverification(ledger, instance, audit);
+      const previous = replaceableEvidenceScope(instance, blockedRoutingProjection(ledger, instance), input.basis, binding?.evidenceWorkOrder?.parentTask);
+      const scope = input.replacement?.scope;
+      if (!trustedBlockedRouting || !host || !binding || !audit || eligible?.state !== 'eligible' || eligible.key !== key
+        || !sameTask(eligible.task, input.task) || !equal(input.basis, eligible.basis) || input.reportKey !== eligible.reportKey
+        || input.previousKey !== 'evidence-collection-recorded:' + binding.taskId + ':' + input.reportKey
+        || !equal(input.missing, missingAuditEvidence(audit.requirements, input.records))
+        || input.replacement?.scopeKey !== previous?.evidenceAuditKey || !!scope !== (!!previous && input.missing.length > 0)
+        || scope && previous && !equal(scope, newEvidenceAuditScope(instance, previous.origin.task, input.basis, scope.reason,
+          { ...(scope.evidenceRoute ? { evidenceRoute: scope.evidenceRoute } : {}),
+            ...(scope.evidenceRework ? { evidenceRework: scope.evidenceRework } : {}),
+            ...(scope.evidenceCompromise ? { evidenceCompromise: scope.evidenceCompromise } : {}) }, key))
+        || input.records.some(record => record.reusedCollection && !auditCommandReceipt(ledger, instance, input.basis, record))) {
+        return fail('evidence-collection-reverification-stale', '复核须绑定同候选的当前取证回交和原已核执行。');
       }
       break;
     }
@@ -2059,11 +2241,11 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
           || row.fact.event.input.kind === 'blocked-scope-decided' && row.fact.event.input.decision.option === 'wait') consume(ledger, id, row);
       }
     }
-    const renewed = blocked.resumePending && find('blocked-scope-resumed');
+    const renewed = blocked.resumePending && here.find(row => row.fact.key === 'blocked-scope-resumed:' + blocked.binding.requestId);
     if (renewed && !busy()) {
       if (renewed.fact.event.input.kind === 'blocked-scope-resumed' && renewed.fact.event.input.evidenceAction === 'rework'
         && blocked.evidenceRework && blocked.evidenceAuditKey) {
-        graph.proofs['evidence-file-rework'] = 'evidence-audit-blocked:' + blocked.evidenceAuditKey;
+        graph.proofs['evidence-file-rework'] = blocked.evidenceReverificationKey ?? 'evidence-audit-blocked:' + blocked.evidenceAuditKey;
         graph.proofs.implementationTip = blocked.evidenceRework.sourceCandidateOid;
         const routed = ledger.fact(id, graph.proofs['evidence-file-rework']);
         if (routed?.receipt.state === 'pending') consume(ledger, id, routed);
@@ -2074,6 +2256,7 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
       return { next: instance.stepId, entry: instance.entry };
     }
     if (blocked.decision?.option !== 'stop' || busy(blocked.a11DispositionKey ? 'a11-index-recovery' : undefined)) {
+      for (const item of here) if (item.fact.event.input.kind === 'evidence-collection-revalidated') consume(ledger, id, item);
       if (blocked.a11DispositionKey) {
         for (const item of pending) {
           if (item.fact.kind === 'effect-settled' || item.fact.kind === 'capability-event'
@@ -2344,7 +2527,7 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
       && ['stage-request', 'task-bound', 'task-report', 'implementation-dispatch', 'environment-recovery-dispatch',
         'implementation-self-test', 'blocked-scope-prepared', 'blocked-scope-decided', 'blocked-scope-resumed', 'acceptance-preparation-observed',
         'evidence-collection-dispatched', 'evidence-collection-handback-rejected',
-        'evidence-collection-recorded', 'evidence-collection-closed', 'evidence-execution-recorded', 'evidence-audit-blocked',
+        'evidence-collection-recorded', 'evidence-collection-revalidated', 'evidence-collection-closed', 'evidence-execution-recorded', 'evidence-audit-blocked',
         'assessment-disposition-recorded', 'assessment-disposition-notified',
         'a11-disposition-updated', 'a11-disposition-resumed', 'a11-retest-observed',
         'product-intake-recovery', 'product-intent-recovery', 'card-prepared', 'role-activated'].includes(item.fact.event.input.kind)

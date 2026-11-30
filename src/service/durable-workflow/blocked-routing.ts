@@ -1,8 +1,9 @@
-import { basename } from 'node:path';
+import { statSync } from 'node:fs';
+import { basename, isAbsolute, resolve } from 'node:path';
 import { parseDocument } from 'yaml';
 import { parseCriteriaText } from '../../common/编排/evidence-check.ts';
 import { DURABLE_EVIDENCE_AUDIT_CAPABILITIES, DURABLE_VERIFICATION_CAPABILITIES } from '../../model/durable-workflow.ts';
-import type { DurableA11Disposition, DurableA11GitObservation, DurableAcceptancePreparationObservation, DurableBlockedRoutingProjection, DurableEffectIntent, DurableEvidenceRef, DurableImplementationItem, DurableImplementationWorkOrder,
+import type { DurableA11Disposition, DurableA11GitObservation, DurableAcceptancePreparationObservation, DurableBlockedRoutingProjection, DurableEffectIntent, DurableEvidenceAuditBasis, DurableEvidenceRef, DurableImplementationItem, DurableImplementationWorkOrder,
   DurableBlockedScopeReply, DurableBlockedScopeReplyInput, DurableCapabilityEvent, DurableDecisionBinding, DurablePendingTask, DurableResult, DurableTaskBinding, DurableVerificationCapability, DurableVerificationCapabilitySnapshot,
   DurableRevisionBehaviorLengthIssue, DurableVerificationPlan, DurableVerificationRequirement } from '../../model/durable-workflow.ts';
 import { digest, stableJson } from '../../provider/durable-workflow/public.ts';
@@ -294,6 +295,56 @@ export function commandClaimMatches(requirements: readonly DurableVerificationRe
   return claim.behavior === undefined ? group.length === 1 : claim.behavior === requirement.behavior;
 }
 
+/** A signed descriptive wrapper may name actual single-file runs, but may not replace the signed assertion. */
+const historicalNodeTestWrapper = /^(?:责任 ([a-z0-9-]+)：)?以文件级(?:完整)? argv `node --test ([^`]+)` 运行实际 Node(?: (\d+))? 进程，exit 0，tests (\d+) \/ pass (\d+) \/ fail 0（([^）]+)）；(.+)$/u;
+type HistoricalNodeTestFile = { path: string; tests: number; nodeMajor?: string };
+
+export function claimsHistoricalNodeTestScope(behavior: string | undefined): boolean {
+  return /以文件级(?:完整)?\s+argv\s+`node\s+--test\b|运行实际\s+Node\s+\d+\s*进程|`node\s+--test\b[^`]+`[^。]*(?:分文件回执|tests\s+\d+\s*\/\s*pass)/iu.test(behavior ?? '');
+}
+
+export function historicalNodeTestScope(previous: string | undefined, current: string | undefined, collector: string): HistoricalNodeTestFile[] | undefined {
+  if (!previous || !current) return;
+  const signed = historicalNodeTestWrapper.exec(current);
+  if (!signed || signed[1] && signed[1] !== collector || signed[4] !== signed[5]) return;
+  const [, , commandPaths, nodeMajor, total, , label, behavior] = signed;
+  if (previous !== current) {
+    const original = /^(?:独立)?运行[^，；。]+，(.+)$/u.exec(previous)?.[1];
+    const normalize = (text: string) => text.replace(/；退出码为 0 且摘要包含断言计数。$/u, '。').replaceAll('真实 Node 进程', '真实进程');
+    if (!original || normalize(original) !== normalize(behavior!)) return;
+  }
+  const files = commandPaths!.split(' ');
+  if (new Set(files).size !== files.length || !files.every(path => safePath(path) && /\.[cm]?[jt]s$/u.test(path))) return;
+  const version = nodeMajor ? { nodeMajor } : {};
+  if (files.length === 1 && /^回执 [A-Z][0-9]+$/u.test(label!)) return [{ path: files[0]!, tests: Number(total), ...version }];
+  if (files.length < 2 || !label!.startsWith('分文件回执 ')) return;
+  const splits = label!.slice('分文件回执 '.length).split('、').map(item => /^([A-Z][0-9]+) (\d+)\/(\d+)$/u.exec(item));
+  if (splits.length !== files.length || splits.some(match => !match || match[2] !== match[3])
+    || new Set(splits.map(match => match?.[1])).size !== files.length) return;
+  const scope = files.map((path, position) => ({ path, tests: Number(splits[position]![2]), ...version }));
+  return scope.reduce((count, row) => count + row.tests, 0) === Number(total) ? scope : undefined;
+}
+
+export function collectHistoricalNodeTestScope<T>(scope: readonly HistoricalNodeTestFile[],
+  verifyFile: (file: HistoricalNodeTestFile) => T | undefined): T[] | undefined {
+  const certified = scope.map(verifyFile);
+  return certified.every(file => file !== undefined) ? certified : undefined;
+}
+
+export function historicalBundledNodeMajor(observation: ImplementationSelfTestObservation | undefined, observedAt: string, major: string): boolean {
+  const transport = observation?.process?.transport;
+  if (!observation?.process?.started || transport?.kind !== 'bundled-node' || !isAbsolute(transport.executable)
+    || !equal(transport.argv, observation.argv.slice(1)) || !process.versions.electron || process.versions.node.split('.')[0] !== major) return false;
+  const canonical = (path: string) => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
+  if (canonical(transport.executable) !== canonical(process.execPath)) return false;
+  try {
+    // Inspect the current trusted executable only. A replaced or newer host cannot attest this older receipt.
+    const { birthtimeMs, ctimeMs, mtimeMs } = statSync(process.execPath);
+    const observedMs = Date.parse(observedAt);
+    return [birthtimeMs, ctimeMs, mtimeMs].every(time => time > 0 && time <= observedMs);
+  } catch { return false; }
+}
+
 export function readCommandObservation(ledger: DurableLedger, value: StoredInstance, ref: DurableEvidenceRef): ImplementationSelfTestObservation | undefined {
   if (ref.path !== 'ans-evidence/' + ref.sha256) return;
   const bytes = ledger.evidence(value.ref.instanceId, ref.sha256);
@@ -432,13 +483,14 @@ function activeBlockedScope(ledger: DurableLedger, value: StoredInstance): Durab
     return { ...scope, ...(decision?.kind === 'blocked-scope-decided' ? { decision: decision.decision } : {}) };
   }
   const audit = rows.findLast(row => row.kind === 'evidence-audit-blocked' && row.scope.origin.entry === value.entry);
-  const resumedEvidence = audit?.kind === 'evidence-audit-blocked' ? rows.find(row => row.kind === 'blocked-scope-resumed'
-    && row.requestId === audit.scope.binding.requestId && row.evidenceAction) : undefined;
-  if (resumedEvidence?.kind === 'blocked-scope-resumed' && resumedEvidence.evidenceAction !== 'rework') return undefined;
-  if (audit?.kind === 'evidence-audit-blocked' && !rows.some(row => row.kind === 'evidence-collection-recorded'
+  const scope = audit?.kind === 'evidence-audit-blocked' ? revalidatedEvidenceScope(rows, audit.scope) : undefined;
+  const resumedEvidence = scope && rows.find(row => row.kind === 'blocked-scope-resumed' && row.requestId === scope.binding.requestId && row.evidenceAction);
+  if (audit?.kind === 'evidence-audit-blocked' && !scope
+    || resumedEvidence?.kind === 'blocked-scope-resumed' && resumedEvidence.evidenceAction !== 'rework') return;
+  if (audit?.kind === 'evidence-audit-blocked' && scope && !rows.some(row => row.kind === 'evidence-collection-recorded'
     && row.basis.candidateOid === audit.basis.candidateOid && row.basis.generation > audit.basis.generation)) {
-    const decision = rows.find(row => row.kind === 'blocked-scope-decided' && row.decision.requestId === audit.scope.binding.requestId);
-    return { ...audit.scope, ...(decision?.kind === 'blocked-scope-decided' ? { decision: decision.decision } : {}),
+    const decision = rows.find(row => row.kind === 'blocked-scope-decided' && row.decision.requestId === scope.binding.requestId);
+    return { ...scope, ...(decision?.kind === 'blocked-scope-decided' ? { decision: decision.decision } : {}),
       ...(resumedEvidence ? { resumePending: true as const } : {}) };
   }
   if (!blockedRoutingEnabled(value)) return;
@@ -551,6 +603,21 @@ function recoveryDispositionKey(ledger: DurableLedger, value: StoredInstance, sc
   const checkpoint = ledger.fact(value.ref.instanceId, recovery.key);
   if (checkpoint?.receipt.state !== 'consumed' || checkpoint.fact.kind !== 'capability-event'
     || checkpoint.fact.event.input.kind !== 'blocked-workflow-recovered' || !equal(checkpoint.fact.event.input.checkpoint, recovery)) return;
+  if (scope.evidenceReverificationKey) {
+    const row = ledger.fact(value.ref.instanceId, scope.evidenceReverificationKey);
+    if (row?.receipt.state !== 'consumed' || row.fact.kind !== 'capability-event' || row.fact.stepId !== value.stepId
+      || row.fact.attempt !== value.attempt || row.fact.event.input.kind !== 'evidence-collection-revalidated') return;
+    const revalidation = row.fact.event.input;
+    const previous = revalidation.replacement && ledger.fact(value.ref.instanceId, 'evidence-audit-blocked:' + revalidation.replacement.scopeKey);
+    const blocker = previous?.receipt.state !== 'ignored' && previous?.fact.kind === 'capability-event' ? previous.fact.event.input : undefined;
+    const collector = value.graph?.tasks.find(task => sameTask(task.task, revalidation.task));
+    if (!revalidation.replacement?.scope || !equal(revalidation.replacement.scope.binding, scope.binding)
+      || !equal(revalidation.replacement.scope.origin, scope.origin) || !collector?.evidenceWorkOrder || collector.report?.key !== revalidation.reportKey
+      || !sameTask(collector.evidenceWorkOrder.parentTask, target) || blocker?.kind !== 'evidence-audit-blocked' || blocker.legacy
+      || !replaceableEvidenceScope(value, blocker.scope, revalidation.basis, target)
+      || revalidation.basis.candidateOid !== recovery.handback.basis.candidateOid || revalidation.basis.branch !== recovery.handback.basis.branch) return;
+    return recovery.key;
+  }
   const row = ledger.fact(value.ref.instanceId, 'evidence-audit-blocked:' + scope.evidenceAuditKey);
   const blocker = row?.receipt.state !== 'ignored' && row?.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
   if (blocker?.kind !== 'evidence-audit-blocked' || blocker.legacy
@@ -569,6 +636,7 @@ function projectedBlockedScopeReply(ledger: DurableLedger, value: StoredInstance
 export function blockedRoutingProjection(ledger: DurableLedger, value: StoredInstance): DurableBlockedRoutingProjection | undefined {
   const scope = activeBlockedScope(ledger, value);
   if (!scope) return;
+  if (scope.evidenceReverificationKey && ledger.fact(value.ref.instanceId, scope.evidenceReverificationKey)?.receipt.state !== 'consumed') return scope;
   if (scope.a11DispositionKey && a11DispositionProjection(ledger, value)?.resumeExhausted) return scope;
   const current = blockedScopeReplyRecord(ledger, value, scope.binding.requestId);
   if (current) return { ...scope, reply: projectedBlockedScopeReply(ledger, value, scope, current.reply) };
@@ -578,6 +646,20 @@ export function blockedRoutingProjection(ledger: DurableLedger, value: StoredIns
   const prior = blockedScopeReplyRecord(ledger, value, replyRequest.requestId)
     ?? (scope.decision?.option === 'wait' ? blockedScopeReplyRecord(ledger, value, scope.decision.requestId) : undefined);
   return prior ? { ...scope, reply: projectedBlockedScopeReply(ledger, value, scope, prior.reply) } : { ...scope, replyRequest };
+}
+
+export function revalidatedEvidenceScope(rows: readonly DurableCapabilityEvent['input'][], scope: DurableBlockedRoutingProjection): DurableBlockedRoutingProjection | undefined {
+  const latest = rows.findLast(row => row.kind === 'evidence-collection-revalidated' && row.replacement?.scopeKey === scope.evidenceAuditKey);
+  return latest?.kind === 'evidence-collection-revalidated' && latest.replacement ? latest.replacement.scope : scope;
+}
+
+export function replaceableEvidenceScope(value: StoredInstance, scope: DurableBlockedRoutingProjection | undefined, basis: DurableEvidenceAuditBasis,
+  parent: DurableTaskBinding | undefined): (DurableBlockedRoutingProjection & { evidenceAuditKey: string }) | undefined {
+  if (scope?.evidenceAuditKey && parent && sameTask(scope.origin.task, parent) && scope.origin.entry === value.entry
+    && scope.origin.stepId === value.stepId && scope.origin.attempt === value.attempt && scope.binding.generation === basis.generation
+    && scope.governanceDigest === basis.approvalDigest && scope.candidateOid === basis.candidateOid && equal(scope.document, basis.standard)) {
+    return { ...scope, evidenceAuditKey: scope.evidenceAuditKey };
+  }
 }
 
 export function blockedScopeReplyTextValid(text: unknown): text is string {
@@ -642,20 +724,21 @@ export function blockedScopeReplyEffectCurrent(ledger: DurableLedger, value: Sto
 export function blockedScopeEvent(input: DurableCapabilityEvent['input']): boolean {
   return ['blocked-scope-prepared', 'blocked-scope-decided', 'blocked-scope-replied', 'blocked-scope-resumed',
     'a11-disposition-updated', 'a11-disposition-resumed', 'a11-retest-observed', 'acceptance-preparation-observed',
-    'evidence-collection-dispatched', 'evidence-collection-recorded', 'evidence-collection-closed', 'evidence-execution-recorded',
+    'evidence-collection-dispatched', 'evidence-collection-recorded', 'evidence-collection-revalidated', 'evidence-collection-closed', 'evidence-execution-recorded',
     'evidence-audit-blocked', 'assessment-disposition-recorded', 'assessment-disposition-notified',
     'b2-evidence-scope-prepared', 'b2-evidence-scope-decided'].includes(input.kind);
 }
 
 export function newEvidenceAuditScope(value: StoredInstance, task: DurableTaskBinding, basis: import('../../model/durable-workflow.ts').DurableEvidenceAuditBasis,
-  reason: string, actions: Pick<DurableBlockedRoutingProjection, 'evidenceRoute' | 'evidenceCompromise' | 'evidenceRework'> = {}): DurableBlockedRoutingProjection {
+  reason: string, actions: Pick<DurableBlockedRoutingProjection, 'evidenceRoute' | 'evidenceCompromise' | 'evidenceRework'> = {},
+  evidenceReverificationKey?: string): DurableBlockedRoutingProjection {
   const original = newBlockedScope(value, task, basis.standard, reason, basis.candidateOid, undefined, false);
   const step = value.definition.steps[value.stepId];
   const stopId = step && 'action' in step ? step.on?.blocked ?? ('onFailure' in step ? step.onFailure : undefined) : undefined;
   const target = stopId ? value.definition.steps[stopId] : undefined;
   const retryEvidence = assessmentDispositionEnabled(value) && !!value.graph?.proofs['assessment-disposition'];
   const options = retryEvidence && !actions.evidenceCompromise && !actions.evidenceRework ? []
-    : original.options.filter(option => (option.id !== 'wait' || !actions.evidenceCompromise?.reviewOnly && !actions.evidenceRework)
+    : original.options.filter(option => (option.id !== 'wait' || !evidenceReverificationKey && !actions.evidenceCompromise?.reviewOnly && !actions.evidenceRework)
       && (option.id !== 'stop' || target && 'terminal' in target && ['blocked', 'stopped'].includes(target.terminal)));
   if (actions.evidenceRoute && (!retryEvidence || activeAction(value) === 'operations-implementation')) options.unshift({ id: 'route', label: '换用已核实的取证来源', impact: '在同一候选和签发标准下，由原授权属主核对并提交已有证据。来源：'
     + actions.evidenceRoute.artifacts.map(artifact => artifact.path || artifact.receiptId).join('、') });
@@ -667,8 +750,9 @@ export function newEvidenceAuditScope(value: StoredInstance, task: DurableTaskBi
     ? '请原运营发起原签发标准的正式审查，由原签发属主说明各缺项拟调整的来源、范围和影响，再经原文件批准。现有签发条件及缺项继续有效。'
     : '原条目 ' + compromise.requirementIds.join('、') + ' 改用可核候选文件时，当前无法实证的行为仍缺原执行证明。提议参考 '
       + compromise.paths.join('、') + '，需经原文件修订审批并重新审计。' });
-  const evidenceAuditKey = digest(stableJson([value.ref, original.origin, basis, reason, options, actions]));
+  const evidenceAuditKey = digest(stableJson([value.ref, original.origin, basis, reason, options, actions, ...(evidenceReverificationKey ? [evidenceReverificationKey] : [])]));
   return { ...original, ...actions, options, evidenceAuditKey,
+    ...(evidenceReverificationKey ? { evidenceReverificationKey } : {}),
     binding: { requestId: 'workflow-blocked-scope:' + evidenceAuditKey, digest: evidenceAuditKey, generation: basis.generation } };
 }
 

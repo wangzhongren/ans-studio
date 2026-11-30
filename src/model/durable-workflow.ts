@@ -273,6 +273,7 @@ export interface DurableEvidenceAuditRecord {
   collectionTask?: DurableTaskBinding;
   collectionReport?: DurableEvidenceRef;
   collectionHandback?: { key: string; originalReport: DurableEvidenceRef; originalTurnId: string; reportTurnId: string };
+  reusedCollection?: { key: string; recordId: string };
   observedAt: string;
   outcome: 'recorded' | 'executed' | 'failed';
   commandReceipt?: {
@@ -281,6 +282,8 @@ export interface DurableEvidenceAuditRecord {
     candidateOid: string;
     generation: number;
     executionGeneration?: number;
+    executionStandard?: DurableEvidenceRef;
+    revalidatedScope?: readonly { sourceId: string; receipt: DurableEvidenceRef; argv: readonly string[]; tests: number }[];
     receipt: DurableEvidenceRef;
     testSummary?: string;
   };
@@ -301,6 +304,14 @@ export interface DurableEvidenceAuditProjection {
   legacy?: true;
   historicalCompletion?: true;
   route?: DurableEvidenceAuditRoute & { requestId: string; parentTask: DurableTaskBinding };
+}
+
+export interface DurableEvidenceCollectionReverification {
+  state: 'eligible' | 'recorded';
+  key: string;
+  task: DurableTaskBinding;
+  basis: DurableEvidenceAuditBasis;
+  reportKey: string;
 }
 
 export interface DurableAssessmentDisposition {
@@ -713,6 +724,9 @@ export type DurableCapabilityInput =
   | { kind: 'blocked-workflow-recovered'; checkpoint: DurableWorkflowRecoveryCheckpoint }
   | { kind: 'evidence-collection-recorded'; task: DurableTaskBinding; basis: DurableEvidenceAuditBasis; reportKey: string;
       records: readonly DurableEvidenceAuditRecord[]; missing: readonly DurableEvidenceCollectionMissing[] }
+  | { kind: 'evidence-collection-revalidated'; task: DurableTaskBinding; basis: DurableEvidenceAuditBasis; reportKey: string; previousKey: string;
+      records: readonly DurableEvidenceAuditRecord[]; missing: readonly DurableEvidenceCollectionMissing[];
+      replacement?: { scopeKey: string; scope?: DurableBlockedRoutingProjection } }
   | { kind: 'evidence-execution-recorded'; task: DurableTaskBinding; basis: DurableEvidenceAuditBasis;
       receipt: DurableEvidenceRef; turnId: string; toolCallId: string; argv: readonly string[]; observedAt: string; exitCode: number }
   | { kind: 'evidence-collection-closed'; task: DurableTaskBinding; parentTask: DurableTaskBinding; reportKey: string;
@@ -1036,6 +1050,7 @@ export interface DurableProjection {
   evidenceAudit?: DurableEvidenceAuditProjection;
   evidenceCollectionHandback?: DurableEvidenceCollectionHandback;
   evidenceFormalRecovery?: DurableEvidenceFormalRecovery;
+  evidenceCollectionReverification?: DurableEvidenceCollectionReverification;
   blockedWorkflowRecovery?: DurableWorkflowRecovery;
   evidenceAuditEnabled?: true;
   assessmentDispositionEnabled?: true;
@@ -1186,6 +1201,7 @@ export interface DurableBlockedRoutingProjection {
   a11DispositionKey?: string;
   a12bPrepareKey?: string;
   evidenceAuditKey?: string;
+  evidenceReverificationKey?: string;
   evidenceRoute?: DurableEvidenceAuditRoute;
   evidenceRework?: DurableAcceptancePreparationRework;
   evidenceCompromise?: { requirementIds: readonly string[]; paths: readonly string[]; reviewOnly?: true;
