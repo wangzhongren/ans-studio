@@ -142,6 +142,7 @@ export function evidenceReverifiedOperationsWake(view: DurableProjection | undef
   if (view?.status !== "waiting" || view.engine !== "healthy" || view.action !== "operations-implementation"
     || !view.workflowOwnedDispatch || !view.flowId || view.blockedRouting || view.a11Disposition?.state === "parked"
     || view.documentRevision && view.documentRevision.status !== "resumed"
+      && view.documentRevision.status !== "withdrawn"
     || proof?.state !== "recorded" || !audit?.reuseOnly || audit.missing.length || !workflowTaskBindingMatches(audit.collector, proof.task)
     || !isRuntimeKind(view.metadata.runtime)
     || state === "accepted" && (audit.state !== "ready" || !audit.records.some(row => row.reusedCollection && row.commandReceipt?.exitCode === 0))) return;

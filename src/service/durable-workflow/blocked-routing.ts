@@ -490,7 +490,15 @@ function activeBlockedScope(ledger: DurableLedger, value: StoredInstance): Durab
   if (audit?.kind === 'evidence-audit-blocked' && scope && !rows.some(row => row.kind === 'evidence-collection-recorded'
     && row.basis.candidateOid === audit.basis.candidateOid && row.basis.generation > audit.basis.generation)) {
     const decision = rows.find(row => row.kind === 'blocked-scope-decided' && row.decision.requestId === scope.binding.requestId);
+    const retired = decision?.kind === 'blocked-scope-decided' && decision.decision.option === 'compromise'
+      ? value.graph?.documentRevisions?.findLast(revision => revision.status === 'withdrawn' && revision.origin.entry === value.entry
+        && revision.origin.stepId === value.stepId && revision.origin.attempt === value.attempt
+        && revision.origin.taskId === scope.origin.task.taskId && revision.withdrawal?.scopeRequestId === scope.binding.requestId) : undefined;
+    const withdrawal = retired && ledger.fact(value.ref.instanceId, 'document-revision:' + retired.id + ':withdrawn');
     return { ...scope, ...(decision?.kind === 'blocked-scope-decided' ? { decision: decision.decision } : {}),
+      ...(retired && withdrawal?.receipt.state === 'consumed' && withdrawal.fact.kind === 'document-revision'
+        && withdrawal.fact.state === 'withdrawn' && withdrawal.fact.revisionId === retired.id && equal(withdrawal.fact.withdrawal, retired.withdrawal)
+        ? { retiredRevisionId: retired.id } : {}),
       ...(resumedEvidence ? { resumePending: true as const } : {}) };
   }
   if (!blockedRoutingEnabled(value)) return;

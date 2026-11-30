@@ -193,6 +193,8 @@ const formalEvidenceRecoveryPrompt = "这是原取证工单的正式回交恢复
 const formalEvidenceRecoverySummary = "Recovered the formal report on the current signed basis and listed each unresolved requirement.";
 const receiptReuseRequest = "/复核原取证回执";
 const receiptReuseReport = "The current signed standard can only use the exact cases in the original same-candidate receipts.";
+const withdrawRevisionOption = "withdraw-document-revision";
+const withdrawalDraftNote = "This distinct unsigned draft is retained for audit after withdrawal.";
 const revisionFormatPrompt = "这是同一修订工单的一次格式重提。";
 const revisionLengthPrompt = "这是原修订仅有的一次行为字段长度重提。";
 const revisionReceiptObligation = "若取证方取得核心属主当期回执 ID，应在 receipts.json 引用并补核";
@@ -1183,6 +1185,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   "release-recovery", "standard-recovery", "archive-drift", "old-candidate", "lightweight-acceptance", "acceptance-guard",
   "intent-stale-snapshot", "intent-revision-limit"] as const) test(`Native Windows external Path A from empty directory: ${checkpoint}`, {
   ...windowsDapr,
+  ...(checkpoint === "workflow-owned-v11-evidence-disposition-refresh" && process.env.ANS_WV6_NATIVE_WITHDRAWAL === "1" ? { timeout: 360_000 } : {}),
   skip: windowsDapr.skip || (checkpoint === `workflow-owned-environment-${classicBrowserMode}` && !process.env.ANS_R14_CLASSIC_GIT_PROJECT
     && "Set ANS_R14_CLASSIC_GIT_PROJECT to the read-only original classic-script Git source")
     || (checkpoint === `workflow-owned-environment-${r15BrowserMode}` && !process.env.ANS_R15_MISDISPATCH_TASK_STATE
@@ -1208,7 +1211,8 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const isolatedRetest = checkpoint === "workflow-owned-v11-a11-isolated-retest";
   const evidenceDisposition = checkpoint === "workflow-owned-v11-evidence-disposition-refresh";
   const formalEvidenceRecovery = evidenceDisposition && process.env.ANS_AFR_NATIVE_REPORT_RECOVERY === "1";
-  const receiptReuse = evidenceDisposition && process.env.ANS_RRV_NATIVE_RECEIPT_REUSE === "1";
+  const withdrawRevision = evidenceDisposition && process.env.ANS_WV6_NATIVE_WITHDRAWAL === "1";
+  const receiptReuse = evidenceDisposition && (withdrawRevision || process.env.ANS_RRV_NATIVE_RECEIPT_REUSE === "1");
   const revisionReturnCorrection = evidenceDisposition && process.env.ANS_DRC_NATIVE_RETURN_CORRECTION === "1";
   const revisionBehaviorLength = evidenceDisposition && process.env.ANS_RBL_NATIVE_BEHAVIOR_LENGTH === "1";
   const blockedWorkflowRecovery = checkpoint === "workflow-owned-v11-blocked-workflow-recovery" || evidenceDisposition;
@@ -1528,7 +1532,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     acceptanceGuard: checkpoint === "acceptance-guard", inheritedStage: checkpoint === "direct-a2-binding" ? "A2" : checkpoint === "intent-reopen" ? "A1" : undefined,
     direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17, r17Mode,
     freeReply, commandlessEvidence, issueCommandless, isolatedRetest, evidenceHandback, evidenceDisposition, revisionBehaviorLength, formalEvidenceRecovery,
-    revisionReturnCorrection, receiptReuse,
+    revisionReturnCorrection, receiptReuse, withdrawRevision,
     blockedWorkflowRecovery: blockedWorkflowRecovery ? { candidate: () => recoveryCandidate } : undefined,
     evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA, assessmentEvidence,
     groupedProposal, groupedRevision, standardRework, standardReworkExhausted,
@@ -3191,7 +3195,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       const requestReceiptReuse = (fromMain: boolean, projectRoot = f.root) => handle.desktop.sendSession({
         text: receiptReuseRequest, target: { projectRoot, roleId: "chief", runtime: modelRuntime },
       }, () => fromMain);
-      if (receiptReuse) {
+      if (receiptReuse && !withdrawRevision) {
         const awaitingApproval = (await readCurrent()).documentRevision;
         assert.equal(awaitingApproval?.status, "awaiting-approval");
         await reopen(() => { receiptReuseCandidate = true; });
@@ -3298,18 +3302,119 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         assert.ok(preUpgrade.audit.missing.some(item => item.requirementId === "AC-2"));
         assert.equal(preUpgrade.audit.records.some(row => row.source === "task-command"), false);
         assert.equal(preUpgrade.audit.basis.standard.sha256, approved.documentRevision.candidate?.sha256);
+        const signedApprovalFact = () => (sqliteSnapshot(f, instanceId).fact ?? []).find(row =>
+          row.business_key === `document-revision:${approved.documentRevision?.id}:resumed`);
+        const priorSignedApproval = signedApprovalFact();
+        const secondCompromise = () => store.listCapabilityEvents(originalBlock.ref).find(row =>
+          row.event.key === `blocked-scope-decided:${preUpgrade.scope.binding.requestId}`);
+        let draft: typeof approved.documentRevision | undefined;
+        if (withdrawRevision) {
+          assert.equal(priorSignedApproval?.state, "consumed");
+          const oldGap = await until("the old application shows the V2 evidence compromise card", async () =>
+            handle.cards.get(preUpgrade.scope.binding.requestId), scenario.model.errors);
+          assert.ok(oldGap.request.kind === "choice" && oldGap.request.options.some(option => option.id === "compromise"));
+          assert.equal((await handle.respond(oldGap.id, "compromise", () => true)).ok, true);
+          draft = await until("the older application produces the actual next unsigned review", async () => {
+            const current = (await readCurrent()).documentRevision;
+            if (current?.status === "awaiting-approval" && current.id !== approved.documentRevision?.id) return current;
+          }, scenario.model.errors);
+          assert.deepEqual(draft.original, preUpgrade.audit.basis.standard);
+          assert.ok(draft.candidate && draft.reviewDigest);
+          const { stepId, entry, attempt, task } = preUpgrade.scope.origin;
+          assert.deepEqual(draft.origin, { stepId, entry, attempt, taskId: task.taskId });
+          assert.equal(await exists(path.join(f.root, draft.candidate.path)), false);
+          assert.ok(secondCompromise()?.event.input.kind === "blocked-scope-decided");
+        }
         const priorDapr = await daprdListener(f);
         assert.ok(priorDapr);
         const restored = await reopen(() => { receiptReuseCandidate = true; });
         assert.notEqual(restored.pid, priorDapr.pid);
         store = await handle.durable.store();
+        let withdrawal: { revisionId: string; factKey: string; decisionCard: string } | undefined;
+        if (draft?.candidate) {
+          const pendingCard = await cardOf("document-revision");
+          const oldReview = unwrap(await store.readDocumentRevisionReview(originalBlock.ref, draft.id));
+          assert.equal(pendingCard.id, oldReview.requestId);
+          assert.equal(oldReview.digest, draft.reviewDigest);
+          assert.deepEqual(oldReview.withdrawDraft, { candidateSha256: draft.candidate.sha256, standardSha256: draft.original?.sha256 });
+          assert.ok(pendingCard.request.kind === "choice" && pendingCard.request.options.some(option => option.id === withdrawRevisionOption));
+          assert.ok(pendingCard.request.options.some(option => option.id === "reject-document-revision"));
+          const retainedDraft = originalExecutionBytes(draft.candidate.sha256);
+          assert.ok(retainedDraft instanceof Uint8Array);
+          assert.match(Buffer.from(retainedDraft).toString("utf8"), new RegExp(withdrawalDraftNote));
+          assert.equal(sha256(Buffer.from(retainedDraft)), draft.candidate.sha256);
+          const draftKey = `document-revision:${draft.id}:awaiting-approval`;
+          const draftFact = () => (sqliteSnapshot(f, instanceId).fact ?? []).find(row => row.business_key === draftKey);
+          const oldDraftFact = draftFact();
+          assert.equal(oldDraftFact?.state, "consumed");
+          const oldCompromise = secondCompromise();
+          assert.ok(oldCompromise?.event.input.kind === "blocked-scope-decided");
+          assert.equal(oldCompromise.event.input.decision.option, "compromise");
+          const originalDraftAck = () => store.listEffects(originalBlock.ref, "model-send").find(row => row.intent.key === `model:${draft.task.taskId}`);
+          const draftAck = originalDraftAck();
+          assert.equal(draftAck?.state, "succeeded");
+          assert.equal((await handle.respond(pendingCard.id, withdrawRevisionOption, () => false)).ok, false);
+          assert.equal((await requestReceiptReuse(true)).ok, false);
+          assert.equal((await readCurrent()).documentRevision?.status, "awaiting-approval");
+          store.reconcile = async () => {};
+          const requests = await Promise.all([
+            handle.respond(pendingCard.id, withdrawRevisionOption, () => true),
+            handle.respond(pendingCard.id, withdrawRevisionOption, () => true),
+          ]);
+          assert.ok(requests.some(result => result.ok), JSON.stringify(requests));
+          const marks = () => (sqliteSnapshot(f, instanceId).fact ?? []).filter(row =>
+            ["withdrawing", "withdrawn"].some(state => row.business_key === `document-revision:${draft.id}:${state}`));
+          const preparing = (await readCurrent()).documentRevision;
+          assert.equal(preparing?.id, draft.id);
+          assert.equal(preparing?.status, "withdrawing");
+          assert.ok(preparing.withdrawal);
+          assert.deepEqual([preparing.withdrawal.requestId, preparing.withdrawal.generation, preparing.withdrawal.digest, preparing.withdrawal.authority],
+            [pendingCard.id, oldReview.generation, oldReview.digest, "customer"]);
+          assert.deepEqual([preparing.withdrawal.candidate, preparing.withdrawal.standard], [draft.candidate, preUpgrade.audit.basis.standard]);
+          assert.deepEqual([preparing.withdrawal.candidateOid, preparing.withdrawal.branch, preparing.withdrawal.scopeRequestId, preparing.withdrawal.executionId],
+            [preUpgrade.audit.basis.candidateOid, preUpgrade.audit.basis.branch, preUpgrade.scope.binding.requestId, recovery.checkpoint.executionId]);
+          assert.deepEqual(marks().map(row => [row.business_key, row.state]), [[`document-revision:${draft.id}:withdrawing`, "pending"]]);
+          assert.equal((await requestReceiptReuse(true)).ok, false);
+          assert.equal((await handle.respond(pendingCard.id, "approve-document-revision", () => true)).ok, false);
+          const afterWithdrawalRestart = await reopen();
+          assert.notEqual(afterWithdrawalRestart.pid, restored.pid);
+          store = await handle.durable.store();
+          const retired = await until("the original native Dapr execution consumes the withdrawal and retires only its scope", async () => {
+            const current = await readCurrent();
+            const applied = marks();
+            if (current.documentRevision?.status === "withdrawn" && applied.length === 2 && applied.every(row => row.state === "consumed")) {
+              return { revision: current.documentRevision, scope: current.blockedRouting, applied };
+            }
+          }, scenario.model.errors);
+          assert.equal(retired.revision.id, draft.id);
+          assert.deepEqual(retired.revision.candidate, draft.candidate);
+          assert.deepEqual(retired.revision.original, draft.original);
+          assert.equal(retired.revision.approval, undefined);
+          assert.deepEqual(retired.revision.withdrawal, preparing.withdrawal);
+          assert.deepEqual(retired.revision.origin, draft.origin);
+          assert.equal(retired.scope?.retiredRevisionId, draft.id);
+          assert.deepEqual(secondCompromise()?.event, oldCompromise.event);
+          assert.deepEqual(originalDraftAck(), draftAck);
+          assert.deepEqual(draftFact(), oldDraftFact);
+          assert.deepEqual(originalExecutionBytes(draft.candidate.sha256), retainedDraft);
+          assert.equal(await exists(path.join(f.root, draft.candidate.path)), false);
+          assert.deepEqual(signedApprovalFact(), priorSignedApproval);
+          assert.equal((await handle.respond(pendingCard.id, "approve-document-revision", () => true)).ok, false);
+          await handle.respond(pendingCard.id, withdrawRevisionOption, () => true);
+          assert.deepEqual(marks(), retired.applied);
+          withdrawal = { revisionId: draft.id, factKey: `document-revision:${draft.id}:withdrawn`, decisionCard: pendingCard.id };
+          log("wv6-native-approved-main-window-withdrawal-survives-restart", { withdrawal, oldReview, requests, preparing, retired,
+            priorSignedApproval, restored, afterWithdrawalRestart });
+        }
         const eligible = await until("a current formal collector report stands on the truly approved revision", async () => {
           const current = await readCurrent();
           const review = current.evidenceCollectionReverification;
-          if (review?.state === "eligible" && current.evidenceAudit && current.documentRevision?.status === "resumed") return { review, current, audit: current.evidenceAudit };
+          const settledRevision = withdrawal ? current.documentRevision?.status === "withdrawn" && current.documentRevision.id === withdrawal.revisionId
+            : current.documentRevision?.status === "resumed";
+          if (review?.state === "eligible" && current.evidenceAudit && settledRevision) return { review, current, audit: current.evidenceAudit };
         }, scenario.model.errors);
-        const approval = eligible.current.documentRevision?.approval;
-        assert.deepEqual(approval, approved.documentRevision.approval);
+        const approval = approved.documentRevision.approval;
+        if (!withdrawal) assert.deepEqual(eligible.current.documentRevision?.approval, approval);
         assert.equal(eligible.review.basis.candidateOid, priorGit.candidate);
         assert.equal(eligible.review.basis.standard.sha256, approved.documentRevision.candidate?.sha256);
         assert.notEqual(eligible.review.basis.standard.sha256, original.order.basis.standard.sha256);
@@ -3422,9 +3527,10 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         assert.equal(approvals.length, approvedExecutions);
         assert.deepEqual(await implementationTasks(), previousImplementation);
         const finalRevision = (await readCurrent()).documentRevision;
-        assert.equal(finalRevision?.id, approved.documentRevision.id);
-        assert.equal(finalRevision?.status, "resumed");
-        assert.deepEqual(finalRevision?.approval, approval);
+        assert.equal(finalRevision?.id, withdrawal?.revisionId ?? approved.documentRevision.id);
+        assert.equal(finalRevision?.status, withdrawal ? "withdrawn" : "resumed");
+        assert.deepEqual(finalRevision?.approval, withdrawal ? undefined : approval);
+        if (withdrawal) assert.deepEqual(signedApprovalFact(), priorSignedApproval);
         assert.deepEqual(historicalCompromise()?.event, priorCompromise.event);
         assert.deepEqual(await readFile(currentSignedPath), currentSigned);
         assert.deepEqual(await readFile(path.join(f.root, original.order.basis.standard.path)), originalStandard);
@@ -3432,7 +3538,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         assert.equal((await readTaskState(f.root)).events.some(event => event.kind === "task.created" && event.stage === "A12b"), false);
         log("rrv-native-approved-unchanged-case-and-remaining-gaps-after-restart", { eligible: eligible.review, duplicate, record: revalidated.record,
           originalReceipts: priorReceipts, accepted, missing: revalidated.audit.missing, notice, details, card: gap.cardId,
-          priorScope: preUpgrade.scope.binding.requestId, priorCompromise: priorCompromise.event.key, pids: [priorDapr.pid, restored.pid, afterReport.pid] });
+          priorScope: preUpgrade.scope.binding.requestId, priorCompromise: priorCompromise.event.key, withdrawal, pids: [priorDapr.pid, restored.pid, afterReport.pid] });
         return;
       }
       if (formalEvidenceRecovery) {
@@ -5568,6 +5674,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
     formalEvidenceRecovery?: boolean;
     revisionReturnCorrection?: boolean;
     receiptReuse?: boolean;
+    withdrawRevision?: boolean;
     blockedWorkflowRecovery?: { candidate(): boolean };
     evidenceCommand?: boolean; evidenceRoute?: boolean; evidenceCompromise?: boolean; customReview?: boolean; legacyFrozenA?: boolean;
     assessmentEvidence?: boolean; groupedProposal?: boolean; groupedRevision?: boolean; standardRework?: boolean; standardReworkExhausted?: boolean;
@@ -7387,8 +7494,14 @@ decisionFields:
       return;
     }
     if ((interrupt.evidenceCompromise || interrupt.evidenceDisposition) && turn.roleId === "verifier" && turn.toolNames.includes("submit_document_revision")) {
-      const original = await readFile(path.join(f.root, documents.paths.criteria), "utf8");
-      await successful(turn, "read_file", { path: documents.paths.criteria });
+      const activeRevision = interrupt.withdrawRevision ? (await desktop.durable.find(f.root, instanceId))?.documentRevision : undefined;
+      const originalPath = activeRevision?.original?.path ?? documents.paths.criteria;
+      const original = await readFile(path.join(f.root, originalPath), "utf8");
+      await successful(turn, "read_file", { path: originalPath });
+      if (interrupt.withdrawRevision && originalPath !== documents.paths.criteria) {
+        await successful(turn, "submit_document_revision", { content: `${original}\n${withdrawalDraftNote}\n` });
+        return;
+      }
       if (interrupt.revisionReturnCorrection) {
         if (!turn.text.includes(revisionReturnPrompt)) {
           await successful(turn, "submit_document_revision", { content: `${original}\n${retiredRevisionNote}\n` });

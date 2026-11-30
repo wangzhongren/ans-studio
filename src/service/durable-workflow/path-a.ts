@@ -1670,6 +1670,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
     case 'blocked-scope-resumed': {
       const scope = blockedRoutingProjection(ledger, instance);
       if (!trustedBlockedRouting || !host || !scope?.decision || scope.decision.option === 'stop'
+        || scope.retiredRevisionId
         || scope.governanceDigest !== scopeGovernanceDigest(instance) || input.requestId !== scope.binding.requestId
         || key !== 'blocked-scope-resumed:' + input.requestId) return fail('workflow-blocked-scope-stale', '恢复未匹配当前实际决定。');
       if (scope.evidenceAuditKey) {

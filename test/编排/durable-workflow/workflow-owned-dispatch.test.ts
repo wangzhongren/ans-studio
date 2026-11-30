@@ -39,7 +39,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
   'paired-handback', 'paired-handback-invalid', 'paired-handback-unknown', 'paired-handback-disposition',
   'paired-handback-formal-recovery', 'paired-handback-formal-existing',
   'paired-handback-evidence-review', 'paired-handback-evidence-review-closed', 'paired-handback-evidence-review-length',
-  'paired-handback-evidence-review-return'] as const) {
+  'paired-handback-evidence-review-return', 'paired-handback-evidence-review-withdraw'] as const) {
   test(`preset A12b keeps a verified ${scenario} report and gates follow-up on the chief notification`, async t => {
     const { project, dataDir, cleanup } = await fixture(t);
     let service = new DurableWorkflowService(dataDir, process.cwd());
@@ -61,8 +61,9 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     const formalRecovery = scenario === 'paired-handback-formal-recovery' || scenario === 'paired-handback-formal-existing';
     const lengthRevision = scenario === 'paired-handback-evidence-review-length';
     const correctionReturn = scenario === 'paired-handback-evidence-review-return';
+    const withdrawal = scenario === 'paired-handback-evidence-review-withdraw';
     const closedRevision = scenario === 'paired-handback-evidence-review-closed' || lengthRevision;
-    const evidenceReview = scenario === 'paired-handback-evidence-review' || closedRevision || correctionReturn;
+    const evidenceReview = scenario === 'paired-handback-evidence-review' || closedRevision || correctionReturn || withdrawal;
     const dispositionOnly = scenario === 'paired-handback-disposition' || evidenceReview;
     const refreshPair = scenario === 'paired-refresh' || repairingHandback;
     await writeFile(join(project, argv[2]!), 'import test from "node:test";\n'
@@ -916,6 +917,57 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
               assert.equal(unwrap(service.claimEffect(ref, retry)).execute, false);
               assert.equal((await service.resumeDocumentRevision(ref)).ok, false, 'a verified format repair is still pending the original approval');
               assert.equal(await readFile(join(project, standard.path), 'utf8'), criteriaText);
+              if (withdrawal) {
+                const review = unwrap(await service.readDocumentRevisionReview(ref, revision.id));
+                assert.deepEqual(review.withdrawDraft, { candidateSha256: submitted.candidate!.sha256, standardSha256: standard.sha256 });
+                const { requestId, digest: reviewDigest, generation } = review;
+                const input = { ...review.withdrawDraft!, revisionId: revision.id, requestId, digest: reviewDigest, generation, authority: 'customer' as const };
+                const executions = () => service.listCapabilityEvents(ref).filter(row => row.event.input.kind === 'evidence-execution-recorded');
+                const originals = executions();
+                const oldDecision = service.listFacts(ref).find(row => row.fact.key === 'blocked-scope-decided:' + decision.requestId);
+                const oldDraft = service.getEvidence(ref, submitted.candidate!);
+                assert.equal((await service.withdrawDocumentRevision(ref, input, () => false)).ok, false);
+                assert.equal((await service.withdrawDocumentRevision(ref, { ...input, candidateSha256: digest('wrong draft') }, current)).ok, false);
+                assert.equal((await service.withdrawDocumentRevision(ref, { ...input, generation: generation + 1 }, current)).ok, false);
+                assert.equal((await service.withdrawDocumentRevision(ref, { ...input, authority: 'delegated-chief' as 'customer' }, current)).ok, false);
+                const [admitted, replay] = await Promise.all([service.withdrawDocumentRevision(ref, input, current), service.withdrawDocumentRevision(ref, input, current)]);
+                assert.equal(unwrap(admitted).status, 'withdrawing');
+                assert.deepEqual(unwrap(replay), unwrap(admitted));
+                const withdrawnKey = 'document-revision:' + revision.id;
+                const receipt = (suffix: string) => service.listFacts(ref).find(row => row.fact.key === withdrawnKey + ':' + suffix)?.receipt.state;
+                assert.equal(receipt('withdrawing'), 'pending');
+                assert.equal(service.lookup(ref)?.evidenceCollectionReverification, undefined);
+                assert.equal((await service.decideDocumentRevision(ref, { ...input, decision: 'approve' }, current)).ok, false);
+                assert.equal((await submit(amended + '\nUnauthorised change', fixedTurn)).ok, false);
+                service.close();
+                service = new DurableWorkflowService(dataDir, process.cwd());
+                const execution = service.engineInputs().find(row => row.ref.instanceId === ref.instanceId)!;
+                const activity = { ref, ...address, entry: revision.origin.entry, turn: 101,
+                  executionId: execution.executionId, recoveryKey: execution.recovery?.key };
+                assert.equal(service.lookup(ref)?.documentRevision?.status, 'withdrawing');
+                assert.throws(() => service.apply({ ...activity, executionId: ref.instanceId, recoveryKey: undefined }), /引擎执行已退休/);
+                await writeFile(join(project, standard.path), criteriaText + '\nDrift after customer authorization.');
+                const wrongBasis = await service.prepareDocumentRevisionWithdrawal(activity);
+                assert.deepEqual(service.apply(activity, wrongBasis), { entry: activity.entry });
+                assert.equal(receipt('withdrawing'), 'pending');
+                assert.match(service.lookup(ref)?.documentRevision?.blockedReason ?? '', /漂移/);
+                await writeFile(join(project, standard.path), criteriaText);
+                const next = { ...activity, turn: activity.turn + 1 };
+                assert.deepEqual(service.apply(next, await service.prepareDocumentRevisionWithdrawal(next)), { entry: activity.entry });
+                assert.equal(service.lookup(ref)?.documentRevision?.status, 'withdrawn');
+                assert.equal(receipt('withdrawing'), 'consumed');
+                assert.equal(receipt('withdrawn'), 'consumed');
+                assert.equal(service.lookup(ref)?.blockedRouting?.retiredRevisionId, revision.id);
+                assert.equal(unwrap(await service.withdrawDocumentRevision(ref, input, current)).status, 'withdrawn');
+                assert.equal(service.lookup(ref)?.evidenceAudit?.basis.standard.sha256, standard.sha256);
+                assert.deepEqual(service.listFacts(ref).find(row => row.fact.key === oldDecision?.fact.key), oldDecision);
+                assert.deepEqual(service.getEvidence(ref, submitted.candidate!), oldDraft);
+                assert.deepEqual(executions(), originals);
+                assert.equal(await readFile(join(project, standard.path), 'utf8'), criteriaText);
+                await assert.rejects(readFile(join(project, submitted.candidate!.path)), { code: 'ENOENT' });
+                assert.equal((await service.resumeBlockedScopeChange(ref, decision.requestId, undefined, current)).ok, false);
+                return;
+              }
               if (correctionReturn) {
                 const executions = () => service.listCapabilityEvents(ref).filter(row => row.event.input.kind === 'evidence-execution-recorded');
                 const originalExecutions = executions();

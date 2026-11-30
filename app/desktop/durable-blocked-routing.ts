@@ -33,12 +33,14 @@ export async function reverifyDesktopEvidenceCollection(durable: DesktopDurableW
   const available = (await store.listProjections(projectRoot)).filter(view => view.projectRoot === projectRoot
     && view.status === "waiting" && view.engine === "healthy" && view.action === "operations-implementation"
     && (view.evidenceCollectionReverification || view.evidenceAudit?.state === "blocked"
-      && (view.blockedRouting?.evidenceAuditKey || view.documentRevision && view.documentRevision.status !== "resumed")));
+      && (view.blockedRouting?.evidenceAuditKey || view.documentRevision && view.documentRevision.status !== "resumed" && view.documentRevision.status !== "withdrawn")));
   if (available.length !== 1 || !isCurrent()) return unavailable();
   const view = available[0]!;
   const revision = view.documentRevision;
-  if (revision && revision.status !== "resumed") return durableFailure("evidence-collection-reverification-revision-pending",
-    "当前正式修订仍待处理（" + (revision.candidate?.path ?? revision.path) + "）。请沿原审批处理，随后按已签发标准复核。");
+  if (revision && revision.status !== "resumed" && revision.status !== "withdrawn")
+    return durableFailure("evidence-collection-reverification-revision-pending", revision.status === "withdrawing"
+      ? roleText.documentRevision.withdrawalPending
+      : "当前正式修订仍待处理（" + (revision.candidate?.path ?? revision.path) + "）。请沿原审批处理，随后按已签发标准复核。");
   const initial = view.evidenceCollectionReverification;
   if (!initial) return unavailable();
   const binding = view.blockedRouting?.binding;
@@ -48,7 +50,7 @@ export async function reverifyDesktopEvidenceCollection(durable: DesktopDurableW
     const scope = live?.blockedRouting?.binding;
     return isCurrent() && live?.projectRoot === projectRoot && live.status === "waiting" && live.engine === "healthy"
       && live.action === view.action && live.stepId === view.stepId && live.attempt === view.attempt
-      && (!live.documentRevision || live.documentRevision.status === "resumed")
+      && (!live.documentRevision || live.documentRevision.status === "resumed" || live.documentRevision.status === "withdrawn")
       && proof?.key === initial.key && proof.reportKey === initial.reportKey && workflowTaskBindingMatches(proof.task, initial.task)
       && (proof.state === "recorded" || !!binding && scope?.requestId === binding.requestId
         && scope.digest === binding.digest && scope.generation === binding.generation);

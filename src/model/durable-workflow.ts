@@ -820,6 +820,25 @@ export interface DurableDocumentRevisionCorrection {
   authority: 'customer';
 }
 
+export interface DurableDocumentRevisionWithdrawInput extends DurableDecisionBinding {
+  revisionId: string;
+  candidateSha256: string;
+  standardSha256: string;
+  authority: 'customer';
+}
+
+export interface DurableDocumentRevisionWithdrawal extends DurableDecisionBinding {
+  authority: 'customer';
+  candidate: DurableEvidenceRef;
+  standard: DurableEvidenceRef;
+  scopeRequestId: string;
+  candidateOid: string;
+  branch: string;
+  approvalDigest: string;
+  executionId: string;
+  authorizedAt: string;
+}
+
 export interface DurableDocumentRevision {
   id: string;
   path: string;
@@ -827,13 +846,14 @@ export interface DurableDocumentRevision {
   roleId: 'product' | 'rapporteur' | 'nominator' | 'convener' | 'verifier';
   task: DurableTaskBinding;
   origin: { stepId: string; entry: number; attempt: number; taskId: string };
-  status: 'pending' | 'awaiting-approval' | 'ready' | 'applying' | 'resumed' | 'blocked';
+  status: 'pending' | 'awaiting-approval' | 'ready' | 'applying' | 'resumed' | 'blocked' | 'withdrawing' | 'withdrawn';
   original?: DurableEvidenceRef;
   candidate?: DurableEvidenceRef;
   reviewDigest?: string;
   blockedReason?: string;
   behaviorLengthRepair?: DurableRevisionBehaviorLengthRepair;
   correction?: DurableDocumentRevisionCorrection;
+  withdrawal?: DurableDocumentRevisionWithdrawal;
   approval?: DurableDecisionBinding & { decision: 'approve' | 'reject'; at: string; provenance: DurableDecisionProvenance };
 }
 
@@ -844,6 +864,7 @@ export interface DurableDocumentRevisionReview extends DurableDecisionBinding {
   previews: readonly { original: DurableEvidenceRef; candidate: DurableEvidenceRef; content: string }[];
   behaviorLengthChanges?: readonly { stage: 'A12b'; requirementId: string; index: number; before: string; after: string }[];
   returnForCorrection?: { candidateSha256: string };
+  withdrawDraft?: { candidateSha256: string; standardSha256: string };
   correction?: DurableDocumentRevisionCorrection & { candidateBehavior: string };
 }
 
@@ -907,7 +928,7 @@ export type DurableFact = FactAddress & (
   | { kind: 'document-revision'; source: 'host'; revisionId: string; state: DurableDocumentRevision['status'];
       approval?: DurableDocumentRevision['approval']; behaviorLengthRepair?: DurableRevisionBehaviorLengthRepair;
       correction?: DurableDocumentRevisionCorrection; correctionReview?: { binding: DurableDecisionBinding; candidate: DurableEvidenceRef };
-      historicalLengthRejection?: DurableRevisionHistoricalLengthRejection }
+      historicalLengthRejection?: DurableRevisionHistoricalLengthRejection; withdrawal?: DurableDocumentRevisionWithdrawal }
 );
 
 export interface DurableFactReceipt {
@@ -1201,6 +1222,7 @@ export interface DurableBlockedRoutingProjection {
   a11DispositionKey?: string;
   a12bPrepareKey?: string;
   evidenceAuditKey?: string;
+  retiredRevisionId?: string;
   evidenceReverificationKey?: string;
   evidenceRoute?: DurableEvidenceAuditRoute;
   evidenceRework?: DurableAcceptancePreparationRework;

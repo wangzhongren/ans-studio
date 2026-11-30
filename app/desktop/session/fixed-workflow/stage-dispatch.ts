@@ -9,7 +9,7 @@ import { documentRevisionCorrectionModelKey, evidenceFormalRecoveryModelKey, evi
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice, workspacePreparationSummary } from "../../durable-workflow.ts";
 import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, consumedEvidenceReverification, documentRevisionCorrectionForDelivery, evidenceCollectionHandbackDelivery, evidenceFormalRecoveryDelivery, evidenceFormalRecoveryForDelivery, evidenceOperatorInstructions, evidenceReverifiedOperationsWake, evidenceRevisionAuthorTurn, evidenceRevisionBehaviorLengthRetryPrefix, evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphCardProfile, graphImplementationTip, graphTaskProfile, isOperationsParentEffect, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../durable-document-revision.ts";
-import { BLOCKED_SCOPE_REPLY_COMMAND, EVIDENCE_FORMAL_RECOVERY_COMMAND, desktopVerificationPreflight, evidenceReviewOnlyExplanation, holdDesktopUnavailableAssessment, preflightDesktopA11IsolatedRecovery, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
+import { BLOCKED_SCOPE_REPLY_COMMAND, EVIDENCE_FORMAL_RECOVERY_COMMAND, EVIDENCE_REVERIFICATION_COMMAND, desktopVerificationPreflight, evidenceReviewOnlyExplanation, holdDesktopUnavailableAssessment, preflightDesktopA11IsolatedRecovery, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
 import { acceptanceEnvironmentTask, confirmAcceptanceEnvironmentAssessment, recoveryWakeKey } from "../../durable-acceptance-environment.ts";
 import { closeDesktopAcceptanceWorkspace, verifyDesktopAcceptanceWorkspaceEvidence } from "../../durable-acceptance-workspace.ts";
 import type { SessionManagerDeps } from "../contracts/deps.ts";
@@ -364,6 +364,14 @@ export class FixedWorkflowStageDispatch {
     }
     const scope = view.blockedRouting;
     if (!scope) return false;
+    if (scope.retiredRevisionId && scope.decision?.option === "compromise") {
+      if (view.documentRevision && view.documentRevision.id !== scope.retiredRevisionId)
+        await this.syncDocumentRevision(view, chief, convener);
+      else if (view.evidenceCollectionReverification?.state === "eligible") await this.noteWorkflowException(view, chief,
+        "withdrawn-revision:" + scope.retiredRevisionId, roleText.documentRevision.withdrawalComplete + EVIDENCE_REVERIFICATION_COMMAND + "。",
+        scope.origin.task.taskId);
+      return true;
+    }
     const store = await durable.store();
     const reverification = scope.evidenceAuditKey ? view.evidenceCollectionReverification : undefined;
     if (reverification?.state === "recorded" && view.evidenceAudit?.missing.length && consumedEvidenceReverification(store, view)) {
@@ -483,6 +491,12 @@ export class FixedWorkflowStageDispatch {
     if (!parent || parent.taskId !== revision.origin.taskId) return false;
     if (revision.status !== "awaiting-approval") closeDocumentRevisionCard(durable, view.projectRoot);
     switch (revision.status) {
+      case "withdrawing":
+        await this.noteWorkflowException(view, chief, "revision-withdrawing:" + revision.id,
+          roleText.documentRevision.withdrawalPending, revision.task.taskId);
+        return true;
+      case "withdrawn":
+        return false;
       case "pending":
       case "blocked": {
         if (revision.correction && revision.status === "pending") {
@@ -537,7 +551,9 @@ export class FixedWorkflowStageDispatch {
         const registration = this.deps.getRegisteredProjectLifecycle?.(view.projectRoot);
         if (this.deps.customerInput) await presentDocumentRevisionCard({ durable, view, revision, chief,
           customer: this.deps.customerInput, executeDecision: this.port.durableDecisionExecutor(view.projectRoot, view.metadata.runtime),
-          isRegistered: () => !!registration && this.deps.getRegisteredProjectLifecycle?.(view.projectRoot)?.selectionId === registration.selectionId });
+          isRegistered: () => !!registration && this.deps.getRegisteredProjectLifecycle?.(view.projectRoot)?.selectionId === registration.selectionId,
+          isWithdrawalIdle: () => ![...this.sessions.values()].some(session => session.projectRoot === view.projectRoot
+            && (session.roleId === revision.roleId || session.roleId === parent.roleId) && (session.busy || session.origins.running)) });
         else await this.noteWorkflowException(view, chief, `revision-card-unavailable:${revision.id}`, mainT("main.durableWorkflow.dispatch.documentRevisionCardUnavailable"), revision.task.taskId);
         break;
       }
@@ -725,7 +741,7 @@ export class FixedWorkflowStageDispatch {
     if (view.action === "operations-implementation") {
       const review = view.assessmentDisposition;
       const scopeRevision = review?.kind === "scope" && !!review.scopeRevision && view.attempt === review.task.stageAttempt + 1;
-      if (scopeRevision && view.documentRevision?.status !== "resumed") return;
+      if (scopeRevision && view.documentRevision?.status !== "resumed" && view.documentRevision?.status !== "withdrawn") return;
       const runtime = this.durableRuntime(view);
       const incomplete = view.blockedRoutingEnabled && operationsTasks(view).children.find(task => task.state === "pending" && !task.workOrder && !task.evidenceWorkOrder);
       if (incomplete) {

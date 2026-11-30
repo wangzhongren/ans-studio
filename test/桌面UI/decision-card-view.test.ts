@@ -78,6 +78,7 @@ test("an application revision card offers a distinct correction while keeping it
   const approve = { id: "approve-document-revision", label: "批准" };
   const reject = { id: "reject-document-revision", label: "拒绝" };
   const correction = { id: "reply-text", label: "退回并附纠正", description: "请注明条目与原因" };
+  const withdraw = { id: "withdraw-document-revision", label: "撤回草案并继续" };
   const request = {
     kind: "choice", cardKind: "document-revision", application: true, sourceRoleId: "application",
     title: "审批正式修订", options: [approve, reject, correction],
@@ -89,6 +90,14 @@ test("an application revision card offers a distinct correction while keeping it
   assert.equal(view.answerable, true);
   assert.equal(view.recommendedId, null);
 
+  const withdrawOptions = [approve, reject, correction, withdraw];
+  const withdrawView = decisionView({ ...payload, request: { ...request, options: withdrawOptions } });
+  assert.equal(withdrawView.freeReply, true);
+  assert.deepEqual(withdrawView.correctionReply, view.correctionReply);
+  assert.deepEqual(withdrawView.options, [...view.options, { ...withdraw, recommended: false }]);
+  assert.equal(withdrawView.answerable, true);
+  assert.equal(withdrawView.recommendedId, null);
+
   for (const overrides of [
     { application: false },
     { sourceRoleId: "rapporteur" },
@@ -96,6 +105,12 @@ test("an application revision card offers a distinct correction while keeping it
     { options: [approve, reject] },
     { options: [approve, reject, correction, correction] },
     { options: [approve, approve, correction] },
+    { options: [approve, reject, correction, { id: "unknown", label: withdraw.label }] },
+    { options: [approve, correction, withdraw, withdraw] },
+    { options: [...withdrawOptions, null] },
+    { options: withdrawOptions, application: false },
+    { options: withdrawOptions, sourceRoleId: "rapporteur" },
+    { options: withdrawOptions, multiple: true },
   ]) {
     const other = decisionView({ ...payload, request: { ...request, ...overrides } });
     assert.equal(other.freeReply, false);

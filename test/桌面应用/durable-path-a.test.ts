@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { stringify } from "yaml";
-import { A11_ISOLATED_RETEST_OPTION, BLOCKED_SCOPE_REPLY_OPTION, createCustomerInputChannel, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS,
+import { A11_ISOLATED_RETEST_OPTION, BLOCKED_SCOPE_REPLY_OPTION, createCustomerInputChannel, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS, DOCUMENT_REVISION_WITHDRAW_OPTION,
   type DesktopCustomerInputFn, type DurableCustomerAnswer, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
 import { closeDocumentRevisionCard, isDocumentRevisionTurn, presentDocumentRevisionCard } from "../../app/desktop/durable-document-revision.ts";
 import { desktopEvidenceHandbackReportValidator, diagnoseCollectionEvidence, readCollectionEvidence } from "../../app/desktop/durable-acceptance-workspace.ts";
@@ -465,6 +465,114 @@ test("document revision correction is exclusive, trusted-window only, and invali
     assert.equal(returns.length, 1);
   } finally {
     closeDocumentRevisionCard(durable, view.projectRoot);
+  }
+});
+
+test("only the current customer can withdraw an exact draft and reverify after workflow consumption", async t => {
+  const projectRoot = await fs.mkdtemp(path.join(os.tmpdir(), "ans-withdraw-criteria-"));
+  t.after(() => fs.rm(projectRoot, { recursive: true, force: true }));
+  const ref = { projectId: "fixture", instanceId: "dw-withdraw", definitionId: "path-a", definitionVersion: 11,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const original = { path: "docs/quality/fixture-criteria-v5.md", sha256: "b".repeat(64) };
+  const candidate = { path: "docs/quality/fixture-criteria-v6.md", sha256: "c".repeat(64) };
+  const parent: DurableTaskBinding = { taskId: "original-ops", roleId: "convener", parentTaskId: ref.instanceId, stage: "A11",
+    stageAttempt: 2, executionAttempt: 1 };
+  const revision: NonNullable<DurableProjection["documentRevision"]> = {
+    id: "waiting-draft", path: original.path, reason: "Proposed further revision", roleId: "verifier",
+    origin: { stepId: "implement", entry: 14, attempt: 2, taskId: parent.taskId }, status: "awaiting-approval",
+    reviewDigest: "d".repeat(64), original, candidate,
+    task: { ...parent, stage: "A12a", taskId: "original-verifier", roleId: "verifier", parentTaskId: parent.taskId },
+  };
+  const basis = { candidateOid: "e".repeat(40), branch: "ans/task/game", standard: original, approvalDigest: "f".repeat(64), generation: 9 };
+  const scope: NonNullable<DurableProjection["blockedRouting"]> = { kind: "scope-change",
+    binding: { requestId: "old-compromise", digest: "1".repeat(64), generation: 9 },
+    origin: { ...revision.origin, task: parent }, document: original, candidateOid: basis.candidateOid,
+    governanceDigest: basis.approvalDigest, evidenceAuditKey: "signed-audit", reason: "Old exact scope", options: [],
+    decision: { requestId: "old-compromise", digest: "1".repeat(64), generation: 9, option: "compromise", provenance: { source: "customer" } },
+    evidenceCompromise: { requirementIds: ["AC-15"], paths: [], reviewOnly: true } };
+  let live: DurableProjection = { ref, engine: "healthy", status: "waiting", schema: 2, definitionName: "Path A",
+    projectRoot, stepId: "implement", stepName: "A11", action: "operations-implementation", attempt: 2,
+    metadata: { runtime: "claude" }, pendingFacts: 0, flowId: "game", documentRevision: revision, blockedRouting: scope,
+    pendingTasks: [{ task: parent, taskId: parent.taskId, roleId: parent.roleId, state: "pending", stepId: "implement", attempt: 2,
+      flowId: "game", capability: "operations-implementation", dispatch: { actor: "application", flowId: "game", text: "Original operation" } }],
+    evidenceAudit: { basis, state: "blocked", missing: [{ requirementId: "AC-15", reason: "缺原属主回执" }],
+      requirements: [], records: [], writePaths: [] } };
+  const requestId = ["document-revision", revision.id, revision.reviewDigest].join(":");
+  const withdrawal: object[] = [];
+  let proofs = 0;
+  const store = { lookup: () => live, listProjections: async () => [live], listEffects: () => [],
+    readDocumentRevisionReview: async () => ({ ok: true, value: {
+      digest: revision.reviewDigest, requestId, generation: 2, originalContent: "Signed V5", candidateContent: "Pending V6",
+      documents: [candidate], previews: [{ original, candidate, content: "Pending V6" }],
+      returnForCorrection: { candidateSha256: candidate.sha256 },
+      withdrawDraft: { candidateSha256: candidate.sha256, standardSha256: original.sha256 },
+    } }),
+    async withdrawDocumentRevision(_ref: typeof ref, input: object, current: () => boolean) {
+      assert.ok(current());
+      withdrawal.push(input);
+      live = { ...live, documentRevision: { ...revision, status: "withdrawing" } };
+      return { ok: true, value: live.documentRevision };
+    },
+    decideDocumentRevision() { assert.fail("Retired draft cannot be approved or rejected"); },
+    returnDocumentRevisionForCorrection() { assert.fail("Retired draft cannot be corrected"); },
+    async reverifyEvidenceCollection(_ref: typeof ref, _input: object, current: () => boolean) {
+      assert.ok(current());
+      proofs++;
+      return { ok: true, value: { state: "consumed" } };
+    },
+  };
+  const durable = { store: async () => store, activate() {} } as unknown as DesktopDurableWorkflow;
+  const cards: OperatorRequestPayload[] = [];
+  const channel = createCustomerInputChannel({ operatorId: "local-customer", presenter: card => { cards.push(card); } });
+  let captured: Parameters<DesktopCustomerInputFn>[1] | undefined;
+  let delegatedOptions: string[] = [];
+  let oldRoleBusy = true;
+  await presentDocumentRevisionCard({ durable, view: live, revision, chief: "chief", isRegistered: () => true, isWithdrawalIdle: () => !oldRoleBusy,
+    executeDecision: async actual => { delegatedOptions = actual.request.options.map(option => option.id); },
+    customer(request, context) { captured = context; return channel.customerInput(request, context); } });
+  try {
+    const card = cards[0]!;
+    assert.ok(card.request.kind === "choice");
+    assert.deepEqual(card.request.options.map(option => option.id), [...DOCUMENT_REVISION_OPTIONS, BLOCKED_SCOPE_REPLY_OPTION, DOCUMENT_REVISION_WITHDRAW_OPTION]);
+    assert.match(card.request.preview ?? "", /保留待审草案和审计原件.*当前已签发标准.*fixture-criteria-v5/s);
+    const host = captured?.durableDecision?.host;
+    assert.ok(host);
+    await host.execute({ request: { options: card.request.options } } as unknown as Parameters<typeof host.execute>[0], "",
+      async () => assert.fail("This only checks delegated options"), new AbortController().signal);
+    assert.deepEqual(delegatedOptions, [...DOCUMENT_REVISION_OPTIONS]);
+    const choose = (option: string, trusted: boolean) => channel.respondDurable({ id: card.id,
+      decision: { kind: "choice", selected: [option] } }, () => trusted);
+    assert.equal((await choose(DOCUMENT_REVISION_WITHDRAW_OPTION, false))?.ok, false);
+    const persist = captured?.persistWorkflowDecision;
+    assert.ok(persist);
+    assert.equal((await persist({ kind: "choice", selected: [DOCUMENT_REVISION_WITHDRAW_OPTION] },
+      { isCurrent: () => true } as Parameters<typeof persist>[1], () => true)).ok, false);
+    assert.equal((await choose(DOCUMENT_REVISION_WITHDRAW_OPTION, true))?.ok, false);
+    assert.equal(withdrawal.length, 0);
+    oldRoleBusy = false;
+    assert.equal((await choose(DOCUMENT_REVISION_WITHDRAW_OPTION, true))?.ok, true);
+    assert.deepEqual(withdrawal, [{ revisionId: revision.id, requestId, digest: revision.reviewDigest, generation: 2,
+      candidateSha256: candidate.sha256, standardSha256: original.sha256, authority: "customer" }]);
+    assert.equal((await choose(DOCUMENT_REVISION_OPTIONS[0], true))?.ok, false);
+    const pending = await reverifyDesktopEvidenceCollection(durable, projectRoot, () => true);
+    assert.match(!pending.ok ? pending.message : "", /等待工作流核定/);
+    const stage = new FixedWorkflowStageDispatch({ sessions: new Map(), evidence: {} as never }, { durableDecisionExecutor: () => undefined },
+      { durableWorkflow: durable, getRegisteredProjectLifecycle: () => ({ selectionId: "original" }) } as unknown as SessionManagerDeps, {
+        durableRuntime: () => "claude", emitDeliveryNote: () => {},
+        queueDurablePrompt: async () => assert.fail("Withdrawn author or compromise must not wake"),
+        materializeDurableTask: async () => assert.fail("Withdrawn author cannot receive a new task"),
+      });
+    assert.equal(await stage.sync.syncDocumentRevision(live, "chief", "convener"), true);
+    live = { ...live, documentRevision: { ...revision, status: "withdrawn" }, blockedRouting: { ...scope, retiredRevisionId: revision.id },
+      evidenceCollectionReverification: { key: "original-recheck", state: "eligible", basis, reportKey: "existing-report",
+        task: { ...parent, roleId: "acceptance-evidence-collector", taskId: "original-collector", parentTaskId: parent.taskId } } };
+    assert.equal(await stage.sync.syncDocumentRevision(live, "chief", "convener"), false);
+    assert.equal(await stage.sync.syncBlockedScope(live, "chief", "convener"), true);
+    assert.equal((await reverifyDesktopEvidenceCollection(durable, projectRoot, () => true)).ok, true);
+    assert.equal(proofs, 1);
+    assert.equal(live.documentRevision?.candidate?.sha256, candidate.sha256);
+  } finally {
+    closeDocumentRevisionCard(durable, projectRoot);
   }
 });
 
@@ -2463,6 +2571,7 @@ test("reverification preserves an open revision and refreshes only the exact cur
       task: { ...task, stage: "A12a", roleId: "verifier" }, roleId: "verifier", status: "awaiting-approval",
       path: basis.standard.path, reason: "Independent later proposal", candidate: { path: "docs/quality/pending-criteria-v6.md", sha256: "9".repeat(64) },
       origin: { stepId: "implement", entry: 14, attempt: 2, taskId: parent.taskId } } };
+    const competingRevision = live.documentRevision!;
     const pending = await request();
     assert.equal(!pending.ok && pending.code, "evidence-collection-reverification-revision-pending");
     assert.match(!pending.ok ? pending.message : "", /pending-criteria-v6/);
@@ -2500,6 +2609,13 @@ test("reverification preserves an open revision and refreshes only the exact cur
     await stage.sync.syncGraphTasks(live, "chief", "convener");
     assert.equal(wakes.length, 0);
     receiptState = "consumed";
+    live = { ...live, documentRevision: competingRevision };
+    await stage.sync.syncGraphTasks(live, "chief", "convener");
+    assert.equal(wakes.length, 0);
+    live = { ...live, documentRevision: { ...competingRevision, status: "withdrawing" } };
+    await stage.sync.syncGraphTasks(live, "chief", "convener");
+    assert.equal(wakes.length, 0);
+    live = { ...live, documentRevision: { ...competingRevision, status: "withdrawn" } };
     live = { ...live, pendingTasks: [pendingParent, { ...reportedCollector, evidenceWorkOrder: { ...reportedCollector.evidenceWorkOrder!, basis } }] };
     await stage.sync.syncGraphTasks(live, "chief", "convener");
     assert.equal(wakes.length, 0);

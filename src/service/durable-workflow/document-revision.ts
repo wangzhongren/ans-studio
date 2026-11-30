@@ -4,7 +4,7 @@ import { isMap, isScalar, isSeq, parseDocument, stringify } from 'yaml';
 import { parseCriteriaText } from '../../common/编排/evidence-check.ts';
 import { loadLatestRoster, parseTeamPlan } from '../../common/编排/workflow-preconditions.ts';
 import type { DurableCapabilityEvent, DurableDocumentRevision, DurableDocumentRevisionDecisionInput, DurableDocumentRevisionReview, DurableEvidenceRef,
-  DurableDocumentRevisionReturnInput, DurableDocumentRevisionCorrection,
+  DurableDocumentRevisionReturnInput, DurableDocumentRevisionCorrection, DurableDocumentRevisionWithdrawInput, DurableDocumentRevisionWithdrawal,
   DurableEffectIntent, DurableFact, DurableInstanceRef, DurableResult, DurableRevisionBehaviorLengthIssue, DurableRevisionBehaviorLengthRepair,
   DurableRevisionHistoricalLengthRejection, DurableTaskBinding } from '../../model/durable-workflow.ts';
 import { documentRevisionCorrectionModelKey } from '../../model/durable-workflow.ts';
@@ -185,7 +185,7 @@ export function revisionBehaviorLengthRetryIntentMatches(ledger: DurableLedger, 
 
 export function revisionParksNode(value: StoredInstance): boolean {
   const active = currentDocumentRevision(value);
-  return active !== undefined && active.status !== 'resumed';
+  return active !== undefined && active.status !== 'resumed' && active.status !== 'withdrawn';
 }
 
 export function documentRevisionProjection(value: StoredInstance): DurableDocumentRevision | undefined {
@@ -206,11 +206,16 @@ function revisionApproval(revision: StoredDocumentRevision): DurableDocumentRevi
 }
 
 function revisionProjection(current: StoredDocumentRevision): DurableDocumentRevision {
-  const { id, path, reason, roleId, task, origin, status, original, candidate, reviewDigest, blockedReason, behaviorLengthRepair, correction } = current;
+  const { id, path, reason, roleId, task, origin, status, original, candidate, reviewDigest, blockedReason, behaviorLengthRepair, correction, withdrawal } = current;
   const approval = revisionApproval(current);
   return { id, path, reason, roleId, task, origin, status, original, candidate, reviewDigest, blockedReason,
-    ...(behaviorLengthRepair ? { behaviorLengthRepair } : {}), ...(correction ? { correction } : {}), ...(approval ? { approval } : {}) };
+    ...(behaviorLengthRepair ? { behaviorLengthRepair } : {}), ...(correction ? { correction } : {}),
+    ...(approval ? { approval } : {}), ...(withdrawal ? { withdrawal } : {}) };
 }
+
+type WithdrawalBase = Omit<DurableDocumentRevisionWithdrawal, 'authority' | 'authorizedAt'>;
+type WithdrawalReduction = { revisionId: string; withdrawal: DurableDocumentRevisionWithdrawal; reason?: string };
+const withdrawalFactKey = (id: string, state: 'withdrawing' | 'withdrawn') => `document-revision:${id}:${state}`;
 
 class RevisionBehaviorLengthError extends Error {}
 
@@ -552,10 +557,10 @@ export class DocumentRevisionService {
   readonly ledger: DurableLedger;
   readonly find: (ref: DurableInstanceRef) => StoredInstance | undefined;
   readonly owns: (value: StoredInstance) => boolean;
-  readonly verifyResume: (value: StoredInstance) => Promise<DurableResult<true>>;
+  readonly verifyResume: (value: StoredInstance, expectedCandidate?: string) => Promise<DurableResult<true>>;
 
   constructor(ledger: DurableLedger, find: (ref: DurableInstanceRef) => StoredInstance | undefined, owns: (value: StoredInstance) => boolean,
-    verifyResume: (value: StoredInstance) => Promise<DurableResult<true>>) {
+    verifyResume: (value: StoredInstance, expectedCandidate?: string) => Promise<DurableResult<true>>) {
     this.ledger = ledger;
     this.find = find;
     this.owns = owns;
@@ -619,6 +624,126 @@ export class DocumentRevisionService {
       || awaiting.fact.state !== 'awaiting-approval' || awaiting.fact.revisionId !== revision.id
       || awaiting.fact.stepId !== revision.origin.stepId || awaiting.fact.attempt !== revision.origin.attempt) return;
     return submittedRevisionEffect(this.ledger, value, revision);
+  }
+
+  #withdrawSource(value: StoredInstance, revision: StoredDocumentRevision): WithdrawalBase | undefined {
+    if (value.definitionSource !== 'preset' || value.definition.id !== 'path-a' || !value.baseline
+      || !['awaiting-approval', 'withdrawing'].includes(revision.status) || revisionApproval(revision)
+      || !revision.original || !revision.candidate || !revision.reviewDigest || revision.updates?.length !== 1
+      || !equal(revision.updates[0], { original: revision.original, candidate: revision.candidate })
+      || !reviewOnlyCriteriaRevision(this.ledger, value, revision)) return;
+    const { instanceId } = value.ref;
+    const parent = parentOf(value);
+    const scope = blockedRoutingProjection(this.ledger, value);
+    if (!parent || !scope?.candidateOid || !sameTask(parent.task, scope.origin.task) || !idleForRevision(this.ledger, value, parent.task)
+      || !currentVerifierStandard(this.ledger, value)?.documents?.some(ref => equal(ref, revision.original))) return;
+    const decisionKey = 'blocked-scope-decided:' + scope.binding.requestId;
+    const decision = this.ledger.fact(instanceId, decisionKey);
+    const wake = this.ledger.effect(instanceId, 'model:a11-scope-revise:' + scope.binding.requestId);
+    if (decision?.receipt.state === 'ignored' || decision?.fact.kind !== 'capability-event' || decision.fact.event.input.kind !== 'blocked-scope-decided'
+      || !equal(decision.fact.event.input.decision, scope.decision) || decision.fact.stepId !== value.stepId || decision.fact.attempt !== value.attempt
+      || wake?.state !== 'succeeded' || wake.intent.kind !== 'model-send' || !sameTask(wake.intent.task, parent.task)
+      || wake.intent.stepId !== value.stepId || wake.intent.attempt !== value.attempt || (wake.executionId ?? instanceId) !== engineExecutionId(value)
+      || wake.intent.expected?.roleId !== 'convener' || revision.requestedBy.roleId !== 'convener'
+      || revision.requestedBy.parentTaskId !== parent.taskId || wake.result?.result?.turnId !== revision.requestedBy.originId) return;
+    const awaiting = this.ledger.fact(instanceId, revision.correction ? correctionFactKey(revision, 'awaiting-approval')
+      : `document-revision:${revision.id}:awaiting-approval`);
+    const author = revision.correction ? revisionModelEffect(this.ledger, value, revision, documentRevisionCorrectionModelKey(revision.correction.key))
+      : submittedRevisionEffect(this.ledger, value, revision);
+    if (awaiting?.receipt.state !== 'consumed' || awaiting.fact.kind !== 'document-revision' || awaiting.fact.revisionId !== revision.id
+      || awaiting.fact.state !== 'awaiting-approval' || awaiting.fact.stepId !== value.stepId || awaiting.fact.attempt !== value.attempt
+      || author?.state !== 'succeeded' || !revision.submittedBy?.originId || author.result?.result?.turnId !== revision.submittedBy.originId
+      || this.ledger.effects(instanceId).some(effect => liveEffect(effect.state) && sameTask(effect.intent.task, parent.task))
+      || this.ledger.facts(instanceId).some(row => row.fact.kind === 'document-revision' && row.fact.revisionId === revision.id
+        && (row.fact.approval?.decision === 'approve' || ['ready', 'applying', 'resumed'].includes(row.fact.state)))) return;
+    const base = { ...revisionBinding(revision, revision.reviewDigest), candidate: revision.candidate, standard: revision.original,
+      scopeRequestId: scope.binding.requestId, candidateOid: scope.candidateOid, branch: value.baseline.branch,
+      approvalDigest: scope.governanceDigest, executionId: engineExecutionId(value) };
+    return base;
+  }
+
+  async #verifyWithdrawal(value: StoredInstance, revision: StoredDocumentRevision, proof: WithdrawalBase): Promise<void> {
+    await this.#verifyBasis(value, revision);
+    for (const document of [proof.candidate, proof.standard]) {
+      const bytes = this.ledger.evidence(value.ref.instanceId, document.sha256);
+      if (!bytes || digest(bytes) !== document.sha256) throw new Error('撤回缺少可核对的草案或已签发原件。');
+    }
+    if (await readRevisionProjectFile(value.projectRoot, proof.candidate.path, MaxDocumentBytes)) throw new Error('未签发版本的路径已出现实际文件。');
+    const checked = await this.verifyResume(value, proof.candidateOid);
+    if (!checked.ok) throw new Error(checked.message);
+  }
+
+  #saveWithdrawalFact(value: StoredInstance, revision: StoredDocumentRevision, state: 'withdrawing' | 'withdrawn'): void {
+    const key = withdrawalFactKey(revision.id, state);
+    const fact: DurableFact = { kind: 'document-revision', source: 'host', key, stepId: revision.origin.stepId,
+      attempt: revision.origin.attempt, revisionId: revision.id, state, withdrawal: revision.withdrawal };
+    this.ledger.saveFact(value.ref.instanceId, storedFact(fact, { key, state: state === 'withdrawing' ? 'pending' : 'consumed' }));
+  }
+
+  #recordedWithdrawal(value: StoredInstance, revision: StoredDocumentRevision, matches: (proof: WithdrawalBase) => boolean): boolean {
+    const { withdrawal, status } = revision;
+    if (!withdrawal || !matches(withdrawal) || status !== 'withdrawing' && status !== 'withdrawn') return false;
+    const row = this.ledger.fact(value.ref.instanceId, withdrawalFactKey(revision.id, status));
+    return row?.receipt.state === (status === 'withdrawing' ? 'pending' : 'consumed') && row.fact.kind === 'document-revision'
+      && row.fact.revisionId === revision.id && row.fact.state === status && equal(row.fact.withdrawal, withdrawal);
+  }
+
+  async withdraw(ref: DurableInstanceRef, input: DurableDocumentRevisionWithdrawInput, isCurrent: () => boolean): Promise<DurableResult<DurableDocumentRevision>> {
+    const invalid = () => fail('document-revision-withdraw-stale', '撤回须由当前本人确认同一改订草案、审批卡及正在生效的签发标准。');
+    const matches = (proof: WithdrawalBase) => proof.requestId === input.requestId && proof.digest === input.digest && proof.generation === input.generation
+      && proof.candidate.sha256 === input.candidateSha256 && proof.standard.sha256 === input.standardSha256;
+    const first = this.#active(ref, input.revisionId);
+    const revision = first?.revision;
+    if (!first || !revision || input.authority !== 'customer' || !isCurrent()) return invalid();
+    if (this.#recordedWithdrawal(first.value, revision, matches)) return ok(revisionProjection(revision));
+    const proof = this.#withdrawSource(first.value, revision);
+    if (revision.status !== 'awaiting-approval' || !proof || !matches(proof)) return invalid();
+    try {
+      await this.#verifyWithdrawal(first.value, revision, proof);
+      return this.ledger.transaction(() => {
+        const current = this.#active(ref, input.revisionId);
+        const live = current?.revision;
+        if (!current || !live || !isCurrent()) return invalid();
+        if (this.#recordedWithdrawal(current.value, live, matches)) return ok(revisionProjection(live));
+        if (!equal(live, revision) || !equal(this.#withdrawSource(current.value, live), proof) || !equal(currentBasis(this.ledger, current.value), live.basis)) return invalid();
+        live.status = 'withdrawing';
+        live.withdrawal = { ...proof, authority: 'customer', authorizedAt: new Date().toISOString() };
+        this.ledger.save(current.value);
+        this.#saveWithdrawalFact(current.value, live, 'withdrawing');
+        return ok(revisionProjection(live));
+      });
+    } catch (error) { return fail('document-revision-withdraw-drift', reasonOf(error)); }
+  }
+
+  async prepareWithdrawal(ref: DurableInstanceRef): Promise<WithdrawalReduction | undefined> {
+    const active = this.#active(ref);
+    const revision = active?.revision;
+    if (!active || revision?.status !== 'withdrawing' || !revision.withdrawal) return;
+    const reduction = { revisionId: revision.id, withdrawal: revision.withdrawal };
+    try {
+      const { authority: _authority, authorizedAt: _at, ...base } = revision.withdrawal;
+      if (!equal(this.#withdrawSource(active.value, revision), base)) throw new Error('原撤回所依据的修订、运营或实际作用已变化。');
+      await this.#verifyWithdrawal(active.value, revision, base);
+      return reduction;
+    } catch (error) { return { ...reduction, reason: reasonOf(error) }; }
+  }
+
+  reduceWithdrawal(value: StoredInstance, proof: WithdrawalReduction | undefined): void {
+    const revision = currentDocumentRevision(value);
+    if (!proof || revision?.status !== 'withdrawing' || revision.id !== proof.revisionId || !equal(revision.withdrawal, proof.withdrawal)) return;
+    const request = this.ledger.fact(value.ref.instanceId, withdrawalFactKey(revision.id, 'withdrawing'));
+    if (request?.receipt.state !== 'pending' || request.fact.kind !== 'document-revision' || request.fact.state !== 'withdrawing'
+      || request.fact.stepId !== value.stepId || request.fact.attempt !== value.attempt || request.fact.revisionId !== revision.id
+      || !equal(request.fact.withdrawal, proof.withdrawal)) return;
+    const { authority: _authority, authorizedAt: _at, ...base } = proof.withdrawal;
+    if (proof.reason || !equal(this.#withdrawSource(value, revision), base) || !equal(currentBasis(this.ledger, value), revision.basis)) {
+      revision.blockedReason = proof.reason ?? '原撤回所依据的修订、运营或实际作用已变化。';
+      return;
+    }
+    revision.status = 'withdrawn';
+    delete revision.blockedReason;
+    this.ledger.saveFact(value.ref.instanceId, { ...request, receipt: { ...request.receipt, state: 'consumed' } });
+    this.#saveWithdrawalFact(value, revision, 'withdrawn');
   }
 
   async returnForCorrection(ref: DurableInstanceRef, input: DurableDocumentRevisionReturnInput, isCurrent: () => boolean): Promise<DurableResult<DurableDocumentRevision>> {
@@ -1004,10 +1129,12 @@ export class DocumentRevisionService {
       const candidateContent = previews[0]!.content;
       const changes = this.#reviewBehaviorLength(active.value, revision, candidateContent);
       const correction = this.#reviewCorrection(active.value, revision, candidateContent);
+      const withdrawal = this.#withdrawSource(active.value, revision);
       return ok({ ...revisionBinding(revision, revision.reviewDigest), originalContent: revision.original
         && this.ledger.evidence(ref.instanceId, revision.original.sha256)?.toString('utf8'), candidateContent,
         documents: revision.updates.map(item => item.candidate), previews, ...(changes ? { behaviorLengthChanges: changes } : {}),
         ...(this.#returnSource(active.value, revision) && revision.candidate ? { returnForCorrection: { candidateSha256: revision.candidate.sha256 } } : {}),
+        ...(withdrawal ? { withdrawDraft: { candidateSha256: withdrawal.candidate.sha256, standardSha256: withdrawal.standard.sha256 } } : {}),
         ...(correction ? { correction } : {}) });
     } catch (error) { return fail('document-revision-review-drift', reasonOf(error)); }
   }

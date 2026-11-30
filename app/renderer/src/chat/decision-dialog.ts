@@ -329,7 +329,9 @@ export function decisionView(payload: unknown, locale: Locale = DEFAULT_LOCALE):
   const documentRevision = request.cardKind === "document-revision";
   const replyOptions = parsedOptions.filter(option => option.id === REPLY_TEXT_OPTION);
   const correctionReply = documentRevision && kindRaw === "choice" && request.application === true
-    && request.sourceRoleId === "application" && request.multiple !== true && parsedOptions.length === 3
+    && request.sourceRoleId === "application" && request.multiple !== true
+    && Array.isArray(request.options) && request.options.length === parsedOptions.length
+    && parsedOptions.length === (parsedOptions.some(option => option.id === "withdraw-document-revision") ? 4 : 3)
     && replyOptions.length === 1 && ["approve-document-revision", "reject-document-revision"]
       .every(id => parsedOptions.some(option => option.id === id))
     ? replyOptions[0] : undefined;

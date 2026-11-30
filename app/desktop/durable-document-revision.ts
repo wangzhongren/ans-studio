@@ -1,7 +1,7 @@
 import { createTranslator } from "../../src/common/shared/i18n/index.ts";
 import type { DurableProjection, DurableResult } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputRequest, RequestDocumentRevisionFn, SubmitDocumentRevisionFn } from "../../src/model/runtime.ts";
-import { BLOCKED_SCOPE_REPLY_OPTION, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS, durableDecisionProvenance, type ChiefDecisionExecutor,
+import { BLOCKED_SCOPE_REPLY_OPTION, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS, DOCUMENT_REVISION_WITHDRAW_OPTION, durableDecisionProvenance, type ChiefDecisionExecutor,
   type DesktopCustomerInputFn } from "./customer-input.ts";
 import { evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphTurn, operationsTasks } from "./durable-workflow-a.ts";
 import type { DesktopDurableWorkflow } from "./durable-workflow.ts";
@@ -98,6 +98,7 @@ export async function presentDocumentRevisionCard(input: {
   customer: DesktopCustomerInputFn;
   executeDecision?: ChiefDecisionExecutor;
   isRegistered: () => boolean;
+  isWithdrawalIdle?: () => boolean;
 }): Promise<void> {
   const { durable, view, revision, chief, customer, isRegistered, executeDecision } = input;
   const { projectRoot, ref } = view;
@@ -135,6 +136,7 @@ export async function presentDocumentRevisionCard(input: {
       return;
     }
     const { originalContent, candidateContent, documents, previews, behaviorLengthChanges, returnForCorrection, correction } = review.value;
+    const withdrawDraft = input.isWithdrawalIdle ? review.value.withdrawDraft : undefined;
     const changes = correction ? [roleText.documentRevision.behaviorLengthReview, [
       "A12b " + correction.requirementId + " 条目 #" + correction.index,
       roleText.documentRevision.correctionApprovedOriginal + "\n" + correction.original.path + " SHA-256 " + correction.original.sha256 + "\n" + correction.originalBehavior,
@@ -179,8 +181,14 @@ export async function presentDocumentRevisionCard(input: {
       kind: "choice", cardKind: DOCUMENT_REVISION_CARD_KIND, application: true, sourceRoleId: "application",
       ...(view.flowId ? { flowId: view.flowId } : {}),
       ...customerSummary,
-      options: returnForCorrection ? [...customerSummary.options, { id: BLOCKED_SCOPE_REPLY_OPTION,
-        label: roleText.documentRevision.returnForCorrection, description: roleText.documentRevision.correctionInputFormat }] : customerSummary.options,
+      preview: withdrawDraft ? roleText.documentRevision.withdrawPreview + "\n"
+        + (revision.original?.path ?? revision.path) + " SHA-256 " + withdrawDraft.standardSha256 + "\n\n" + customerSummary.preview : customerSummary.preview,
+      options: [...customerSummary.options,
+        ...(returnForCorrection ? [{ id: BLOCKED_SCOPE_REPLY_OPTION, label: roleText.documentRevision.returnForCorrection,
+          description: roleText.documentRevision.correctionInputFormat }] : []),
+        ...(withdrawDraft ? [{ id: DOCUMENT_REVISION_WITHDRAW_OPTION, label: roleText.documentRevision.withdrawDraft,
+          description: roleText.documentRevision.withdrawPreview }] : []),
+      ],
     };
     const runtime = isRuntimeKind(view.metadata.runtime) ? view.metadata.runtime : undefined;
     void Promise.resolve(customer(request, {
@@ -213,6 +221,17 @@ export async function presentDocumentRevisionCard(input: {
           return { ok: false, message: mainT("main.durableWorkflow.documentRevision.currentWindowDecisionRequired"), stale };
         }
         const [choice] = answer.selected;
+        if (choice === DOCUMENT_REVISION_WITHDRAW_OPTION) {
+          if (delegated || !withdrawDraft || answer.replyText !== undefined)
+            return { ok: false, message: roleText.documentRevision.withdrawCustomerOnly };
+          const withdrawalCurrent = () => authorized() && input.isWithdrawalIdle?.() === true;
+          if (!withdrawalCurrent()) return { ok: false, message: roleText.documentRevision.withdrawalRoleBusy };
+          const saved = await store.withdrawDocumentRevision(ref, { revisionId: revision.id, requestId, digest,
+            generation: review.value.generation, ...withdrawDraft, authority: "customer" }, withdrawalCurrent);
+          if (!saved.ok) return { ok: false, message: saved.message, stale: !current() };
+          durable.activate();
+          return { ok: true, decisionId: requestId };
+        }
         if (choice === BLOCKED_SCOPE_REPLY_OPTION) {
           if (delegated || !returnForCorrection) return { ok: false, message: roleText.documentRevision.correctionCustomerOnly };
           const correction = readRevisionCorrection(answer.replyText);

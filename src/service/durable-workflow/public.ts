@@ -47,7 +47,7 @@ import { a11DispositionProjection, a11IsolatedRetestAvailable, a11ObservationVal
   blockedScopeReplyRecord, blockedScopeReplyTextValid, cleanRetestObservation, commandClaimMatches, currentVerificationPlan, historicalNodeTestScope, implementationNodeFiles, implementationTestCommand, implementationTestMatches,
   implementationWorkOrderMatches, newBlockedScope, newBlockedScopeReply, newEvidenceAuditScope, readCommandObservation, readVerificationPlan, replaceableEvidenceScope, scopeGovernanceDigest,
   unavailableVerification, verificationCapabilitiesValid } from './blocked-routing.ts';
-import { DocumentRevisionService, documentRevisionEnabled, documentRevisionOwner, documentRevisionProjection, effectiveRevisionEvidence,
+import { DocumentRevisionService, currentDocumentRevision, documentRevisionEnabled, documentRevisionOwner, documentRevisionProjection, effectiveRevisionEvidence,
   revisionParksNode } from './document-revision.ts';
 import { WorkflowStartActivation } from './activation.ts';
 import { capabilities, graphNeedsWrite, workflowTaskRoles } from './capabilities.ts';
@@ -252,8 +252,9 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
   const verificationPlan = routing ? currentVerificationPlan(ledger, value) : undefined;
   const verificationCapabilities = verificationPlan?.capabilities ?? (routing ? value.graph?.tasks.find(task =>
     task.stepId === value.stepId && task.attempt === value.attempt && task.capability === 'independent-standard')?.verificationCapabilities : undefined);
-  const revisionWait = revision && revision.status !== 'resumed'
-    ? revision.status === 'awaiting-approval' ? '等候本人确认治理文件修订' : '等候治理文件修订' : undefined;
+  const revisionWait = revisionParksNode(value)
+    ? revision?.status === 'awaiting-approval' ? '等候本人确认治理文件修订'
+      : revision?.status === 'withdrawing' ? revision.blockedReason ?? '本人撤回已保存，等候原工作流结算' : '等候治理文件修订' : undefined;
   return { ...projection, schema: value.definition.schema, definitionSource: value.definitionSource ?? 'project', definitionFile: value.definitionFile,
     workflowOwnedDispatch: workflowOwnsDispatch(value),
     ...(projection.action === 'operations-implementation' || routing && projection.action === 'independent-standard' ? {
@@ -300,11 +301,12 @@ export class DurableWorkflowService {
     this.#ledger = new DurableLedger(dataDir);
     this.#presetRoot = presetRoot;
     this.#documentRevisions = new DocumentRevisionService(this.#ledger, ref => this.#find(ref), value => this.#owns(value),
-      async value => {
+      async (value, expectedCandidate) => {
         const basis = await this.#verifyImplementationAuthority(value);
         if (!basis.ok) return basis;
         const head = implementationHead(value);
-        return head ? this.#verifyImplementationGit(value, head) : fail('workflow-implementation-head-missing', '原节点缺实施基线。');
+        return head && (!expectedCandidate || head === expectedCandidate) ? this.#verifyImplementationGit(value, head)
+          : fail('workflow-implementation-head-missing', '原节点缺与当前作用一致的实施候选。');
       });
     this.#activation = new WorkflowStartActivation(this.#ledger, (root, id) => this.#selectDefinition(root, id, {}, true),
       (input, selection, current) => this.#start(input, selection, current));
@@ -343,6 +345,7 @@ export class DurableWorkflowService {
     return this.#documentRevisions.request(ref, input, isCurrent, async ({ value, task, original, canRevise }) => {
       if (!blockedRoutingEnabled(value)) return ok(true);
       const scope = blockedRoutingProjection(this.#ledger, value);
+      if (scope?.retiredRevisionId) return fail('document-revision-route-retired', '本次原修订路线已按本人决定撤回。');
       const wake = scope && this.#ledger.effect(ref.instanceId, 'model:a11-scope-revise:' + scope.binding.requestId);
       if ((scope?.decision?.option === 'revise' || scope?.decision?.option === 'compromise' && scope.evidenceCompromise)
         && sameTask(scope.origin.task, task) && equal(scope.document, original)
@@ -358,6 +361,7 @@ export class DurableWorkflowService {
   returnDocumentRevisionForCorrection(...input: Parameters<DocumentRevisionService['returnForCorrection']>) { return this.#documentRevisions.returnForCorrection(...input); }
   verifyDocumentRevisionCorrection(...input: Parameters<DocumentRevisionService['verifyCorrection']>) { return this.#documentRevisions.verifyCorrection(...input); }
   decideDocumentRevision(...input: Parameters<DocumentRevisionService['decide']>) { return this.#documentRevisions.decide(...input); }
+  withdrawDocumentRevision(...input: Parameters<DocumentRevisionService['withdraw']>) { return this.#documentRevisions.withdraw(...input); }
   resumeDocumentRevision(...input: Parameters<DocumentRevisionService['resume']>) { return this.#documentRevisions.resume(...input); }
   failDocumentRevision(...input: Parameters<DocumentRevisionService['fail']>) { return this.#documentRevisions.fail(...input); }
 
@@ -3214,7 +3218,7 @@ export class DurableWorkflowService {
     if (!value || !isCurrent()) return insufficient();
     const recorded = this.#ledger.fact(ref.instanceId, 'blocked-scope-resumed:' + requestId);
     if (recorded?.fact.kind === 'capability-event' && recorded.fact.event.input.kind === 'blocked-scope-resumed') return ok(recorded.receipt);
-    if (!scope?.decision || scope.binding.requestId !== requestId || !scope.candidateOid) return insufficient();
+    if (!scope?.decision || scope.binding.requestId !== requestId || !scope.candidateOid || scope.retiredRevisionId) return insufficient();
     try {
       const head = await this.#verifyImplementationGit(value, scope.candidateOid);
       if (!head.ok) return head;
@@ -4435,7 +4439,8 @@ export class DurableWorkflowService {
     const value = this.#find(input.ref);
     if (!value || !engineActivityIsCurrent(value, input) || !recoveryCheckpointMatches(this.#ledger, value)
       || value.status !== 'waiting' || value.engine !== 'healthy' || input.stepId !== value.stepId || input.entry !== value.entry
-      || activeAction(value) !== 'operations-implementation' || !blockedRoutingEnabled(value) || a11DispositionProjection(this.#ledger, value)?.state === 'parked') return;
+      || activeAction(value) !== 'operations-implementation' || !blockedRoutingEnabled(value) || currentDocumentRevision(value)?.status === 'withdrawing'
+      || a11DispositionProjection(this.#ledger, value)?.state === 'parked') return;
     const children = implementationChildren(value).filter(child => !child.outcome);
     if (children.length !== 1 || children[0]?.state !== 'reported') return;
     const child = children[0];
@@ -4466,7 +4471,13 @@ export class DurableWorkflowService {
     });
   }
 
-  apply(input: ActivityInput): ActivityOutcome {
+  async prepareDocumentRevisionWithdrawal(input: ActivityInput) {
+    const value = this.#find(input.ref);
+    if (value && engineActivityIsCurrent(value, input) && recoveryCheckpointMatches(this.#ledger, value)
+      && input.stepId === value.stepId && input.entry === value.entry) return this.#documentRevisions.prepareWithdrawal(input.ref);
+  }
+
+  apply(input: ActivityInput, withdrawal?: Awaited<ReturnType<DocumentRevisionService['prepareWithdrawal']>>): ActivityOutcome {
     const ledger = this.#ledger;
     const next = ledger.transaction(() => {
       const value = this.#find(input.ref);
@@ -4477,7 +4488,14 @@ export class DurableWorkflowService {
       const existing = ledger.activity<ActivityOutcome>(value.ref.instanceId, key);
       if (existing) return { value, existing };
       if (value.status === 'waiting' && !this.#owns(value)) throw new Error('当前实例缺仓库持久所有权。');
-      const outcome = value.definition.schema === 2 ? applyGraph(ledger, value, input) : applyStep(ledger, value, input);
+      let outcome: ActivityOutcome;
+      if (value.status === 'waiting' && value.stepId === input.stepId && value.entry === input.entry
+        && currentDocumentRevision(value)?.status === 'withdrawing') {
+        this.#documentRevisions.reduceWithdrawal(value, withdrawal);
+        outcome = { entry: value.entry };
+      } else {
+        outcome = value.definition.schema === 2 ? applyGraph(ledger, value, input) : applyStep(ledger, value, input);
+      }
       ledger.save(value);
       ledger.saveActivity(value.ref.instanceId, key, outcome);
       return { value, existing: outcome };

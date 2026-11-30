@@ -133,7 +133,8 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
         if (context.getWorkflowInstanceId() !== (input.executionId ?? input.ref.instanceId) || input.ref.executor !== contract.executor
           || input.ref.activityContract !== contract.activityContract) throw new Error('活动调用的实例或契约不匹配。');
         await service.prepareA11BlockedReduction(input);
-        return service.apply(input);
+        const withdrawal = await service.prepareDocumentRevisionWithdrawal(input);
+        return service.apply(input, withdrawal);
       });
     }
     try {
@@ -270,6 +271,7 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
     returnDocumentRevisionForCorrection: service.returnDocumentRevisionForCorrection.bind(service),
     verifyDocumentRevisionCorrection: service.verifyDocumentRevisionCorrection.bind(service),
     decideDocumentRevision: service.decideDocumentRevision.bind(service),
+    withdrawDocumentRevision: service.withdrawDocumentRevision.bind(service),
     resumeDocumentRevision: service.resumeDocumentRevision.bind(service),
     failDocumentRevision: service.failDocumentRevision.bind(service),
     prepareDirectIntentGate: service.prepareDirectIntentGate.bind(service),

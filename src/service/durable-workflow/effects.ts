@@ -365,7 +365,7 @@ function checkPermission(ledger: DurableLedger, instance: StoredInstance, intent
       && scope.decision?.option !== 'stop' && scope.decision?.option !== 'rework') {
       return allowAcceptanceWorkspaceEffect(ledger, instance, intent);
     }
-    if ((scope.decision?.option === 'revise' || scope.decision?.option === 'compromise' && scope.evidenceCompromise)
+    if (!scope.retiredRevisionId && (scope.decision?.option === 'revise' || scope.decision?.option === 'compromise' && scope.evidenceCompromise)
       && action === 'operations-implementation' && intent.kind === 'model-send'
       && intent.stepId === instance.stepId && intent.attempt === instance.attempt && intent.expected?.roleId === 'convener'
       && sameTask(intent.task, scope.origin.task) && intent.key === 'model:a11-scope-revise:' + scope.binding.requestId) return ok(true);

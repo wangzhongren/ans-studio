@@ -484,6 +484,7 @@ export function toMergeMainCardDecision(outcome: CustomerInputOutcome | null | u
 
 export const DOCUMENT_REVISION_CARD_KIND = "document-revision";
 export const DOCUMENT_REVISION_OPTIONS = ["approve-document-revision", "reject-document-revision"] as const;
+export const DOCUMENT_REVISION_WITHDRAW_OPTION = "withdraw-document-revision";
 export const BLOCKED_SCOPE_CARD_KIND = "workflow-blocked-scope";
 export const BLOCKED_SCOPE_REPLY_OPTION = "reply-text";
 export const A11_ISOLATED_RETEST_OPTION = "isolated-retest";
@@ -517,8 +518,8 @@ export function isApplicationDecisionReservedForCustomer(request: CustomerInputR
     const ids = request.options.map(option => option.id);
     return request.application === true && request.sourceRoleId === "application" && request.multiple !== true
       && new Set(ids).size === ids.length && DOCUMENT_REVISION_OPTIONS.every(id => ids.includes(id))
-      && (ids.length === DOCUMENT_REVISION_OPTIONS.length
-        || ids.length === DOCUMENT_REVISION_OPTIONS.length + 1 && ids.includes(BLOCKED_SCOPE_REPLY_OPTION));
+      && ids.every(id => DOCUMENT_REVISION_OPTIONS.some(option => option === id)
+        || id === BLOCKED_SCOPE_REPLY_OPTION || id === DOCUMENT_REVISION_WITHDRAW_OPTION);
   }
   if (cardKind === BLOCKED_SCOPE_CARD_KIND) {
     const ids = request.options.map(option => option.id);
@@ -2065,7 +2066,8 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
         }
         const kind = cardKindOf(entry);
         if (!durable && kind !== "appointment" && kind !== "acceptance" && kind !== "decision" && kind !== "proposal") return;
-        const options = entry.request.kind === "choice" ? entry.request.options : [
+        const options = entry.request.kind === "choice" ? entry.request.options.filter(option =>
+          kind !== DOCUMENT_REVISION_CARD_KIND || option.id !== DOCUMENT_REVISION_WITHDRAW_OPTION) : [
           { id: "confirm", label: "同意" }, { id: "reject", label: "拒绝" },
         ];
         const binding = {
