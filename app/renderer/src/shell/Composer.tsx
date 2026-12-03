@@ -100,14 +100,15 @@ function releaseAttachments(list: Attachment[]): void {
 
 let attachSeq = 0;
 
-export function Composer() {
+export function Composer({ onDeliveryAccepted }: {
+  onDeliveryAccepted: (value: DirectDeliveryView, requestId: string, text: string) => void;
+}) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [status, setStatus] = useState("");
   const [halting, setHalting] = useState(false);
   const [submittingDelivery, setSubmittingDelivery] = useState(false);
-  const [deliverySummary, setDeliverySummary] = useState("");
   const deliveryInFlight = useRef(false);
   const composingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -120,7 +121,6 @@ export function Composer() {
   const roles = useChatStore((s) => s.roles);
   const projectRoot = useChatStore((s) => s.projectRoot);
   const roleBusy = useChatStore((s) => s.roleBusy);
-  const appendLocalUser = useChatStore((s) => s.appendLocalUser);
   const appendSystemRow = useChatStore((s) => s.appendSystemRow);
   const setHint = useChatStore((s) => s.setHint);
   const setRoleError = useChatStore((s) => s.setRoleError);
@@ -189,7 +189,6 @@ export function Composer() {
     setAttachments([]);
     if (textareaRef.current) textareaRef.current.value = "";
     setStatus("");
-    setDeliverySummary("");
   }, [projectRoot]);
 
   // 角色/引擎切换：保存上一视图（runtime×role）的原文与附件，恢复目标视图的草稿。
@@ -214,21 +213,6 @@ export function Composer() {
     requestAnimationFrame(grow);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectRoot, selectedRoleId, runtime]);
-
-  useEffect(() => {
-    if (!projectRoot || !customerEntry || !bridge?.directDeliveryRead) return;
-    let cancelled = false;
-    void bridge.directDeliveryRead({ projectRoot }).then((result) => {
-      if (cancelled || !result.ok || !result.value || result.value.runtime !== runtime) return;
-      for (const input of result.value.inputs ?? []) appendLocalUser("chief", input.text, input.id);
-      setDeliverySummary(result.value.summary ?? "");
-    }).catch(() => {
-      // The task center owns delivery read errors. Leave the chat draft available.
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [appendLocalUser, bridge, customerEntry, projectRoot, runtime]);
 
   const applyAttachments = (next: Attachment[]) => {
     attachmentsRef.current = next;
@@ -325,14 +309,9 @@ export function Composer() {
         el.value = "";
         applyAttachments(remaining);
         grow();
-        if (delivery) setStatus(t("ui.directDelivery.inputAccepted"));
+        setStatus("");
       }
-      if (delivery && useUiStore.getState().runtime === delivery.runtime) {
-        for (const input of delivery.inputs ?? [{ id: requestId, text: rawDraft }]) {
-          appendLocalUser(roleId, input.text, input.id);
-        }
-        setDeliverySummary(delivery.summary ?? "");
-      }
+      if (delivery) onDeliveryAccepted(delivery, requestId, rawDraft);
     } catch (error) {
       if (sameView()) setStatus(t("ui.composer.sendExceptionPrefix") + String(error));
       reportRendererDiagnostic("renderer.event-error", { errorType: "send", errorMessage: String(error) });
@@ -553,7 +532,7 @@ export function Composer() {
   const approvalStatusIsNote =
     !judge.approval.error && approvalView.note !== "";
   const composerStatus = customerEntry
-    ? status || (submittingDelivery ? t("ui.directDelivery.submitting") : deliverySummary ||
+    ? status || (submittingDelivery ? t("ui.directDelivery.submitting") :
       (projectRoot && !canSend ? t("ui.directDelivery.unavailable") : ""))
     : "";
 

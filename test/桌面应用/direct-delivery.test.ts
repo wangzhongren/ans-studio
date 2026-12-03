@@ -10,6 +10,7 @@ import { DesktopDirectDelivery, type DirectDeliveryProjectPorts } from '../../ap
 import { createDirectFilePort } from '../../app/desktop/direct-delivery-files.ts';
 import { DirectRoleRunError, type DirectRoleInput } from '../../app/desktop/direct-delivery-roles.ts';
 import type { DirectDelivery, DirectDeliveryResult, DirectDeliveryView } from '../../src/model/direct-delivery.ts';
+import { deliveryView, deriveExecutionContract, readPlan, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { createDirectDeliveryLedger } from '../../src/provider/direct-delivery/public.ts';
 
 const roles = [
@@ -61,7 +62,9 @@ async function fixture(t: TestContext) {
   } };
 }
 
-function roleFixture({ failFirstPlanning = false, badHash = false, oldCandidate = false, partialEvidence = false } = {}) {
+function roleFixture({ failFirstPlanning = false, badHash = false, oldCandidate = false, partialEvidence = false,
+  beforeReply }: { failFirstPlanning?: boolean; badHash?: boolean; oldCandidate?: boolean; partialEvidence?: boolean;
+    beforeReply?: (input: DirectRoleInput) => Promise<void> } = {}) {
   let planning = 0;
   let verifying = 0;
   let simultaneous = 0;
@@ -75,6 +78,7 @@ function roleFixture({ failFirstPlanning = false, badHash = false, oldCandidate 
     async run(input: DirectRoleInput): Promise<string> {
       const turnId = randomUUID();
       input.onStart?.({ turnId, roleId: input.roleId, runtime: input.runtime });
+      await beforeReply?.(input);
       if (input.roleId === 'chief') {
         assert.match(input.prompt, /original request/);
         planning++;
@@ -133,25 +137,92 @@ function roleFixture({ failFirstPlanning = false, badHash = false, oldCandidate 
 
 test('direct work uses one approval per gate, independent parallel copies, and an idempotent file delivery without Git', async t => {
   const fx = await fixture(t);
-  const runner = roleFixture({ failFirstPlanning: true, oldCandidate: true });
+  const planning = Promise.withResolvers<void>();
+  const assigning = Promise.withResolvers<void>();
+  const working = Promise.withResolvers<void>();
+  const verifying = Promise.withResolvers<void>();
+  const gates = new Map([['chief', planning.promise], ['convener', assigning.promise], ['worker', working.promise], ['verifier', verifying.promise]]);
+  let startedWorkers = 0;
+  const runner = roleFixture({ failFirstPlanning: true, oldCandidate: true, beforeReply: async input => {
+    if (input.worker) startedWorkers++;
+    const gate = gates.get(input.worker ? 'worker' : input.roleId);
+    if (gate) await Promise.race([gate, new Promise<void>(resolve => {
+      if (input.signal?.aborted) resolve();
+      else input.signal?.addEventListener('abort', () => resolve(), { once: true });
+    })]);
+  } });
   const initial = fx.open(runner.run);
   const input = { projectRoot: fx.projectRoot, requestId: 'original-input', requirement: 'original request\r\nexact bytes', runtime: 'claude' as const };
   const started = value(await initial.start(input, fx.ports));
+  assert.deepEqual(started.rolesActivity, { planning: false, execution: false, verification: false });
   assert.equal(value(await initial.start(input, fx.ports)).id, started.id);
   assert.equal((await initial.start({ ...input, requirement: 'changed same request' }, fx.ports)).ok, false);
+  const planningTurn = await observe(initial, fx.projectRoot, view => view.rolesActivity?.planning === true);
+  assert.deepEqual(planningTurn.activity?.map(row => row.kind), ['planning-started']);
+  planning.resolve();
   const draft = await observe(initial, fx.projectRoot, view => view.approval?.kind === 'contract');
+  assert.deepEqual(draft.rolesActivity, { planning: false, execution: false, verification: false });
+  assert.deepEqual(draft.activity?.map(row => row.kind), ['planning-started', 'planning-completed', 'contract-approval']);
+  assert.equal(draft.activity?.at(-1)?.id, draft.approval?.id);
   assert.equal(draft.requirement, input.requirement);
   assert.deepEqual(runner.check().workerTurns, []);
   await assert.rejects(lstat(path.join(fx.projectRoot, 'alpha.js')), { code: 'ENOENT' });
   await initial.close();
 
   const reopened = fx.open(runner.run);
-  const inherited = value(await reopened.resume(fx.ports));
+  let selected = true;
+  const selectedPorts = { ...fx.ports, isCurrent: () => selected };
+  const inherited = value(await reopened.resume(selectedPorts));
   assert.equal(inherited.approval?.id, draft.approval?.id);
-  value(await reopened.decide(fx.projectRoot, inherited.id, draft.approval!.id, 'approve', '', fx.ports));
-  value(await reopened.decide(fx.projectRoot, inherited.id, draft.approval!.id, 'approve', '', fx.ports));
-  assert.equal((await reopened.decide(fx.projectRoot, inherited.id, draft.approval!.id, 'cancel', '', fx.ports)).ok, false);
+  assert.deepEqual(inherited.activity, draft.activity);
+  value(await reopened.decide(fx.projectRoot, inherited.id, draft.approval!.id, 'approve', '', selectedPorts));
+  value(await reopened.decide(fx.projectRoot, inherited.id, draft.approval!.id, 'approve', '', selectedPorts));
+  assert.equal((await reopened.decide(fx.projectRoot, inherited.id, draft.approval!.id, 'cancel', '', selectedPorts)).ok, false);
+  const assignment = await observe(reopened, fx.projectRoot, view => view.jobs.some(job => job.kind === 'assignment' && job.status === 'active'));
+  assert.deepEqual(assignment.rolesActivity, { planning: false, execution: true, verification: false });
+  assert.deepEqual(assignment.activeWorkers, []);
+  const withoutLease = fx.open(async () => assert.fail('A read-only snapshot must not open a model session.'));
+  assert.equal(value(await withoutLease.read(fx.projectRoot)).rolesActivity?.execution, false);
+  await withoutLease.close();
+  selected = false;
+  assert.equal(value(await reopened.read(fx.projectRoot)).rolesActivity?.execution, false);
+  selected = true;
+  assigning.resolve();
+  const workerTurns = await observe(reopened, fx.projectRoot, view => view.activeWorkers.length === 2 && startedWorkers === 2);
+  assert.equal(workerTurns.rolesActivity?.execution, false);
+  working.resolve();
+  const verificationTurn = await observe(reopened, fx.projectRoot, view => view.rolesActivity?.verification === true);
+  assert.equal(verificationTurn.rolesActivity?.planning, false);
+  assert.equal(verificationTurn.rolesActivity?.execution, false);
+  assert.equal(verificationTurn.verification, undefined);
+  assert.deepEqual(verificationTurn.activity?.map(row => row.kind), ['planning-started', 'planning-completed', 'contract-approval',
+    'decision-customer', 'worker-assigned', 'worker-assigned', 'worker-reported', 'worker-reported', 'verification-started']);
+  assert.deepEqual(verificationTurn.activity?.filter(row => row.kind === 'worker-assigned').map(row => row.role), ['worker-alpha', 'worker-beta']);
+  verifying.resolve();
   const report = await observe(reopened, fx.projectRoot, view => view.approval?.kind === 'delivery');
+  assert.deepEqual(report.rolesActivity, { planning: false, execution: false, verification: false });
+  assert.equal(report.activity?.at(-2)?.kind, 'verification-passed');
+  assert.deepEqual(report.activity?.at(-1), { kind: 'delivery-approval', id: report.approval?.id });
+  assert.deepEqual(report.jobs.filter(job => job.kind === 'worker').map(({ paths, result }) => ({ paths, result })), [
+    { paths: ['alpha.js'], result: '已核对 1 个文件的变更回交。' },
+    { paths: ['beta.js'], result: '已核对 1 个文件的变更回交。' },
+  ]);
+  assert.deepEqual(report.verification?.rows, plan.acceptance.map(({ id, behavior }) =>
+    ({ id, behavior, status: 'pass', detail: 'Checked actual bytes and matching claims.' })));
+  const evidenceLedger = createDirectDeliveryLedger(fx.root);
+  try {
+    const current = evidenceLedger.get<DirectDelivery>(fx.projectRoot)!;
+    assert.equal(report.verification?.candidate, current.integrated?.snapshot.id);
+    assert.equal(report.verification?.summary, current.verification?.summary);
+    assert.equal(deliveryView({ ...current, verification: { ...current.verification!, candidate: 'previous' } }).verification, undefined);
+    assert.equal(deliveryView({ ...current, verification: { ...current.verification!, summary: 'Unregistered report' } }).verification, undefined);
+    const worker = current.jobs.find(job => job.kind === 'worker')!;
+    const wrongBinding = { ...worker.binding!, deliveryId: 'different-delivery', paths: ['different-project.js'] };
+    const view = deliveryView({ ...current, jobs: [{ ...worker, binding: wrongBinding,
+      workerReceipt: { ...worker.workerReceipt!, binding: wrongBinding } }] });
+    assert.deepEqual(view.jobs[0]?.paths, ['alpha.js']);
+    assert.equal(view.jobs[0]?.result, undefined);
+  } finally { evidenceLedger.close(); }
   assert.equal(runner.check().maxSimultaneous, 2);
   assert.equal(runner.check().workerPaths.size, 2);
   assert.equal(runner.check().planning, 2);
@@ -162,6 +233,7 @@ test('direct work uses one approval per gate, independent parallel copies, and a
   await writeFile(conflict, 'actual external edit');
   value(await reopened.decide(fx.projectRoot, report.id, report.approval!.id, 'approve', '', fx.ports));
   const intervention = await observe(reopened, fx.projectRoot, view => view.approval?.kind === 'issue');
+  assert.deepEqual(intervention.activity?.at(-1), { kind: 'issue', id: intervention.approval?.id });
   assert.equal(await readFile(conflict, 'utf8'), 'actual external edit');
   assert.deepEqual(intervention.approval?.options.map(option => option.id), ['retry']);
   assert.equal((await reopened.decide(fx.projectRoot, intervention.id, intervention.approval!.id, 'cancel', '', fx.ports)).ok, false);
@@ -174,6 +246,10 @@ test('direct work uses one approval per gate, independent parallel copies, and a
   value(await resumed.retry(fx.projectRoot, intervention.approval!.jobId!, fx.ports));
   const finished = await observe(resumed, fx.projectRoot, view => !!view.receipt);
   assert.deepEqual(finished.receipt?.files, ['alpha.js', 'beta.js']);
+  assert.deepEqual(finished.rolesActivity, { planning: false, execution: false, verification: false });
+  assert.deepEqual(finished.activity?.at(-1), { kind: 'delivered', id: finished.receipt?.digest });
+  assert.equal(new Set(finished.activity?.map(row => row.id)).size, finished.activity?.length);
+  assert.ok(!JSON.stringify(finished.activity).includes(input.requirement));
   assert.match(await readFile(conflict, 'utf8'), /function sum/);
   assert.deepEqual(runner.check().workerTurns.sort(), ['worker-alpha', 'worker-beta']);
   await assert.rejects(lstat(path.join(fx.projectRoot, '.git')), { code: 'ENOENT' });
@@ -206,6 +282,80 @@ test('an interrupted model request leaves a decision on the same work order and 
   assert.equal(runner.check().planning, 1);
 });
 
+test('a new delivery adopts legacy approved project roles and keeps the Worker within the current work item', async t => {
+  const fx = await fixture(t);
+  const existing = {
+    ...plan, roles: [{ ...roles[0]!, writePaths: ['alpha.js', 'alpha-extra.js'] }, roles[1]!],
+    workItems: [{ ...items[0]!, paths: ['alpha.js', 'alpha-extra.js'] }, items[1]!],
+  };
+  const signed = readPlan(JSON.stringify(existing), () => true, true);
+  const stat = await lstat(fx.projectRoot);
+  const identity = receiptDigest([fx.projectRoot, stat.dev, stat.ino, stat.birthtimeMs]);
+  const archive = createDirectDeliveryLedger(fx.root);
+  const historical: DirectDelivery = { id: 'previous-delivery', requestId: 'historical-request',
+    projectRoot: fx.projectRoot, identity, runtime: 'claude', inputs: [{ id: 'historical-request', text: 'Existing project' }],
+    jobs: [], decisions: [{ id: 'historical-approval', option: 'approve', actor: 'customer', at: new Date(0).toISOString() }],
+    contract: { value: signed.contract, digest: signed.digest, decisionId: 'historical-approval' }, closed: 'delivered' };
+  archive.create(fx.projectRoot, historical.requestId, historical);
+  archive.finish(fx.projectRoot, historical.requestId, () => historical);
+  archive.close();
+
+  const candidate = { ...plan, objectives: ['Apply a narrow follow-up'], roles: [{ ...roles[0]!, duty: 'A different draft duty' }],
+    workItems: [items[0]!], acceptance: [{ ...plan.acceptance[0]!, paths: ['alpha.js'] }] };
+  const normal = roleFixture();
+  let publishedVersion: string | undefined;
+  const documents = path.join(fx.projectRoot, '.ans', 'roles');
+  const host = fx.open(async input => {
+    if (input.roleId === 'verifier') return normal.run(input);
+    input.onStart?.({ turnId: randomUUID(), roleId: input.roleId, runtime: input.runtime });
+    if (input.roleId === 'chief') {
+      assert.match(input.prompt, /worker-alpha.*alpha\.js.*alpha-extra\.js/);
+      assert.match(input.prompt, /worker-beta/);
+      const pointer = JSON.parse(await readFile(path.join(documents, 'current.json'), 'utf8'));
+      assert.deepEqual(pointer.roles, ['worker-alpha', 'worker-beta']);
+      publishedVersion = pointer.version;
+      for (const role of deriveExecutionContract(signed.contract).roles) for (const document of role.documents) {
+        const file = path.join(documents, pointer.version, role.roleId, path.posix.basename(document.path));
+        assert.equal(await readFile(file, 'utf8'), document.content);
+      }
+      return JSON.stringify(candidate);
+    }
+    if (input.roleId === 'convener') return '{"assignments":[{"itemId":"item-alpha","instructions":"Change only alpha.js"}]}';
+    assert.equal(input.roleId, 'worker-alpha');
+    assert.ok(input.worker);
+    assert.equal(input.worker.duty, 'Implement arithmetic');
+    assert.deepEqual(input.worker.paths, ['alpha.js']);
+    const content = 'export const revised = true;\n';
+    const contentSha256 = createHash('sha256').update(content).digest('hex');
+    const forbidden = await input.worker.claimFileWrite({ targetPath: path.join(input.worker.root, 'alpha-extra.js'),
+      operation: 'write', operationId: randomUUID(), contentSha256, signal: input.signal });
+    assert.equal(forbidden.ok, false);
+    const targetPath = path.join(input.worker.root, 'alpha.js');
+    const claim = await input.worker.claimFileWrite({ targetPath, operation: 'write', operationId: randomUUID(), contentSha256, signal: input.signal });
+    assert.ok(claim.ok);
+    await writeFile(targetPath, content);
+    await claim.value.finish('succeeded', 'fixture observed');
+    return '{"summary":"Applied narrow change."}';
+  });
+  const request = value(await host.start({ projectRoot: fx.projectRoot, requestId: 'reuse-request', requirement: 'One-file follow-up', runtime: 'claude' }, fx.ports));
+  const ready = await observe(host, fx.projectRoot, view => !!view.approval);
+  assert.equal(ready.approval?.kind, 'delivery');
+  assert.ok(!ready.activity?.some(row => row.kind === 'contract-approval'));
+  value(await host.decide(fx.projectRoot, request.id, ready.approval!.id, 'approve', '', fx.ports));
+  const delivered = await observe(host, fx.projectRoot, view => !!view.receipt);
+  assert.deepEqual(delivered.receipt?.files, ['alpha.js']);
+
+  const ledger = createDirectDeliveryLedger(fx.root);
+  try {
+    const final = ledger.latest<DirectDelivery>(fx.projectRoot)!;
+    assert.equal(final.contract?.decisionId, undefined);
+    assert.deepEqual(final.contract?.roleReuse, { deliveryId: historical.id, contractDigest: signed.digest,
+      decisionId: historical.contract!.decisionId, rosterDigest: publishedVersion });
+    assert.deepEqual(final.decisions.map(row => row.id), [ready.approval!.id]);
+    assert.deepEqual(final.approvedRoleRoster?.roles, signed.contract.roles);
+  } finally { ledger.close(); }
+});
+
 test('a mismatched self-test hash remains missing and only a recorded customer choice can accept it', async t => {
   const fx = await fixture(t);
   const runner = roleFixture({ badHash: true });
@@ -216,9 +366,12 @@ test('a mismatched self-test hash remains missing and only a recorded customer c
   const missing = await observe(host, fx.projectRoot, view => view.approval?.kind === 'issue');
   assert.match(missing.approval?.details ?? '', /AC-2/);
   assert.equal(missing.receipt, undefined);
+  assert.equal(missing.verification?.rows.find(row => row.id === 'AC-2')?.acceptedMissing, undefined);
   value(await host.decide(fx.projectRoot, missing.id, missing.approval!.id, 'accept-missing', '', fx.ports));
   const report = await observe(host, fx.projectRoot, view => view.approval?.kind === 'delivery');
   assert.match(report.approval?.details ?? '', /已明确接受未验证项 AC-2/);
+  assert.equal(report.verification?.rows.find(row => row.id === 'AC-2')?.status, 'missing');
+  assert.deepEqual(report.verification?.rows.filter(row => row.acceptedMissing).map(row => row.id), ['AC-2']);
   value(await host.decide(fx.projectRoot, report.id, report.approval!.id, 'approve', '', fx.ports));
   const done = await observe(host, fx.projectRoot, view => !!view.receipt);
   assert.match(done.receipt?.summary ?? '', /未验证项/);
@@ -237,7 +390,9 @@ test('evidence repair authorizes only the missing file and keeps the earlier val
   value(await host.decide(fx.projectRoot, issue.id, issue.approval!.id, 'repair', '', fx.ports));
   const ready = await observe(host, fx.projectRoot, view => view.approval?.kind === 'delivery');
   assert.deepEqual(runner.check().testRuns, ['alpha.js', 'alpha-extra.js']);
-  assert.equal(ready.jobs.filter(job => job.title.startsWith('补交自测')).length, 1);
+  const evidenceJobs = ready.jobs.filter(job => job.title.startsWith('补交自测'));
+  assert.equal(evidenceJobs.length, 1);
+  assert.deepEqual(evidenceJobs[0]?.paths, ['alpha-extra.js']);
 });
 
 function invalidPlan() {

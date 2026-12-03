@@ -330,7 +330,7 @@ test("源码守卫：Composer 只把已启用的明确授权指令交给专用�
   assert.match(send, /parseDirectiveMarker\(rawDraft\)[\s\S]*ensureInitialRead\(projectRoot\)[\s\S]*marked && useDirectiveStore.getState\(\).directivesEnabled === true/);
   assert.match(send, /if \(directive && bridge\?\.sendSession\)[\s\S]*resultRecord\(res.directive\)[\s\S]*res.directiveCancelled === true/);
   assert.match(send, /else if \(bridge\?\.directDeliveryStart\)[\s\S]*delivery = result\.value/);
-  assert.match(send, /if \(delivery && [^\n]+ \{[\s\S]*appendLocalUser\(roleId, input\.text, input\.id\)/);
+  assert.match(send, /if \(delivery\) onDeliveryAccepted\(delivery, requestId, rawDraft\)/);
   assert.ok(source.includes('id="btn-directive-panel"'));
 });
 

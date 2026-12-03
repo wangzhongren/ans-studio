@@ -1,0 +1,106 @@
+.direct-role-workspace {
+  display: grid;
+  flex: 0 0 auto;
+  align-content: start;
+  gap: 14px;
+  width: min(100%, var(--content-max));
+  min-width: 0;
+  margin-inline: auto;
+}
+
+.direct-workspace-list,
+.direct-workspace-paths {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.direct-workspace-card {
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.direct-workspace-card-heading {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+.direct-workspace-card-heading > div { min-width: 0; }
+.direct-role-workspace h2 { margin: 0 0 7px; color: var(--foreground); font-size: 16px; font-weight: 650; }
+.direct-role-workspace h3 { margin: 0; color: var(--foreground); font-size: 13px; font-weight: 650; overflow-wrap: anywhere; }
+.direct-workspace-meta { margin: 3px 0 0; color: var(--text-3); font-size: 11px; overflow-wrap: anywhere; }
+.direct-workspace-result { margin: 7px 0 0; color: var(--text-2); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; white-space: pre-wrap; }
+.direct-workspace-summary { margin: 0; color: var(--text-2); font-size: 13px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.direct-workspace-report .direct-workspace-list { margin-top: 10px; }
+.direct-workspace-worker-report { margin-top: 7px; color: var(--text-2); font-size: 12px; }
+.direct-workspace-worker-report summary { width: fit-content; cursor: pointer; }
+.direct-workspace-worker-report summary:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+
+.direct-workspace-status {
+  flex: none;
+  align-self: start;
+  padding: 2px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.direct-workspace-status[data-status="active"],
+.direct-workspace-status[data-status="pass"] {
+  border-color: var(--working-border);
+  background: var(--working-bg);
+  color: var(--working);
+}
+
+.direct-workspace-status[data-status="attention"],
+.direct-workspace-status[data-status="defect"],
+.direct-workspace-status[data-status="missing"] {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.direct-workspace-paths {
+  gap: 3px;
+  margin-top: 8px;
+  color: var(--text-3);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.direct-workspace-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-control);
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.direct-workspace-notice svg { flex: none; }
+.direct-workspace-notice > div { flex: 1 1 auto; min-width: 0; }
+.direct-workspace-notice p { margin: 3px 0 0; color: var(--text-2); }
+.direct-workspace-notice button { flex: 0 0 auto; align-self: center; }
+.direct-workspace-empty,
+.direct-workspace-receipt { margin: 0; color: var(--text-2); font-size: 13px; overflow-wrap: anywhere; }
+.direct-workspace-open-logs { justify-self: start; }
+
+@container col-mid (max-width: 440px) {
+  .direct-workspace-card { padding: 9px 10px; }
+  .direct-workspace-card-heading { flex-wrap: wrap; }
+}

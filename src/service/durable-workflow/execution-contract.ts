@@ -259,25 +259,27 @@ export function parseExecutionContract(input: unknown, context: ExecutionContrac
   return { ok: true, contract, sha256: digest(stableJson(contract)) };
 }
 
+export function deriveRoleDocuments(role: DurableExecutionContractRole): DurableExecutionContractDerivation['roles'][number] {
+  const purpose = role.id === DEFAULT_EVIDENCE_COLLECTOR ? '获批取证写域' : '获批实施写域';
+  const entries = role.writePaths.map(path => ({ kind: path.endsWith('/') ? 'directory' : 'file', path, purpose }));
+  const table = entries.map(({ kind, path }) => `| ${kind === 'directory' ? '目录' : '单文件'} | \`${path}\` | ${purpose} |`).join('\n');
+  const duty = role.duty.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  const heading = '# ' + role.id + '\n\n';
+  const files = [
+    ['role-card.md', heading + '## 工作立场\n\n负责维护当前工单所列业务。核对依赖和原有设计，并以可复查的结果正式回交。\n\n'
+      + '## 已批准职责\n\n> ' + duty + '\n\n以 [角色边界](boundary.md) 和当前应用签发工单交集为写入范围。命令、派工与验收权限均由实际应用门禁校验。\n'],
+    ['boundary.md', heading + '## Section 1: 可修改文件与目录\n\n| 类型 | 可操作路径 | 用途 |\n| --- | --- | --- |\n' + table + '\n'],
+    ['boundary.yaml', stringifyYaml({ role: role.id, entries }, { lineWidth: 0 })],
+  ] as const;
+  return { roleId: role.id, documents: files.map(([name, content]) => ({ path: `角色卡/${role.id}/${name}`, content, sha256: digest(content) })) };
+}
+
 /** Deterministic preview. The result does not create a role or grant access. */
 export function deriveExecutionContract(contract: DurableExecutionContract): DurableExecutionContractDerivation {
   const workItems = contract.workItems.map(item => ({ ...item, moduleId: item.id }));
   const roster = contract.roles.map(role => ({ roleId: role.id, moduleIds: workItems.filter(item => item.roleId === role.id).map(item => item.moduleId),
     mode: role.id === DEFAULT_EVIDENCE_COLLECTOR ? 'evidence' as const : 'implementation' as const }));
-  const roles = contract.roles.map(role => {
-    const purpose = role.id === DEFAULT_EVIDENCE_COLLECTOR ? '获批取证写域' : '获批实施写域';
-    const entries = role.writePaths.map(path => ({ kind: path.endsWith('/') ? 'directory' : 'file', path, purpose }));
-    const table = entries.map(({ kind, path }) => `| ${kind === 'directory' ? '目录' : '单文件'} | \`${path}\` | ${purpose} |`).join('\n');
-    const duty = role.duty.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-    const heading = '# ' + role.id + '\n\n';
-    const files = [
-      ['role-card.md', heading + '## 工作立场\n\n负责维护当前工单所列业务。核对依赖和原有设计，并以可复查的结果正式回交。\n\n'
-        + '## 已批准职责\n\n> ' + duty + '\n\n以 [角色边界](boundary.md) 和当前应用签发工单交集为写入范围。命令、派工与验收权限均由实际应用门禁校验。\n'],
-      ['boundary.md', heading + '## Section 1: 可修改文件与目录\n\n| 类型 | 可操作路径 | 用途 |\n| --- | --- | --- |\n' + table + '\n'],
-      ['boundary.yaml', stringifyYaml({ role: role.id, entries }, { lineWidth: 0 })],
-    ] as const;
-    return { roleId: role.id, documents: files.map(([name, content]) => ({ path: `角色卡/${role.id}/${name}`, content, sha256: digest(content) })) };
-  });
+  const roles = contract.roles.map(deriveRoleDocuments);
   return { contractSha256: digest(stableJson(contract)), roster, writeSets: contract.roles.map(role => ({ roleId: role.id, paths: role.writePaths })),
     workItems, acceptance: contract.acceptance, roles };
 }

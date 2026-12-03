@@ -50,6 +50,7 @@ import "@/shell/phase4b.css";
 export interface ChatHeaderProps {
   onOpenDrawer: () => void;
   activeWorkers: ActiveWorkers;
+  executionWorking: boolean;
 }
 
 type ActiveWorkers = NonNullable<DirectDeliveryView["activeWorkers"]>;
@@ -83,7 +84,7 @@ function DirectWorkerStatus({ workers, expanded, openTasks }: {
   );
 }
 
-export function ChatHeader({ activeWorkers, onOpenDrawer }: ChatHeaderProps) {
+export function ChatHeader({ activeWorkers, executionWorking, onOpenDrawer }: ChatHeaderProps) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const runtime = useUiStore((s) => s.runtime);
@@ -153,6 +154,8 @@ export function ChatHeader({ activeWorkers, onOpenDrawer }: ChatHeaderProps) {
 
   const role = findRole(roles, selectedRoleId);
   const roleName = roleDisplayName(role, locale);
+  const directExecution = !!projectRoot && role?.builtIn === true && selectedRoleId === "convener"
+    && typeof getDesktopBridge()?.directDeliveryStart === "function";
   const selectedPane = selectedRoleId ? paneMeta[selectedRoleId] : undefined;
   const selectedMeta = selectedRoleId ? roleMeta[selectedRoleId] : undefined;
   const contextText =
@@ -176,8 +179,8 @@ export function ChatHeader({ activeWorkers, onOpenDrawer }: ChatHeaderProps) {
   );
   const workingChip = chatWorkingChipView(
     {
-      busy: !!selectedRoleId && roleBusy[selectedRoleId] === true,
-      queueDepth: selectedRoleId ? (queueByRole[selectedRoleId] || []).length : 0,
+      busy: directExecution ? executionWorking && activeWorkers.length === 0 : !!selectedRoleId && roleBusy[selectedRoleId] === true,
+      queueDepth: selectedRoleId && !directExecution ? (queueByRole[selectedRoleId] || []).length : 0,
     },
     locale,
   );

@@ -5,7 +5,9 @@ import { join, sep } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { createDirectDeliveryLedger, DirectDeliveryLedgerError } from '../../src/provider/direct-delivery/public.ts';
 import type { DirectDeliveryLedger } from '../../src/provider/direct-delivery/public.ts';
-import { DirectDeliveryService } from '../../src/service/direct-delivery/public.ts';
+import type { DirectDelivery } from '../../src/model/direct-delivery.ts';
+import { DirectDeliveryService, recordDeliveryActivity, settlePlanningContract } from '../../src/service/direct-delivery/public.ts';
+import { readPlan } from '../../src/service/direct-delivery/reports.ts';
 
 type Delivery = {
   requirement: string;
@@ -110,14 +112,84 @@ test('the selected project view exposes only active Worker jobs and clears activ
       { id: 'attention', kind: 'worker', role: 'worker-attention', title: 'Attention needed', status: 'attention', attempt: 1 },
       { id: 'done', kind: 'worker', role: 'worker-done', title: 'Completed', status: 'done', attempt: 1 },
     );
+    recordDeliveryActivity(current, 'worker-assigned', 'active-a', 'arithmetic');
+    recordDeliveryActivity(current, 'worker-assigned', 'active-a', 'arithmetic');
   });
 
   assert.deepEqual(service.view(project)?.activeWorkers, [{ id: 'active-a', role: 'arithmetic' }, { id: 'active-b', role: 'formatting' }]);
   assert.deepEqual(service.view(otherProject)?.activeWorkers, [{ id: 'worker-other', role: 'unrelated' }]);
+  assert.equal(service.view(project)?.activity?.length, 1);
+  assert.deepEqual(service.view(otherProject)?.activity, []);
   service.close(first, 'canceled');
   const closed = service.view(project);
   assert.deepEqual(closed?.activeWorkers, []);
   assert.equal(closed?.jobs.find(job => job.id === 'active-a')?.status, 'active');
   assert.equal(closed?.canStart, true);
+  assert.deepEqual(closed?.activity?.map(row => row.kind), ['worker-assigned', 'closed']);
   assert.equal(service.view(otherProject)?.activeWorkers.length, 1);
+});
+
+test('pre-timeline ledgers remain readable without treating superseded jobs or stale leases as activity', t => {
+  const { project, open, openService } = fixture(t);
+  const ledger = open();
+  const old: DirectDelivery = { id: 'prior-delivery', requestId: 'prior-request', projectRoot: project, identity: 'root', runtime: 'claude',
+    inputs: [{ id: 'prior-request', text: 'Old client request' }], decisions: [], jobs: [
+      { id: 'superseded', kind: 'planning', role: '规划', title: 'Old plan', status: 'done', attempt: 0 },
+      { id: 'stale-verifier', kind: 'verification', role: '验收', title: 'Old run', status: 'active', attempt: 1, lease: 'stale', turnId: 'previous' },
+      { id: 'stale-executor', kind: 'assignment', role: '执行', title: 'Old dispatch', status: 'active', attempt: 1, lease: 'stale-execution' },
+    ], approval: { id: 'prior-issue', kind: 'issue', summary: 'Old issue', options: [{ id: 'cancel', label: 'End' }] } };
+  ledger.create(project, old.requestId, old);
+  const service = openService();
+  const before = service.view(project);
+  assert.deepEqual(before?.activity, [{ id: 'prior-issue', kind: 'issue' }]);
+  assert.deepEqual(before?.rolesActivity, { planning: false, execution: false, verification: false });
+  assert.equal(before?.jobs[0]?.kind, 'planning');
+  const transitioned = service.decide(old, 'prior-issue', 'cancel', '', 'customer', () => {});
+  const after = service.view(project);
+  assert.equal(transitioned.closed, 'canceled');
+  assert.deepEqual(after?.activity?.map(row => row.kind), ['issue', 'decision-customer', 'closed']);
+  assert.equal(after?.activity?.[1]?.id, 'prior-issue:decision');
+});
+
+test('adding, expanding, and transferring project roles require a new approval, while a canceled draft preserves existing roles', t => {
+  const { project, openService } = fixture(t);
+  const service = openService();
+  const submit = (id: string, roles: { id: string; duty: string; writePaths: string[] }[], identity = 'project-one') => {
+    const value = service.start(project, identity, 'claude', { id, text: id });
+    const draft = readPlan(JSON.stringify({
+      schemaVersion: 1, objectives: ['One scoped request'], outOfScope: [], roles,
+      workItems: roles.map((role, index) => ({ id: 'item-' + index, roleId: role.id, dependsOn: [], paths: role.writePaths })),
+      acceptance: [{ id: 'AC-1', behavior: 'Check the changed candidate.', scope: 'verification',
+        capability: 'module-inspection', source: 'candidate-file', evidence: ['file'], paths: [roles[0]!.writePaths[0]] }],
+    }), () => true, false);
+    return service.modify(value, current => settlePlanningContract(current, draft, current.jobs[0]!.id));
+  };
+  const firstRoles = [{ id: 'worker-alpha', duty: 'Implement alpha', writePaths: ['a.js', 'helper.js'] },
+    { id: 'worker-beta', duty: 'Implement beta', writePaths: ['b.js'] }];
+  const first = submit('first', firstRoles);
+  assert.equal(first.approval?.kind, 'contract');
+  assert.equal(first.approvedRoleRoster, undefined);
+  const approved = service.decide(first, first.approval!.id, 'approve', '', 'customer', () => assert.fail());
+  assert.deepEqual(approved.approvedRoleRoster?.roles, firstRoles);
+  service.close(approved, 'delivered');
+
+  const expansion = submit('expansion', [{ ...firstRoles[0]!, writePaths: ['new.js'] }]);
+  assert.equal(expansion.approval?.kind, 'contract');
+  assert.match(expansion.approval?.details ?? '', /worker-alpha 新增写域 · new\.js/);
+  service.decide(expansion, expansion.approval!.id, 'cancel', '', 'customer', () => assert.fail());
+
+  const transfer = submit('transfer', [{ id: 'worker-gamma', duty: 'Maintain helper', writePaths: ['helper.js'] }]);
+  assert.equal(transfer.approval?.kind, 'contract');
+  assert.deepEqual(transfer.approvedRoleRoster?.roles, firstRoles);
+  assert.match(transfer.approval?.details ?? '', /新增 worker-gamma · helper\.js/);
+  assert.match(transfer.approval?.details ?? '', /worker-alpha 移除写域 · helper\.js/);
+  const transferred = service.decide(transfer, transfer.approval!.id, 'approve', '', 'delegated', () => assert.fail());
+  assert.deepEqual(transferred.approvedRoleRoster?.roles.map(role => [role.id, role.writePaths]),
+    [['worker-alpha', ['a.js']], ['worker-beta', ['b.js']], ['worker-gamma', ['helper.js']]]);
+  service.close(transferred, 'delivered');
+
+  const other = submit('replacement', [firstRoles[0]!], 'replacement-identity');
+  assert.equal(other.approvedRoleRoster, undefined);
+  assert.equal(other.approval?.kind, 'contract');
+  assert.equal(other.contract, undefined);
 });
