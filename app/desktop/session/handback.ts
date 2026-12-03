@@ -31,13 +31,13 @@ import type { RuntimeKind } from "../../../src/common/shared/runtime-shared.ts";
 import type { RuntimeLiveReportViewV1, RuntimeReportSnapshotV1, TaskStateEvent } from "../../../src/model/runtime.ts";
 import type { GovernanceModel } from "../../../src/model/role.ts";
 import { mainT } from "../i18n.ts";
-import { a11ResumeKey, evidenceOperatorBinding, isOperationsParentEffect, operationsTasks, operationsWakeKey, parkDesktopA11Disposition, workflowTaskEffectMatches, workflowWrittenReviewEvidence } from "../durable-workflow-a.ts";
+import roleText from "../durable-workflow-role-text.json" with { type: "json" };
+import { a11ResumeKey, evidenceOperatorBinding, executionContractPlannerTask, isOperationsParentEffect, operationsTasks, operationsWakeKey, parkDesktopA11Disposition, verifyDesktopWorkerCommit, workflowTaskBindingMatches, workflowTaskEffectMatches, workflowWrittenReviewEvidence } from "../durable-workflow-a.ts";
 import { recordAcceptanceEnvironmentReport, recoveryWakeKey } from "../durable-acceptance-environment.ts";
-import { readCollectionEvidence } from "../durable-acceptance-workspace.ts";
-import { verifyDurableTaskCommit } from "../workflow-git.ts";
+import { diagnoseCollectionEvidence } from "../durable-acceptance-workspace.ts";
 import type { SessionManagerDeps } from "./contracts/deps.ts";
-import type { DurableEvidenceRef, DurableFact, DurablePendingTask, DurableProjection } from "../../../src/model/durable-workflow.ts";
-import { durableTaskId, isDirectProductCapability, recordWorkflowNotice } from "../durable-workflow.ts";
+import { evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableEvidenceRef, type DurableFact, type DurablePendingTask, type DurableProjection } from "../../../src/model/durable-workflow.ts";
+import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableTaskId, isDirectProductCapability, recordWorkflowNotice } from "../durable-workflow.ts";
 import { isRuntimeKind } from "../runtime-config.ts";
 import type { DeliveryItem, DesktopOrchestrationEvent, LiveSession } from "./contracts/session-types.ts";
 import { now } from "./shared/clock.ts";
@@ -506,7 +506,8 @@ export class Handback {
     if (!workStep) return false;
     const cleanHandback = this.durableHandbackOf(report);
     if (projection.workflowOwnedDispatch && report.taskId) {
-      const effect = store.listEffects(ref, "model-send").find(row => row.intent.stepId === workStep && row.intent.attempt === workAttempt
+      const effect = store.listEffects(ref, "model-send").find(row => !row.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX)
+        && row.intent.stepId === workStep && row.intent.attempt === workAttempt
         && row.intent.task?.taskId === report.taskId && row.intent.task.roleId === report.source.roleId
         && row.intent.expected?.runtime === runtime);
       if (!effect || effect.state === "not-started" || effect.result?.result?.turnId !== report.source.turnId) return false;
@@ -550,7 +551,7 @@ export class Handback {
   }
 
   private async commitGraphReport(view: DurableProjection, pending: DurablePendingTask | undefined, report: RuntimeReportSnapshotV1): Promise<boolean> {
-    if (!view.workflowOwnedDispatch && !isDirectProductCapability(pending?.capability)) return this.persistGraphReport(view, pending, report);
+    if (!view.workflowOwnedDispatch && !pending?.evidenceWorkOrder && !isDirectProductCapability(pending?.capability)) return this.persistGraphReport(view, pending, report);
     const key = `product:${view.ref.instanceId}:${report.reportId}`;
     if (this.pendingHandbackKeys.has(key)) return false;
     this.pendingHandbackKeys.add(key);
@@ -565,6 +566,29 @@ export class Handback {
     const durable = this.deps.durableWorkflow!;
     const store = await durable.store();
     const { ref, projectRoot } = view;
+    if (view.action === "author-execution-contract") {
+      const planner = executionContractPlannerTask(view, report.source.roleId, report.taskId ?? undefined);
+      const selected = () => this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
+      const registration = selected();
+      const { runtime, turnId } = report.source;
+      if (!planner || !pending || !workflowTaskBindingMatches(pending.task, planner.task) || !registration
+        || report.origin !== "terminal-fallback" || report.status === "completed" || runtime !== view.executionContract?.requirement.runtime) return false;
+      const current = () => {
+        const live = store.lookup(ref);
+        const assigned = executionContractPlannerTask(live, planner.roleId, planner.taskId);
+        return selected() === registration && live?.projectRoot === projectRoot && live.stepId === view.stepId && live.attempt === view.attempt
+          && live.executionContract?.requirement.digest === view.executionContract?.requirement.digest
+          && assigned && workflowTaskBindingMatches(assigned.task, planner.task)
+          && store.listEffects(ref, "model-send").some(effect => effect.intent.key === `model:${planner.taskId}` && effect.state === "succeeded"
+            && workflowTaskEffectMatches(effect, planner) && effect.intent.expected?.roleId === planner.roleId
+            && effect.intent.expected.runtime === runtime && effect.result?.result?.turnId === turnId);
+      };
+      if (!current()) return false;
+      const ended = await store.settleExecutionContractAuthor(ref, { task: planner.task, turnId }, () => current() === true);
+      if (!ended.ok || !ended.value || ended.value.state === "ignored") return false;
+      durable.activate();
+      return true;
+    }
     const operator = pending ? undefined : this.graphOperatorBinding(view, report);
     const bound = pending ?? operator;
     const taskId = report.taskId;
@@ -586,10 +610,24 @@ export class Handback {
       if (report.status === "completed" && !view.implementationItems?.every(item => children.some(child =>
         child.workItemId === item.id && child.state === "accepted"))) return false;
     }
+    const order = pending?.evidenceWorkOrder;
+    const repair = view.evidenceCollectionHandback;
+    const handbackRepair = order && repair && workflowTaskBindingMatches(repair.task, order.task) && repair.basis.generation === order.basis.generation ? repair : undefined;
+    if (handbackRepair?.originalReportKey === "report:" + report.reportId && handbackRepair.originalTurnId === report.source.turnId) return true;
+    if (handbackRepair?.state === "failed") return false;
+    const formal = view.evidenceFormalRecovery;
+    const formalRecovery = order && formal && formal.state !== "eligible" && workflowTaskBindingMatches(formal.task, order.task)
+      && formal.basis.generation === order.basis.generation ? formal : undefined;
+    const formalModelKey = formalRecovery && evidenceFormalRecoveryModelKey(formalRecovery.key);
+    const repairModelKey = handbackRepair && evidenceHandbackModelKey(taskId, handbackRepair.basis.generation, handbackRepair.recoveryKey);
     const effects = store.listEffects(ref, "model-send").filter(effect =>
       effect.intent.task?.taskId === taskId && effect.intent.task.roleId === report.source.roleId
       && effect.intent.expected?.runtime === report.source.runtime && effect.state !== "not-started");
-    const effect = recovery?.environmentRecovery === "parent" ? effects.find(row => workflowTaskEffectMatches(row, recovery)
+    const effect = formalModelKey ? effects.find(row => row.intent.key === formalModelKey
+      && row.intent.expected?.evidenceFormalRecoveryKey === formalRecovery?.key)
+      : repairModelKey ? effects.find(row => row.intent.key === repairModelKey
+      && row.intent.expected?.evidenceHandbackKey === handbackRepair?.key)
+      : recovery?.environmentRecovery === "parent" ? effects.find(row => workflowTaskEffectMatches(row, recovery)
       && (row.intent.key === `model:${taskId}` || row.intent.key.startsWith("model:environment-recovery-wake:"))
       && row.result?.result?.turnId === report.source.turnId)
       : operationsParent ? effects.find(row => isOperationsParentEffect(row, operationsParent) && row.result?.result?.turnId === report.source.turnId)
@@ -613,19 +651,35 @@ export class Handback {
         if (!recovered.ok) return false;
       }
     }
-    const order = pending?.evidenceWorkOrder;
     const auditGeneration = view.evidenceAuditEnabled && pending?.capability === "independent-assessment"
       ? view.evidenceAudit?.basis.generation : undefined;
+    const correctionSelection = (handbackRepair || formalRecovery) && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
     const currentEvidenceTurn = () => {
       const now = store.lookup(ref);
       return now?.status === "waiting" && now.engine === "healthy" && now.stepId === view.stepId && now.attempt === view.attempt
         && now.evidenceAudit?.basis.generation === (order?.basis.generation ?? auditGeneration ?? view.evidenceAudit?.basis.generation)
+        && (!(handbackRepair || formalRecovery) || !!correctionSelection && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === correctionSelection)
+        && (!handbackRepair || now.evidenceCollectionHandback?.key === handbackRepair.key && now.evidenceCollectionHandback.state !== "failed")
+        && (!formalRecovery || now.evidenceFormalRecovery?.key === formalRecovery.key && now.evidenceFormalRecovery.state !== "eligible")
         && store.listEffects(ref, "model-send").some(row => row.intent.key === effect.intent.key && row.state === "succeeded"
           && row.result?.result?.turnId === report.source.turnId);
     };
     if ((order || auditGeneration !== undefined) && (report.origin !== "submitted-report" || !currentEvidenceTurn())) return false;
-    const collection = order && readCollectionEvidence(report.evidence.map(item => item.text));
-    if (order && !collection) return false;
+    const handback = this.durableHandbackOf(report);
+    const collection = order && diagnoseCollectionEvidence(report.evidence.map(item => item.text));
+    if (order && collection?.diagnostics.length) {
+      if (formalRecovery) return false;
+      const selection = this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
+      const current = () => !!selection && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === selection && currentEvidenceTurn();
+      if (!current()) return false;
+      const captured = store.storeEvidence(ref, { report, handback, artifacts: [] });
+      if (!captured.ok) return false;
+      const refused = await store.rejectEvidenceCollectionReport(ref, { task: order.task, generation: order.basis.generation,
+        evidence: captured.value, reportId: report.reportId, turnId: report.source.turnId, runtime: report.source.runtime,
+        diagnostics: collection.diagnostics }, current);
+      if (refused.ok && refused.value.state !== "ignored") durable.activate();
+      return refused.ok && refused.value.state !== "ignored";
+    }
     if (operationsParent && view.evidenceAuditEnabled && view.evidenceAudit && report.status === "blocked") {
       if (effect.intent.expected?.evidenceAuditParentGeneration !== String(view.evidenceAudit.basis.generation)) return false;
       const saved = await store.recordEvidenceBlocker(ref, { parentTask: operationsParent.task, originId: report.source.turnId,
@@ -633,7 +687,6 @@ export class Handback {
       if (saved.ok) durable.activate();
       return saved.ok;
     }
-    const handback = this.durableHandbackOf(report);
     const proposal = view.workflowOwnedDispatch && view.action === "author-proposal" && pending?.capability === "author-proposal"
       && report.origin === "submitted-report" && report.status === "completed" ? pending : undefined;
     if (proposal && (view.status !== "waiting" || proposal.stepId !== view.stepId || proposal.attempt !== view.attempt
@@ -694,10 +747,11 @@ export class Handback {
       key: `report:${report.reportId}`, stepId: bound.stepId, attempt: bound.attempt, flowId: bound.flowId,
       source: { roleId: report.source.roleId, originId: report.source.turnId, parentTaskId: taskId },
       input: pending ? { kind: "task-report", task, evidence: evidence.value, ...(resumedOwner ? { recoveryKey: resumedOwner.key } : {}),
-        ...(auditGeneration !== undefined ? { evidenceAuditGeneration: auditGeneration } : {}) }
+        ...(auditGeneration !== undefined ? { evidenceAuditGeneration: auditGeneration } : {}),
+        ...(formalRecovery || handbackRepair ? { evidenceHandbackKey: (formalRecovery ?? handbackRepair)!.key } : {}) }
         : { kind: "operator-report", parentTaskId: taskId, evidence: evidence.value },
     }, resumedOwnerCurrent || (order || auditGeneration !== undefined ? currentEvidenceTurn : undefined));
-    if (operationsParent && report.status === "blocked" && view.blockedRoutingEnabled) {
+    if (operationsParent && report.status === "blocked" && view.blockedRoutingEnabled && !view.executionContract) {
       const reported = operationsTasks(view).children.filter(child => child.state === "reported");
       if (reported.length === 1) {
         await parkDesktopA11Disposition(durable, view, reported[0]!, () => {
@@ -719,10 +773,12 @@ export class Handback {
     }
     if (parentResult?.ok && parentResult.value.state === "ignored") return false;
     const state = await this.readTasks(projectRoot);
-    if (view.workflowOwnedDispatch && !directProduct && !operations?.workItemId && !recovery && report.status !== "completed") {
+    const assessmentDisposition = view.assessmentDispositionEnabled && review?.capability === "independent-assessment"
+      && report.origin === "submitted-report" && artifacts.length === 1 && report.status === "blocked";
+    if (view.workflowOwnedDispatch && !directProduct && !operations?.workItemId && !recovery && !assessmentDisposition && report.status !== "completed") {
       const chief = this.chiefTaskRoleIdOf(projectRoot);
       if (chief) {
-        const summary = `${bound.task.stage} 工作流回交需要幕僚处理（工作流 ${ref.instanceId}，#${taskId}）。${handback.summary}`;
+        const summary = `${bound.task.stage} 工作流回交需要${view.executionContract ? " Planner " : "幕僚"}处理（工作流 ${ref.instanceId}，#${taskId}）。${handback.summary}`;
         const notice = await recordWorkflowNotice(projectRoot, chief, { ref: report.reportId, summary, taskId });
         if (notice === "failed") {
           store.block(ref, "workflow-notice-unavailable", summary);
@@ -764,9 +820,16 @@ export class Handback {
       if (!mirrored.ok) return false;
     }
     const saved = parentResult ?? await submit();
+    if (assessmentDisposition && !saved.ok) {
+      const chief = this.chiefTaskRoleIdOf(projectRoot);
+      const summary = `A12b 质检报告待核对（工作流 ${ref.instanceId}，#${taskId}）。${saved.message}`;
+      if (chief && await recordWorkflowNotice(projectRoot, chief, { ref: `assessment-handback:${report.reportId}`, summary, taskId }) === "recorded") {
+        this.emitDeliveryNote(projectRoot, report.source.runtime, chief, report.source.roleId, summary);
+      }
+    }
     if (order && collection && saved.ok && saved.value.state !== "ignored") {
       const collected = await store.recordEvidenceCollection(ref, { task: order.task, generation: order.basis.generation,
-        reportKey: saved.value.key, ...collection }, currentEvidenceTurn);
+        reportKey: saved.value.key, artifacts: collection.artifacts, missing: collection.missing }, currentEvidenceTurn);
       if (collected.ok) durable.activate();
       return collected.ok && collected.value.state !== "ignored";
     }
@@ -831,12 +894,54 @@ export class Handback {
     if (!saved.ok) store.block(ref, saved.code, saved.message);
   }
 
+
+  private async noteEvidenceHandbackFailure(view: DurableProjection): Promise<void> {
+    const repair = view.evidenceCollectionHandback;
+    const failure = repair?.failure;
+    if (repair?.state !== "failed" || !failure) return;
+    const { projectRoot } = view;
+    const roleId = failure.responsibleRoleId;
+    const selection = this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
+    const current = () => !!selection && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === selection;
+    const key = ["evidence-handback-failed", repair.key, repair.recoveryKey].filter(Boolean).join(":");
+    const pendingKey = JSON.stringify([projectRoot, view.ref.instanceId, key]);
+    if (!current() || this.pendingHandbackKeys.has(pendingKey)) return;
+    this.pendingHandbackKeys.add(pendingKey);
+    try {
+      const items = failure.report?.diagnostics.map(row => "第 " + row.index + " 条：" + row.reason).join("\n");
+      const summary = shortenSummary([roleText.pathA.evidenceHandbackTitle + " #" + repair.task.taskId, failure.reason, items].filter(Boolean).join("\n"), 900);
+      const written = await recordWorkflowNotice(projectRoot, roleId, { ref: key, summary, taskId: repair.task.taskId });
+      if (written === "recorded" && current() && isRuntimeKind(repair.runtime)) this.emitDeliveryNote(projectRoot, repair.runtime, roleId, roleId, summary);
+    } finally {
+      this.pendingHandbackKeys.delete(pendingKey);
+    }
+  }
+
   async resumeDurableReports(projection: DurableProjection, roleBusy: (roleId: string, runtime: RuntimeKind) => boolean): Promise<void> {
     const durable = this.deps.durableWorkflow;
     const read = this.deps.readDurableReports;
     const { ref, task, projectRoot, status } = projection;
-    if (!durable || !read || status !== "waiting") return;
+    if (!durable) return;
+    await this.noteEvidenceHandbackFailure(projection);
+    if (!read || status !== "waiting") return;
     const store = await durable.store();
+    const registration = this.deps.getRegisteredProjectLifecycle?.(projectRoot);
+    if (projection.action === "author-execution-contract") {
+      const planned = executionContractPlannerTask(projection, "chief", projection.executionContract?.plannerTask?.taskId);
+      if (!registration || !planned) return;
+      const effect = store.listEffects(ref, "model-send").find(effect => effect.intent.key === `model:${planned.taskId}`
+        && effect.state === "succeeded" && workflowTaskEffectMatches(effect, planned) && effect.intent.expected?.roleId === planned.roleId);
+      const runtime = effect?.intent.expected?.runtime;
+      const turnId = effect?.result?.result?.turnId;
+      if (!effect || !isRuntimeKind(runtime) || runtime !== projection.executionContract?.requirement.runtime
+        || typeof turnId !== "string" || roleBusy(planned.roleId, runtime)) return;
+      const reports = (await read({ projectRoot, roleId: planned.roleId, runtime }).catch(() => [])).filter(report => report.taskId === planned.taskId
+        && report.source.roleId === planned.roleId && report.source.runtime === runtime && report.source.turnId === turnId
+        && report.origin === "terminal-fallback" && report.status !== "completed");
+      if (reports.length === 1 && !roleBusy(planned.roleId, runtime)
+        && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === registration.selectionId) await this.commitGraphReport(projection, planned, reports[0]!);
+      return;
+    }
     if (projection.schema === 2) {
       const revision = projection.documentRevision;
       if (revision && revision.status !== "resumed") {
@@ -876,31 +981,121 @@ export class Handback {
           row.receipt.state !== "ignored" && row.event.input.kind === "evidence-collection-recorded"
             && row.event.input.task.taskId === item.taskId && row.event.input.reportKey === item.report?.key)) ?? [];
       for (const item of pending) {
+        const activeRepair = projection.evidenceCollectionHandback;
+        const repair = item.evidenceWorkOrder && activeRepair && workflowTaskBindingMatches(activeRepair.task, item.task) ? activeRepair : undefined;
+        if (repair?.state === "failed") continue;
+        const repairModelKey = repair && evidenceHandbackModelKey(item.taskId, repair.basis.generation, repair.recoveryKey);
+        const formal = projection.evidenceFormalRecovery;
+        const formalRecovery = item.evidenceWorkOrder && formal && formal.state !== "eligible"
+          && workflowTaskBindingMatches(formal.task, item.task) ? formal : undefined;
+        const formalModelKey = formalRecovery && evidenceFormalRecoveryModelKey(formalRecovery.key);
         const operationsParent = item.capability === "operations-implementation" && !item.workItemId && !item.evidenceWorkOrder;
         const a11 = projection.a11Disposition;
         const resumedOwner = a11?.state === "resumed" && a11.childTask.taskId === item.taskId ? a11 : undefined;
         const recoveryParent = item.environmentRecovery === "parent";
         const child = recoveryParent && projection.pendingTasks?.find(task => task.taskId === projection.acceptanceEnvironment?.childTask?.taskId);
         const effect = store.listEffects(ref, "model-send").findLast(row => row.state !== "not-started"
-          && (operationsParent ? isOperationsParentEffect(row, item) : row.intent.key === `model:${resumedOwner ? a11ResumeKey(resumedOwner.key) : item.taskId}`
+          && (formalModelKey ? row.intent.key === formalModelKey && row.intent.expected?.evidenceFormalRecoveryKey === formalRecovery?.key
+            : repairModelKey ? row.intent.key === repairModelKey && row.intent.expected?.evidenceHandbackKey === repair?.key
+            : operationsParent ? isOperationsParentEffect(row, item) : row.intent.key === `model:${resumedOwner ? a11ResumeKey(resumedOwner.key) : item.taskId}`
             || child && row.intent.key === `model:${recoveryWakeKey(child)}`));
         const runtime = effect?.intent.expected?.runtime;
         if (!effect || !isRuntimeKind(runtime) || roleBusy(item.roleId, runtime)) continue;
+
+        if (formalRecovery && effect.state !== "succeeded") {
+          const live = store.lookup(ref);
+          if (effect.state === "claimed" && registration && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === registration.selectionId
+            && live?.evidenceFormalRecovery?.key === formalRecovery.key && live.evidenceFormalRecovery.state === "granted") {
+            const settled = await store.settleEffect(ref, { key: effect.intent.key, token: effect.token, outcome: "unknown",
+              evidence: "The formal recovery send lacks a live runtime acknowledgement and must not be repeated." });
+            if (settled.ok) durable.activate();
+          }
+          continue;
+        }
+        if (repair && !formalRecovery) {
+          const current = () => {
+            const live = store.lookup(ref);
+            return !!registration && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === registration.selectionId
+              && live?.status === "waiting" && live.engine === "healthy" && live.stepId === projection.stepId && live.attempt === projection.attempt
+              && live.evidenceCollectionHandback?.key === repair.key && live.evidenceCollectionHandback.state !== "failed"
+              && !roleBusy(item.roleId, runtime) && !this.taskHandbackCommits.has(projectRoot + "\0" + item.taskId);
+          };
+          if (!current()) continue;
+          const verified = await store.verifyEvidenceCollectionHandback(ref, repair.task, repair.key);
+          if (!current()) continue;
+          const turn = effect.result?.result?.turnId;
+          const reports = verified.ok && typeof turn === "string"
+            ? await read({ projectRoot, roleId: item.roleId, runtime }).catch(() => []) : [];
+          if (!current()) continue;
+          const matches = reports.filter(report => report.taskId === item.taskId && report.source.turnId === turn
+            && report.source.roleId === item.roleId && report.source.runtime === runtime && report.origin === "submitted-report");
+          if (verified.ok && matches.length === 1) {
+            if (effect.state !== "succeeded") {
+              const receipt = await store.settleEffect(ref, { key: effect.intent.key, token: effect.token, outcome: "succeeded",
+                evidence: "The exact correction has a single matching durable runtime report.", result: { turnId: matches[0]!.source.turnId } });
+              if (!receipt.ok) continue;
+            }
+            if (await this.commitGraphReport(projection, item, matches[0]!)) continue;
+            if (!current()) continue;
+          }
+          if (effect.state === "claimed") {
+            const settled = await store.settleEffect(ref, { key: effect.intent.key, token: effect.token, outcome: "unknown",
+              evidence: "The correction send claim has no live or uniquely matching durable report." });
+            if (!settled.ok) continue;
+          }
+          const reason = !verified.ok ? verified.message : typeof turn === "string"
+            ? roleText.pathA.evidenceHandbackReportMissing : roleText.pathA.evidenceHandbackDeliveryUncertain;
+          const failure = await store.failEvidenceCollectionHandback(ref, { task: repair.task, handbackKey: repair.key, reason }, current);
+          if (failure.ok) {
+            durable.activate();
+            const latest = store.lookup(ref);
+            if (latest) await this.noteEvidenceHandbackFailure(latest);
+          }
+          continue;
+        }
         const turnId = effect.result?.result?.turnId;
+        const isolated = resumedOwner?.isolatedRecovery;
         const currentRetest = () => {
-          const active = store.lookup(ref)?.a11Disposition;
-          return !!resumedOwner?.retest && active?.key === resumedOwner.key && active.state === "resumed"
-            && active.generation === resumedOwner.generation && !roleBusy(item.roleId, runtime);
+          const live = store.lookup(ref);
+          const active = live?.a11Disposition;
+          if (!resumedOwner?.retest || active?.key !== resumedOwner.key || active.state !== "resumed"
+            || active.generation !== resumedOwner.generation || roleBusy(item.roleId, runtime)) return false;
+          if (!isolated) return true;
+          if (!registration || this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId !== registration.selectionId
+            || live?.status !== "waiting" || live.engine !== "healthy" || live.stepId !== projection.stepId || live.attempt !== projection.attempt
+            || this.taskHandbackCommits.has(`${projectRoot}\0${item.taskId}`)
+            || !live.pendingTasks?.some(task => task.state === "pending" && !task.report && workflowTaskEffectMatches(effect, task))) return false;
+          const sent = store.listEffects(ref, "model-send").find(row => row.intent.key === effect.intent.key && row.token === effect.token);
+          if (!sent || sent.result?.result?.turnId !== turnId
+            || sent.state !== effect.state && !(effect.state === "claimed" && sent.state === "unknown")) return false;
+          return !store.listCapabilityEvents(ref).some(({ event, receipt }) => receipt.state !== "ignored"
+            && event.stepId === item.stepId && event.attempt === item.attempt && event.flowId === item.flowId
+            && event.input.kind === "task-report" && event.input.recoveryKey === active.key
+            && event.source.roleId === item.roleId && (turnId === undefined || event.source.originId === turnId)
+            && workflowTaskBindingMatches(event.input.task, item.task));
         };
+        if (isolated && !currentRetest()) continue;
         const directProduct = isDirectProductCapability(item.capability);
-        const matches = (directProduct || resumedOwner?.retest) && typeof turnId !== "string" ? [] : (await read({ projectRoot, runtime, roleId: item.roleId })).filter(report => report.taskId === item.taskId
+        const matches = (formalRecovery || directProduct || resumedOwner?.retest) && typeof turnId !== "string" ? [] : (await read({ projectRoot, runtime, roleId: item.roleId })).filter(report => report.taskId === item.taskId
           && (report.origin === "submitted-report" || !operationsParent && !recoveryParent && !resumedOwner && (directProduct || projection.workflowOwnedDispatch) && report.status !== "completed")
           && (!resumedOwner?.retest || report.source.roleId === item.roleId && report.source.runtime === runtime)
+          && (!formalRecovery || report.origin === "submitted-report" && report.source.roleId === item.roleId && report.source.runtime === runtime)
           && (typeof turnId !== "string" || turnId === report.source.turnId));
+        if (isolated && !currentRetest()) continue;
         if (matches.length !== 1) {
+          if (formalRecovery) {
+            const chief = this.chiefTaskRoleIdOf(projectRoot);
+            const summary = roleText.pathA.evidenceHandbackReportMissing;
+            if (chief && await recordWorkflowNotice(projectRoot, chief, { ref: "formal-report-unverified:" + formalRecovery.key, summary,
+              taskId: item.taskId }) === "recorded") this.emitDeliveryNote(projectRoot, runtime, chief, item.roleId, summary);
+            continue;
+          }
           if (resumedOwner?.retest) {
-            if (effect.state === "claimed" && currentRetest()) await store.settleEffect(ref, { key: effect.intent.key, token: effect.token,
-              outcome: "unknown", evidence: "The recorded A11 retest send claim has no live runtime or uniquely matching durable report." });
+            if (effect.state === "claimed" && currentRetest()) {
+              const settled = await store.settleEffect(ref, { key: effect.intent.key, token: effect.token,
+                outcome: "unknown", evidence: "The recorded A11 retest send claim has no live runtime or uniquely matching durable report." });
+              if (isolated && !settled.ok) continue;
+            }
             const reason = typeof turnId === "string" ? "同候选补测回合已结束，缺少唯一可核验的正式回交。"
               : "同候选补测送达已进入执行边界，无法核对实际回合。";
             const failed = await store.failA11Retest(ref, resumedOwner.key, reason, currentRetest);
@@ -938,7 +1133,7 @@ export class Handback {
         if (item.capability === "operations-implementation" && item.workItemId) {
           for (const effect of store.listEffects(ref, "task-commit")) {
             if ((effect.state !== "claimed" && effect.state !== "unknown") || !effect.intent.expected || !workflowTaskEffectMatches(effect, item)) continue;
-            const proven = await verifyDurableTaskCommit(projectRoot, effect.intent.expected);
+            const proven = await verifyDesktopWorkerCommit(projection, item, effect);
             if (proven) await store.settleEffect(ref, { key: effect.intent.key, token: effect.token, outcome: "succeeded",
               evidence: "Recovered the original A11 commit by its branch, parent, diff and marker.", result: proven });
           }
@@ -976,7 +1171,8 @@ export class Handback {
     ].filter((id): id is string => id !== undefined);
     const effects = store.listEffects(ref, "model-send");
     for (const taskId of required) {
-      const remote = effects.filter(effect => effect.intent.task?.taskId === taskId && effect.state !== "not-started");
+      const remote = effects.filter(effect => !effect.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX)
+        && effect.intent.task?.taskId === taskId && effect.state !== "not-started");
       // The production dispatch and the operations review each have a single authorized reporting turn.
       const effect = remote.find(row => row.intent.key.startsWith("model:report:")) ?? (taskId === task.taskId && remote.length === 1 ? remote[0] : undefined);
       const roleId = effect?.intent.task?.roleId;

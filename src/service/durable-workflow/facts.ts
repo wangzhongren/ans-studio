@@ -1,9 +1,40 @@
-import type { DurableDelivery, DurableEvidenceRef, DurableFact, DurableFactReceipt, DurableProposalDecision, DurableReleaseRequest, DurableResult, DurableScopeDecision } from '../../model/durable-workflow.ts';
+import type { DurableDelivery, DurableEvidenceRef, DurableFact, DurableFactReceipt, DurableProposalDecision, DurableReleaseRequest, DurableReleaseSnapshot, DurableResult, DurableScopeDecision } from '../../model/durable-workflow.ts';
 import { digest, stableJson } from '../../provider/durable-workflow/public.ts';
 import type { DurableLedger, StoredFact, StoredInstance } from '../../provider/durable-workflow/public.ts';
-import { activeAction, decisionProvenanceMatches, equal, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
+import { activeAction, decisionProvenanceMatches, engineExecutionId, equal, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 
 type FactUpdate = DurableFactReceipt & { noWrite?: true };
+
+export function releaseCandidateOid(ledger: DurableLedger, instance: StoredInstance): string | undefined {
+  const implementation = instance.implementation;
+  if (!implementation) return;
+  const id = instance.ref.instanceId;
+  if (instance.definition.schema !== 2 || !instance.definition.executionContract) {
+    const commit = ledger.effects(id).findLast(effect => effect.intent.kind === 'task-commit' && effect.state === 'succeeded'
+      && sameTask(effect.intent.task, implementation.task));
+    const oid = commit?.result?.result?.oid;
+    return typeof oid === 'string' ? oid : undefined;
+  }
+  const parent = instance.graph?.tasks.find(task => task.capability === 'operations-implementation' && !task.workItemId
+    && task.stepId === implementation.stepId && task.attempt === implementation.attempt && task.outcome === 'accepted'
+    && task.report?.key === implementation.key && equal(task.report?.evidence, implementation.operatorReport));
+  const tip = instance.graph?.proofs.implementationTip;
+  if (!parent || !tip || !oidValid(tip) || parent.aggregate?.tipOid !== tip) return;
+  const approvalKey = instance.graph?.proofs['execution-contract-approved'];
+  const approval = approvalKey ? ledger.fact(id, approvalKey) : undefined;
+  const decision = approval?.receipt.state === 'consumed' && approval.fact.kind === 'capability-event' ? approval.fact.event.input : undefined;
+  if (decision?.kind !== 'execution-contract-decided' || decision.decision !== 'approve') return;
+  for (const row of ledger.facts(id)) {
+    const integrated = row.receipt.state === 'consumed' && row.fact.kind === 'capability-event'
+      && row.fact.stepId === parent.stepId && row.fact.attempt === parent.attempt ? row.fact.event.input : undefined;
+    if (integrated?.kind !== 'execution-contract-integrated' || integrated.proof.candidateOid !== tip
+      || integrated.proof.branch !== instance.baseline?.branch || !sameTask(integrated.parentTask, parent.task)) continue;
+    const effect = ledger.effect(id, integrated.operationKey);
+    if (effect?.state === 'succeeded' && effect.intent.kind === 'execution-contract-integration'
+      && sameTask(effect.intent.task, parent.task) && (effect.executionId ?? id) === engineExecutionId(instance)
+      && effect.intent.snapshotDigest === decision.digest && effect.result?.result?.candidateOid === tip) return tip;
+  }
+}
 
 export function currentProposalDecision(ledger: DurableLedger, instance: StoredInstance): DurableProposalDecision | undefined {
   const key = instance.graph?.proofs['proposal-approved'];
@@ -132,16 +163,16 @@ export function admitFact(ledger: DurableLedger, instance: StoredInstance, fact:
     case 'release-preview': {
       if (!atCurrentStep || !instance.baseline || !instance.implementation) return fail('release-prerequisite-missing', '发布缺 B3 收口或基线。');
       const snapshot = fact.snapshot;
-      const commit = ledger.effects(id).filter(effect => effect.intent.kind === 'task-commit' && effect.state === 'succeeded'
-        && sameTask(effect.intent.task, instance.implementation!.task)).at(-1);
       const writeSets = instance.scope?.writeSets ?? instance.graph?.writeSets;
+      const archivedMissing = archivedMissingEvidence(ledger, instance, snapshot);
       const allowedFile = (path: string) => writeSets?.some(set => set.paths.some(prefix => path === prefix
         || action === 'customer-publish' && prefix.endsWith('/') && path.startsWith(prefix)));
       if (![snapshot.mainOid, snapshot.tipOid, snapshot.baselineOid].every(oidValid)
         || !hashValid(snapshot.diffDigest) || snapshot.branch !== instance.baseline.branch || snapshot.baselineOid !== instance.baseline.oid
-        || snapshot.tipOid !== commit?.result?.result?.oid
+        || snapshot.tipOid !== releaseCandidateOid(ledger, instance)
         || snapshot.b3CloseKey !== instance.implementation.key || !equal(snapshot.operatorReport, instance.implementation.operatorReport)
         || !snapshot.files.length || snapshot.files.some(file => !safePath(file) || !allowedFile(file))
+        || !equal(snapshot.acceptedMissingEvidence ?? [], archivedMissing)
         || action === 'customer-publish' && (!instance.graph?.acceptanceArchive
           || !equal(instance.graph.acceptanceArchive, snapshot.acceptanceArchive))) {
         return fail('release-preview-invalid', '预览未绑定已确认的 B3、基线及有效改动。');
@@ -318,17 +349,28 @@ export function deliveryFor(ledger: DurableLedger, instance: StoredInstance, sou
   if (!Array.isArray(files) || files.length === 0 || new Set(files).size !== files.length
     || !files.every(file => safePath(file) && snapshot.files.includes(file))) return undefined;
 
-  const { operatorReport, operatorReportArtifacts, acceptanceArchive } = snapshot;
+  const { operatorReport, operatorReportArtifacts, acceptanceArchive, acceptedMissingEvidence } = snapshot;
   if (!instance.implementation || instance.implementation.key !== snapshot.b3CloseKey
     || !equal(instance.implementation.operatorReport, operatorReport)
     || !hasEvidence(ledger, id, operatorReport)
     || operatorReportArtifacts?.some(artifact => !hasEvidence(ledger, id, artifact))
-    || acceptanceArchive && (!equal(instance.graph?.acceptanceArchive, acceptanceArchive) || !hasEvidence(ledger, id, acceptanceArchive))) return undefined;
+    || acceptanceArchive && (!equal(instance.graph?.acceptanceArchive, acceptanceArchive) || !hasEvidence(ledger, id, acceptanceArchive))
+    || !equal(acceptedMissingEvidence ?? [], archivedMissingEvidence(ledger, instance, snapshot))) return undefined;
   return {
     id: 'delivery:' + digest(stableJson([instance.ref.projectId, id, release.requestId, merge.effectKey])),
     state: 'pending', releaseRequestId: release.requestId, mergeOid: merge.mainOid, files,
     diffDigest: verified.diffDigest, operatorReport, ...(operatorReportArtifacts ? { operatorReportArtifacts } : {}),
     ...(acceptanceArchive ? { acceptanceArchive } : {}),
+    ...(acceptedMissingEvidence?.length ? { acceptedMissingEvidence } : {}),
     runtimeVerification: 'not-independently-verified', createdAt,
   };
+}
+
+function archivedMissingEvidence(ledger: DurableLedger, instance: StoredInstance, snapshot: DurableReleaseSnapshot) {
+  if (!snapshot.acceptanceArchive) return [];
+  const row = ledger.facts(instance.ref.instanceId).findLast(row => row.receipt.state === 'consumed' && row.fact.kind === 'capability-event'
+    && row.fact.event.input.kind === 'archive-verified' && equal(row.fact.event.input.archive, snapshot.acceptanceArchive)
+    && row.fact.event.input.tipOid === snapshot.tipOid);
+  return row?.fact.kind === 'capability-event' && row.fact.event.input.kind === 'archive-verified'
+    ? row.fact.event.input.acceptedMissingEvidence ?? [] : [];
 }

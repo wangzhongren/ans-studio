@@ -120,11 +120,13 @@ export interface DesktopDurableDefinition {
   file: string;
   version?: number;
   digest?: string;
+  executionContract?: { version: 1 };
   error?: DurableProblem;
 }
 
 export interface DesktopDurableInstance {
   owner: "dapr";
+  projectId?: string;
   instanceId: string;
   definitionId: string;
   definitionName: string;
@@ -137,6 +139,7 @@ export interface DesktopDurableInstance {
   definitionVersion: number;
   definitionDigest: string;
   action?: string;
+  executionContractState?: "planning" | "awaiting-approval" | "approved" | "provisioning" | "ready" | "blocked" | "rejected";
   engine: "pending" | "healthy" | "offline" | "incompatible" | "history-missing";
   runtime?: string;
   status: string;
@@ -145,10 +148,18 @@ export interface DesktopDurableInstance {
   attempt: number;
   waiting?: string;
   blockedReason?: string;
+  blockedWorkflowRecovery?: DurableWorkflowRecovery;
   approval?: { requestId: string; status: string };
   evidence?: { kind: "analysis" | "scope" | "operator" | "approval"; sha256: string }[];
   scopeDecision?: DurableScopeDecision;
   delivery?: DurableDeliverySummary;
+}
+
+export interface DurableWorkflowRecovery {
+  failureFactKey: string;
+  state: "eligible" | "starting" | "running" | "failed";
+  executionId?: string;
+  message?: string;
 }
 
 type DurableDeliveryRequest = DurableProjectRequest & { instanceId: string; deliveryId: string };
@@ -160,12 +171,25 @@ export interface DurableDeliverySummary {
   deliveredAt?: string;
 }
 
+interface DurableAcceptedMissingEvidenceRow {
+  rowId: string;
+  requirementId: string;
+  behavior?: string;
+  source?: string;
+  paths: readonly string[];
+  reason: string;
+  impact: string;
+  existingEvidenceIds: readonly string[];
+  decisionKey: string;
+}
+
 type DurableDelivery = DurableDeliverySummary & {
   mergeOid: string;
   files: readonly string[];
   diffDigest: string;
   operatorReport: DurableEvidenceRef;
   operatorReportArtifacts?: readonly DurableEvidenceRef[];
+  acceptedMissingEvidence?: readonly DurableAcceptedMissingEvidenceRow[];
   runtimeVerification: "not-independently-verified";
 };
 
@@ -198,6 +222,11 @@ export interface DurableWorkflowBridge {
   validateDurableWorkflow(input: DurableDefinitionRequest & DurableDefinitionSelection): Promise<DurableResult<DesktopDurableDefinition>>;
   copyDurableWorkflowPreset(input: DurableDefinitionRequest): Promise<DurableResult<DesktopDurableDefinition>>;
   importDurableWorkflow(input: DurableProjectRequest): Promise<DurableResult<DesktopDurableDefinition>>;
+  startDurableWorkflow?(input: DurableDefinitionRequest & Required<DurableDefinitionSelection> & {
+    requestId: string;
+    text: string;
+    runtime: RuntimeId;
+  }): Promise<DurableResult<DesktopDurableView>>;
   listWorkflowStartProposals(input: DurableProjectRequest): Promise<DurableResult<DesktopWorkflowStartProposal[]>>;
   revokeWorkflowStartProposal(input: DurableProjectRequest & {
     activationId: string;
@@ -206,6 +235,11 @@ export interface DurableWorkflowBridge {
   getDurableWorkflowProjection(input: DurableProjectRequest & {
     instanceId?: string;
   }): Promise<DurableResult<DesktopDurableView>>;
+  recoverBlockedDurableWorkflow?(input: DurableProjectRequest & {
+    projectId: string;
+    instanceId: string;
+    failureFactKey: string;
+  }): Promise<DurableResult<DurableWorkflowRecovery>>;
   readDurableWorkflowDelivery(input: DurableDeliveryRequest): Promise<DurableResult<DurableDeliveryView>>;
   acknowledgeDurableWorkflowDelivery(input: DurableDeliveryRequest & {
     viewToken: string;

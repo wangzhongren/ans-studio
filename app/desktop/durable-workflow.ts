@@ -1,3 +1,4 @@
+import { EVIDENCE_HANDBACK_MODEL_PREFIX } from "../../src/model/durable-workflow.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -13,6 +14,8 @@ import type {
   DurableResult,
   DurableScopeDecision, DurableEvidenceAuditProjection,
   DurableTaskBinding,
+  DurableExecutionTaskWorktreeBinding,
+  DurableWorkflowRecovery,
 } from "../../src/model/durable-workflow.ts";
 import type { ChiefDecisionExecutionContext, ClaimFileWriteFn } from "../../src/model/runtime.ts";
 import type { RuntimeKind } from "../../src/common/shared/runtime-shared.ts";
@@ -26,12 +29,15 @@ import { buildEffectiveProjectConfig } from "./project.ts";
 import type { SessionManagerDeps } from "./session/contracts/deps.ts";
 import type { LifecycleHost } from "./session/lifecycle/host.ts";
 import type { ClaimDurableTaskGit } from "./workflow-git.ts";
+import { verifyExecutionTaskWorktree } from "./workflow-git.ts";
 import { mainT } from "./i18n.ts";
 import roleText from "./durable-workflow-role-text.json" with { type: "json" };
 
 type WorkflowStore = Awaited<ReturnType<typeof openDurableWorkflow>>;
+type ExecutionContractWorkerSession = { binding: DurableExecutionTaskWorktreeBinding; isCurrent(): Promise<boolean> };
 type DaprHost = ReturnType<typeof createDaprHost>;
 type DurableSessionOwner = { projectRoot: string } & ({ ref: DurableInstanceRef } | { foreign: DurableOwner });
+export const BLOCKED_SCOPE_REPLY_MODEL_PREFIX = "model:blocked-scope-reply:";
 
 type DecisionSessionHost = Pick<LifecycleHost, "openObservedRoleSession" | "disposeObservedHandle" | "loadEffectiveConfig">;
 
@@ -111,6 +117,7 @@ export interface DesktopDurableDefinition {
   version?: number;
   digest?: string;
   purpose?: string;
+  executionContract?: { version: 1 };
   file: string;
   error?: DurableProblem;
 }
@@ -128,6 +135,8 @@ export interface DesktopDurableInstance {
   flowId?: string;
   pendingTasks?: readonly { taskId: string; roleId: string; stepId: string; attempt: number; state: string }[];
   action?: string;
+  executionContractState?: NonNullable<DurableProjection["executionContract"]>["state"];
+  retiredLegacyPathA?: true;
   engine: DurableProjection["engine"];
   runtime?: RuntimeKind;
   status: string;
@@ -136,6 +145,7 @@ export interface DesktopDurableInstance {
   attempt: number;
   waiting?: string;
   blockedReason?: string;
+  blockedWorkflowRecovery?: DurableWorkflowRecovery;
   acceptanceEnvironment?: DurableProjection["acceptanceEnvironment"];
   approval?: { requestId: string; status: string; decisionId?: string; source?: "customer" | "delegated-chief" };
   evidence?: { kind: "analysis" | "scope" | "operator" | "approval"; sha256: string }[];
@@ -175,13 +185,28 @@ export function isDirectProductCapability(capability: DurableCapability | undefi
   return capability === "product-prepare-direct" || capability === "author-intent-direct";
 }
 
+type WorkflowNoticeResult = "recorded" | "existing" | "failed";
+const pendingWorkflowNotices = new Map<string, Promise<WorkflowNoticeResult>>();
+
 export async function recordWorkflowNotice(
   projectRoot: string, chief: string, notice: { ref: string; summary: string; taskId?: string },
-): Promise<"recorded" | "existing" | "failed"> {
-  const prior = await readRoleLog(projectRoot, { roleId: chief });
-  if (prior.entries.some(entry => entry.kind === "workflow.notice" && entry.ref === notice.ref)) return "existing";
-  const result = await appendRoleLog(projectRoot, chief, { kind: "workflow.notice", status: "blocked", ...notice });
-  return result.ok ? "recorded" : "failed";
+): Promise<WorkflowNoticeResult> {
+  const key = JSON.stringify([path.resolve(projectRoot), chief, notice.ref]);
+  const pending = pendingWorkflowNotices.get(key);
+  if (pending) return await pending === "failed" ? "failed" : "existing";
+  const writing = (async (): Promise<WorkflowNoticeResult> => {
+    const prior = await readRoleLog(projectRoot, { roleId: chief, matchNoticeRef: notice.ref, limit: 1 });
+    if (!prior.ok) return "failed";
+    if (prior.entries.length > 0) return "existing";
+    const result = await appendRoleLog(projectRoot, chief, { kind: "workflow.notice", status: "blocked", ...notice });
+    return result.ok ? "recorded" : "failed";
+  })();
+  pendingWorkflowNotices.set(key, writing);
+  try {
+    return await writing;
+  } finally {
+    pendingWorkflowNotices.delete(key);
+  }
 }
 
 function deliverySummary(delivery: DurableDeliveryNote): DesktopDurableDeliverySummary {
@@ -248,7 +273,11 @@ export function durableInstanceView(projection: DurableProjection): DesktopDurab
     stepName,
     attempt,
     waiting: waitingFor,
-    blockedReason: evidenceAuditBlockerSummary(projection) ?? workspacePreparationSummary(projection) ?? blockedReason,
+    blockedReason: projection.retiredLegacyPathA ? ["旧路径 A 仅供历史核对。", blockedReason].filter(Boolean).join("\n")
+      : evidenceAuditBlockerSummary(projection) ?? workspacePreparationSummary(projection) ?? blockedReason,
+    ...(projection.executionContract ? { executionContractState: projection.executionContract.state } : {}),
+    ...(projection.retiredLegacyPathA ? { retiredLegacyPathA: true } : {}),
+    ...(projection.blockedWorkflowRecovery ? { blockedWorkflowRecovery: projection.blockedWorkflowRecovery } : {}),
     ...(projection.acceptanceEnvironment ? { acceptanceEnvironment: projection.acceptanceEnvironment } : {}),
     ...(release ? { approval: { requestId: release.requestId, status: release.decision?.action ?? "pending",
       ...(release.decision ? { decisionId: release.decision.id, source: release.decision.source } : {}) } } : {}),
@@ -288,6 +317,7 @@ interface DurableDelivery {
   intent: DurableEffectIntent;
   assignmentTaskId?: string;
   selectionId?: string;
+  recoveryDispositionKey?: string;
   workflowOwnedDispatch?: boolean;
 }
 
@@ -305,6 +335,7 @@ export class DesktopDurableWorkflow {
   private retryAfter = 0;
   private readonly projectWorkers = new Map<string, (projection: DurableProjection) => Promise<void>>();
   private readonly observedEnvironmentBlocks = new Set<string>();
+  private readonly observedTerminalUpdates = new Map<string, string>();
   private readonly deliveries = new Map<string, DurableDelivery>();
   private readonly sessions = new WeakMap<object, DurableSessionOwner | undefined>();
 
@@ -382,11 +413,21 @@ export class DesktopDurableWorkflow {
       await this.projectWorkers.get(projection.projectRoot)?.(projection);
     }
     for (const [projectRoot, update] of this.projectWorkers) {
-      const waiting = (await store.listProjections(projectRoot)).filter(projection => projection.acceptanceEnvironment?.state === "blocked"
-        && !this.observedEnvironmentBlocks.has(projection.ref.instanceId));
-      for (const projection of waiting) {
+      for (const projection of await store.listProjections(projectRoot)) {
+        const { instanceId } = projection.ref;
+        const blocked = projection.acceptanceEnvironment?.state === "blocked" && !this.observedEnvironmentBlocks.has(instanceId);
+        const replySignature = projection.status !== "waiting" && projection.blockedRoutingEnabled
+          && store.listCapabilityEvents(projection.ref).some(({ event, receipt }) => receipt.state !== "ignored" && event.input.kind === "blocked-scope-replied")
+          ? JSON.stringify(store.listEffects(projection.ref, "model-send").filter(effect => effect.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX))
+            .map(effect => [effect.intent.key, effect.state]))
+          : undefined;
+        const handback = projection.evidenceCollectionHandback;
+        const recoveryFailure = projection.status !== "waiting" && handback?.state === "failed" ? handback.recoveryKey : undefined;
+        const signature = replySignature !== undefined || recoveryFailure ? JSON.stringify([replySignature, recoveryFailure]) : undefined;
+        if (!blocked && (signature === undefined || this.observedTerminalUpdates.get(instanceId) === signature)) continue;
         await update(projection);
-        this.observedEnvironmentBlocks.add(projection.ref.instanceId);
+        if (blocked) this.observedEnvironmentBlocks.add(instanceId);
+        if (signature !== undefined) this.observedTerminalUpdates.set(instanceId, signature);
       }
     }
   }
@@ -415,17 +456,20 @@ export class DesktopDurableWorkflow {
 
   async listDefinitions(projectRoot: string): Promise<DesktopDurableDefinition[]> {
     const entries = await (await this.store()).listDefinitions(projectRoot);
-    return entries.map(({ file, source, definition, code, message, path: field }) => {
+    return entries.map(({ file, source, definition, ok, code, message, path: field }) => {
       const first = definition?.steps[definition.start];
       const action = first && "action" in first ? first.action : undefined;
-      const purpose = action === "product-prepare" || action === "product-prepare-direct" ? "New product work with full governance"
+      const purpose = action === "author-execution-contract" ? "New work with a signed execution contract"
+        : action === "product-prepare" || action === "product-prepare-direct" ? "New product work with full governance"
         : action === "observe-existing" || action === "b1-impact-readonly" ? "Existing implementation and supportable file-level scope required"
         : action === "readonly-report" ? "Read-only work, no change authorization" : undefined;
       return ({
       id: definition?.id ?? path.basename(file, path.extname(file)),
       file: path.basename(file),
       source,
-      ...(definition ? { name: definition.name, version: definition.version, digest: definition.digest, purpose } : {
+      ...(definition ? { name: definition.name, version: definition.version, digest: definition.digest } : {}),
+      ...(definition && ok ? { purpose,
+        ...(definition.schema === 2 && definition.executionContract ? { executionContract: definition.executionContract } : {}) } : {
         error: { code: code ?? "workflow-definition-invalid", message: message ?? "The workflow definition could not be read.",
           ...(field ? { path: field } : {}) },
       }),
@@ -442,6 +486,7 @@ export class DesktopDurableWorkflow {
     const entry = entries.find(entry => entry.definition?.id === id && entry.definition.digest === digest
       && (selection.source === undefined || selection.source === entry.source));
     return { ok: true, value: { id, name, version, digest, source: entry?.source ?? selection.source ?? "project",
+      ...(validated.value.schema === 2 && validated.value.executionContract ? { executionContract: validated.value.executionContract } : {}),
       file: entry ? path.basename(entry.file) : `${id}.yaml` } };
   }
 
@@ -498,6 +543,25 @@ export class DesktopDurableWorkflow {
     return (await this.store()).lookup(ref);
   }
 
+  async recoverBlockedWorkflow(projectRoot: string, projectId: string, instanceId: string, failureFactKey: string,
+    isCurrent: () => boolean): Promise<DurableResult<DurableWorkflowRecovery>> {
+    const stale = () => durableFailure("workflow-recovery-source-stale", roleText.status.workflowRecoverySourceStale);
+    if (!isCurrent() || this.closing) return stale();
+    const store = await this.store();
+    const projection = await store.projection(projectRoot, instanceId);
+    if (!isCurrent() || this.closing) return stale();
+    if (projection?.ref.projectId !== projectId || projection.ref.instanceId !== instanceId
+      || projection.blockedWorkflowRecovery?.failureFactKey !== failureFactKey) {
+      return durableFailure("workflow-recovery-address-stale", roleText.status.workflowRecoveryAddressStale);
+    }
+    this.activate();
+    await this.working;
+    if (!isCurrent() || this.closing) return stale();
+    const result = await store.recoverBlockedWorkflow(projection.ref, failureFactKey, () => !this.closing && isCurrent());
+    if (result.ok && (result.value.state === "starting" || result.value.state === "running")) this.activate();
+    return isCurrent() ? result : stale();
+  }
+
   async findDelivery(projectRoot: string, instanceId: string, deliveryId: string): Promise<
     DurableResult<{ ref: DurableInstanceRef; delivery: DurableDeliveryNote }>
   > {
@@ -536,7 +600,8 @@ export class DesktopDurableWorkflow {
       && task.stage === "A2" && task.parentTaskId === ref.instanceId;
     if (!view || view.status !== "waiting" || !view.flowId || task.stageAttempt !== view.attempt
       || !view.workflowOwnedDispatch && !legacyIntent) return undefined;
-    const effect = store.listEffects(ref, "model-send").find(item => item.intent.task?.taskId === task.taskId);
+    const effect = store.listEffects(ref, "model-send").find(item => item.intent.task?.taskId === task.taskId
+      && !item.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX));
     if (effect && effect.state !== "not-started") return undefined;
     const revision = view.documentRevision;
     if (revision?.status === "pending" && revision.task.taskId === task.taskId && revision.roleId === task.roleId
@@ -566,9 +631,27 @@ export class DesktopDurableWorkflow {
     return saved.ok && saved.value.state !== "ignored" ? summary : undefined;
   }
 
+  async executionContractWorkerSession(view: DurableProjection, roleId: string, taskId: string | undefined,
+    isSelected: () => boolean): Promise<ExecutionContractWorkerSession | undefined> {
+    if (!view.executionContract || !taskId || !isSelected()) return;
+    const store = await this.store();
+    const binding = store.executionContractWorkerBinding(view.ref, taskId, roleId);
+    if (!binding) return;
+    const exactlyAssigned = () => {
+      const live = store.lookup(view.ref);
+      return isSelected() && live?.stepId === view.stepId && live.attempt === view.attempt && live.engine === "healthy"
+        && live.pendingTasks?.some(row => row.taskId === taskId && row.roleId === roleId && row.stepId === live.stepId
+          && row.attempt === live.attempt && row.state === "pending" && row.contractWorktree?.worktreeRoot === binding.worktreeRoot)
+        && JSON.stringify(store.executionContractWorkerBinding(view.ref, taskId, roleId)) === JSON.stringify(binding);
+    };
+    const isCurrent = async () => !!exactlyAssigned() && (await verifyExecutionTaskWorktree(binding)).ok && !!exactlyAssigned();
+    return await isCurrent() ? { binding, isCurrent } : undefined;
+  }
+
   taskEffectClaims(
     session: { projectRoot: string; taskId?: string; roleId: string },
     currentClientMessage: () => string | undefined,
+    worker?: ExecutionContractWorkerSession,
   ): { claimTaskGit: ClaimDurableTaskGit; claimFileWrite: ClaimFileWriteFn } {
     const currentDelivery = () => this.delivery(session.projectRoot, currentClientMessage());
     const claimTaskGit: ClaimDurableTaskGit = async input => {
@@ -577,10 +660,17 @@ export class DesktopDurableWorkflow {
       if (!delivery || delivery.roleId !== session.roleId || task?.taskId !== session.taskId || task && task.roleId !== session.roleId) {
         return durableFailure("workflow-task-write-forbidden", "The current session does not hold the authorized role turn or task.");
       }
+      if (delivery.intent.key.startsWith(EVIDENCE_HANDBACK_MODEL_PREFIX)) {
+        return durableFailure("workflow-evidence-handback-readonly", roleText.pathA.evidenceHandbackWriteForbidden);
+      }
+      if (delivery.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX)) {
+        return durableFailure("workflow-blocked-reply-readonly", "当前回合只接收卡点回复，请按原正式入口申请所需授权。");
+      }
       const store = await this.store();
       const projection = await this.lookup(delivery.ref);
+      const scoped = worker?.binding;
       if (!projection || currentDelivery() !== delivery ||
-        (input.expected.branch !== undefined && input.expected.branch !== projection.baseline?.branch)) {
+        (input.expected.branch !== undefined && input.expected.branch !== (scoped?.branch ?? projection.baseline?.branch))) {
         return durableFailure("workflow-task-write-stale", "The original task or task branch changed.");
       }
       if (projection.a11Disposition?.retest && projection.a11Disposition.childTask.taskId === task?.taskId) {
@@ -589,6 +679,11 @@ export class DesktopDurableWorkflow {
       const current = delivery.intent.stepId === projection.stepId && delivery.intent.attempt === projection.attempt;
       const pending = projection.pendingTasks?.find(item => item.taskId === task?.taskId && item.roleId === session.roleId
         && item.stepId === delivery.intent.stepId && item.attempt === delivery.intent.attempt && item.state === "pending");
+      if (projection.executionContract && pending?.workItemId) {
+        if (!worker || !scoped || scoped.workflowId !== projection.ref.instanceId || scoped.taskId !== task?.taskId || !await worker.isCurrent()) {
+          return durableFailure("execution-contract-worktree-stale", "当前工作角色缺少已验证的原隔离工作树，不修改文件或 Git。");
+        }
+      } else if (worker) return durableFailure("execution-contract-worktree-stale", "隔离工作工单已经退役。");
       const preparation = current && (projection.action === "confirm-intent" && !task && session.roleId === "chief" ||
         projection.action === "team-baseline" && task?.stage === "A9" && session.roleId === "convener");
       const allowed = projection.schema === 2 && projection.pendingTasks !== undefined
@@ -598,7 +693,8 @@ export class DesktopDurableWorkflow {
       if (!allowed) return durableFailure("workflow-task-write-forbidden", "The current capability has no matching write scope.");
       const claim = await store.claimEffect(delivery.ref, {
         ...input, stepId: delivery.intent.stepId, attempt: delivery.intent.attempt, task,
-        ...(projection.schema === 2 && !task ? { expected: { ...input.expected, roleId: session.roleId } } : {}),
+        ...(scoped ? { expected: { ...input.expected, worktreeRoot: scoped.worktreeRoot, indexPath: scoped.indexPath } }
+          : projection.schema === 2 && !task ? { expected: { ...input.expected, roleId: session.roleId } } : {}),
       });
       if (!claim.ok) return claim;
       if (!claim.value.execute && claim.value.state !== "succeeded") {
@@ -610,6 +706,7 @@ export class DesktopDurableWorkflow {
       };
       const activeDisposition = store.lookup(delivery.ref)?.a11Disposition;
       if (claim.value.execute && (currentDelivery() !== delivery
+        || worker && !await worker.isCurrent()
         || activeDisposition?.retest && activeDisposition.childTask.taskId === task?.taskId)) {
         await finish("not-started", "session changed before the actual write or Git command");
         return durableFailure("workflow-task-write-stale", "The task session changed before execution.");
@@ -617,7 +714,7 @@ export class DesktopDurableWorkflow {
       return { ok: true, value: { execute: claim.value.execute, finish } };
     };
     const claimFileWrite: ClaimFileWriteFn = async input => {
-      const relative = path.relative(session.projectRoot, input.targetPath);
+      const relative = path.relative(worker?.binding.worktreeRoot ?? session.projectRoot, input.targetPath);
       if (input.signal?.aborted || !relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
         return durableFailure("workflow-file-write-outside-task", "The actual file target is outside the task worktree.");
       }

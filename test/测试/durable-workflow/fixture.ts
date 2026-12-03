@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -128,6 +129,7 @@ type WorkspaceFixture = Awaited<ReturnType<typeof emptyFixture>> & {
 export type ModelTurn = { roleId: string; text: string; turnId?: string; signal: AbortSignal; toolNames: readonly string[];
   chiefDecisionContext?: ChiefDecisionExecutionContext;
   shellJudgeSystemText?: string;
+  nativeDirectory?: string;
   call(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult> };
 export type Log = (event: string, value: unknown) => void;
 
@@ -168,6 +170,7 @@ export function modelFixture(script: (turn: ModelTurn) => Promise<void>, log: Lo
             const originalRequest = text.startsWith("【系统通知·会话重建】") ? text.slice(text.indexOf("\n\n") + 2) : text;
             const next = roleId === "chief" ? ordinaryChiefTurns.get(originalRequest) ?? script : script;
             await next({ roleId, text, turnId, signal: abort.signal, toolNames, chiefDecisionContext: options.chiefDecisionContext,
+              nativeDirectory: options.storage?.nativeDirectory,
               ...(roleId === "shell-judge" ? { shellJudgeSystemText: role.cardText } : {}), async call(name, args, signal) {
               const tool = options.tools.find(candidate => candidate.name === name);
               assert.ok(tool, `${roleId} missing actual ${name} capability`);
@@ -280,6 +283,7 @@ type AppFixtureOptions = {
   watchdogOptions?: Parameters<typeof createDesktopInterface>[0]["watchdogOptions"];
   nativeAcceptanceBrowser?: boolean;
   pauseA11ParentReduction?: () => boolean;
+  pauseProjection?: (projection: DurableProjection) => boolean;
   modelRuntime?: "pi" | "claude";
   assessmentReplayRef?: DurableInstanceRef;
 };
@@ -306,7 +310,7 @@ export async function app(f: WorkspaceFixture, model: ReturnType<typeof modelFix
   const { bundleResources = process.env.ANS_W5_APP_RESOURCES ?? (options.nativeAcceptanceBrowser ? historicalR19Resources : undefined),
     pickWorkflowDefinition, chooseProjectRoot, shellOperatorPresenter, emitShellJudgeResult,
     initialJudgeSwitches = { decision: false, approval: false }, watchdogOptions, nativeAcceptanceBrowser,
-    pauseA11ParentReduction, modelRuntime = "pi", assessmentReplayRef } = options;
+    pauseA11ParentReduction, pauseProjection, modelRuntime = "pi", assessmentReplayRef } = options;
   const presetRoot = bundleResources ? path.join(bundleResources, "app") : sourceAppRoot;
   const moduleUrl = (file: string) => pathToFileURL(path.join(presetRoot, file)).href;
   const resolveNativeSelection = f.selectedRoot !== undefined
@@ -371,8 +375,11 @@ export async function app(f: WorkspaceFixture, model: ReturnType<typeof modelFix
   let observer: ((projection: DurableProjection) => Promise<void>) | undefined;
   const registerObserver = durable.observeProject.bind(durable);
   durable.observeProject = (root, update) => {
-    observer = update;
-    return registerObserver(root, update);
+    const observed = pauseProjection ? async (projection: DurableProjection) => {
+      if (!pauseProjection(projection)) await update(projection);
+    } : update;
+    observer = observed;
+    return registerObserver(root, observed);
   };
   const roleStates: Parameters<NonNullable<Parameters<typeof createDesktopInterface>[0]["emitRoleState"]>>[0][] = [];
   const watchdogDeliveryNotes: string[] = [];
@@ -444,7 +451,7 @@ export async function app(f: WorkspaceFixture, model: ReturnType<typeof modelFix
     const digest = expectedDigest ?? (selection.ok ? selection.value.digest : undefined);
     const definitionSource = source ?? (selection.ok ? selection.value.source : undefined);
     assert.ok(digest && definitionSource);
-    const target = { ...project, roleId: "chief", runtime: "pi" as const };
+    const target = { ...project, roleId: "chief", runtime: modelRuntime };
     const opened = await desktop.openSession(target);
     if (!opened.ok) {
       const code = /^([a-z][a-z-]+):/.exec(opened.error ?? "")?.[1] ?? "workflow-start-open-refused";
@@ -495,7 +502,13 @@ export async function app(f: WorkspaceFixture, model: ReturnType<typeof modelFix
     if (!activated.instanceId) return { ok: false, code: activated.startup?.code ?? "workflow-start-blocked", message: activated.startup?.message ?? "The approved start is blocked." };
     return desktop.getDurableWorkflowProjection({ ...project, instanceId: activated.instanceId });
   }
-  return { desktop, durable, cards, applicationRequests, listing, proposeViaChief, startViaChief, roleStates, watchdogDeliveryNotes,
+  async function operatorResponse(id: string, decision: unknown, isMainFrameCurrent?: () => boolean) {
+    const input = { id, decision };
+    const result = await channel.respondDurable(input, isMainFrameCurrent) ?? await desktop.replayDurableReleaseDecision(input) ?? channel.respond(input);
+    log("customer-receipt", { input, result });
+    return result;
+  }
+  return { desktop, durable, cards, applicationRequests, listing, proposeViaChief, startViaChief, roleStates, watchdogDeliveryNotes, operatorResponse,
     async observeNow(instanceId: string) {
       const current = await durable.find(f.root, instanceId);
       if (current && observer) await observer(current);
@@ -507,10 +520,7 @@ export async function app(f: WorkspaceFixture, model: ReturnType<typeof modelFix
       log("model-network-state-injected", state);
     },
     async respond(id: string, selected: string | readonly string[], isMainFrameCurrent?: () => boolean) {
-      const input = { id, decision: { kind: "choice", selected: typeof selected === "string" ? [selected] : [...selected] } };
-      const result = await channel.respondDurable(input, isMainFrameCurrent) ?? await desktop.replayDurableReleaseDecision(input) ?? channel.respond(input);
-      log("customer-receipt", { input, result });
-      return result;
+      return operatorResponse(id, { kind: "choice", selected: typeof selected === "string" ? [selected] : [...selected] }, isMainFrameCurrent);
     },
     async close() {
       if (watchdogOptions) desktop.stopWatchdog();
@@ -732,6 +742,24 @@ export async function daprdListener(f: WorkspaceFixture) {
     }
   }
   return undefined;
+}
+
+export function daprExecutionHistory(f: WorkspaceFixture, executionId: string) {
+  const db = new DatabaseSync(path.join(f.userDataRoot, "dapr", "workflow.db"), { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout = 2000");
+    const rows = db.prepare(`SELECT key, value FROM state
+      WHERE instr(key, ?) > 0 ORDER BY key`).all(`||${executionId}||history-`);
+    return rows.map(row => {
+      const data = Buffer.from(String(row.value), "base64");
+      // The execution result is a protobuf StringValue with tag 10 and a nine-byte JSON value.
+      return { key: String(row.key).split("||").at(-1), sha256: createHash("sha256").update(data).digest("hex"),
+        terminal: /\{"terminal":"blocked","entry":\d+\}/.exec(data.toString())?.[0],
+        completedBlocked: data.includes(Buffer.concat([Buffer.from([10, 9]), Buffer.from('"blocked"')])) };
+    });
+  } finally {
+    db.close();
+  }
 }
 
 export type PackagedRun = {

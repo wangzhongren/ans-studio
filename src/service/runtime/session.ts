@@ -1,9 +1,10 @@
 // Public Service composition entry. Pipeline selects runtime and injects policy; Providers execute it.
 import { randomUUID, createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { RuntimeDeliveryError, RUNTIME_VIEW_IMAGE_POLICY, MODEL_REQUEST_RETRY_EXHAUSTED, isChiefDecisionExecutionContext, isRuntimeApplicationToolSurfaceFacts, isRuntimeNativeLifecycleFacts, isRuntimeNativeToolSurfaceFacts, isRuntimeSessionDrained } from "../../model/runtime.ts";
 import type { ResolvedRole } from "../../model/role.ts";
+import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE } from "../../model/role.ts";
 import type {
   GovernedToolsOptions, PromptInputEventDetail, PromptOptions, RoleSession, RuntimeAdapter, RuntimeKind, RuntimeProviderFactory,
   RuntimeProviderOptions, RuntimeReplayEntry, RuntimeSessionRecord, RuntimeTurnOutcome, SessionEvent, ShellGate, ToolCall, WriteGate,
@@ -37,7 +38,9 @@ import { buildChiefDecisionTools, buildGovernedTools, createDemoRuntimeAdapter, 
 import type { FileGateStage, FileGateFacts, WriteGateOperation } from "../../model/runtime.ts";
 import { buildShellJudgeTools } from "../../common/runtime-core/shell-judge/tools.ts";
 import { buildGovernanceJudgeTools } from "../../common/runtime-core/governance-judge/tools.ts";
-import { createRuntimeSessionStore, readRuntimeSessionHistory as readStoredRuntimeSessionHistory } from "../../provider/runtime/session-store.ts";
+import { createRuntimeSessionStore, readRuntimeSessionHistory as readStoredRuntimeSessionHistory,
+  readRuntimeDocumentRevisionRejections as readStoredRuntimeDocumentRevisionRejections,
+  verifyClaudeNativeSessionIsolation as verifyStoredClaudeNativeSessionIsolation } from "../../provider/runtime/session-store.ts";
 import { createToolDisplayContext, jsonBytes } from "../../common/runtime-core/tool-display.ts";
 import { listInstalledMcpServers } from "../../common/runtime-core/mcp-declarations.ts";
 import { REPORT_LIMITS, makeReportSnapshot, canonicalJson, reportIdFor, validateProvenance, validateLivePresentation, projectLiveReport, projectHandbackInput, validAttemptId } from "../../common/runtime-core/report-provenance.ts";
@@ -124,6 +127,19 @@ function routeRuntimeDisplayEvent(event:SessionEvent,display:ReturnType<typeof c
   const turnId=event.turnId??(typeof detail.turnId==='string'?detail.turnId:undefined);
   const safeDetail={...(turnId!==undefined?{turnId}:{}),...(['completed','failed','aborted','timed_out'].includes(String(detail.outcome))?{outcome:detail.outcome}:{})};
   return {kind:event.kind,summary:display.protectText(event.summary,16384).text,...(event.runtime!==undefined?{runtime:event.runtime}:{}),...(event.roleId!==undefined?{roleId:event.roleId}:{}),...(turnId!==undefined?{turnId}:{}),...(Object.keys(safeDetail).length?{detail:safeDetail}:{})};
+}
+
+/** Pipeline-facing read-only proof for the host-owned Claude session location. */
+export async function verifyClaudeNativeSessionIsolation(projectRoot: string, roleId: string, skillRoot?: string): Promise<string> {
+  return verifyStoredClaudeNativeSessionIsolation(projectRoot, roleId, skillRoot);
+}
+
+/** Host-only legacy revision evidence. The caller supplies a settled workflow delivery and original denial. */
+export async function readRuntimeDocumentRevisionRejections(options: {
+  projectRoot: string; roleId: string; runtime: RuntimeKind; deliveryInputDigest: string; deniedAt: string; endedAt: string;
+}): ReturnType<typeof readStoredRuntimeDocumentRevisionRejections> {
+  const { projectRoot, roleId, runtime, deliveryInputDigest, deniedAt, endedAt } = options;
+  return readStoredRuntimeDocumentRevisionRejections({ projectRoot, roleId, runtime, deliveryInputDigest, deniedAt, endedAt });
 }
 
 /** Pipeline-facing history operation. ANS replay never establishes native model restoration. */
@@ -424,12 +440,27 @@ export function createBlockedRoleCapabilityCallbacks(): RuntimeBlockedRoleCapabi
 
 export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAdapter {
   const chiefDecision = options.chiefDecisionContext === undefined ? undefined : structuredClone(options.chiefDecisionContext);
+  const directReadOnly = options.directDeliveryReadOnly !== undefined;
+  const directWorker = options.directDeliveryWorker !== undefined;
+  if (directReadOnly && (directWorker || chiefDecision || options.shellJudge || options.governanceJudge))
+    throw new Error("Direct delivery read-only authority cannot be combined with another session mode");
+  const observeScope = () => directReadOnly ? Promise.resolve({ state: "unmanaged" as const, revision: 0 })
+    : readCoreProtectionScope(options.projectRoot);
   if (chiefDecision !== undefined && (!isChiefDecisionExecutionContext(chiefDecision)
     || options.decidePendingRequest === undefined || options.shellJudge !== undefined || options.governanceJudge !== undefined))
     throw new Error("Invalid or conflicting real-chief decision context");
   const evidenceScoped = options.evidenceAuditAccess !== undefined;
   if (evidenceScoped && (chiefDecision !== undefined || options.shellJudge !== undefined || options.governanceJudge !== undefined))
     throw new Error("Evidence task authority cannot be combined with a decision or judge session");
+  const contractProfile = options.executionContractProfile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE;
+  const workerScope = options.executionContractWorker;
+  if (workerScope && (!contractProfile || options.durableFixedWorkflow !== true || evidenceScoped
+    || chiefDecision || options.shellJudge || options.governanceJudge)) throw new Error("Invalid execution contract Worker session scope");
+  const worker = workerScope ? Object.freeze({ binding: Object.freeze({ ...workerScope.binding, paths: Object.freeze([...workerScope.binding.paths]) }),
+    isCurrent: workerScope.isCurrent }) : undefined;
+  const workerCurrent = async () => {
+    try { return worker !== undefined && await worker.isCurrent() === true; } catch { return false; }
+  };
   let chiefTurns = 0;
   if (!(RUNTIME_KINDS as readonly string[]).includes(options.runtime)) throw new Error(`未知运行时：${options.runtime}`);
   // 2026-10-18 双开关评审 §6.2：`shellJudge` 与 `governanceJudge` **恰一**——同时给出是配置错误，
@@ -445,9 +476,32 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
   }>>();
   const providerFor = (role: ResolvedRole) => {
     if (chiefDecision !== undefined && role.id !== "chief") throw new Error("Chief decision context requires trusted chief role");
+    if (contractProfile && !evidenceScoped && role.kind === "project" && !worker)
+      throw new Error("Execution contract Worker requires its verified task worktree");
+    if (worker && role.kind !== "project") throw new Error("Only the assigned project Worker may use a task worktree");
     let provider = providers.get(role);
     if (provider) return provider;
     provider = (async () => {
+      let workerRoot: string | undefined;
+      if (worker) {
+        const binding = worker.binding;
+        const within = (root: string, candidate: string) => {
+          const rel = relative(root, candidate);
+          return rel === "" || rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+        };
+        if (!isAbsolute(binding.worktreeRoot) || !isAbsolute(binding.projectRoot) || !binding.taskId || !binding.paths.length
+          || !await workerCurrent()) throw new Error("Execution contract Worker worktree is unavailable or stale");
+        const [logical, actualProject, physical] = await Promise.all([
+          realpath(options.projectRoot), realpath(binding.projectRoot), realpath(binding.worktreeRoot),
+        ]);
+        const roots = await Promise.all([options.readRoot, options.writeRoot, options.shellCwd]
+          .filter((root): root is string => root !== undefined).map(root => realpath(root)));
+        if (relative(logical, actualProject) || within(logical, physical) || within(physical, logical)
+          || roots.some(root => relative(physical, root)) || !await workerCurrent()) {
+          throw new Error("Execution contract Worker root does not match the active task worktree");
+        }
+        workerRoot = physical;
+      }
       const registry: CoreRegistryEntry = { fact: { id: randomUUID(), projectRoot: resolve(options.projectRoot), rootRevision: 0,
         roleId: role.id, runtime: options.runtime, state: "preparing", reasons: [] } };
       coreRegistry.set(registry.fact.id, registry); updateCoreRegistry(registry, "preparing");
@@ -483,7 +537,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
       // 后台任务管理器（2026-10-22 B1/B3）：只在**普通受治理会话**（走 buildGovernedTools）且注入了
       // `ShellGate` 时创建——与四工具注册同判据；判断会话不创建管理器（结构性看不到四工具）。
       // `RuntimeSessionOptions` 已 Omit `backgroundTasks`，外部调用方不能自行注入。
-      const backgroundTasks = !evidenceScoped && chiefDecision === undefined && judgeTools === undefined && options.shellGate !== undefined
+      const backgroundTasks = !evidenceScoped && !worker && !directWorker && chiefDecision === undefined && judgeTools === undefined && options.shellGate !== undefined
         ? createBackgroundTaskManager({ diagnostics: options.diagnostics })
         : undefined;
       // 2026-10-27 同轮看图设计：按运行时策略决定 `view_image` 的交付方式（唯一开关＝
@@ -497,7 +551,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
           ? async () => ({ ok: true, mode: "tool-result" as const })
           : options.viewImage;
       try {
-        const chiefWorkflow = options.durableFixedWorkflow !== true && role.id === "chief" && role.kind === "built-in-governance"
+        const chiefWorkflow = !directReadOnly && options.durableFixedWorkflow !== true && role.id === "chief" && role.kind === "built-in-governance"
           && chiefDecision === undefined && judgeTools === undefined
           ? await loadBuiltinChiefWorkflow() : undefined;
         const contextSections = chiefWorkflow ? Object.freeze([...(options.contextSections ?? []),
@@ -515,8 +569,9 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
         let governedFileGateProtection = options.fileGateProtection;
         if (governedFileGateProtection !== undefined) {
           try {
-            governedFileGateProtection = await realpath(governedFileGateProtection.projectRoot) === await realpath(options.projectRoot)
-              ? { ...governedFileGateProtection, projectRoot: options.projectRoot } : undefined;
+            const executionRoot = workerRoot ?? options.projectRoot;
+            governedFileGateProtection = !relative(await realpath(governedFileGateProtection.projectRoot), await realpath(executionRoot))
+              ? { ...governedFileGateProtection, projectRoot: executionRoot } : undefined;
           } catch { governedFileGateProtection = undefined; }
         }
         const sessionTools = chiefDecision !== undefined
@@ -543,9 +598,10 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
               // 图片策略同理由 Service 单一决定（RuntimeSessionOptions 已 Omit viewImagePolicy）。
               viewImage: toolViewImage,
               viewImagePolicy,
-              readRoot: options.readRoot ?? options.projectRoot,
-              writeRoot: options.writeRoot,
-              shellCwd: options.shellCwd ?? options.projectRoot,
+              readRoot: workerRoot ?? options.readRoot ?? options.projectRoot,
+              writeRoot: workerRoot ?? options.writeRoot,
+              shellCwd: workerRoot ?? options.shellCwd ?? options.projectRoot,
+              executionContractWorker: worker,
               extraCredentialEnvVars: [...(options.extraCredentialEnvVars ?? []), ...(options.apiKeyEnvVar ? [options.apiKeyEnvVar] : [])],
               roleId: role.id,
               currentTurnId: () => turnId,
@@ -568,7 +624,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
           try { options.diagnostics?.record("reasoning.effort.invalid", { mode: options.runtime, supported: false, reasonCode: "invalid-value" }); } catch { /* 诊断绝不能改变执行 */ }
         }
         const providerOptions: RuntimeProviderOptions = {
-          runtime: options.runtime, projectRoot: options.projectRoot, skillRoot: options.skillRoot,
+          runtime: options.runtime, projectRoot: workerRoot ?? options.projectRoot, skillRoot: options.skillRoot,
           tools, storage, interactionGate, currentTurnId: () => turnId,
           protectedGitRoots,
           toolDisplayMode:"required-v1", projectToolEvent:display.projectToolEvent, registerToolDisplayProfile:display.registerToolDisplayProfile, toolDisplayCredentialEnvNames:display.credentialEnvNames,
@@ -581,8 +637,9 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
           // Claude 适配器据此强制关闭 WebSearch/外来 MCP）。
           ...(judgeTools !== undefined || chiefDecision !== undefined
             ? { judgeMode: true as const, installedMcpServers: [] as const }
-            : evidenceScoped ? { installedMcpServers: [] as const, webSearch: false as const }
+            : evidenceScoped || worker || directReadOnly || directWorker ? { installedMcpServers: [] as const, webSearch: false as const }
             : { installedMcpServers: listInstalledMcpServers(options.projectRoot, role.id) }),
+          ...(directReadOnly || directWorker ? { projectSkills: false as const } : {}),
           // G-5：仅 `set` 态注入字段；`unset`/`invalid` 保持字段缺席，交各平台默认策略。
           ...(reasoningEffort.state === "set" ? { reasoningEffort: reasoningEffort.effort } : {}),
           // Host non-authorizing context: Pipeline's existing matrix plus Service's single application Chief resource.
@@ -613,7 +670,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
         const initialMcpServers = providerOptions.installedMcpServers?.map(server => server.name) ?? [];
         const factory = factoryOverride ?? (options.runtime === "demo"
           ? ((input: RuntimeProviderOptions) => createDemoRuntimeAdapter(input, options.script ?? [{ name: "write_file", args: { path: "src/evil.ts", content: "// 越界写入示例\n" } }]))
-          : await defaultFactory(options.runtime, evidenceScoped));
+          : await defaultFactory(options.runtime, evidenceScoped || worker !== undefined || directReadOnly || directWorker));
         if (typeof providerOptions.projectToolEvent !== "function" || typeof providerOptions.registerToolDisplayProfile !== "function") throw new Error("Core tool display capability missing");
         let actual: Promise<RuntimeAdapter> | undefined, nativePreparation: RuntimeNativeFactoryPreparation | undefined;
         let admittedScope: Awaited<ReturnType<typeof readCoreProtectionScope>> | undefined;
@@ -678,7 +735,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
           try {
           if (construction.revoked) throw new Error("runtime-preparation-revoked");
           assertAdmission();
-          const scope = await readCoreProtectionScope(options.projectRoot);
+          const scope = await observeScope();
           // P1.3 §2.2.4：受保护范围只接受 token 成立的准入计划（admittedPlan）；unsupported/demo 在
           // prepareRole 即被 reason 拒绝，不会产生 token。
           if (scope.state === "unknown" || scope.state === "required" && !admittedPlan)
@@ -695,7 +752,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
             : withTimeout(Promise.resolve(factory(providerOptions)), chiefDecision.limits.timeoutMs, "构造chief决策上下文"));
           } finally { end(); }
         })();
-        const verifyScope = async () => { const scope = await readCoreProtectionScope(options.projectRoot);
+        const verifyScope = async () => { const scope = await observeScope();
           if (!admittedScope || scope.state === "unknown" || scope.state !== admittedScope.state || scope.revision !== admittedScope.revision)
             throw new Error("runtime-protection-scope-changed");
           assertRoleCapabilityScope(scope);
@@ -756,6 +813,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
       const endAttempt = provider.beginContinuation();
       try {
         previous = await storage?.readLatest();
+        if (worker && !await workerCurrent()) throw new Error("Execution contract Worker worktree is no longer current");
         inner = await withTimeout(provider.adapter.bindRole(role), provider.options.constructTimeoutMs ?? 120000, `${options.runtime} 建立角色会话`);
         constructed = inner;
         // assertReady 失败由外层 catch 统一释放 constructed（dispose 恰一次；此处不得重复释放）。
@@ -1104,6 +1162,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
         get nativeSessionId() { return inner.nativeSessionId; },
         get contextWarning() { return inner.contextWarning; },
         async prompt(text: string, promptOptions?: PromptOptions) {
+          if (worker && !await workerCurrent()) throw new Error("Execution contract Worker worktree is no longer current");
           if (disposed) throw new Error("会话已关闭");
           if (stopSealed) throw new Error("会话已封闭停止，不再接受新轮次");
           if (active || quarantined || deliveryPreflight) throw new Error("上一轮仍在运行或中止清理中");
@@ -1283,7 +1342,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
   };
   const core: RuntimeAdapter = {
     async composeContext(role) {
-      const scope = await readCoreProtectionScope(options.projectRoot);
+      const scope = await observeScope();
       if (scope.state === "unknown") throw new Error("runtime-protection-scope-unknown");
       let prepared: RuntimeRolePreparation | undefined;
       if (scope.state === "required") {
@@ -1304,7 +1363,8 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
       });
     },
     async bindRole(role) {
-      const scope = await readCoreProtectionScope(options.projectRoot);
+      if (directReadOnly) return bindRole(role, undefined, () => {});
+      const scope = await observeScope();
       if (scope.state === "unknown") throw new Error("runtime-protection-scope-unknown");
       if (scope.state === "required") {
         const prepared = await core.prepareRole!(role);
@@ -1315,7 +1375,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
     },
     async prepareRole(role): Promise<RuntimeRolePreparation> {
       const provider = await providerFor(role), reasons: string[] = [];
-      const scopeProtection = await readCoreProtectionScope(options.projectRoot);
+      const scopeProtection = await observeScope();
       if (scopeProtection.state === "unknown") reasons.push("runtime-protection-scope-unknown");
       let approvalChain: RuntimeApprovalChainPlanFacts | undefined;
       if (scopeProtection.state === "required") {
@@ -1383,7 +1443,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
       if (!provider.isCurrent() || provider.registry.fact.planId !== prepared.plan.planId) throw new Error("runtime-prepared-configuration-changed");
       return await withCoreOpenLease(options.projectRoot, async assertHeld => {
         if (!provider.isCurrent() || provider.registry.fact.planId !== prepared.plan.planId) throw new Error("runtime-prepared-configuration-changed");
-        const scope = await readCoreProtectionScope(options.projectRoot);
+        const scope = await observeScope();
         if (scope.state === "unknown" || scope.state !== prepared.plan.scopeProtection?.state || scope.revision !== prepared.plan.scopeProtection.revision)
           throw new Error("runtime-protection-scope-changed");
         if (scope.state === "required" && provider.roleCapabilityGuards()?.status === "unknown") throw new Error("required-scope-role-capability-effects-unproven");

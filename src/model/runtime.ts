@@ -1,6 +1,6 @@
 // SDK-free public runtime contracts. Primary owner: 运行时核心.
 // Legacy Pi public shapes are preserved. SDK adapters confirm native context; ANS replay does not.
-import type { ResolvedRole } from "./role.ts";
+import type { GovernanceRoleProfile, ResolvedRole } from "./role.ts";
 import type { WriteDecision } from "./decision.ts";
 import type { PinEntry } from "./boundary.ts";
 import { isSnapshotArtifactRef, isGitOid, isGitLiteralPath } from "./trunk.ts";
@@ -17,7 +17,7 @@ import type {
   VersionDecisionStatus,
 } from "./project-state.ts";
 import type { DownloadJudgeFacts, RequestDownloadFn } from "./download.ts";
-import type { DurableRequestWorkflowStartFn, DurableResult } from "./durable-workflow.ts";
+import type { DurableExecutionContract, DurableExecutionTaskWorktreeBinding, DurableFactReceipt, DurableProposalDecisionValue, DurableRequestWorkflowStartFn, DurableResult } from "./durable-workflow.ts";
 import type { GovernanceMatrixFn } from "./governance-matrix.ts";
 import type {
   DirectActionReceipt,
@@ -938,14 +938,15 @@ export type GovernanceConfirmCardKind = "appointment-write";
  * - `workflow-start` = 幕僚选用定版定义后，由应用呈现的流程启用选择卡。
  * - `document-revision` = 应用绑定原依据和修订候选后呈现的确认卡。
  * - `workflow-blocked-scope` = 应用绑定当期阻塞和批准依据后呈现的处置选项。
+ * - `execution-contract` = 应用核验并锁定 Planner 原件后呈现的执行契约签署卡。
  * 持久流程卡可由应用提供独立的有界幕僚决策上下文。应用自有卡均不可经
  * `request_choice`/`request_confirmation` 构造，且 `governanceCardGroup(...)` 返回 `undefined`。
  */
-export type AppOwnedGovernanceCardKind = "stable-write" | "merge-main" | "workflow-start" | "document-revision" | "workflow-blocked-scope";
+export type AppOwnedGovernanceCardKind = "stable-write" | "merge-main" | "workflow-start" | "document-revision" | "workflow-blocked-scope" | "execution-contract";
 
 /** 应用自有、非判断分组的卡种清单（与 `GOVERNANCE_CARD_GROUP` 键集互斥；`GOVERNANCE_CARD_KINDS` 派生来源）。 */
 export const GOVERNANCE_APP_OWNED_CARD_KINDS: readonly AppOwnedGovernanceCardKind[] = Object.freeze([
-  "stable-write", "merge-main", "workflow-start", "document-revision", "workflow-blocked-scope",
+  "stable-write", "merge-main", "workflow-start", "document-revision", "workflow-blocked-scope", "execution-contract",
 ]);
 
 /**
@@ -1065,6 +1066,42 @@ export interface CustomerInputOption {
   recommended?: boolean;
 }
 
+/** One frozen A6 question with answers pointing at this card's existing choice options. */
+export interface ProposalDecisionQuestion {
+  id: string;
+  label: string;
+  required: boolean;
+  optionIds: readonly string[];
+}
+
+/** Canonical JSON hashed by the workflow and the tool receipt verifier. */
+export function proposalDecisionAnswerPayload(id: string, value: DurableProposalDecisionValue): string {
+  return JSON.stringify([id, value]);
+}
+
+export function proposalDecisionChoicePayload(values: Readonly<Record<string, DurableProposalDecisionValue>>): string {
+  const ordered = Object.entries(values).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+  return JSON.stringify(ordered);
+}
+
+/** Validates one choice per question and preserves frozen order for the recorded decision. */
+export function normalizeProposalQuestionSelection(
+  questions: readonly ProposalDecisionQuestion[], selected: readonly string[],
+): string[] | undefined {
+  const [action] = selected;
+  if (action === "revise" || action === "reject") return selected.length === 1 ? [action] : undefined;
+  if (action !== "accept") return undefined;
+  const answers = new Set(selected.slice(1));
+  if (answers.size !== selected.length - 1) return undefined;
+  const ordered: string[] = [action];
+  for (const question of questions) {
+    const chosen = question.optionIds.filter(id => answers.delete(id));
+    if (chosen.length > 1 || (question.required && chosen.length === 0)) return undefined;
+    ordered.push(...chosen);
+  }
+  return answers.size === 0 ? ordered : undefined;
+}
+
 /**
  * 客户交互卡的勾选项（2026-11-04 trunk-amendment C1 加法；依据 PM 复审 F1 裁决）：
  * 对象数组 `{id, label, required}`——不是 `string[]`。`id` 词表由桌面/文案层定义，
@@ -1101,6 +1138,8 @@ export type CustomerInputRequest = (
       options: CustomerInputOption[];
 
       multiple?: boolean;
+      /** Issued by the application for a frozen grouped A6 proposal. */
+      proposalQuestions?: readonly ProposalDecisionQuestion[];
       preview?: string;
     }
 ) &
@@ -1127,6 +1166,8 @@ export type CustomerInputOutcome =
         readonly baseDigest: string;
         readonly selectedOptionId: string;
         readonly decisionValues: Readonly<Record<string, string | number | boolean>>;
+        /** Actual grouped approval action and answer IDs; omitted on frozen combination cards. */
+        readonly selectedOptionIds?: readonly string[];
       };
       /** Host-observed domain apply result, independent of the retained choice. Not approval or later write authority. */
       intentConfirmation?: { status: "committed" | "pending-recovery"; code?: string; message?: string };
@@ -3216,6 +3257,13 @@ export interface CompleteTeamPlanInput {
 }
 export type CompleteTeamPlanFn = (input: CompleteTeamPlanInput, signal?: AbortSignal) => Promise<DirectActionReceipt>;
 
+export interface SubmitExecutionContractInput {
+  contract: DurableExecutionContract;
+}
+export type SubmitExecutionContractFn = (
+  input: SubmitExecutionContractInput, signal?: AbortSignal,
+) => Promise<DurableResult<DurableFactReceipt>>;
+
 export interface ActivateRoleDocumentsInput {
   operationId: string;
   flowId: string;
@@ -3334,14 +3382,14 @@ interface ChiefPendingDecisionRequestBase {
 }
 
 export const DURABLE_CHIEF_DECISION_CARD_KINDS = Object.freeze([
-  "intent-confirm", "proposal", "appointment", "workflow-start", "document-revision", "merge-main", "workflow-blocked-scope",
+  "intent-confirm", "proposal", "appointment", "workflow-start", "document-revision", "merge-main", "workflow-blocked-scope", "execution-contract",
 ] as const);
 export type DurableChiefDecisionCardKind = typeof DURABLE_CHIEF_DECISION_CARD_KINDS[number];
 
 /** Only the application binds a verified durable card, its generation and its selection mode. */
 export interface DurableChiefPendingDecisionRequest extends ChiefPendingDecisionRequestBase {
   cardKind: DurableChiefDecisionCardKind;
-  durableWorkflow: { generation: number; multiple: boolean };
+  durableWorkflow: { generation: number; multiple: boolean; proposalQuestions?: readonly ProposalDecisionQuestion[] };
 }
 
 type LegacyChiefPendingDecisionRequest = ChiefPendingDecisionRequestBase & {
@@ -3375,16 +3423,41 @@ export interface ChiefDecisionExecutionContext {
   limits: { maxTurns: number; timeoutMs: number; maxAttempts: number };
 }
 
+function validProposalQuestions(questions: readonly ProposalDecisionQuestion[], options: ChiefPendingDecisionRequestBase["options"]): boolean {
+  if (!Array.isArray(questions) || questions.length < 1 || questions.length > 16) return false;
+  const remaining = new Set(options.map(option => option.id));
+  if (!["accept", "revise", "reject"].every(id => remaining.delete(id))) return false;
+  const questionIds = new Set<string>();
+  for (const question of questions) {
+    if (!question || typeof question !== "object" || typeof question.id !== "string"
+      || !/^[a-z][A-Za-z0-9-]{0,63}$/.test(question.id) || questionIds.has(question.id)
+      || typeof question.label !== "string" || question.label !== question.label.trim()
+      || question.label.length < 1 || question.label.length > 160 || /[\x00-\x1f\x7f]/.test(question.label)
+      || typeof question.required !== "boolean" || !Array.isArray(question.optionIds)
+      || question.optionIds.length < 1 || question.optionIds.length > 4
+      || !Array.from(question.optionIds).every(id => typeof id === "string"
+        && /^answer-[a-f0-9]{32}$/.test(id) && remaining.delete(id))) return false;
+    questionIds.add(question.id);
+  }
+  return remaining.size === 0;
+}
+
 function isChiefPendingDecisionCard(request: ChiefPendingDecisionRequest): boolean {
   const binding = request.durableWorkflow;
   if (binding === undefined) return ["appointment", "acceptance", "decision", "proposal"].includes(request.cardKind);
   return !!binding && typeof binding === "object" && !Array.isArray(binding)
     && Number.isSafeInteger(binding.generation) && binding.generation >= 1
-    && typeof binding.multiple === "boolean" && (!binding.multiple || request.cardKind === "appointment")
+    && typeof binding.multiple === "boolean"
     && (DURABLE_CHIEF_DECISION_CARD_KINDS as readonly string[]).includes(request.cardKind)
     && request.evidenceRefs.length > 0 && Array.from(request.evidenceRefs).every(isSnapshotArtifactRef)
     && Array.from(request.options).every(option => !!option && Array.from(option.id).length <= 500
-      && !/[\x00-\x1f]/.test(option.id));
+      && !/[\x00-\x1f]/.test(option.id))
+    && (request.cardKind !== "execution-contract" || request.options.length === 3
+      && ["approve-execution-contract", "revise-execution-contract", "reject-execution-contract"]
+        .every(id => request.options.some(option => option.id === id)))
+    && (binding.proposalQuestions === undefined
+      ? !binding.multiple || request.cardKind === "appointment"
+      : binding.multiple && request.cardKind === "proposal" && validProposalQuestions(binding.proposalQuestions, request.options));
 }
 
 export function isChiefDecisionExecutionContext(value: unknown): value is ChiefDecisionExecutionContext {
@@ -4492,8 +4565,24 @@ export type SubmitDocumentRevisionFn = (
   input: { content: string }, signal?: AbortSignal,
 ) => Promise<DurableResult<DocumentRevisionToolReceipt>>;
 
+export interface ExecutionContractWorkerRuntimeScope {
+  /** Actual retained worktree, index and write scope for the current leased task. */
+  binding: DurableExecutionTaskWorktreeBinding;
+  isCurrent: () => boolean | Promise<boolean>;
+}
+
 export interface GovernedToolsOptions {
   durableFixedWorkflow?: boolean;
+  /** Trusted direct-delivery sessions either read the project or use an application-provided snapshot. */
+  directDeliveryReadOnly?: "project" | "snapshot";
+  /** Per-turn application authority for a private file workspace with an approved write set. */
+  directDeliveryWorker?: { paths: readonly string[]; isCurrent(): boolean | Promise<boolean> };
+  /** The host supplies the profile of the actual active workflow definition. */
+  executionContractProfile?: GovernanceRoleProfile;
+  /** The host binds this capability only to the actual assigned Planner turn. */
+  submitExecutionContract?: SubmitExecutionContractFn;
+  /** The project remains the logical session owner. All Worker filesystem operations use this bound worktree. */
+  executionContractWorker?: ExecutionContractWorkerRuntimeScope;
   /** Actual host roots, never inferred from readRoot/writeRoot. */
   projectRoot?: string;
   skillRoot?: string;
@@ -4793,6 +4882,10 @@ export interface RuntimeSessionStorage {
 }
 
 export interface RuntimeProviderOptions {
+  /** Isolated direct-delivery roles use the supplied contract and do not load project skill metadata. */
+  projectSkills?: false;
+  /** The host can suppress native search, regardless of the user's opt-in environment variable. */
+  webSearch?: boolean;
   /** Same host-only protection roots used by Core write/edit final I/O guards. */
   protectedGitRoots?: readonly string[];
   toolDisplayMode?: "required-v1" | "legacy-standalone";

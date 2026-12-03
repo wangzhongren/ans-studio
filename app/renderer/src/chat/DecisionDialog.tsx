@@ -13,16 +13,22 @@ import { createPortal } from "react-dom";
 import { AlertTriangle, ShieldCheck, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import { useChatStore } from "@/chat/chat-store";
 import { isWorkflowStartCard } from "@/chat/decision-card";
 import {
+  blockedScopeReplyPayload,
   confirmDecisionPayload,
   decisionRequestOf,
   decisionView,
+  documentRevisionCorrectionPayload,
   pendingMoreCount,
+  proposalDecisionPayload,
   rejectDecisionPayload,
   sameDisplayText,
+  updateProposalAnswer,
   type DecisionOptionView,
+  type ProposalQuestionView,
 } from "@/chat/decision-dialog";
 import { renderMarkdown } from "@/chat/markdown";
 import { operatorFinalNote } from "@/chat/operator-view";
@@ -30,6 +36,8 @@ import { findRole, roleDisplayName } from "@/chat/role-view";
 import { useConfirmStore } from "@/stores/confirm-store";
 import { useDecisionCenterStore } from "@/stores/decision-center-store";
 import { translate, useLocaleState, useT } from "@/i18n";
+import type { OperatorDecisionPayload } from "@/lib/platform";
+import "@/shell/workbench-panels.css";
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
@@ -43,6 +51,40 @@ function optionLabel(option: DecisionOptionView): string {
   return `${option.label}${option.recommended ? " ★" : ""}`;
 }
 
+const REPLY_COPY = {
+  "zh-CN": { label: "直接回复", submit: "提交回复", clear: "清除选择", invalid: "请输入 1–4000 字的回复。可换行，请移除无效控制字符。" },
+  "en-US": { label: "Reply directly", submit: "Submit reply", clear: "Clear selection", invalid: "Enter a reply of 1–4000 characters. Line breaks are allowed. Remove any unsupported control characters." },
+};
+
+const CORRECTION_COPY = {
+  "zh-CN": { label: "纠正要求", invalid: "请填写条目序号、AC-数字编号、完整纠正条款（最多 256 字）和退回原因（最多 1024 字）。" },
+  "en-US": { label: "Correction", invalid: "Enter the row number, AC-number ID, complete correction clause (up to 256 characters) and return reason (up to 1024 characters)." },
+};
+
+const CONTRACT_REPLY_COPY = {
+  "zh-CN": { label: "修改意见（可选）", submit: "附意见退回", invalid: REPLY_COPY["zh-CN"].invalid, clear: REPLY_COPY["zh-CN"].clear },
+  "en-US": { label: "Revision feedback (optional)", submit: "Return with feedback", invalid: REPLY_COPY["en-US"].invalid, clear: REPLY_COPY["en-US"].clear },
+};
+
+function ChoiceOption({ option, name, checked, onChange, multiple = false, required = false, disabled = false }: {
+  option: DecisionOptionView;
+  name: string;
+  checked: boolean;
+  onChange: () => void;
+  multiple?: boolean;
+  required?: boolean;
+  disabled?: boolean;
+}) {
+  return (
+    <label className={"dd-option" + (checked ? " is-checked" : "")}>
+      <input type={multiple ? "checkbox" : "radio"} name={name} value={option.id}
+        checked={checked} required={required} disabled={disabled} onChange={onChange} />
+      <span className="dd-option-label">{optionLabel(option)}</span>
+      {option.description ? <span className="dd-option-desc">{option.description}</span> : null}
+    </label>
+  );
+}
+
 export function DecisionDialog() {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
@@ -54,6 +96,8 @@ export function DecisionDialog() {
   const resolve = useDecisionCenterStore((s) => s.resolve);
   const shellBlocking = useConfirmStore((s) => Boolean(s.shellConfirm || s.recoveryConfirm));
   const [selected, setSelected] = useState<string[]>([]);
+  const [replyDraft, setReplyDraft] = useState<{ id: string; text: string } | null>(null);
+  const [proposalAnswers, setProposalAnswers] = useState<{ id: string; answerIds: string[] } | null>(null);
   const [acknowledged, setAcknowledged] = useState<string[]>([]);
   const [armed, setArmed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -61,16 +105,20 @@ export function DecisionDialog() {
   const sendLock = useRef(false);
   const laterRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const replyInputRef = useRef<HTMLTextAreaElement>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
 
   const payload = activeId ? pending[activeId] : undefined;
   const view = payload ? decisionView(payload, locale) : null;
   const workflowStart = isWorkflowStartCard(decisionRequestOf(payload));
+  const invalidContract = view?.cardKind === "execution-contract" && !view.executionContract;
   const role = view ? findRole(roles, view.sourceRoleId) : null;
   const roleName = role ? roleDisplayName(role, locale) : view?.sourceRoleId || t("ui.role.noneSelected");
   const more = activeId ? pendingMoreCount(pending, activeId) + Object.keys(queued).length : 0;
 
   useEffect(() => {
+    setReplyDraft(null);
+    setProposalAnswers(null);
     if (!activeId) {
       setSelected([]);
       setAcknowledged([]);
@@ -86,7 +134,7 @@ export function DecisionDialog() {
     if (document.activeElement instanceof HTMLElement) {
       restoreRef.current = document.activeElement;
     }
-    const recommended = workflowStart
+    const recommended = workflowStart || view?.freeReply || view?.proposalQuestions !== undefined
       ? []
       : view?.options.filter((option) => option.recommended).map((option) => option.id) ?? [];
     setSelected(recommended);
@@ -130,6 +178,24 @@ export function DecisionDialog() {
 
   if (shellBlocking || !activeId || !view || !payload) return null;
 
+  const proposal = view.proposalQuestions;
+  const freeReply = view.freeReply && proposal === undefined;
+  const correctionReply = freeReply ? view.correctionReply : undefined;
+  const replyCopy = view.executionContract ? CONTRACT_REPLY_COPY[locale] : REPLY_COPY[locale];
+  const correctionCopy = CORRECTION_COPY[locale];
+  const replyText = replyDraft?.id === activeId ? replyDraft.text : "";
+  const replyDecision = freeReply ? (correctionReply ? documentRevisionCorrectionPayload : blockedScopeReplyPayload)(replyText, selected) : null;
+  const replyInvalid = replyText !== "" && replyDecision === null;
+  const replyDescription = [correctionReply?.description && "dd-reply-format", replyInvalid && "dd-reply-error"].filter(Boolean).join(" ");
+  const proposalSelected = proposalAnswers?.id === activeId ? proposalAnswers.answerIds : [];
+  const proposalApproval = proposal ? proposalDecisionPayload(proposal, "accept", proposalSelected) : null;
+  const selectProposalAnswer = (question: ProposalQuestionView, answer: string | null) => {
+    setProposalAnswers((current) => ({
+      id: activeId,
+      answerIds: updateProposalAnswer(question, current?.id === activeId ? current.answerIds : [], answer),
+    }));
+    setError("");
+  };
   const acceptanceReport = view.acceptanceReport;
   const previewDuplicate =
     view.acceptance &&
@@ -162,21 +228,23 @@ export function DecisionDialog() {
     acknowledged.includes(id),
   );
   const canSubmit =
-    (view.kind === "confirm"
+    (proposal !== undefined ? proposalApproval !== null : view.kind === "confirm"
       ? view.answerable
       : view.answerable && selected.length > 0 && (view.multiple || selected.length === 1)) &&
-    acknowledgmentsSatisfied;
+    acknowledgmentsSatisfied && (!freeReply || replyText === "");
+  const canSubmitReply = replyDecision !== null && acknowledgmentsSatisfied;
 
-  const send = async (decision: unknown, options?: { allowCancel?: boolean }) => {
+  const send = async (decision: OperatorDecisionPayload, options?: { allowCancel?: boolean }) => {
     // 取消/拒绝不要求选项完整性；只有正向提交受 canSubmit 约束。
-    if (sendLock.current || busy || (!canSubmit && options?.allowCancel !== true)) return;
+    const allowed = decision.kind === "reply" ? canSubmitReply : canSubmit || options?.allowCancel === true;
+    if (sendLock.current || busy || !allowed) return;
     sendLock.current = true;
     setBusy(true);
     setError("");
     const project = useChatStore.getState().projectRoot;
     await useChatStore.getState().respondOperator(activeId, decision);
     const current = useChatStore.getState();
-    if (workflowStart && current.projectRoot !== project) return;
+    if ((workflowStart || view.executionContract) && current.projectRoot !== project) return;
     const remaining = current.pendingOperator[activeId];
     setBusy(false);
     if (remaining) {
@@ -227,9 +295,15 @@ export function DecisionDialog() {
     // C1/F1：回传**已勾选的必选项 id**（`required` 恰覆盖；可选勾选项不混入，D1 按 required 结算）。
     void send({
       kind: "choice",
-      selected,
+      selected: proposalApproval?.selected ?? selected,
       ...(requiredAcknowledgments.length > 0 ? { acknowledged: requiredAcknowledgments } : {}),
     });
+  };
+
+  const submitProposalDisposition = (action: "revise" | "reject") => {
+    if (!proposal) return;
+    const decision = proposalDecisionPayload(proposal, action);
+    if (decision) void send(decision, { allowCancel: true });
   };
 
   const dialog = (
@@ -238,7 +312,7 @@ export function DecisionDialog() {
         id="decision-dialog"
         ref={dialogRef}
         className={
-          "decision-dialog" +
+          "decision-dialog workbench-decision" +
           (view.acceptance ? " is-acceptance" : "") +
           (view.highRisk ? " is-high-risk" : "") +
           (view.destructive ? " is-destructive" : "")
@@ -365,42 +439,80 @@ export function DecisionDialog() {
           </div>
         ) : null}
 
-        {view.kind === "choice" ? (
+        {invalidContract || proposal === null ? (
+          <p className="dd-empty" role="alert">{t("ui.decisionDialog.noOptions")}</p>
+        ) : proposal ? (
+          <div className="dd-options">
+            {proposal.questions.map((question) => (
+              <fieldset className="dd-options min-w-0 py-1" key={question.id}>
+                <legend className="dd-option-label font-medium">
+                  {t(question.required ? "ui.runtimeConfig.fieldRequired" : "ui.runtimeConfig.fieldOptional", { label: question.label })}
+                </legend>
+                {question.options.map((option) => (
+                  <ChoiceOption key={option.id} option={option} name={`dd-proposal-${question.id}`}
+                    checked={proposalSelected.includes(option.id)} required={question.required}
+                    onChange={() => selectProposalAnswer(question, option.id)} />
+                ))}
+                {!question.required ? (
+                  <Button type="button" variant="outline" size="xs" className="self-start"
+                    disabled={!question.options.some(({ id }) => proposalSelected.includes(id))}
+                    onClick={() => selectProposalAnswer(question, null)}>
+                    {t("shared.common.none")}
+                  </Button>
+                ) : null}
+              </fieldset>
+            ))}
+          </div>
+        ) : view.kind === "choice" && (!freeReply || view.options.length > 0) ? (
           <div className="dd-options" role="group" aria-label={t("ui.decisionDialog.optionsAria")}>
             {view.options.length === 0 ? (
               <p className="dd-empty" role="alert">
                 {t("ui.decisionDialog.noOptions")}
               </p>
             ) : (
-              view.options.map((option) => {
-                const checked = selected.includes(option.id);
-                return (
-                  <label className={"dd-option" + (checked ? " is-checked" : "")} key={option.id}>
-                    <input
-                      type={view.multiple ? "checkbox" : "radio"}
-                      name={"dd-option-" + view.id}
-                      value={option.id}
-                      checked={checked}
-                      onChange={() => toggle(option.id)}
-                    />
-                    <span className="dd-option-label">{optionLabel(option)}</span>
-                    {option.description ? (
-                      <span className="dd-option-desc">{option.description}</span>
-                    ) : null}
-                  </label>
-                );
-              })
+              view.options.map((option) => (
+                <ChoiceOption key={option.id} option={option} name={"dd-option-" + view.id}
+                  checked={selected.includes(option.id)} multiple={view.multiple} disabled={freeReply && replyText !== ""}
+                  onChange={() => toggle(option.id)} />
+              ))
             )}
             {view.multiple && selected.length === 0 ? (
               <p className="dd-hint">{t("ui.decisionDialog.selectMany")}</p>
             ) : null}
-            {!view.multiple && selected.length === 0 ? (
+            {!view.multiple && !freeReply && selected.length === 0 ? (
               <p className="dd-hint">{t("ui.decisionDialog.selectOne")}</p>
             ) : null}
+            {freeReply && selected.length > 0 ? (
+              <Button type="button" variant="outline" size="xs" className="self-start" disabled={busy}
+                onClick={() => {
+                  setSelected([]);
+                  setError("");
+                  requestAnimationFrame(() => replyInputRef.current?.focus());
+                }}>
+                {replyCopy.clear}
+              </Button>
+            ) : null}
           </div>
-        ) : (
+        ) : freeReply ? null : (
           <p className="dd-hint">{view.answerable ? "" : t("ui.decisionDialog.loading")}</p>
         )}
+
+        {freeReply ? (
+          <div className="dd-options">
+            <label className="dd-option-label font-medium" htmlFor="dd-reply">{correctionReply ? correctionCopy.label : replyCopy.label}</label>
+            {correctionReply?.description ? <p id="dd-reply-format" className="dd-hint">{correctionReply.description}</p> : null}
+            <Textarea id="dd-reply" ref={replyInputRef} rows={4} value={replyText} disabled={busy || selected.length > 0}
+              aria-invalid={replyInvalid}
+              aria-describedby={replyDescription || undefined}
+              onChange={(event) => {
+                setReplyDraft({ id: activeId, text: event.target.value });
+                setError("");
+              }} />
+            {replyInvalid ? (
+              <p id="dd-reply-error" className="dd-error" role="alert">{correctionReply ? correctionCopy.invalid : replyCopy.invalid}</p>
+            ) : null}
+          </div>
+        ) : null}
 
         {view.destructive && armed ? (
           <p className="dd-second-confirm" role="alert">
@@ -422,7 +534,36 @@ export function DecisionDialog() {
           >
             {t("ui.decisionDialog.later")}
           </button>
-          {view.kind === "choice" ? (
+          {invalidContract || proposal === null ? null : proposal ? (
+            <>
+              <button type="button" value="revise" className="dd-reject" disabled={busy} onClick={() => submitProposalDisposition("revise")}>
+                {proposal.actions.revise.label}
+              </button>
+              <button type="button" value="reject" className="dd-reject" disabled={busy} onClick={() => submitProposalDisposition("reject")}>
+                {proposal.actions.reject.label}
+              </button>
+              <Button type="button" className="dd-submit" disabled={!canSubmit || busy} onClick={submitChoice}>
+                {proposal.actions.accept.label}
+              </Button>
+            </>
+          ) : freeReply ? (
+            <>
+              {correctionReply ? (
+                <button type="button" className="dd-reject" disabled={busy || replyText !== ""} onClick={reject}>
+                  {t("ui.decisionDialog.reject")}
+                </button>
+              ) : null}
+              {view.options.length > 0 ? (
+                <Button type="button" className="dd-submit" disabled={!canSubmit || busy} onClick={submitChoice}>
+                  {t("ui.decisionDialog.submit")}
+                </Button>
+              ) : null}
+              <Button type="button" className="dd-submit dd-reply-submit" disabled={!canSubmitReply || busy}
+                onClick={() => { if (replyDecision) void send(replyDecision); }}>
+                {correctionReply?.label ?? replyCopy.submit}
+              </Button>
+            </>
+          ) : view.kind === "choice" ? (
             <>
               <button type="button" className="dd-reject" disabled={busy} onClick={reject}>
                 {rejectWorkflowStart?.label ?? t("ui.decisionDialog.reject")}

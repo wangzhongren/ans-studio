@@ -21,12 +21,14 @@ import type { BoundarySection1 } from "../../model/boundary.ts";
 import type {
   GovernanceFunction,
   GovernanceModel,
+  GovernanceRoleProfile,
   ProjectConfig,
   ResolvedRole,
   RoleKind,
   RoleLocation,
   RoleGroupMetadata,
 } from "../../model/role.ts";
+import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE, isRetiredGovernanceRoleId } from "../../model/role.ts";
 import {
   BUILT_IN_GOVERNANCE_ROLE_ID,
   BUILT_IN_ROLE_CARD_TEXT,
@@ -37,7 +39,8 @@ import {
   selectRoleDocumentEvidence,
 } from "../../common/门禁引擎/boundary-core.ts";
 import {
-  BUILT_IN_GOVERNANCE_ROLES,
+  builtInGovernanceRolesFor,
+  executionContractRoleBlock,
   governanceRoleOf,
   isBuiltInGovernanceRoleId,
   trioGovernanceSource,
@@ -53,7 +56,9 @@ import { createProjectTrunkStore } from "../../provider/trunk/public/trunk-store
 // Each Service owns its legal Provider call; only pure evidence selection/parsing is shared.
 async function resolveRoleDocumentContext(roleId: string, project: ProjectConfig): Promise<ReturnType<typeof frozenSnapshotBoundary> | null> {
   const context = project.documentContext;
-  if (context === undefined && (roleId === "su" || governanceRoleOf(roleId))) return null;
+  const profile = project.governanceRoleProfile;
+  if ((context === undefined || profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE)
+    && (roleId === "su" || governanceRoleOf(roleId, profile))) return null;
   const store = createProjectTrunkStore(project.projectRoot);
   const manifest = context === undefined ? await store.readManifest() : undefined;
   if (manifest && !manifest.ok) {
@@ -93,6 +98,12 @@ export type {
 } from "../../common/门禁引擎/role-tool-registry.ts";
 
 export async function resolveRole(roleId: string, project: ProjectConfig): Promise<ResolvedRole> {
+  const profile = project.governanceRoleProfile;
+  const blocked = executionContractRoleBlock(roleId, profile);
+  if (blocked) throw new Error(blocked);
+  if (profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE) {
+    project = { ...project, governanceModel: "trio" };
+  }
   const frozen = await resolveRoleDocumentContext(roleId, project);
   if (frozen) return { id: roleId, kind: "project", cardText: frozen.cardText, boundary: frozen.boundary,
     boundarySource: frozen.boundary.boundarySource, location: frozen.location, ...parseRoleGroupMetadata(frozen.cardText) };
@@ -105,7 +116,7 @@ export async function resolveRole(roleId: string, project: ProjectConfig): Promi
   }
 
   // 保留 id：三权角色与 su 一律不采用项目 `roles` 映射（防项目角色遮蔽治理角色；评审 §5.4）。
-  const reserved = isBuiltInGovernanceRoleId(roleId);
+  const reserved = isBuiltInGovernanceRoleId(roleId, profile);
   const loc = !reserved && project.roles ? project.roles[roleId] : undefined;
 
   // 归档角色 fail-closed 拒绝（客户 2026-10-14 约定）：角色边界文件顶层 `archived: true` ⇒ 该角色为
@@ -127,7 +138,10 @@ export async function resolveRole(roleId: string, project: ProjectConfig): Promi
   }
 
   const kind: RoleKind = loc ? "project" : "built-in-governance";
-  const spec = governanceRoleOf(roleId);
+  const spec = governanceRoleOf(roleId, profile);
+  if (profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE && !loc && !spec) {
+    throw new Error(`角色 ${roleId} 未登记，不可开启`);
+  }
 
   let cardText = "";
   let groupMetadata: RoleGroupMetadata = {};
@@ -208,6 +222,7 @@ export interface ProjectListing {
   /** 治理模型（评审 §5.4/§5.5）：`listProject` **恒返回**该字段；类型上可选只为让其他角色
    *  在 W3 前构造的测试夹具保持可编译——消费方读取时 `?? "single"` 即旧行为。 */
   governanceModel?: GovernanceModel;
+  governanceRoleProfile?: GovernanceRoleProfile;
   /** 加法（治理权力矩阵 C1a）：结构化跳过原因；不携带 cardText 或部分能力字段。 */
   issues?: ProjectRoleIssue[];
   /** 加法（治理权力矩阵 C1a）：角色目录事实；`error` 是枚举失败的**唯一**结构化载体（G-4）。 */
@@ -242,7 +257,8 @@ export function resolveGovernanceRole(
   listing: ProjectListing,
   opts: { function?: GovernanceFunction; roleId?: string } = {},
 ): ResolvedGovernanceRole {
-  const model = listing.governanceModel ?? "single";
+  const profile = listing.governanceRoleProfile;
+  const model = profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE ? "trio" : listing.governanceModel ?? "single";
   const explicitId = opts.roleId;
   const explicitFunction = opts.function;
 
@@ -259,14 +275,15 @@ export function resolveGovernanceRole(
   }
 
   // trio
-  const trioRoleList = BUILT_IN_GOVERNANCE_ROLES.map((s) => s.id).join("/");
+  const roles = builtInGovernanceRolesFor(profile);
+  const trioRoleList = roles.map((s) => profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE ? s.displayName : s.id).join("/");
   if (explicitId !== undefined) {
     if (explicitId === BUILT_IN_GOVERNANCE_ROLE_ID) {
       throw new Error(
         `su 已归档（当前为三权治理模型），不可开启；请选择 ${trioRoleList}`,
       );
     }
-    const spec = governanceRoleOf(explicitId);
+    const spec = governanceRoleOf(explicitId, profile);
     if (spec === undefined) {
       throw new Error(
         `三权治理模型下角色 ${explicitId} 不是内置治理角色；可用：${trioRoleList}`,
@@ -280,10 +297,10 @@ export function resolveGovernanceRole(
     return { roleId: spec.id, function: spec.function, model };
   }
 
-  const fn: GovernanceFunction = explicitFunction ?? "proposal";
-  const spec = BUILT_IN_GOVERNANCE_ROLES.find((s) => s.function === fn);
+  const fn: GovernanceFunction = explicitFunction ?? (profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE ? "chief" : "proposal");
+  const spec = roles.find((s) => s.function === fn);
   if (spec === undefined) {
-    throw new Error(`未知治理职能：${fn}（可用：${BUILT_IN_GOVERNANCE_ROLES.map((s) => s.function).join("/")}）`);
+    throw new Error(`未知治理职能：${fn}（可用：${roles.map((s) => s.function).join("/")}）`);
   }
   return { roleId: spec.id, function: spec.function, model };
 }
@@ -338,7 +355,7 @@ async function firstExistingFile(dirAbs: string, names: string[]): Promise<strin
  *   不存在/不可读 ⇒ 按旧规则。不按 `docs/proposals|nominations|flows` 等产物猜模型。
  * - 结果含 `primaryRoleId` 与 `governanceModel`：桌面据此设主入口/模型提示，**渲染侧不硬编码 id**。
  */
-export async function listProject(projectRoot: string): Promise<ProjectListing> {
+export async function listProject(projectRoot: string, profile?: GovernanceRoleProfile): Promise<ProjectListing> {
   const projAbs = projectRoot;
 
   // 项目根：存在性、类型、可读性
@@ -394,7 +411,10 @@ export async function listProject(projectRoot: string): Promise<ProjectListing> 
       // 保留 id（评审 §5.4）：内置治理角色 id 不得被项目角色目录遮蔽。跳过并警告——
       // 警告文案是跨角色可断言契约的一部分（不静默丢弃）。`liaison` 是批次 D 退休的旧内置 id：
       // 不再是内置角色/别名，但其历史目录仍按保留 id 跳过，避免旧目录被误枚举为项目角色。
-      if (isBuiltInGovernanceRoleId(roleId) || roleId === "liaison") {
+      const reserved = profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE
+        ? isRetiredGovernanceRoleId(roleId) || isBuiltInGovernanceRoleId(roleId.toLowerCase(), profile)
+        : isBuiltInGovernanceRoleId(roleId) || roleId === "liaison";
+      if (reserved) {
         const message = `${relDir}：与内置治理角色 id 冲突，已跳过`;
         warnings.push(message);
         issues.push({ relDir, roleId, code: "reserved-id-conflict", message });
@@ -479,7 +499,9 @@ export async function listProject(projectRoot: string): Promise<ProjectListing> 
   // 也无任何角色目录** → 新空项目 trio；其余旧项目 single（不按产物目录猜模型）。
   const read = await readGovernanceModel(projAbs);
   let governanceModel: GovernanceModel;
-  if (read.state === "explicit") {
+  if (profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE) {
+    governanceModel = "trio";
+  } else if (read.state === "explicit") {
     governanceModel = read.model;
   } else if (read.state === "unreadable") {
     governanceModel = "single";
@@ -502,7 +524,7 @@ export async function listProject(projectRoot: string): Promise<ProjectListing> 
   //  （chief 首位 = 默认主入口；旧 liaison 不枚举，仅按只读别名可寻址，D 删除）。
   const builtIns: ProjectRoleSummary[] =
     governanceModel === "trio"
-      ? BUILT_IN_GOVERNANCE_ROLES.map((spec) => ({
+      ? builtInGovernanceRolesFor(profile).map((spec) => ({
           roleId: spec.id,
           displayName: spec.displayName,
           cardPath: "",
@@ -553,6 +575,7 @@ export async function listProject(projectRoot: string): Promise<ProjectListing> 
     hasRoles,
     primaryRoleId,
     governanceModel,
+    ...(profile === undefined ? {} : { governanceRoleProfile: profile }),
     issues,
     roleDirectories: {
       found: foundRoots.length > 0,

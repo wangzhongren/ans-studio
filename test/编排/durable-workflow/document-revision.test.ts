@@ -30,7 +30,8 @@ const newCriteria = oldCriteria.replace('Steer the racing car', 'Steer throughou
 
 async function seeded(t: TestContext, optedIn: boolean | 'audit' = false) {
   const { project, definitions, dataDir, cleanup } = await fixture(t);
-  if (optedIn === 'audit') await writeFile(join(definitions, 'path-a.yaml'), await readFile(new URL('../../../docs/workflows/path-a.yaml', import.meta.url)));
+  const auditPreset = optedIn === 'audit' ? await readFile(new URL('../../../docs/workflows/path-a.yaml', import.meta.url), 'utf8') : undefined;
+  if (auditPreset) await writeFile(join(definitions, 'path-a.yaml'), auditPreset);
   else if (optedIn) await pinPathAV8(definitions);
   else await pinPathAV7(definitions);
   const evidenceCollectorRoleId = optedIn === 'audit' ? 'acceptance-evidence-collector' : undefined;
@@ -66,7 +67,7 @@ async function seeded(t: TestContext, optedIn: boolean | 'audit' = false) {
   cleanup.push(() => service.close());
   const source = 'project';
   const selected = unwrap(await service.validateDefinition(project, 'path-a', { source }));
-  assert.equal(selected.version, evidenceCollectorRoleId ? 9 : optedIn ? 8 : 7);
+  assert.equal(selected.version, auditPreset ? unwrap(parseDefinition(auditPreset)).version : optedIn ? 8 : 7);
   const text = 'Develop a 3D racing game.';
   const proposed = unwrap(await service.proposeWorkflowStart({ projectRoot: project, definitionId: 'path-a', source,
     reason: 'New build', expectedDigest: selected.digest,
@@ -155,7 +156,7 @@ test('revision enables only as an accepted A11 step key and preserves v5 and v6 
   assert.equal(Object.hasOwn(earlier.steps.implement!, 'documentRevision'), false);
 });
 
-for (const optedIn of [false, true, 'audit'] as const) test(`an approved immutable ${optedIn === 'audit' ? 'v9 evidence roster' : optedIn ? 'v8 routed' : 'legacy'} proposal revision reopens the original A11`, async t => {
+for (const optedIn of [false, true, 'audit'] as const) test(`an approved immutable ${optedIn === 'audit' ? 'current evidence roster' : optedIn ? 'v8 routed' : 'legacy'} proposal revision reopens the original A11`, async t => {
   const f = await seeded(t, optedIn);
   let service = f.service;
   assert.equal(service.lookup(f.ref)?.documentRevisionEnabled, true);
@@ -183,6 +184,8 @@ for (const optedIn of [false, true, 'audit'] as const) test(`an approved immutab
   assert.equal(service.claimEffect(f.ref, { ...f.addr, kind: 'task-write', key: 'bypass', task: revision.task,
     expected: { paths: [revisedProposal] } }).ok, false);
   f.claim(revision.task, 'model:' + revision.task.taskId, 'planner-turn');
+  assert.equal(service.claimEffect(f.ref, { ...f.addr, kind: 'model-send', key: 'model:revision-format-retry:' + revision.id, task: revision.task,
+    expected: { roleId: revision.roleId, runtime: 'claude', revisionFormatRetryOf: 'planner-turn' } }).ok, false);
   const submission = { revisionId: revision.id, content: newProposal,
     source: { roleId: 'rapporteur', originId: 'planner-turn', parentTaskId: revision.task.taskId } };
   assert.equal((await service.submitDocumentRevision(f.ref, submission, () => false)).ok, false);

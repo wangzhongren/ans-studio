@@ -223,6 +223,38 @@ test("taskGitScopeError：无 scope/坏 taskId/坏 workflowId/非任务分支/�
   assert.equal(taskGitScopeError(scope({ paths: ["docs/audit/x.jsonl"] })), TASK_GIT_CODES.scopeGovernancePath);
 });
 
+test("执行契约的隔离分支需要已校验工作区租约及精确分支形状", () => {
+  const prefix = "ans/contract-worker/";
+  const branch = prefix + "a".repeat(64);
+  const worktree = scope({ branch, executionContractWorktree: true });
+  for (const argv of [add("src/impl/a.ts"), commit("Fix an approved work item")]) {
+    const allowed = classifyShellDetailed(argv, rules, { taskGitScope: worktree });
+    assert.equal(allowed.decision, "allow");
+    assert.equal(allowed.taskGit?.branch, branch);
+    assert.equal(guard(argv, { taskGitScope: worktree }).decision.kind, "pass");
+    for (const invalid of [
+      scope({ branch }),
+      { ...worktree, executionContractWorktree: false },
+      { ...worktree, executionContractWorktree: "true" },
+      { ...worktree, branch: TASK_BRANCH },
+      { ...worktree, branch: "main" },
+      { ...worktree, branch: prefix + "a".repeat(63) },
+      { ...worktree, branch: prefix + "a".repeat(65) },
+      { ...worktree, branch: prefix + "A".repeat(64) },
+      { ...worktree, branch: branch + "/more" },
+      { ...worktree, branch: branch + "\n" },
+    ]) {
+      assert.equal(taskGitScopeError(invalid), TASK_GIT_CODES.scopeInvalid);
+      assert.equal(matchTaskGit(argv, invalid), undefined);
+    }
+  }
+  assert.equal(classifyShellDetailed(add("other/file.ts"), rules, { taskGitScope: worktree }).code, TASK_GIT_CODES.pathOutsideWriteSet);
+  assert.equal(classifyShellDetailed(add(".ans/state/file.json"), rules, { taskGitScope: worktree }).code, TASK_GIT_CODES.pathGovernance);
+  assert.equal(classifyShellDetailed(["git", "commit", "--amend", "-m", "forbidden"], rules,
+    { taskGitScope: worktree }).code, TASK_GIT_CODES.commitArgumentForbidden);
+  assert.equal(classifyShellDetailed(["git", "push"], rules, { taskGitScope: worktree }).code, TASK_GIT_CODES.commandNotOrdinary);
+});
+
 // ===========================================================================
 // 5) 分类器整合：无 scope ⇒ 写 Git 一律拒（fail-closed）
 // ===========================================================================

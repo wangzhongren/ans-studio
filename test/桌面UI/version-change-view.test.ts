@@ -397,13 +397,13 @@ test("无 drift：渲染源码（去注释）无 drift/漂移 字面量（仅 no
   }
 });
 
-test("会话头：无旧 run-change 按钮；有「版本变更」+「主干升级」；无重构入口", () => {
+test("会话头没有旧 run-change、Git 版本变更、主干升级及重构入口", () => {
   const code = codeOnly(read("app/renderer/src/shell/ChatHeader.tsx"));
   assert.equal(code.includes('id="run-change"'), false);
   assert.equal(code.includes("requestRunChange"), false);
   assert.equal(code.includes("runChangeButtonView"), false);
-  assert.equal(code.includes('id="version-change"'), true);
-  assert.equal(code.includes('id="trunk-upgrade"'), true);
+  assert.equal(code.includes('id="version-change"'), false);
+  assert.equal(code.includes('id="trunk-upgrade"'), false);
   assert.equal(code.includes("ui.refactor.entry"), false);
 });
 

@@ -24,6 +24,7 @@ import type {
   GovernanceCardKind,
   GovernanceFunction,
   GovernanceRoleSpec,
+  GovernanceRoleProfile,
   RoleCardSpec,
   RoleContextInput,
   RoleContextSection,
@@ -39,6 +40,7 @@ import type {
   RoleToolPolicy,
   TrustedToolPolicyInput,
 } from "../../src/model/role.ts";
+import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE } from "../../src/model/role.ts";
 import {
   BUILT_IN_GOVERNANCE_ROLES,
   builtInRoleModuleOf,
@@ -136,6 +138,7 @@ type _ToolIdSet = Assert<
     | "requestStableWrite"
     | "decidePendingRequest"
     | "requestWorkflowStart"
+    | "submitExecutionContract"
   >
 >;
 type _ToolNameSet = Assert<
@@ -156,6 +159,7 @@ type _ToolNameSet = Assert<
     | "request_stable_write"
     | "decide_pending_request"
     | "request_workflow_start"
+    | "submit_execution_contract"
   >
 >;
 type _ToolPolicyTools = Assert<Equal<RoleToolPolicy["tools"], readonly RoleToolId[]>>;
@@ -194,7 +198,10 @@ type _ReasonShape = Assert<
 
 // —— 纯数据输入：只携带宿主可信事实，不携带权限/文案 —— //
 
-type _ToolInputFacts = Assert<Equal<TrustedToolPolicyInput, { readonly governanceModel: "single" | "trio" }>>;
+type _ToolInputFacts = Assert<Equal<TrustedToolPolicyInput, {
+  readonly governanceModel: "single" | "trio";
+  readonly governanceRoleProfile?: GovernanceRoleProfile;
+}>>;
 // T3「两条固定工作流路径」B0（v1.3 §3.1/§3.2/§3.4；接口评审项 DispatchMatrixMode/RoleDispatchPurpose/
 // RoleDispatchPolicyInput.matrix/context({matrix})）：shape 扩展为**可选**字段——缺省 legacy-v1 /
 // production，旧调用点逐字兼容；两闭集逐字断言于此，防止后续就地扩值或改缺省口径。
@@ -206,6 +213,7 @@ type _DispatchInputFacts = Assert<
   Equal<
     RoleDispatchPolicyInput,
     {
+      readonly governanceRoleProfile?: GovernanceRoleProfile;
       readonly sourceRoleId?: string;
       readonly targetRoleId: string;
       readonly targetKind: "project" | "built-in-governance";
@@ -220,6 +228,7 @@ type _ContextInputFacts = Assert<
     RoleContextInput,
     {
       readonly governanceModel: "single" | "trio";
+      readonly governanceRoleProfile?: GovernanceRoleProfile;
       readonly facts?: Readonly<Record<string, unknown>>;
       readonly matrix?: DispatchMatrixMode;
     }
@@ -755,7 +764,7 @@ const EXPECTED_ROLE_TOOL_TABLE = [
 
 test("D1：14 项 id→name→允许角色与 E0.2 §3.1 表逐项一致", () => {
   assert.equal(EXPECTED_ROLE_TOOL_TABLE.length, 14);
-  assert.equal(ROLE_TOOL_CATALOG.length, 15);
+  assert.equal(ROLE_TOOL_CATALOG.length, 16);
   for (let index = 0; index < EXPECTED_ROLE_TOOL_TABLE.length; index += 1) {
     const expected = EXPECTED_ROLE_TOOL_TABLE[index];
     const actual = ROLE_TOOL_CATALOG[index];
@@ -767,8 +776,8 @@ test("D1：14 项 id→name→允许角色与 E0.2 §3.1 表逐项一致", () =>
     assert.equal(actual.chiefIndependentDecisionOnly === true, expectedIndependent);
     assert.equal(roleToolCatalogEntryOf(expected.id)?.name, expected.name);
   }
-  assert.equal(new Set(ROLE_TOOL_CATALOG.map((entry) => entry.id)).size, 15);
-  assert.equal(new Set(ROLE_TOOL_CATALOG.map((entry) => entry.name)).size, 15);
+  assert.equal(new Set(ROLE_TOOL_CATALOG.map((entry) => entry.id)).size, 16);
+  assert.equal(new Set(ROLE_TOOL_CATALOG.map((entry) => entry.name)).size, 16);
   // 未知/错形 id 不猜、不兜底（snake_case 运行时名不能当 id 用）。
   assert.equal(roleToolCatalogEntryOf("dispatch_task"), undefined);
   assert.equal(roleToolCatalogEntryOf("decide_pending_request"), undefined);
@@ -791,6 +800,30 @@ test("幕僚启动 v1.1：第 15 项只允许 chief 声明", () => {
     assert.deepEqual(denied.tools, []);
     assert.deepEqual(denied.reasons.map((reason) => reason.code), ["role-tool-not-allowed"]);
   }
+});
+
+test("执行契约工具只由 Planner 声明，退役角色和人工派发工具不再装配", () => {
+  const profile = EXECUTION_CONTRACT_GOVERNANCE_PROFILE;
+  const binding = { id: "submitExecutionContract", name: "submit_execution_contract" } as const;
+  assert.deepEqual(roleToolCatalogEntryOf(binding.id), { ...binding, allowedRoleIds: ["chief"] });
+  assert.deepEqual(validateRoleToolDeclaration("chief", [binding.id], profile), {
+    allow: true,
+    tools: [binding],
+    reasons: [],
+  });
+  assert.equal(validateRoleToolDeclaration("chief", [binding.id]).allow, false);
+  for (const roleId of ["convener", "verifier", "product", "rapporteur", "nominator", "worker"]) {
+    assert.equal(validateRoleToolDeclaration(roleId, [binding.id], profile).allow, false);
+  }
+  for (const roleId of ["product", "rapporteur", "nominator", "liaison", "su"]) {
+    assert.equal(validateRoleToolDeclaration(roleId, [], profile).allow, false);
+  }
+  for (const id of ["redispatchTask", "closeCreatedTask", "terminateRoleRun"]) {
+    assert.equal(validateRoleToolDeclaration("chief", [binding.id, id], profile).allow, false);
+  }
+  assert.equal(validateRoleToolDeclaration("convener", ["closeCreatedTask", "requestRequirementChange"], profile).allow, true);
+  assert.equal(validateRoleToolDeclaration("convener", ["completeTeamPlan"], profile).allow, false);
+  assert.equal(validateRoleToolDeclaration("nominator", ["activateRoleDocuments"], profile).allow, false);
 });
 
 test("D1：允许角色表正例——每个允许角色声明其工具均整单放行且映射正确", () => {

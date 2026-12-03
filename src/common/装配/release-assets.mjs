@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { directDeliverySources } from './direct-delivery-package.mjs';
 import { SOURCE_REF, SOURCE_SHA } from './release-policy.mjs';
 const assets = path.resolve(process.argv[2] ?? 'release-assets');
 const provenanceRoot = path.resolve(process.argv[3] ?? 'release-provenance');
@@ -11,17 +12,17 @@ const sourceRef = process.env.SOURCE_REF ?? SOURCE_REF;
 const exactRelease = sourceRef === 'v2.2.0';
 if (!exactRelease && sourceRef !== SOURCE_REF) throw new Error(`Unsupported release source ${sourceRef}`);
 const expectedVersion = sourceRef.slice(1);
-const digest = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const commit = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
 const expectedSha = exactRelease ? process.env.RELEASE_SOURCE_SHA : SOURCE_SHA;
 const git = (...args) => execFileSync('git', args, { maxBuffer: 32 * 1024 * 1024 });
-let expectedTree, expectedLock;
+let expectedTree, expectedLock, expectedDirectSources;
 if (exactRelease) {
   if (!commit(expectedSha) || expectedSha !== process.env.GITHUB_SHA || git('rev-parse', 'HEAD').toString().trim() !== expectedSha) {
     throw new Error('Expected release SHA, workflow SHA and collection checkout must match');
   }
   expectedTree = git('rev-parse', `${expectedSha}^{tree}`).toString().trim();
   expectedLock = hash(git('show', `${expectedSha}:package-lock.json`));
+  expectedDirectSources = Object.fromEntries(directDeliverySources.map(file => [file, hash(git('show', `${expectedSha}:${file}`))]));
 }
 const names = await readdir(assets);
 const manifestNames = names.filter(name => /^manifest-.*\.json$/.test(name));
@@ -43,7 +44,7 @@ for (const name of manifestNames) {
   if (!m.smoke?.checks || ['entry','rootMounted','driver','csp','cspViolations','dom','preload','ipc','importDisabled','missingConfiguration','settingsEntryDisabled','envPathMatches','console','load'].some(key => m.smoke.checks[key] !== true)) throw new Error(`Incomplete UI checks: ${target}`);
   if (!m.smoke?.ok || !m.smoke.isPackaged || m.smoke.arch !== m.arch || m.smoke.platform !== m.platform || m.process?.code !== 0) throw new Error(`Packaged smoke not verified: ${target}`);
   if (!m.nativeDependencies?.sdkImports?.includes('PACKAGED_SDK_IMPORTS_OK') || !m.nativeDependencies.codexVersion?.includes('0.162.1') || !m.nativeDependencies.claudeVersion) throw new Error(`Native dependencies not verified: ${target}`);
-  if (exactRelease) verifyBundledWorkflow(m, target);
+  if (exactRelease) verifyPackagedDelivery(m, target);
   if (canonical && ['sourceRef','sourceSha','overlaySha','actualTree','lockSha256','overlayPatchSha256','builder'].some(key => canonical[key] !== m[key])) throw new Error('Cross-platform build provenance differs');
   canonical ??= m;
   const artifact = m.artifact;
@@ -79,23 +80,19 @@ await writeFile(path.join(assets, 'release-provenance.json'), JSON.stringify(pro
 await writeFile(path.join(assets, 'SHA256SUMS-overlay.txt'), `${hash(patchBytes)}  overlay.patch\n${hash(await readFile(path.join(assets, 'release-provenance.json')))}  release-provenance.json\n`);
 console.log('RELEASE_ASSET_SET_VERIFIED darwin-arm64 darwin-x64 win32-x64');
 
-function verifyBundledWorkflow(manifest, target) {
-  const actual = manifest.bundled;
-  const win = manifest.platform === 'win32';
-  const proved = (result, minimum) => Number.isSafeInteger(result?.passed) && result.passed >= minimum &&
-    result.skipped === 0 && digest(result.logSha256);
-  if (actual?.daprVersion !== '1.19.1' || actual.target !== `${win ? 'win' : 'mac'}-${manifest.arch}` ||
-    !digest(actual.license) || !proved(actual.host, 3) || (win && !proved(actual.desktop, 6))) {
-    throw new Error(`Missing executable-level Dapr test evidence: ${target}`);
+function verifyPackagedDelivery(manifest, target) {
+  const claude = manifest.nativeDependencies?.claudeNative;
+  if (claude?.packageName !== `@anthropic-ai/claude-agent-sdk-${target}` ||
+    typeof claude.packageVersion !== 'string' || !claude.packageVersion || claude.cliVersion !== manifest.nativeDependencies.claudeVersion) {
+    throw new Error(`Missing packaged Claude native CLI evidence: ${target}`);
   }
-  for (const name of ['daprd', 'scheduler']) {
-    const entry = actual.files?.[name];
-    if (entry?.file !== `${name}${win ? '.exe' : ''}` || !Number.isSafeInteger(entry.bytes) || entry.bytes <= 0 || !digest(entry.sha256)) {
-      throw new Error(`Missing bundled ${name} evidence: ${target}`);
-    }
+  const actual = manifest.directDelivery;
+  if (actual?.runtimeAssetsAbsent !== true || actual.workflowSdkAbsent !== true || actual.workflowPresetsAbsent !== true ||
+    actual.runtime?.desktopInterfaceLoaded !== true || actual.runtime.sqliteReady !== true ||
+    actual.runtime.bundledSyntaxCheck !== true || actual.runtime.preloadDirectOnly !== true || actual.runtime.claudeSdkInitialized !== true) {
+    throw new Error(`Missing packaged direct-delivery evidence: ${target}`);
   }
-  for (const file of ['path-a.yaml', 'path-b.yaml', 'read-only-example.yaml']) {
-    const source = git('show', `${expectedSha}:docs/workflows/${file}`);
-    if (actual.workflows?.[file] !== hash(source)) throw new Error(`Workflow source identity differs: ${target}/${file}`);
+  for (const [file, expected] of Object.entries(expectedDirectSources)) {
+    if (actual.sourceSha256?.[file] !== expected) throw new Error(`Direct-delivery source identity differs: ${target}/${file}`);
   }
 }

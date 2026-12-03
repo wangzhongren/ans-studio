@@ -17,6 +17,7 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { app, BrowserWindow, dialog, ipcMain, Menu, net, powerMonitor, shell } from "electron";
+import type { IpcMainInvokeEvent } from "electron";
 
 import { createDesktopInterface, createShellJudgeSwitch, createDecisionDelegationSwitch, createShellSessionPauseState, isShellJudgeIpcSender, registerPreferencesIpc, type DesktopInterface } from "./desktop/interface.ts";
 import { resolveNativeProjectDirectory } from "./desktop/project.ts";
@@ -50,7 +51,7 @@ import {
 // 客户交互通道（A-5，2026-10-12）：su 的 request_confirmation / request_choice 经它摆到聊天流里的交互卡
 // 并取回客户裁决（per-window pending Map + **按请求快照校验回包**——渲染进程输入不可信）。
 import { createCustomerInputChannel, type AutoReworkCallbackInfo } from "./desktop/customer-input.ts";
-import { DesktopDurableWorkflow, durableFailure } from "./desktop/durable-workflow.ts";
+import { DesktopDirectDelivery } from "./desktop/direct-delivery.ts";
 // 客户授权平面（C1，2026-11-03）：主进程侧指令控制器——每项目 B1 Pipeline 公共句柄、确认面板、
 // 指令 IPC 与 `directivesEnabled` 能力位；系统行复用既有 delivery-note（A3 文案）。
 import { createDirectiveInputController } from "./desktop/directive-input.ts";
@@ -89,7 +90,7 @@ if (smokeRequest) {
   app.setPath("userData", smokeRequest.userDataPath);
 }
 let desktopEnvPath: string | undefined;
-let durableWorkflow: DesktopDurableWorkflow | undefined;
+let directDelivery: DesktopDirectDelivery | undefined;
 // i18n B0（2026-10-23）：启动早期读取偏好后设置；默认 zh-CN（读不到/损坏时保持默认，不阻塞启动）。
 // main.ts 与 Interface 共享同一 translator 实例——窗口标题、对话框、启动错误框与 IPC 错误文案同一 locale。
 const mainI18n = createMainI18n();
@@ -307,6 +308,8 @@ async function pushSessionHistories(win: BrowserWindow, projectRoot: string, rol
 
 function registerIpc(win: BrowserWindow): void {
   const registerHandler = createWindowIpcRegistrar(win, ipcMain, mainDiagnostic);
+  const isCurrentMainFrame = (event: IpcMainInvokeEvent) => !win.isDestroyed() && event.sender === win.webContents
+    && event.senderFrame !== null && event.senderFrame === win.webContents.mainFrame;
   let showingFailure = false;
   const showFailure = (): void => {
     if (showingFailure || win.isDestroyed()) return;
@@ -811,7 +814,7 @@ function registerIpc(win: BrowserWindow): void {
   if (!preferencesPath) throw new Error("语言偏好路径尚未初始化。");
   const desktop = createDesktopInterface({
     envFilePath: desktopEnvPath,
-    durableWorkflow,
+    directDelivery,
     // P2（2026-10-30）：网络状态门经运行时选项透传（Service → Provider → 适配器 deadline 暂停/恢复）；
     // 同一实例经 Interface 交给 SessionManager（离线队列保留、恢复继续）。
     runtimeOptions: { networkGate: networkMonitor.gate },
@@ -834,13 +837,6 @@ function registerIpc(win: BrowserWindow): void {
       const selectedRoot = result.filePaths[0];
       return result.canceled || !selectedRoot ? null : resolveNativeProjectDirectory(selectedRoot);
     },
-    pickWorkflowDefinition: async () => {
-      const result = await dialog.showOpenDialog(win, {
-        properties: ["openFile"],
-        filters: [{ name: "YAML", extensions: ["yaml", "yml"] }],
-      });
-      return result.canceled ? null : result.filePaths[0] ?? null;
-    },
     emitEvent,
     // L-1 + 状态准确性 + 右栏「待办 / 队列」（2026-10-12 追加）：真实状态快照（busy × 队列[结构化] × 进行中，
     // 变化时）原样透传渲染侧——徽标「工作中 · N 待办」、队列行与右栏待办组都只信它（同一通道，不造第二套）。
@@ -860,10 +856,6 @@ function registerIpc(win: BrowserWindow): void {
     // 客户交互通道（A-5）：仅内置治理角色（su）会话消费（见 session.ts 的注入判据）。
     customerInput: customerChannel.customerInput,
     hasPendingProjectCard: projectRoot => customerChannel.hasPendingProjectCard(projectRoot),
-    // 2026-11-04 trunk-amendment-model D1：`trunk:state` 单一状态源推送（主→渲；事件去抖在 Interface）。
-    emitTrunkState: (payload) => {
-      if (!win.isDestroyed()) win.webContents.send("trunk:state", payload);
-    },
     // G-2/W1：三通道（su 交互卡 / shell 卡 / 恢复卡）按角色挂起数**合并视图**——看护静默谓词与
     // 「正确等待不报」排除用（缺省 ⇒ 恒 0「无待确认」；本应用内恒提供）。
     watchdogPendingSnapshot: () => {
@@ -911,17 +903,6 @@ function registerIpc(win: BrowserWindow): void {
     },
   });
   iface = desktop;
-  // 2026-11-04 trunk-amendment-model D1：`trunk:state` 推送助手（项目导入/会话打开时主动推一次；
-  // 事件驱动的去抖推送在 Interface 内）。失败只诊断，不阻塞导入/开会话。
-  const pushTrunkState = (projectRoot: string): void => {
-    if (projectRoot.trim() === "") return;
-    void desktop
-      .getTrunkState({ projectRoot })
-      .then((reply) => {
-        if (reply.ok && !win.isDestroyed()) win.webContents.send("trunk:state", reply.payload);
-      })
-      .catch((error) => mainDiagnostic.error("trunk-state.push.failed", error));
-  };
   // P2：monitor 在 Interface 就绪后启动（首采样定初始状态；离线时经 applyNetworkState 立即生效）。
   desktopRef = desktop;
   const onPowerSuspend = (): void => networkMonitor.notePower("suspend");
@@ -972,57 +953,27 @@ function registerIpc(win: BrowserWindow): void {
 
   // 交互回包（A-5）：渲染侧提交决定 → 通道按**请求快照**校验（选项 id ⊆ 已发、单选恰一个、类型相符）
   // → 解挂为冻结三态；非法回包不受理（pending 保留，界面可重试失败后修正）。
-  registerHandler("session:operator-response", async (event, input) => {
-    const isMainFrameCurrent = () => !win.isDestroyed() && event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame;
-    const invalid = { ok: false, error: "Invalid customer decision source." };
-    if (!isMainFrameCurrent()) return invalid;
-    const response = input && typeof input === "object" ? input : {};
-    const durable = await customerChannel.respondDurable(response, isMainFrameCurrent);
-    if (durable) return durable;
-    if (!isMainFrameCurrent()) return invalid;
-    const replay = await desktop.replayDurableReleaseDecision(response);
-    return isMainFrameCurrent() ? replay ?? customerChannel.respond(response) : invalid;
-  });
+  registerHandler("session:operator-response", (event, input) => isCurrentMainFrame(event)
+    ? customerChannel.respond(input && typeof input === "object" ? input : {})
+    : { ok: false, error: "请求来源无效。" });
 
-  registerHandler("app:pick-project", () => desktop.pickProject());
-  registerHandler("project:document-read", (_e, input) => desktop.readProjectDocument(input));
-  const workflowSourceError = () => durableFailure("workflow-source-invalid", "Invalid workflow request source.");
-  registerHandler("durable-workflow:list", (event, input) =>
-    event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame ? desktop.listDurableWorkflows(input) : workflowSourceError());
-  registerHandler("durable-workflow:validate", (event, input) =>
-    event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame ? desktop.validateDurableWorkflow(input) : workflowSourceError());
-  registerHandler("durable-workflow:preset-copy", (event, input) =>
-    event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame ? desktop.copyDurableWorkflowPreset(input) : workflowSourceError());
-  registerHandler("durable-workflow:import", (event, input) =>
-    event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame ? desktop.importDurableWorkflow(input) : workflowSourceError());
-  registerHandler("durable-workflow:start", (event, input) =>
-    event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame ? desktop.startDurableWorkflow(input) : workflowSourceError());
-  registerHandler("durable-workflow:start-proposals", (event, input) =>
-    event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame ? desktop.listWorkflowStartProposals(input) : workflowSourceError());
-  registerHandler("durable-workflow:start-proposal-revoke", (event, input) => {
-    const isMainFrameCurrent = () => !win.isDestroyed() && event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame;
-    return isMainFrameCurrent() ? desktop.revokeWorkflowStartProposal(input, isMainFrameCurrent) : workflowSourceError();
-  });
-  registerHandler("durable-workflow:projection", (event, input) =>
-    event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame ? desktop.getDurableWorkflowProjection(input) : workflowSourceError());
-  registerHandler("durable-workflow:delivery-read", (event, input) =>
-    event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame ? desktop.readDurableWorkflowDelivery(input) : workflowSourceError());
-  registerHandler("durable-workflow:delivery-acknowledge", (event, input) =>
-    event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame ? desktop.acknowledgeDurableWorkflowDelivery(input) : workflowSourceError());
-  registerHandler("report:retry-save", (_e, input) => desktop.retryReportSave(input));
+  registerHandler("app:pick-project", (event) => isCurrentMainFrame(event) ? desktop.pickProject() : null);
+  registerHandler("project:document-read", (event, input) => desktop.readProjectDocument(isCurrentMainFrame(event) ? input : undefined));
+  for (const channel of ["directDeliveryStart", "directDeliveryRead", "directDeliveryRetry", "directDeliveryDecide"] as const) {
+    registerHandler(`ans:${channel}`, (event, input) => desktop[channel](input, () => isCurrentMainFrame(event)));
+  }
   registerHandler("report:get-save-state", (_e, input) => desktop.getReportSaveState(input));
-  registerHandler("delivery:retry-history-save", (_e, input) => desktop.retryDeliveryHistorySave(input));
   registerHandler("delivery:get-receipt", (_e, input) => desktop.getDeliveryReceipt(input));
   registerHandler("session:get-persistence", (_e, input) => desktop.getSessionPersistence(input));
   // 导入/重载后按每个角色及 runtime 读取 ANS 回放，推带三元身份的 session:history。
   // 原生上下文是否恢复另由会话 handle 的实际动态状态报告。
   // 防御式：解析失败/目录缺失**不阻断导入**（失败如实提示，不崩、不静默）。
-  registerHandler("app:list-project", async (_e, input: { projectRoot: string }) => {
+  registerHandler("app:list-project", async (event, input: { projectRoot: string }) => {
+    if (!isCurrentMainFrame(event)) throw new Error("请求来源无效。");
     const res = await desktop.listProject(input);
+    if (!isCurrentMainFrame(event)) throw new Error("项目窗口已切换。");
     if (recoveryProjectRoot !== res.projectRoot) recoveryRoleId = null;
     recoveryProjectRoot = res.projectRoot;
-    // 2026-11-04 trunk-amendment-model D1：项目导入即推一次 `trunk:state`（单状态源）。
-    pushTrunkState(res.projectRoot);
     // 客户授权平面（C1）：项目授权来源更新——项目变化时取消旧项目未决面板（不销毁旧运行时），
     // 并以新项目的账本视图重推 `directive:state`（能力位恒 true）。
     directiveInput.setCurrentProject(res.projectRoot);
@@ -1032,64 +983,14 @@ function registerIpc(win: BrowserWindow): void {
     return res;
   });
   // 点角色即开：一次调用直接建立会话（导入项目即授权，无确认框）。
-  registerHandler("session:open", async (_e, input) => {
+  registerHandler("session:open", async (event, input) => {
+    if (!isCurrentMainFrame(event)) return { ok: false, error: "请求来源无效。" };
     const result = await desktop.openSession(input);
     if (result.ok && input.projectRoot === recoveryProjectRoot) { recoveryRoleId = input.roleId; recoveryRuntime = input.runtime; }
-    if (result.ok) pushTrunkState(input.projectRoot);
     return result;
   });
-  // 2026-10-31（run-change 触发缺陷）：显式入口「契约变更 · 重开 run」——把应用自有 run-change 三模式卡
-  // 经统筹/提案/幕僚会话的客户卡通道呈现（无 pinned run/无可呈现会话 ⇒ 如实失败；不代选模式）。
-  registerHandler("run:change-request", (_e, input) => desktop.requestRunChange(input));
-  // —————— 2026-11-04 trunk-amendment-model D1：版本变更/冻结/stable/重构/trunk IPC ——————
-  // 渲→主只读 + 受控确认；**无** `version-change:submit`/`refactor:request`/`stable-write:request`
-  // （F10/F17）。客户批准/拒绝只经 `session:operator-response`（请求快照校验）。
-  registerHandler("version-change:list", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, code: "invalid-sender", error: mainT("main.operator.channelUnavailable") };
-    return desktop.listVersionChanges(input);
-  });
-  registerHandler("version-change:present", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, code: "invalid-sender", error: mainT("main.operator.channelUnavailable") };
-    return desktop.presentVersionChange(input);
-  });
-  registerHandler("stable-write:list", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, code: "invalid-sender", error: mainT("main.operator.channelUnavailable") };
-    return desktop.listStableWrites(input);
-  });
-  registerHandler("refactor:list", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, code: "invalid-sender", error: mainT("main.operator.channelUnavailable") };
-    return desktop.listRefactorRequests(input);
-  });
-  registerHandler("doc-freeze:list", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, code: "invalid-sender", error: mainT("main.operator.channelUnavailable") };
-    return desktop.listDocFreezes(input);
-  });
-  registerHandler("trunk:list", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, code: "invalid-sender", error: mainT("main.operator.channelUnavailable") };
-    return desktop.listTrunks(input);
-  });
-  registerHandler("trunk:upgrade-request", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, code: "invalid-sender", error: mainT("main.operator.channelUnavailable") };
-    return desktop.requestTrunkUpgrade(input);
-  });
-  registerHandler("trunk:upgrade-confirm", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, code: "invalid-sender", error: mainT("main.operator.channelUnavailable") };
-    return desktop.confirmTrunkUpgrade(input);
-  });
-  registerHandler("trunk:refreeze-request", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, code: "invalid-sender", error: mainT("main.operator.channelUnavailable") };
-    return desktop.requestTrunkRefreeze(input);
-  });
-  registerHandler("trunk:abandon-upgrade", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, code: "invalid-sender", error: mainT("main.operator.channelUnavailable") };
-    return desktop.abandonTrunkUpgrade(input);
-  });
-  registerHandler("trunk:recover-request", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, code: "invalid-sender", error: mainT("main.operator.channelUnavailable") };
-    return desktop.requestTrunkRecover(input);
-  });
   registerHandler("session:send", (event, input: Parameters<DesktopInterface["sendSession"]>[0]) => {
-    const isMainFrameCurrent = () => !win.isDestroyed() && event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame;
+    const isMainFrameCurrent = () => isCurrentMainFrame(event);
     return isMainFrameCurrent() ? desktop.sendSession(input, isMainFrameCurrent) : { ok: false, error: "Invalid customer input source." };
   });
   // —————— 客户授权平面（C1，2026-11-03）：渲→主 invoke 三通道（sender 校验同既有模式）——————
@@ -1152,25 +1053,9 @@ function registerIpc(win: BrowserWindow): void {
     if (event.sender !== win.webContents) return desktop.getProjectState({ projectRoot: "" });
     return desktop.getProjectState(input);
   });
-  registerHandler("tasks:restore", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, error: "请求来源无效。" };
-    return desktop.restoreTasks(input);
-  });
   registerHandler("roles:activity-log", (event, input) => {
     if (event.sender !== win.webContents) return { ok: false, error: "请求来源无效。" };
     return desktop.readRoleActivityLog(input);
-  });
-  registerHandler("roles:terminate", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, error: "请求来源无效。" };
-    return desktop.terminateRoleRun(input);
-  });
-  registerHandler("tasks:redispatch", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, error: "请求来源无效。" };
-    return desktop.redispatchTask(input);
-  });
-  registerHandler("tasks:close", (event, input) => {
-    if (event.sender !== win.webContents) return { ok: false, error: "请求来源无效。" };
-    return desktop.closeTask(input);
   });
   // B-1：Markdown 链接外开——渲染进程输入经 Interface 校验（仅 http/https）后交系统浏览器。
   registerHandler("app:open-external", (_e, input) => desktop.openExternal(input));
@@ -1239,12 +1124,7 @@ app.whenReady().then(async () => {
   // Resolve once after Electron initialization; package resources are never the settings write target.
   const userDataPath = app.getPath("userData");
   if (app.isPackaged) await fs.promises.mkdir(userDataPath, { recursive: true, mode: 0o700 });
-  durableWorkflow = new DesktopDurableWorkflow({
-    userDataRoot: path.join(userDataPath, "ans", "durable-workflow"),
-    resourceRoot: app.isPackaged ? process.resourcesPath : app.getAppPath(),
-    presetRoot: app.getAppPath(),
-  });
-  void durableWorkflow.resume().catch(error => mainDiagnostic.error("workflow.recovery.failed", error));
+  directDelivery = new DesktopDirectDelivery({ root: path.join(userDataPath, "ans", "direct-delivery") });
   // i18n B0（2026-10-23）：建窗前**尽早**读取应用级语言偏好（`<userData>/ans/preferences.json`）。
   // 缺失 ⇒ zh-CN 且**不写文件**；损坏/不可读/非法 locale/未知 version ⇒ zh-CN + 稳定诊断，不阻塞启动。
   preferencesPath = preferencesFilePath(userDataPath);
@@ -1336,7 +1216,7 @@ app.on("before-quit", (event) => {
   if (closingApplication) return;
   closingApplication = true;
   mainDiagnostic.record("app.quit");
-  void Promise.resolve(durableWorkflow?.close()).catch(error => mainDiagnostic.error("workflow.shutdown.failed", error))
+  void Promise.resolve(directDelivery?.close()).catch(error => mainDiagnostic.error("delivery.shutdown.failed", error))
     .then(() => flushDiagnostics()).then(() => disposeDiagnostics()).finally(() => {
     diagnosticsFlushed = true;
     app.quit();

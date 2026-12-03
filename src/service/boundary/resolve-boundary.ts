@@ -3,10 +3,10 @@
 // 项目覆盖（若已接受）优先，否则内置；返回 boundarySource 与 acceptance。
 
 import type { BoundarySection1 } from "../../model/boundary.ts";
-import type { ProjectConfig } from "../../model/role.ts";
+import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE, type ProjectConfig } from "../../model/role.ts";
 import { resolveBoundarySection, frozenSnapshotBoundary, selectRoleDocumentEvidence } from "../../common/门禁引擎/boundary-core.ts";
 import { createProjectTrunkStore } from "../../provider/trunk/public/trunk-store.ts";
-import { governanceRoleOf as builtInSpec } from "../../common/门禁引擎/governance-roles.ts";
+import { executionContractRoleBlock, governanceRoleOf as builtInSpec } from "../../common/门禁引擎/governance-roles.ts";
 import { refreshVersionedDocFreezeSnapshot as readFreezeSnapshot, type VersionedDocFreezeSnapshot,
   acquireVersionLock, ownsVersionLock, readVersionBaselineState, writeVersionBaselineState, scanVersionedDocuments } from "../../provider/version-change/public/version-change-store.ts";
 import { installVersionedDocFreezeSnapshot, invalidateVersionedDocFreezeSnapshot, normalizeVersionedDocPath, isVersionedDocPath,
@@ -114,7 +114,9 @@ export async function refreshAndInstallVersionedDocFreezeSnapshot(
 /** No Provider capability escapes this Service; common only selects/parses ordinary data. */
 async function resolveRoleDocumentContext(roleId: string, project: ProjectConfig): Promise<ReturnType<typeof frozenSnapshotBoundary> | null> {
   const context = project.documentContext;
-  if (context === undefined && (roleId === "su" || builtInSpec(roleId))) return null;
+  const profile = project.governanceRoleProfile;
+  if ((context === undefined || profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE)
+    && (roleId === "su" || builtInSpec(roleId, profile))) return null;
   const store = createProjectTrunkStore(project.projectRoot);
   const manifest = context === undefined ? await store.readManifest() : undefined;
   if (manifest && !manifest.ok) {
@@ -130,6 +132,9 @@ async function resolveRoleDocumentContext(roleId: string, project: ProjectConfig
 
 export async function resolveBoundary(roleId: string, project: ProjectConfig): Promise<BoundarySection1> {
   try {
+    if (executionContractRoleBlock(roleId, project.governanceRoleProfile)) {
+      return resolveBoundarySection(roleId, project);
+    }
     const frozen = await resolveRoleDocumentContext(roleId, project);
     return frozen ? frozen.boundary : resolveBoundarySection(roleId, project);
   } catch (error) {

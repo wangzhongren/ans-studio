@@ -297,6 +297,79 @@ test("project-state resolves only the sole active frozen declaration in the actu
   }
 });
 
+test("formal recovery binds the native project, main frame, instance and failure before calling the worker", async t => {
+  const { root } = await repository(t);
+  const other = (await repository(t)).root;
+  const canonical = await fs.realpath(root);
+  let selectedRoot = canonical;
+  const ref = { projectId: "original-project", instanceId: "dw-recovery", definitionId: "path-a", definitionVersion: 11,
+    definitionDigest: "b".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const failureFactKey = "evidence-collection-handback-failed:original";
+  const eligible = { failureFactKey, state: "eligible" as const };
+  const projection: DurableProjection = { ref, schema: 2, definitionName: "Path A", projectRoot: canonical,
+    stepId: "blocked", stepName: "Blocked", attempt: 2, pendingFacts: 0, metadata: {},
+    status: "blocked", engine: "healthy", blockedWorkflowRecovery: eligible };
+  const entered = Promise.withResolvers<void>();
+  const proceed = Promise.withResolvers<void>();
+  let calls = 0;
+  let attached = 0;
+  let project = root;
+  let wait = false;
+  const app = new DesktopDurableWorkflow({ userDataRoot: path.join(root, ".ans", "recovery-test"), resourceRoot: root });
+  app.activate = () => { attached++; };
+  app.store = async () => ({
+    projection: async (root: string, instanceId: string) => root === selectedRoot && instanceId === ref.instanceId ? projection : undefined,
+    listProjections: async () => [],
+    recoverBlockedWorkflow: async (actual: typeof ref, fact: string, current: () => boolean) => {
+      calls++;
+      assert.deepEqual([actual, fact], [ref, failureFactKey]);
+      assert.ok(attached);
+      if (wait) {
+        entered.resolve();
+        await proceed.promise;
+      }
+      return current() ? { ok: true, value: { failureFactKey, state: "starting", executionId: "recovered-engine-id" } }
+        : { ok: false, code: "stale-owner", message: "Current window changed." };
+    },
+  }) as unknown as Awaited<ReturnType<DesktopDurableWorkflow["store"]>>;
+  const desktop = createDesktopInterface({ durableWorkflow: app, envFilePath: path.join(root, ".ans", "desktop-test-env"),
+    pickDirectory: async () => project, emitEvent: () => {} });
+  try {
+    const request = { projectRoot: root, projectId: ref.projectId, instanceId: ref.instanceId, failureFactKey };
+    let frame = true;
+    const trusted = () => frame;
+    refused(await desktop.recoverBlockedDurableWorkflow(request, trusted), "workflow-project-unselected");
+    await desktop.pickProject();
+    selectedRoot = (await desktop.listProject({ projectRoot: root })).projectRoot;
+    request.projectRoot = selectedRoot;
+    const instance = accepted(await desktop.getDurableWorkflowProjection(request)).instance;
+    assert.equal(instance?.projectId, ref.projectId);
+    assert.deepEqual(instance?.blockedWorkflowRecovery, eligible);
+    refused(await desktop.recoverBlockedDurableWorkflow({ ...request, projectRoot: other }, trusted), "workflow-project-unselected");
+    refused(await desktop.recoverBlockedDurableWorkflow({ ...request, instanceId: "../other" }, trusted), "workflow-recovery-address-invalid");
+    refused(await desktop.recoverBlockedDurableWorkflow({ ...request, projectId: "different-project" }, trusted), "workflow-recovery-address-stale");
+    refused(await desktop.recoverBlockedDurableWorkflow({ ...request, failureFactKey: "another-fact" }, trusted), "workflow-recovery-address-stale");
+    frame = false;
+    refused(await desktop.recoverBlockedDurableWorkflow(request, trusted), "workflow-source-invalid");
+    assert.deepEqual([calls, attached], [0, 0]);
+    frame = true;
+    assert.deepEqual(accepted(await desktop.recoverBlockedDurableWorkflow(request, trusted)), {
+      failureFactKey, state: "starting", executionId: "recovered-engine-id",
+    });
+    wait = true;
+    const inflight = desktop.recoverBlockedDurableWorkflow(request, trusted);
+    await entered.promise;
+    project = other;
+    await desktop.pickProject();
+    await desktop.listProject({ projectRoot: other });
+    proceed.resolve();
+    refused(await inflight, "workflow-recovery-source-stale");
+    assert.equal(calls, 2);
+  } finally {
+    desktop.disposeProjectDocuments();
+  }
+});
+
 test("a saved delivery is scoped to its selected project and the first open receipt survives reopening", async t => {
   let closeWindow: (() => Promise<void>) | undefined;
   const { root, baselineOid, branch } = await repository(t);

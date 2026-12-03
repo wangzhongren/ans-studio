@@ -87,6 +87,49 @@ test("Dapr host is lazy and can be stopped repeatedly after missing resources", 
   assert.deepEqual(host.status(), { state: "stopped", generation: 0 });
 });
 
+test("native Dapr SQLite bulk reads more than 32766 keys with the usual per-key results", realDapr, async (t) => {
+  const root = await dataRoot();
+  const host = createDaprHost({ userDataRoot: root, resourceRoot: resourceRoot! });
+  t.after(() => host.stop());
+  const { connection } = ready(await host.start());
+  const endpoint = `http://${loopback}:${connection.httpPort}/v1.0/state/workflow-state`;
+  const headers = { "content-type": "application/json", "dapr-api-token": connection.daprApiToken };
+  const put = await fetch(endpoint, {
+    method: "POST", headers, signal: AbortSignal.timeout(10_000), body: JSON.stringify([
+      { key: "present", value: { marker: "first" }, metadata: { ttlInSeconds: "300" } },
+      { key: "another", value: { marker: "last" } },
+      { key: "expired", value: { marker: "old" }, metadata: { ttlInSeconds: "1" } },
+    ]),
+  });
+  assert.equal(put.status, 204, await put.text());
+  await delay(1500);
+
+  type Result = { key: string; data?: { marker: string }; etag?: string; metadata?: Record<string, string> };
+  async function bulk(keys: string[]): Promise<Result[]> {
+    const response = await fetch(`${endpoint}/bulk`, {
+      method: "POST", headers, signal: AbortSignal.timeout(20_000), body: JSON.stringify({ keys }),
+    });
+    const body = await response.text();
+    assert.equal(response.status, 200, body.slice(0, 1000));
+    return JSON.parse(body) as Result[];
+  }
+  const small = await bulk(["present", "expired", "absent", "present", "absent", "another"]);
+  const input = ["present", "expired", "absent", ...Array.from({ length: 32_763 }, (_, index) => `missing-${index}`),
+    "present", "absent", "another"];
+  assert.equal(input.length, 32_769);
+  const large = await bulk(input);
+  assert.equal(large.length, small.length + 32_763);
+  assert.equal(large.filter(({ key }) => key.startsWith("missing-")).length, 32_763);
+  const selected = large.filter(({ key }) => !key.startsWith("missing-"));
+  for (const key of ["present", "another", "expired", "absent"]) {
+    assert.deepEqual(selected.filter((row) => row.key === key), small.filter((row) => row.key === key));
+  }
+  assert.deepEqual(large.find(({ key }) => key === "present")?.data, { marker: "first" });
+  assert.ok(large.find(({ key }) => key === "present")?.etag);
+  assert.deepEqual(large.find(({ key }) => key === "another")?.data, { marker: "last" });
+  assert.equal(large.find(({ key }) => key === "expired")?.data ?? undefined, undefined);
+});
+
 test("native Dapr locks its data, recovers a due Workflow timer after Scheduler loss and preserves a competing listener", realDapr, async (t) => {
   const userDataRoot = await dataRoot();
   const host = createDaprHost({ userDataRoot, resourceRoot: resourceRoot! });

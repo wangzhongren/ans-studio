@@ -2,10 +2,12 @@ import type {
   DurableCapability, DurableDomainOperation, DurableGraphDefinition, DurableGraphStep, DurableResult,
   DurableRoleSelector, DurableTerminal,
 } from '../../model/durable-workflow.ts';
+import { DEFAULT_EVIDENCE_COLLECTOR } from '../../model/durable-workflow.ts';
 import type { WorkflowStage } from '../../model/runtime.ts';
 import { digest, stableJson } from '../../provider/durable-workflow/public.ts';
 
 export type Proof = 'observed' | 'baseline' | 'analysis' | 'usable-analysis' | 'implementation-authorized'
+  | 'execution-contract-submitted' | 'execution-contract-approved'
   | 'product-ready' | 'intent-written' | 'intent-approved' | 'plan-ready' | 'proposal-written' | 'proposal-approved'
   | 'personnel-ready' | 'roles-active' | 'team-plan' | 'appointed' | 'standard-open' | 'implementation'
   | 'assessment' | 'environment-missing' | 'archive' | 'published' | 'readonly-closed' | 'stopped';
@@ -28,6 +30,15 @@ const approval = (domain: DurableDomainOperation, stage: WorkflowStage, needs: r
   ({ stage, actor: 'chief', domain, requires: needs, outcomes: { approved: produces, revise: [], rejected: [] } }) satisfies CapabilityDescriptor;
 
 export const capabilities: Readonly<Record<DurableCapability, CapabilityDescriptor>> = {
+  'author-execution-contract': { stage: 'A5', actor: 'host', role: 'chief', requires: [],
+    outcomes: { submitted: ['execution-contract-submitted'], retryable: [], blocked: [] } },
+  'confirm-execution-contract': { stage: 'A6', actor: 'host', requires: ['execution-contract-submitted'],
+    outcomes: { approved: ['execution-contract-approved'], revise: [], rejected: ['stopped'], 'defer-amendment': [] } },
+  'retry-execution-contract': { ...fixed('host', [], []), retires: ['execution-contract-submitted', 'execution-contract-approved'] },
+  'provision-execution-contract-roles': { stage: 'A8', actor: 'host', requires: ['execution-contract-approved'], writable: true,
+    outcomes: { ready: ['roles-active'], blocked: [] } },
+  'establish-execution-contract-baseline': { ...fixed('host', ['execution-contract-approved', 'roles-active'],
+    ['baseline', 'team-plan', 'appointed', 'implementation-authorized'], 'A9'), writable: true },
   'observe-existing': fixed('chief', [], ['observed'], 'B1'),
   'prepare-existing-branch': { ...fixed('host', ['observed'], ['baseline']), writable: true },
   'b1-impact-readonly': { stage: 'B1', actor: 'convener', role: 'module-owner', requires: ['observed'],
@@ -62,7 +73,8 @@ export const capabilities: Readonly<Record<DurableCapability, CapabilityDescript
     writable: true, role: 'convener' },
   'independent-assessment': { stage: 'A12b', actor: 'chief', role: 'independent-reviewer', domain: 'close-task', writable: true,
     independent: true, requires: ['baseline', 'standard-open', 'implementation'],
-    retires: ['environment-missing'], outcomes: { accepted: ['assessment'], rework: [], blocked: [], 'environment-missing': ['environment-missing'] } },
+    retires: ['environment-missing'], outcomes: { accepted: ['assessment'], rework: [], blocked: [],
+      'environment-missing': ['environment-missing'], 'contract-change': [] } },
   'open-environment-recovery': fixed('host', ['environment-missing'], []),
   'operations-environment-recovery': { stage: 'A12b', actor: 'host', role: 'convener', writable: true,
     requires: ['appointed', 'team-plan', 'baseline', 'standard-open', 'implementation', 'environment-missing'],
@@ -96,6 +108,7 @@ export const workflowTaskRoles: Readonly<Partial<Record<DurableCapability, Durab
 const idPattern = /^[a-z][a-z0-9-]{0,63}$/;
 const terminals = new Set<DurableTerminal>(['blocked', 'stopped', 'delivered', 'completed']);
 const boundedActions: Partial<Record<DurableCapability, DurableCapability>> = {
+  'retry-execution-contract': 'author-execution-contract',
   'b1-open-followup-attempt': 'b1-impact-readonly',
   'retry-intent': 'author-intent',
   'retry-proposal': 'author-proposal',
@@ -112,19 +125,24 @@ const identifier = (value: unknown): value is string => typeof value === 'string
 const unknownKey = (obj: object, allowed: readonly string[]) => Object.keys(obj).find(key => !allowed.includes(key));
 
 export function parseGraphDefinition(input: Record<string, unknown>): DurableResult<DurableGraphDefinition> {
-  const extra = unknownKey(input, ['schema', 'id', 'version', 'name', 'start', 'steps', 'evidenceAudit']);
+  const extra = unknownKey(input, ['schema', 'id', 'version', 'name', 'start', 'steps', 'evidenceAudit', 'executionContract']);
   if (extra !== undefined) return invalid('未知配置字段。', extra);
   if (!identifier(input.id)) return invalid('id 须为小写标识。', 'id');
   if (!Number.isSafeInteger(input.version) || Number(input.version) < 1) return invalid('version 须为正整数。', 'version');
   if (input.name !== undefined && (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 120)) return invalid('name 须是 1–120 字名称。', 'name');
   if (!identifier(input.start)) return invalid('start 须为步骤标识。', 'start');
   if (!mapping(input.steps) || !Object.keys(input.steps).length || Object.keys(input.steps).length > 32) return invalid('steps 须含 1–32 个步骤。', 'steps');
+  const execution = input.executionContract;
+  if (execution !== undefined && (!mapping(execution) || unknownKey(execution, ['version']) !== undefined || execution.version !== 1))
+    return invalid('执行契约只支持 version 1。', 'executionContract');
   const audit = input.evidenceAudit;
   if (audit !== undefined && (!mapping(audit) || unknownKey(audit, ['version', 'collectorRoleId']) !== undefined
     || audit.version !== 1 || !identifier(audit.collectorRoleId)
     || ['chief', 'convener', 'product', 'rapporteur', 'nominator', 'verifier', 'su', 'liaison', 'host'].includes(audit.collectorRoleId))) {
     return invalid('验收证据链只支持审计合同 v1 和独立项目取证角色。', 'evidenceAudit');
   }
+  if (execution && (!mapping(audit) || audit.collectorRoleId !== DEFAULT_EVIDENCE_COLLECTOR))
+    return invalid('执行契约须使用同一审计合同和隔离取证角色。', 'evidenceAudit');
 
   const steps: Record<string, DurableGraphStep> = Object.create(null);
   const singletonActions = new Set<DurableCapability>();
@@ -144,7 +162,9 @@ export function parseGraphDefinition(input: Record<string, unknown>): DurableRes
     }
     const descriptor = capabilities[action];
     const bounded = boundedActions[action] !== undefined;
-    const resultNames = Object.keys(descriptor.outcomes).filter(result => result !== 'environment-missing'
+    const optionalOutcomes = ['environment-missing', 'contract-change', 'defer-amendment'];
+    if (action === 'author-execution-contract') optionalOutcomes.push('retryable');
+    const resultNames = Object.keys(descriptor.outcomes).filter(result => !optionalOutcomes.includes(result)
       || mapping(value.on) && Object.hasOwn(value.on, result));
     const branching = resultNames.length > 1;
     const role = descriptor.role ?? workflowTaskRoles[action];
@@ -192,9 +212,12 @@ export function parseGraphDefinition(input: Record<string, unknown>): DurableRes
   }
 
   const initial = steps[input.start];
-  if (!initial || 'terminal' in initial || !['product-prepare', 'product-prepare-direct', 'observe-existing', 'readonly-report'].includes(initial.action)) {
+  const starts = execution ? ['author-execution-contract'] : ['product-prepare', 'product-prepare-direct', 'observe-existing', 'readonly-report'];
+  if (!initial || 'terminal' in initial || !starts.includes(initial.action)) {
     return invalid('首步须为受信准备或只读观察。', 'start');
   }
+  const executionError = verifyExecutionContractProfile(steps, input.start, execution !== undefined);
+  if (executionError) return executionError;
   const error = verifyEnvironmentRecovery(steps) ?? proveGraph(steps, input.start);
   if (error) return error;
   if (audit && !['independent-standard', 'operations-implementation', 'independent-assessment', 'archive-acceptance'].every(action =>
@@ -202,11 +225,40 @@ export function parseGraphDefinition(input: Record<string, unknown>): DurableRes
     return invalid('审计合同需要既有签发、实施协调、独立审计和归档节点。', 'evidenceAudit');
   }
   const graph = { schema: 2 as const, id: input.id, version: Number(input.version), name: String(input.name ?? input.id), start: input.start, steps,
+    ...(execution ? { executionContract: { version: 1 as const } } : {}),
     ...(audit ? { evidenceAudit: { version: 1 as const, collectorRoleId: audit.collectorRoleId as string } } : {}) };
   return { ok: true, value: { ...graph, digest: digest(stableJson(graph)) } };
 }
 
 interface ProofState { guaranteed: Set<Proof>; independent: boolean; writable: boolean }
+
+function verifyExecutionContractProfile(steps: Record<string, DurableGraphStep>, start: string, enabled: boolean): DurableResult<never> | undefined {
+  const modern = ['author-execution-contract', 'confirm-execution-contract', 'retry-execution-contract',
+    'provision-execution-contract-roles', 'establish-execution-contract-baseline'];
+  const allowed = [...modern, 'independent-standard', 'operations-implementation', 'independent-assessment', 'retry-implementation',
+    'archive-acceptance', 'customer-publish'];
+  const nodes = Object.values(steps).filter(step => 'action' in step);
+  if (!enabled) return nodes.some(step => modern.includes(step.action) || !!step.on?.['contract-change'])
+    ? invalid('执行契约能力须声明 version 1。', 'executionContract') : undefined;
+  const allowedRoute = nodes.every(step => allowed.includes(step.action)
+    && (!capabilities[step.action].independent || step.role === 'verifier') && !step.documentRevision);
+  const author = nodes.find(step => step.action === 'author-execution-contract');
+  const decision = nodes.find(step => step.action === 'confirm-execution-contract');
+  const retry = nodes.find(step => step.action === 'retry-execution-contract');
+  const provision = nodes.find(step => step.action === 'provision-execution-contract-roles');
+  const baseline = nodes.find(step => step.action === 'establish-execution-contract-baseline');
+  const assessment = nodes.find(step => step.action === 'independent-assessment');
+  const referral = assessment?.on?.['contract-change'];
+  const deferred = decision?.on?.['defer-amendment'];
+  if (!allowedRoute || !modern.every(action => nodes.filter(step => step.action === action).length === 1) || !author || !decision || !retry || !provision || !baseline
+    || steps[author.on!.submitted!] !== decision || steps[decision.on!.approved!] !== provision || steps[decision.on!.revise!] !== retry
+    || retry.next !== start || author.on!.retryable && steps[author.on!.retryable] !== retry || steps[provision.on!.ready!] !== baseline
+    || Boolean(referral) !== Boolean(deferred) || referral && (steps[referral] !== retry || !assessment?.blockedRouting)
+    || [author.on!.blocked, provision.on!.blocked, deferred].some(target => !!target && steps[target] && (!('terminal' in steps[target]!) || steps[target]!.terminal !== 'blocked'))
+    || (steps[decision.on!.rejected!] as { terminal?: string } | undefined)?.terminal !== 'stopped') {
+    return invalid('执行契约须由独立 Planner 送达、真实批准、有限更正和宿主逐角色准备后建立基线。', 'executionContract');
+  }
+}
 
 function verifyEnvironmentRecovery(steps: Record<string, DurableGraphStep>): DurableResult<never> | undefined {
   const used = new Set<string>();

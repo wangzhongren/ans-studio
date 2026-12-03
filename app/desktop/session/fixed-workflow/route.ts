@@ -5,6 +5,7 @@
 
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { readRoleDocumentRevisionRejections } from "../../../../src/pipeline/orchestration/run-role.ts";
 import { createDiagnosticLogger } from "../../../../src/common/shared/diagnostics.ts";
 import { extractDispatchReadPaths, planDispatchDelivery, renderDispatchPrompt } from "../../../../src/common/编排/handback.ts";
 import { renderWorkReportPrompt, type TaskHandback } from "../../../../src/common/编排/handback.ts";
@@ -29,12 +30,13 @@ import { isWorkflowPath, isWorkflowStage } from "../../../../src/model/runtime.t
 import type { BasisEvent, DispatchReceipt, DispatchTaskPayload, TaskStateEvent, WorkflowEvent, WorkflowStage } from "../../../../src/model/runtime.ts";
 import type { RuntimeKind } from "../../../../src/common/shared/runtime-shared.ts";
 import type { RoleDispatchPurpose } from "../../../../src/model/role.ts";
-import type { DurableCapabilityEvent, DurableDispatchDetails, DurableEvidenceRef, DurableFact, DurablePendingTask, DurableProjection, DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
+import { EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX } from "../../../../src/model/durable-workflow.ts";
+import type { DurableBlockedScopeReply, DurableCapabilityEvent, DurableDispatchDetails, DurableEffectIntent, DurableEvidenceRef, DurableFact, DurablePendingTask, DurableProjection, DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { isRuntimeKind } from "../../runtime-config.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice } from "../../durable-workflow.ts";
-import { b3EvidenceDelivery, closeDesktopGraphCard, evidenceOperatorBinding, evidenceOperatorInstructions, evidenceRouteDelivery, graphEventAddress, graphTaskProfile, pendingDeliveryBlocksQueue, preflightDesktopEnvironmentOwner, preflightDesktopImplementationOwner, preflightDesktopReviewer, requestEvidenceCollectionFromTurn, requestOperationsChild, workflowRoleDuty, workflowTaskEffectMatches } from "../../durable-workflow-a.ts";
+import { b3EvidenceDelivery, blockedScopeReplyDeliveryCurrent, closeDesktopGraphCard, evidenceOperatorBinding, evidenceOperatorInstructions, evidenceFormalRecoveryForDelivery, evidenceRevisionDispositionKey, evidenceRevisionRetryExpected, evidenceRouteDelivery, executionContractPlannerTask, isEvidenceRevisionRetry, graphEventAddress, graphTaskProfile, pendingDeliveryBlocksQueue, preflightDesktopEnvironmentOwner, preflightDesktopImplementationOwner, preflightDesktopReviewer, requestEvidenceCollectionFromTurn, requestOperationsChild, workflowRoleDuty, workflowTaskBindingMatches, workflowTaskEffectMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard } from "../../durable-document-revision.ts";
-import { closeBlockedScopeCard, desktopVerificationPreflight } from "../../durable-blocked-routing.ts";
+import { closeBlockedScopeCard, desktopVerificationPreflight, retireStaleBlockedScopeCard } from "../../durable-blocked-routing.ts";
 import { assessmentHasEnvironmentFact, mirrorAcceptanceEnvironmentClosures } from "../../durable-acceptance-environment.ts";
 import { desktopAssessmentAdmission, prepareDesktopAssessmentDispatch, refreshDesktopPreparationBlock } from "../../durable-acceptance-workspace.ts";
 import { mainT } from "../../i18n.ts";
@@ -98,6 +100,7 @@ export class FixedWorkflowRoute {
       emitDeliveryNote: this.emitDeliveryNote.bind(this),
       queueDurablePrompt: this.queueDurablePrompt.bind(this),
       materializeDurableTask: this.materializeDurableTask.bind(this),
+      readRoleDocumentRevisionRejections,
     }).sync;
   }
 
@@ -170,8 +173,17 @@ export class FixedWorkflowRoute {
     closeRelease(): void;
   }): () => void {
     const unobserve = this.deps.durableWorkflow?.observeProject(projectRoot, async projection => {
-      await ports.resumeReports(projection, (roleId, runtime) =>
-        this.sessions.get(this.sessionKey(projectRoot, roleId, runtime))?.busy ?? false);
+      if (projection.action !== "author-execution-contract" && await this.stageDispatch.syncExecutionContract(projection)) return;
+      await ports.resumeReports(projection, (roleId, runtime) => {
+        const session = this.sessions.get(this.sessionKey(projectRoot, roleId, runtime));
+        if (session?.busy || projection.evidenceFormalRecovery?.task.roleId === roleId && session?.origins.running) return true;
+        const disposition = projection.a11Disposition;
+        const origin = session?.origins.running;
+        return !!(session && disposition?.isolatedRecovery && disposition.state === "resumed"
+          && disposition.childTask.roleId === roleId && session.assignedTaskId === disposition.childTask.taskId
+          && origin?.taskId === disposition.childTask.taskId && !origin.settled
+          && !session.interactionState.lifetime.signal.aborted && !session.interactionState.turn.signal.aborted);
+      });
       await this.syncDurableTasks(projection);
       await ports.syncRelease(projection);
     });
@@ -189,6 +201,10 @@ export class FixedWorkflowRoute {
   async syncDurableTasks(projection: DurableProjection): Promise<void> {
     const durable = this.deps.durableWorkflow;
     if (!durable || projection.engine !== "healthy") return;
+    if (projection.executionContract && await this.stageDispatch.syncExecutionContract(projection)) return;
+    retireStaleBlockedScopeCard(durable, projection.projectRoot);
+    const chief = this.chiefTaskRoleIdOf(projection.projectRoot);
+    if (chief && projection.blockedRoutingEnabled) await this.syncBlockedScopeReplies(projection, chief);
     if (projection.acceptanceEnvironment || projection.pendingTasks?.some(task => task.environmentRecovery)) {
       await mirrorAcceptanceEnvironmentClosures(await durable.store(), projection);
     }
@@ -196,7 +212,6 @@ export class FixedWorkflowRoute {
       projection = await refreshDesktopPreparationBlock(durable, projection, this.deps);
     }
     if (projection.acceptanceEnvironment?.state === "blocked" && !projection.blockedRouting?.evidenceAuditKey) {
-      const chief = this.chiefTaskRoleIdOf(projection.projectRoot);
       const recovery = projection.acceptanceEnvironment;
       if (chief) {
         const summary = `工作流 ${projection.ref.instanceId} 的验收环境需要幕僚处理。候选 ${recovery.basis?.candidateOid ?? "待核对"}，补齐尝试 ${recovery.attempts}/${recovery.maxAttempts}。${recovery.reason ?? projection.blockedReason ?? "请核对原恢复回执。"}`;
@@ -211,7 +226,6 @@ export class FixedWorkflowRoute {
     const store = await durable.store();
     const { ref, projectRoot } = projection;
     const convener = this.handbackOwnerRoleId(projectRoot);
-    const chief = this.chiefTaskRoleIdOf(projectRoot);
     if (!chief || !convener) return;
     if (await this.stageDispatch.syncA11Disposition(projection, chief, convener)) return;
     projection = await refreshDesktopPreparationBlock(durable, projection, this.deps);
@@ -385,6 +399,107 @@ export class FixedWorkflowRoute {
     }
   }
 
+  private async syncBlockedScopeReplies(view: DurableProjection, chief: string): Promise<void> {
+    const durable = this.deps.durableWorkflow!;
+    const store = await durable.store();
+    const { projectRoot, ref } = view;
+    const effects = store.listEffects(ref, "model-send");
+    for (const { event, receipt } of store.listCapabilityEvents(ref)) {
+      if (receipt.state === "ignored" || event.input.kind !== "blocked-scope-replied") continue;
+      const { reply } = event.input;
+      const effect = effects.find(row => row.intent.key === reply.effectKey);
+      const registration = this.deps.getRegisteredProjectLifecycle?.(projectRoot);
+      if (!registration) return;
+      const isRegistered = () => this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === registration.selectionId;
+      const priorTask = effects.find(row => row.intent.key !== reply.effectKey && row.intent.task?.taskId === reply.target.taskId
+        && row.intent.expected?.roleId === reply.target.roleId && row.state === "succeeded");
+      const runtime = effect?.intent.expected?.runtime ?? priorTask?.intent.expected?.runtime ?? view.metadata.runtime;
+      const dedupKey = `${projectRoot}\0${ref.instanceId}\0${reply.effectKey}`;
+      const clientMessageId = this.appDispatchClientMessageId(dedupKey);
+      const notice = async (state: string, summary: string) => {
+        if (!isRegistered()) return;
+        const result = await recordWorkflowNotice(projectRoot, chief, {
+          ref: `${reply.effectKey}:${state}`, summary, taskId: reply.target.taskId,
+        });
+        if (result === "recorded" && isRegistered()) this.emitDeliveryNote(projectRoot, this.durableRuntime(view), chief, chief, summary);
+      };
+      const caption = `工作流 ${ref.instanceId} 的阻塞回复`;
+      const proven = effect?.state === "succeeded" && effect.result?.outcome === "succeeded"
+        && effect.result.key === reply.effectKey && effect.result.token === effect.token
+        && typeof effect.result.result?.turnId === "string" && effect.result.result.turnId !== ""
+        && effect.intent.requestId === reply.requestId && effect.intent.snapshotDigest === reply.digest
+        && effect.intent.expected?.roleId === reply.target.roleId && effect.intent.expected.clientMessageId === clientMessageId
+        && effect.intent.expected.inputDigest === durableHash(reply.deliveryText)
+        && workflowTaskBindingMatches(effect.intent.task, reply.target);
+      if (proven) {
+        await notice("delivered", `${caption}已送达 ${reply.target.roleId}（原任务 ${reply.target.taskId}）。`);
+        continue;
+      }
+      if (effect && effect.state !== "not-started") {
+        if (isRuntimeKind(runtime) && this.port.pendingAppTaskDelivery(projectRoot, reply.target.roleId, runtime, clientMessageId)?.queued === false) continue;
+        await notice("uncertain", `${caption}已保存，无法核实原责任方是否收到。应用保留原发送记录。`);
+        continue;
+      }
+      if (!isRuntimeKind(runtime) || !this.deps.getListing(projectRoot)?.roles.some(role => role.roleId === reply.target.roleId)) {
+        await notice("unavailable", `${caption}已保存，无法核实原责任方的会话。`);
+        continue;
+      }
+      const intent: DurableEffectIntent = {
+        key: reply.effectKey, kind: "model-send", stepId: event.stepId, attempt: event.attempt, task: reply.target,
+        requestId: reply.requestId, snapshotDigest: reply.digest,
+        expected: { roleId: reply.target.roleId, runtime, inputDigest: durableHash(reply.deliveryText), clientMessageId },
+      };
+      const isCurrent = () => isRegistered() && blockedScopeReplyDeliveryCurrent(store.lookup(ref), intent);
+      if (!isCurrent()) {
+        await notice("retired", `${caption}已保存，原卡点或责任任务已变更，无法安全送达。`);
+        continue;
+      }
+      await notice("saved", `${caption}已保存，待送达原责任方 ${reply.target.roleId}。`);
+      const failure = await this.queueBlockedScopeReply(view, reply, intent, runtime, dedupKey, clientMessageId, isCurrent);
+      if (failure) await notice("unavailable", `${caption}已保存，无法安全送达原责任方 ${reply.target.roleId}。`);
+    }
+  }
+
+  private async queueBlockedScopeReply(view: DurableProjection, reply: DurableBlockedScopeReply, intent: DurableEffectIntent,
+    runtime: RuntimeKind, dedupKey: string, clientMessageId: string, isCurrent: () => boolean): Promise<boolean> {
+    if (this.preparingDurablePrompts.has(dedupKey)) return false;
+    this.preparingDurablePrompts.add(dedupKey);
+    try {
+      const durable = this.deps.durableWorkflow!;
+      const { projectRoot, ref } = view;
+      const { roleId, taskId } = reply.target;
+      const queued = () => this.port.pendingAppTaskDelivery(projectRoot, roleId, runtime, clientMessageId);
+      const created = (await this.readTasks(projectRoot)).records.get(taskId)?.created;
+      if (created && (created.workflowId !== ref.instanceId || created.flowId !== reply.flowId || created.to !== roleId
+        || created.stage !== reply.target.stage)) return true;
+      if (!isCurrent() || queued()?.queued === false) return false;
+      const existing = this.sessions.get(this.sessionKey(projectRoot, roleId, runtime));
+      if (existing?.sessionWorkflowMode !== "fixed" || !durable.isSession(existing.handle) || existing.assignedTaskId !== taskId) {
+        if (existing?.busy || existing?.origins.running) return false;
+        const opened = await this.openInternal({ projectRoot, roleId, runtime, forcedWorkflowMode: "fixed", taskId }, false);
+        if (!opened.ok) return true;
+      }
+      const store = await durable.store();
+      const effect = store.listEffects(ref, "model-send").find(row => row.intent.key === intent.key);
+      if (!isCurrent() || effect && effect.state !== "not-started") return false;
+      const activeReply = store.lookup(ref)?.blockedRouting?.reply;
+      const recoveryDispositionKey = activeReply?.effectKey === intent.key ? activeReply.recoveryDispositionKey : undefined;
+      durable.registerDelivery(projectRoot, clientMessageId, {
+        ref, roleId, runtime, assignmentTaskId: taskId,
+        selectionId: this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId, intent,
+        ...(recoveryDispositionKey ? { recoveryDispositionKey } : {}),
+      });
+      if (!queued()) this.enqueueDelivery(projectRoot, roleId, {
+        kind: "system", runtime, targetRoleId: roleId, sourceRoleId: "application", systemAssignment: null,
+        text: reply.deliveryText, summary: "工作流卡点回复", dedupKey, clientMessageId,
+      });
+      void this.drainQueue(projectRoot, roleId, runtime);
+      return false;
+    } finally {
+      this.preparingDurablePrompts.delete(dedupKey);
+    }
+  }
+
   private async queueDurablePrompt(
     projection: DurableProjection, roleId: string, sourceRoleId: string, text: string, runtime: RuntimeKind,
     key: string, taskId?: string, task?: DurableTaskBinding, assignmentTaskId?: string, unassigned = false,
@@ -416,11 +531,25 @@ export class FixedWorkflowRoute {
     if (admission) dedupKey += admission.dedup;
     const clientMessageId = this.appDispatchClientMessageId(dedupKey);
     const queued = () => this.port.pendingAppTaskDelivery(projectRoot, roleId, runtime, clientMessageId);
+    const formal = operation.startsWith(EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX);
+    const formalKey = () => sourceRoleId === "application" && task?.roleId === roleId && task.taskId === assignmentTaskId
+      ? evidenceFormalRecoveryForDelivery(store.lookup(ref), operation, task, runtime)?.key : undefined;
+    const revisionRetry = isEvidenceRevisionRetry(key);
+    const revisionRetryContext = () => {
+      const view = store.lookup(ref);
+      if (!view || !task || sourceRoleId !== "application" || task.roleId !== roleId || task.taskId !== (taskId ?? assignmentTaskId)
+        || view.documentRevision?.correction?.key !== projection.documentRevision?.correction?.key
+        || view.documentRevision?.behaviorLengthRepair?.key !== projection.documentRevision?.behaviorLengthRepair?.key) return;
+      return evidenceRevisionRetryExpected(view, store.listEffects(ref, "model-send"), key, runtime, task);
+    };
     const shouldQueue = () => {
       const existing = store.listEffects(ref, "model-send").find(effect => effect.intent.key === operation);
+      if (formal && (existing || !formalKey()) || revisionRetry && (existing || !revisionRetryContext())) return false;
       if (existing && existing.state !== "not-started" || pendingDeliveryBlocksQueue(projection, key, queued())) return false;
       if (task?.stage === "A12b" && projection.acceptanceEnvironment?.enabled && assessmentHasEnvironmentFact(store, projection, task)) return false;
       const live = store.lookup(ref);
+      if (projection.action === "author-execution-contract" && (!executionContractPlannerTask(live, roleId, taskId)
+        || live?.executionContract?.requirement.digest !== projection.executionContract?.requirement.digest)) return false;
       return live?.engine === "healthy" && live.status === "waiting" &&
         live.a11Disposition?.state !== "parked" && (parentGeneration === undefined || live.evidenceAudit?.basis.generation === parentGeneration) &&
         (live.stepId === stepId && live.attempt === attempt || live.pendingTasks?.some(item =>
@@ -437,13 +566,19 @@ export class FixedWorkflowRoute {
         ...(assignmentTaskId ? { taskId: assignmentTaskId } : {}) }, false);
       if (!opened.ok || !shouldQueue()) return;
     }
+    const revisionRetryExpected = revisionRetry ? revisionRetryContext() : undefined;
+    const evidenceFormalRecoveryKey = formal ? formalKey() : undefined;
+    if (formal && !evidenceFormalRecoveryKey || revisionRetry && !revisionRetryExpected) return;
+    const recoveryDispositionKey = sourceRoleId === "application" && task?.roleId === roleId && task.taskId === (assignmentTaskId ?? taskId)
+      ? evidenceRevisionDispositionKey(store.lookup(ref), key, task) : undefined;
     durable.registerDelivery(projectRoot, clientMessageId, {
+      ...(recoveryDispositionKey ? { recoveryDispositionKey } : {}),
       ref, roleId, runtime, assignmentTaskId, workflowOwnedDispatch: projection.workflowOwnedDispatch,
       selectionId: this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId,
       intent: {
         key: operation, kind: "model-send", stepId, attempt, task,
         expected: { roleId, runtime, inputDigest: durableHash(text), clientMessageId,
-          ...admission && admission.expected, ...(parentGeneration !== undefined ? { evidenceAuditParentGeneration: String(parentGeneration) } : {}) },
+          ...(evidenceFormalRecoveryKey ? { evidenceFormalRecoveryKey } : {}), ...revisionRetryExpected, ...admission && admission.expected, ...(parentGeneration !== undefined ? { evidenceAuditParentGeneration: String(parentGeneration) } : {}) },
       },
     });
     if (!queued()) this.enqueueDelivery(projectRoot, roleId, {
@@ -527,7 +662,9 @@ export class FixedWorkflowRoute {
       ? `${input.details.text}\n工作流 ${ref.instanceId}，flowId ${input.details.flowId ?? ""}，当前阶段 ${input.stage}。` : input.details.text };
     const options = { sourceRoleId: input.sourceRoleId === "application" ? "工作流" : this.roleDisplayName(projectRoot, input.sourceRoleId), taskId: input.taskId };
     let text: string;
-    if (directIntent || projection.workflowOwnedDispatch) {
+    if (executionContractPlannerTask(projection, input.roleId, input.taskId)) {
+      text = input.details.text;
+    } else if (directIntent || projection.workflowOwnedDispatch) {
       // Request text and the optional A1 context are content, not mandatory document references.
       text = renderDispatchPrompt(dispatch, options);
     } else {
@@ -554,7 +691,9 @@ export class FixedWorkflowRoute {
     const current = () => !!source && this.sessions.get(this.sessionKey(projectRoot, fromRoleId, runtime)) === source.entry
       && source.entry.busy && source.entry.origins.running === source.origin && !source.origin.settled
       && !source.entry.interactionState.lifetime.signal.aborted && !source.entry.interactionState.turn.signal.aborted
-      && durable.delivery(projectRoot, source.origin.clientMessageId)?.ref.instanceId === ref.instanceId;
+      && durable.delivery(projectRoot, source.origin.clientMessageId)?.ref.instanceId === ref.instanceId
+      && (!projection.executionContract || !!durable.delivery(projectRoot, source.origin.clientMessageId)?.selectionId
+        && durable.delivery(projectRoot, source.origin.clientMessageId)?.selectionId === this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId);
     if (!current() || !source?.origin.turnId || projection.engine !== "healthy" || projection.status !== "waiting") {
       return reject("workflow-owner-conflict", "The current turn does not own this durable workflow.");
     }

@@ -1,5 +1,5 @@
 import type {
-  DurableProjection, DurableResult, DurableStartInput, DurableStartProposal,
+  DurableExecutionContractRequirement, DurableProjection, DurableResult, DurableStartInput, DurableStartProposal,
   DurableStartProposalDecisionInput, DurableStartProposalInput,
 } from '../../model/durable-workflow.ts';
 import { digest, stableJson, workspaceIdentity } from '../../provider/durable-workflow/public.ts';
@@ -7,6 +7,7 @@ import type {
   DurableLedger, StoredStartProposal, StoredStartSelection, WorkspaceIdentity,
 } from '../../provider/durable-workflow/public.ts';
 import { decisionProvenanceMatches, equal, fail, hashValid, ok, validKey } from './rules.ts';
+import { RUNTIME_KINDS } from '../../common/shared/runtime-shared.ts';
 
 type IsCurrent = () => boolean;
 type Select = (root: string, definitionId: string) => Promise<DurableResult<StoredStartSelection>>;
@@ -14,6 +15,20 @@ type Start = (input: DurableStartInput, selection: StoredStartSelection, current
 
 const sourceStale = () => fail('workflow-start-source-stale', '当前窗口、客户需求或受信回合已变化。');
 const notFound = () => fail('workflow-start-proposal-not-found', '这个项目没有对应的工作流启用提议。');
+
+export function validExecutionContractRequirement(value: unknown): value is DurableExecutionContractRequirement {
+  if (!value || typeof value !== 'object') return false;
+  const { inputId, text, digest: sha256, runtime } = value as DurableExecutionContractRequirement;
+  return Object.keys(value).length === 4 && validKey(inputId) && RUNTIME_KINDS.some(kind => kind === runtime)
+    && typeof text === 'string' && !!text.trim() && Buffer.byteLength(text) <= 64 * 1024 && digest(text) === sha256;
+}
+
+export function readExecutionContractRequirement(metadata: Readonly<Record<string, string>>): DurableExecutionContractRequirement | undefined {
+  try {
+    const decoded: unknown = JSON.parse(metadata.executionContractRequirement ?? '');
+    return validExecutionContractRequirement(decoded) ? decoded : undefined;
+  } catch { return undefined; }
+}
 
 function selectionMatches(first: StoredStartSelection, second: StoredStartSelection): boolean {
   return first.source === second.source && first.file === second.file && first.fileDigest === second.fileDigest
@@ -101,6 +116,8 @@ export class WorkflowStartActivation {
       if (!selected.ok) return selected;
       const selection = selected.value;
       const definition = selection.definition;
+      if (definition.schema === 2 && definition.executionContract)
+        return fail('execution-contract-start-invalid', '新版执行契约使用客户主窗口的直接启动入口。');
       if (selection.source !== source || definition.digest !== expectedDigest) {
         return fail('workflow-start-definition-changed', '定义的有效来源或摘要已变化，请重新查看目录。');
       }

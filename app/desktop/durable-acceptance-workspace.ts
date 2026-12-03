@@ -8,9 +8,12 @@ import type {
   DurableAcceptanceWorkspaceEvidenceReceipt, DurableAcceptanceWorkspaceProjection, DurableAcceptanceWorkspaceRunReceipt, DurableEffectIntent, DurableEvidenceRef,
   DurableEvidenceCollectionArtifact, DurableEvidenceCollectionMissing, DurablePendingTask, DurableProjection, DurableResult, DurableTaskBinding,
 } from "../../src/model/durable-workflow.ts";
-import type { DesktopDurableWorkflow } from "./durable-workflow.ts";
+import { EVIDENCE_HANDBACK_MODEL_PREFIX, evidenceHandbackModelKey } from "../../src/model/durable-workflow.ts";
+import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, type DesktopDurableWorkflow } from "./durable-workflow.ts";
 import { prepareAcceptanceEnvironmentDispatch, type VerifiedAcceptanceDependencyProof } from "./durable-acceptance-environment.ts";
-import { workflowTaskEffectMatches } from "./durable-workflow-a.ts";
+import { blockedScopeReplyDeliveryCurrent, graphTurn, workflowTaskBindingMatches, workflowTaskEffectMatches } from "./durable-workflow-a.ts";
+import type { ReportHandbackMetadata, ReportHandbackPayload } from "../../src/model/runtime.ts";
+import type { LiveSession } from "./session/contracts/session-types.ts";
 import type { SessionManagerDeps } from "./session/contracts/deps.ts";
 import {
   inspectAcceptanceDependencies, readAcceptanceEnvironmentGit, readAcceptanceWorkspaceCandidate,
@@ -615,35 +618,142 @@ export async function prepareDesktopAssessmentDispatch(durable: DesktopDurableWo
   return { hold: prepared.hold, text: prepared.text ?? preflight.instructions };
 }
 
+export function diagnoseCollectionEvidence(references: readonly string[]): {
+  artifacts: DurableEvidenceCollectionArtifact[]; missing: DurableEvidenceCollectionMissing[];
+  diagnostics: { index: number; reason: string }[];
+} {
+  const artifacts: DurableEvidenceCollectionArtifact[] = [];
+  const missing: DurableEvidenceCollectionMissing[] = [];
+  const diagnostics: { index: number; reason: string }[] = [];
+  const example = '{"requirementId":"AC-…","path":"…","source":"candidate-file"}';
+  const coverageText = (value: unknown): value is string =>
+    typeof value === "string" && !!value.trim() && value.length <= 256 && !/[\x00-\x1f]/.test(value);
+  for (const [offset, reference] of references.entries()) {
+    const index = offset + 1;
+    let row: unknown;
+    try {
+      row = JSON.parse(reference);
+    } catch {
+      const reason = reference.trimStart().startsWith("{") ? "JSON 对象语法无效" : "裸路径或说明必须转成一个 JSON 对象";
+      diagnostics.push({ index, reason: reason + "。例如 " + example + "。" });
+      continue;
+    }
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      diagnostics.push({ index, reason: "条目必须是单个 JSON 对象。请勿使用数组或标量。例如 " + example + "。" });
+      continue;
+    }
+    const fields = row as Record<string, unknown>;
+    const { requirementId, path, source, receiptId, reason, case: testCase, behavior } = fields;
+    if (source === "candidate-commit") {
+      const id = typeof requirementId === "string" && /^[A-Za-z0-9_.-]{1,64}$/.test(requirementId) ? requirementId + " 的 " : "";
+      diagnostics.push({ index, reason: id + "source=candidate-commit。" + roleText.pathA.evidenceHandbackGeneratedCommit });
+      continue;
+    }
+    const problems: string[] = [];
+    const validId = typeof requirementId === "string" && !!requirementId.trim();
+    if (!validId) problems.push("requirementId 必须为非空字符串");
+    if (Object.hasOwn(fields, "reason")) {
+      if (typeof reason !== "string" || !reason.trim()) problems.push("reason 必须为非空字符串");
+      const extras = Object.keys(fields).filter(key => key !== "requirementId" && key !== "reason");
+      if (extras.length) problems.push("缺项条目仅允许 requirementId 和 reason，多余字段 " + JSON.stringify(extras).slice(0, 140));
+      if (validId && typeof reason === "string" && reason.trim() && !problems.length) {
+        missing.push({ requirementId, reason });
+      } else {
+        diagnostics.push({ index, reason: problems.join("。") + '。缺项格式 {"requirementId":"AC-…","reason":"无法取得证据的原因"}。' });
+      }
+      continue;
+    }
+    const validSource = source === "candidate-file" || source === "task-command" || source === "external-session";
+    const validPath = typeof path === "string";
+    const validReceipt = receiptId === undefined || typeof receiptId === "string";
+    const validCase = testCase === undefined || coverageText(testCase) && !!receiptId;
+    const validBehavior = behavior === undefined || coverageText(behavior) && testCase !== undefined;
+    if (!validPath) problems.push("path 必须为字符串，纯命令回执可用空字符串");
+    if (!validSource) problems.push("source 必须为 candidate-file、task-command 或 external-session");
+    if (!validReceipt) problems.push("receiptId 必须为字符串");
+    if (!validCase) problems.push("case 须为不含控制字符、最多 256 字符的非空用例名，并附原 receiptId");
+    if (!validBehavior) problems.push("behavior 须为不含控制字符、最多 256 字符的非空字符串，并附 case");
+    const keys = source === "task-command" ? ["requirementId", "path", "source", "receiptId", "case", "behavior"]
+      : ["requirementId", "path", "source", "receiptId"];
+    const extras = Object.keys(fields).filter(key => !keys.includes(key));
+    if (extras.length) problems.push("多余字段 " + JSON.stringify(extras).slice(0, 140));
+    if (validId && validPath && validSource && validReceipt && validCase && validBehavior && !extras.length) {
+      artifacts.push({ requirementId, path, source, ...(receiptId ? { receiptId } : {}),
+        ...(testCase !== undefined ? { case: testCase } : {}), ...(behavior !== undefined ? { behavior } : {}) });
+    } else {
+      const format = source === "task-command"
+        ? '{"requirementId":"AC-…","path":"","source":"task-command","receiptId":"原执行事实键","case":"真实成功用例"}'
+        : source === "external-session" ? '{"requirementId":"AC-…","path":"…","source":"external-session","receiptId":"原会话回执"}' : example;
+      diagnostics.push({ index, reason: problems.join("。") + "。例如 " + format + "。" });
+    }
+  }
+  return { artifacts, missing, diagnostics };
+}
+
 export function readCollectionEvidence(references: readonly string[]): {
   artifacts: DurableEvidenceCollectionArtifact[]; missing: DurableEvidenceCollectionMissing[];
 } | undefined {
-  const artifacts: DurableEvidenceCollectionArtifact[] = [];
-  const missing: DurableEvidenceCollectionMissing[] = [];
-  for (const reference of references) {
-    let row: unknown;
-    try { row = JSON.parse(reference); } catch { return undefined; }
-    if (!row || typeof row !== "object" || Array.isArray(row)) return undefined;
-    const fields = row as Record<string, unknown>;
-    const { requirementId, path, source, receiptId, reason } = fields;
-    if (typeof requirementId !== "string" || !requirementId) return undefined;
-    if (typeof reason === "string" && reason.trim() && Object.keys(fields).length === 2) {
-      missing.push({ requirementId, reason });
-      continue;
-    }
-    if (typeof path !== "string" || source !== "candidate-file" && source !== "task-command" && source !== "external-session"
-      || receiptId !== undefined && typeof receiptId !== "string"
-      || Object.keys(fields).some(key => !["requirementId", "path", "source", "receiptId"].includes(key))) return undefined;
-    artifacts.push({ requirementId, path, source, ...(receiptId ? { receiptId } : {}) });
-  }
-  return { artifacts, missing };
+  const { artifacts, missing, diagnostics } = diagnoseCollectionEvidence(references);
+  return diagnostics.length ? undefined : { artifacts, missing };
+}
+
+export function desktopEvidenceHandbackReportValidator(durable: DesktopDurableWorkflow, session: () => LiveSession | undefined,
+  task: DurablePendingTask, selectionId: () => string | undefined) {
+  const readTurn = graphTurn(durable, session);
+  return async (report: ReportHandbackPayload, metadata: ReportHandbackMetadata | undefined): Promise<string | undefined> => {
+    const entry = session();
+    const origin = entry?.origins.running;
+    const delivery = entry && durable.delivery(entry.projectRoot, origin?.clientMessageId);
+    if (!delivery?.intent.key.startsWith(EVIDENCE_HANDBACK_MODEL_PREFIX)) return;
+    const stale = roleText.pathA.evidenceHandbackScopeRetired;
+    const selected = selectionId();
+    if (!task.evidenceWorkOrder || !selected || delivery.selectionId !== selected || !entry || !origin?.turnId
+      || metadata?.turnId !== origin.turnId || metadata.roleId !== entry.roleId || metadata.runtime !== entry.runtime
+      || task.roleId !== entry.roleId || task.taskId !== entry.assignedTaskId || origin.taskId !== task.taskId
+      || !workflowTaskBindingMatches(delivery.intent.task, task.task)) return stale;
+    const live = await readTurn();
+    const handback = live?.view.evidenceCollectionHandback;
+    if (!live || live.delivery !== delivery || !handback || handback.state !== "pending"
+      || handback.runtime !== entry.runtime || !workflowTaskBindingMatches(handback.task, task.task)
+      || delivery.intent.key !== evidenceHandbackModelKey(task.taskId, handback.basis.generation, handback.recoveryKey)) return stale;
+
+    const store = await durable.store();
+    const effect = store.listEffects(live.view.ref, "model-send").find(row =>
+      row.intent.key === delivery.intent.key && row.state === "succeeded" && workflowTaskEffectMatches(row, task)
+      && row.intent.expected?.evidenceHandbackKey === handback.key && row.intent.expected.runtime === entry.runtime
+      && row.intent.expected.roleId === entry.roleId
+      && row.result?.outcome === "succeeded" && row.result.key === row.intent.key && row.result.token === row.token
+      && row.result.result?.turnId === metadata.turnId);
+    if (!effect || store.evidenceAuditAccess(live.view.ref, task.task) !== "collect") return stale;
+    const verified = await store.verifyEvidenceCollectionHandback(live.view.ref, task.task, handback.key);
+    const active = store.lookup(live.view.ref)?.evidenceCollectionHandback;
+    if (!live.current() || selectionId() !== selected || active?.key !== handback.key || active.state !== "pending") return stale;
+    if (!verified.ok) return verified.message;
+
+    const { diagnostics } = diagnoseCollectionEvidence(report.evidence ?? []);
+    if (diagnostics.length) return [roleText.pathA.evidenceHandbackReportRefused,
+      ...diagnostics.map(({ index, reason }) => "第 " + index + " 条：" + reason)].join("\n");
+  };
 }
 
 export function evidenceAuditInstructions(view: DurableProjection): string {
   const audit = view.evidenceAudit;
   if (!audit || audit.state !== "ready" || audit.legacy) return "";
   const records = audit.records.map(row => JSON.stringify(row)).join("\n");
-  return `${roleText.workspace.auditInstructions[0]}${audit.basis.candidateOid}${roleText.workspace.auditInstructions[1]}${audit.basis.generation}${roleText.workspace.auditInstructions[2]}${records}${roleText.workspace.auditInstructions[3]}`;
+  if (!audit.acceptedMissingEvidence?.length) return `${roleText.workspace.auditInstructions[0]}${audit.basis.candidateOid}${roleText.workspace.auditInstructions[1]}${audit.basis.generation}${roleText.workspace.auditInstructions[2]}${records}${roleText.workspace.auditInstructions[3]}`;
+  const exceptions = audit.acceptedMissingEvidence.map(row => ({ requirementId: row.requirementId, rowId: row.rowId,
+    decisionKey: row.decisionKey, disposition: "customer-accepted-unverified" }));
+  return ["",
+    `按原签发标准只读审计候选 ${audit.basis.candidateOid}，证据代次 ${audit.basis.generation}。禁止执行命令或追加取证，只能写本工单指定的原正式报告文件。`,
+    "已登记的实际证据", records,
+    "正式复核 Markdown 报告须单列「客户接受未验证」。逐字写入以下标识行，另行解释未验证范围。禁止将这些项列为实证通过或补造证据。",
+    ...exceptions.map(row => `- 客户接受未验证 | ${row.rowId} | ${row.decisionKey} | ${row.requirementId}`),
+    JSON.stringify(audit.acceptedMissingEvidence),
+    "submit_report 的 evidence 中逐条加入以下 JSON 对象（每个对象一条）。对同编号的其它签发行继续逐项实审，提交实际 evidenceIds 及相应的 rowId。",
+    ...exceptions.map(row => JSON.stringify(row)),
+    "实际证据的签发行与证据索引（未确认其真实性时不得完成审计）",
+    JSON.stringify(audit.verifiedEvidenceRows ?? []),
+  ].join("\n");
 }
 
 export async function refreshDesktopPreparationBlock(durable: DesktopDurableWorkflow, view: DurableProjection, _deps: SessionManagerDeps): Promise<DurableProjection> {
@@ -684,6 +794,9 @@ export async function desktopQueuedAcceptanceIsCurrent(durable: DesktopDurableWo
   const store = await durable.store();
   const view = store.lookup(delivery.ref);
   if (!view) return false;
+  if (delivery.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX)) {
+    return blockedScopeReplyDeliveryCurrent(view, delivery.intent);
+  }
   const expected = delivery.intent.expected;
   if (view.evidenceAuditEnabled) {
     const permit = store.evidenceAuditDispatchPermit(delivery.ref, task);

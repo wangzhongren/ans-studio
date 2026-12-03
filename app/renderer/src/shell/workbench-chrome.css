@@ -1,0 +1,95 @@
+/* Workspace chrome. The conversation and decision panes own their content layouts. */
+.app-shell .titlebar {
+  background: var(--sidebar);
+  border-color: var(--border);
+}
+
+.titlebar .titlebar-brand { gap: 7px; }
+.titlebar .titlebar-mark { width: 18px; height: 18px; }
+.titlebar .titlebar-sub { color: var(--foreground); font-size: 12px; font-weight: 600; }
+.titlebar .win-btn { width: 42px; }
+
+@media (min-width: 420px) {
+  .titlebar .titlebar-sub { display: block; }
+}
+
+.app .col-left { gap: 16px; padding: 16px 14px 12px; }
+.col-left .sidebar-brand-row { min-height: 28px; align-items: center; }
+.col-left .workspace-brand { min-width: 0; flex-direction: row; align-items: center; gap: 8px; }
+.col-left .workspace-brand-mark { width: 25px; height: 25px; }
+.col-left .workspace-brand span { margin: 0; font-size: 10px; font-weight: 650; letter-spacing: .08em; }
+.col-left .sidebar-toggle { flex: 0 0 auto; background: var(--sidebar); }
+.col-left .project-summary {
+  min-width: 0;
+  padding: 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.col-left .project-icon { width: 28px; height: 28px; color: var(--info); background: var(--info-bg); border-color: var(--border); }
+.col-left .project-name { font-size: 13px; }
+.col-left .project-path { font: 10px/1.45 var(--font-mono); color: var(--text-3); }
+.col-left .tree-label { font-size: 11px; font-weight: 600; letter-spacing: .015em; }
+
+#role-tree { gap: 4px; }
+#role-tree .tree-group { margin-block: 6px 2px; color: var(--text-3); }
+#role-tree .tree-item { min-height: 54px; padding: 7px 8px; border: 1px solid transparent; }
+#role-tree .tree-item.active { border-color: var(--border-strong); box-shadow: inset 2px 0 var(--ring); }
+#role-tree .tree-item:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+#role-tree .ti-avatar { background: var(--surface); border-radius: var(--radius-control); color: var(--text-2); }
+#role-tree .ti-main { display: grid; gap: 3px; }
+#role-tree .ti-title { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+#role-tree .ti-name { min-width: 0; flex: 1 1 auto; color: var(--foreground); font-size: 13px; font-weight: 600; }
+#role-tree .ti-runtime { flex: none; color: var(--text-3); font-size: 11px; white-space: nowrap; }
+#role-tree .ti-count { margin: 0; flex: none; }
+#role-tree .ti-sub { margin: 0; min-height: 16px; }
+#role-tree .ti-sub .ti-status { max-width: 100%; min-height: 17px; height: auto; font-size: 11px; line-height: 1.3; }
+#role-tree .ti-sub .ti-status .role-status-label { overflow: hidden; text-overflow: ellipsis; }
+#role-tree .ti-sub .role-status-chip { padding: 1px 6px; }
+
+.app .chat-head { padding-block: 12px; background: var(--background); }
+.app .chat-head .head-inner { column-gap: 16px; row-gap: 8px; }
+.chat-head .session-identity { gap: 3px; }
+.chat-head .chat-role { font-size: 20px; font-weight: 650; }
+.chat-head .context-state { color: var(--text-3); font-size: 11.5px; }
+.chat-head .session-actions { gap: 5px; justify-content: flex-end; }
+.chat-head .session-actions button { border-color: transparent; border-radius: var(--radius-control); }
+.chat-head .session-actions button.active { background: var(--selected); border-color: var(--border-strong); }
+.chat-head .session-actions .engine-trigger { border-color: var(--border); background: var(--surface); }
+
+.chat-head .direct-worker-status-region { flex: 0 0 100%; min-width: 0; }
+.chat-head .direct-worker-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 4px 8px;
+  border-color: var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text-2);
+}
+.chat-head .direct-worker-status:hover { background: var(--hover); border-color: var(--border-strong); }
+.direct-worker-status:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.direct-worker-status-copy { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px; min-width: 0; }
+.chat-head .direct-worker-status-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--working-bg);
+  color: var(--working);
+  white-space: nowrap;
+}
+.chat-head .direct-worker-status-names { font-size: 12px; }
+.direct-worker-status-arrow { flex: none; color: var(--text-3); }
+
+@container col-mid (max-width: 540px) {
+  .app .chat-head { padding: 8px 14px; }
+  .app .chat-head .head-inner { row-gap: 7px; }
+  .chat-head .session-actions { justify-content: flex-start; }
+  .chat-head .chat-role { font-size: 18px; }
+}

@@ -366,12 +366,12 @@ function renderContextSections(contextSections?: readonly string[]): string {
  * C4a（治理权力矩阵）：`contextSections` 在「边界来源」之后、「已安装技能」节之前按序拼接；
  * 判断会话的防御性置空由调用方按既有 judge 状态执行（本函数不感知角色/会话类型）。
  */
-function renderSystemPrompt(role: ResolvedRole, projectRoot: string, contextSections?: readonly string[]): string {
+function renderSystemPrompt(role: ResolvedRole, projectRoot: string, contextSections?: readonly string[], projectSkills?: false): string {
   const base = [`# 角色：${role.id}`, "", role.cardText.trim(), "", "## 边界来源", role.boundarySource].join("\n");
   const context = renderContextSections(contextSections);
   let withContext = base;
   if (context !== "") withContext = `${base}\n\n${context}`;
-  const skills = renderInstalledSkillsSection(projectRoot, role.id);
+  const skills = projectSkills === false ? "" : renderInstalledSkillsSection(projectRoot, role.id);
   if (skills === "") return withContext;
   return `${withContext}\n\n${skills}`;
 }
@@ -1598,7 +1598,7 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
     async composeContext(role: ResolvedRole): Promise<{ systemPrompt: string }> {
       let contextSections = opts.contextSections;
       if (opts.judgeMode === true) contextSections = undefined;
-      return { systemPrompt: renderSystemPrompt(role, opts.projectRoot, contextSections) };
+      return { systemPrompt: renderSystemPrompt(role, opts.projectRoot, contextSections, opts.projectSkills) };
     },
 
     async bindRole(requestedRole: ResolvedRole): Promise<RoleSession> {
@@ -1780,7 +1780,7 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
           agentDir: opts.projectRoot,
           extensionFactories: [extension, reasoningExtension, ...(mcpExtension !== undefined ? [mcpExtension] : [])],
           noExtensions: true,
-          systemPrompt: renderSystemPrompt(role, opts.projectRoot, promptContextSections),
+          systemPrompt: renderSystemPrompt(role, opts.projectRoot, promptContextSections, opts.projectSkills),
           noSkills: true,
           noPromptTemplates: true,
           noThemes: true,

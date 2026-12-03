@@ -18,6 +18,12 @@ export const workflowOwnsDispatch = (value: StoredInstance): boolean =>
   value.definition.schema === 2 && value.metadata.workflowOwnedDispatch === 'true';
 export const evidenceAuditConfiguration = (value: StoredInstance) =>
   value.definition.schema === 2 && workflowOwnsDispatch(value) ? value.definition.evidenceAudit : undefined;
+export const assessmentDispositionEnabled = (value: StoredInstance): boolean =>
+  !!evidenceAuditConfiguration(value) && (value.definition.schema === 2 && !!value.definition.executionContract
+    || value.definitionSource === 'preset' && value.definition.id === 'path-a' && value.definition.version >= 10);
+export const proposalQuestionGroupsEnabled = (value: StoredInstance): boolean =>
+  assessmentDispositionEnabled(value) && value.definition.version >= 11
+    && (value.definition.schema !== 2 || !value.definition.executionContract);
 
 export function decisionProvenanceMatches(source: unknown, provenance: DurableDecisionProvenance | undefined, binding: DurableDecisionBinding): boolean {
   if (source === 'customer') return provenance === undefined || equal(provenance, { source });
@@ -122,7 +128,17 @@ export interface ActivityInput {
   stepId: string;
   entry: number;
   turn: number;
+  executionId?: string;
+  recoveryKey?: string;
   timer?: boolean;
+}
+
+export function engineExecutionId(value: Pick<StoredInstance, 'ref' | 'recovery'>): string {
+  return value.recovery?.executionId ?? value.ref.instanceId;
+}
+
+export function engineActivityIsCurrent(value: StoredInstance, input: ActivityInput): boolean {
+  return engineExecutionId(value) === (input.executionId ?? input.ref.instanceId) && value.recovery?.key === input.recoveryKey;
 }
 
 export interface ActivityOutcome {

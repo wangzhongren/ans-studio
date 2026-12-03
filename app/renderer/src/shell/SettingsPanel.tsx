@@ -458,7 +458,7 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
   };
 
   return (
-    <div id="pi-panel" className="pi-panel" hidden={hidden}>
+    <div id="pi-panel" className="pi-panel workbench-settings" hidden={hidden}>
       <LanguageSection />
       <div
         className="pi-engine-tabs"

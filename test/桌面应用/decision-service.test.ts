@@ -10,7 +10,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { createCustomerInputChannel, evaluateDecisionCardRequest, buildMergeMainCardRequest, BLOCKED_SCOPE_CARD_KIND, DOCUMENT_REVISION_OPTIONS,
+import { A11_ISOLATED_RETEST_OPTION, createCustomerInputChannel, evaluateDecisionCardRequest, buildMergeMainCardRequest, BLOCKED_SCOPE_CARD_KIND, BLOCKED_SCOPE_REPLY_OPTION, DOCUMENT_REVISION_OPTIONS,
   MERGE_MAIN_OPTION_IDS, type DesktopCustomerInputFn, type OperatorJudgeResultPayload, type OperatorRequestPayload, type ChiefDecisionHost } from "../../app/desktop/customer-input.ts";
 import { presentB2EvidenceScopeCard } from "../../app/desktop/durable-blocked-routing.ts";
 import type { DesktopDurableWorkflow } from "../../app/desktop/durable-workflow.ts";
@@ -19,7 +19,7 @@ import { WORKFLOW_START_OPTION_IDS } from "../../app/desktop/workflow-chief-star
 import { mainT } from "../../app/desktop/i18n.ts";
 import { createDecisionDelegationSwitch } from "../../app/desktop/interface.ts";
 import { openRoleSession } from "../../src/pipeline/orchestration/run-role.ts";
-import { createDemoRuntimeAdapter } from "../../src/provider/runtime/tools.ts";
+import { buildChiefDecisionTools, createDemoRuntimeAdapter } from "../../src/provider/runtime/tools.ts";
 import { createHash } from "node:crypto";
 import { createFsTrunkStore } from "../../src/provider/trunk/public/trunk-store.ts";
 import { buildRunChangeCard } from "../../src/common/编排/run-manifest.ts";
@@ -86,9 +86,15 @@ function channelHarness(
 
 const ctx = { roleId: "application", projectRoot: "/p", runtime: "demo" as const, governanceModel: "trio" as const };
 
+const proposalQuestions = [
+  { id: "platform", label: "Platform", required: true, optionIds: ["browser", "terminal"] },
+  { id: "replay", label: "Replay", required: false, optionIds: ["keep-record", "skip-record"] },
+] as const;
+
 const durableChoices = [
   ["intent-confirm", ["confirm", "revise", "reject"]],
   ["proposal", ["accept", "revise", "reject"]],
+  ["proposal", ["accept", "revise", "reject", ...proposalQuestions.flatMap(question => question.optionIds)], proposalQuestions],
   ["appointment", ["builder", "reviewer"]],
   ["workflow-start", [...WORKFLOW_START_OPTION_IDS]],
   ["document-revision", [...DOCUMENT_REVISION_OPTIONS]],
@@ -96,11 +102,13 @@ const durableChoices = [
   ["merge-main", [...MERGE_MAIN_OPTION_IDS]],
 ] as const;
 
-for (const [cardKind, options] of durableChoices) test(`durable ${cardKind} delegates through one exact application-bound decision port`, async () => {
+for (const [cardKind, options, questions] of durableChoices) test(`durable ${cardKind}${questions ? " with questions" : ""} delegates through one exact application-bound decision port`, async () => {
   const h = channelHarness(true);
   const requestId = `verified-${cardKind}`;
   const digest = "c".repeat(64);
-  const selected = cardKind === "appointment" ? [...options] : [options[1]!];
+  const multiple = cardKind === "appointment" || questions !== undefined;
+  const selected = questions ? ["accept", "terminal", "keep-record"] : cardKind === "appointment" ? [...options] : [options[1]!];
+  const submitted = questions ? ["accept", "keep-record", "terminal"] : selected;
   const reviewGate = Promise.withResolvers<void>();
   let attempts = 0;
   const host: ChiefDecisionHost = {
@@ -108,13 +116,18 @@ for (const [cardKind, options] of durableChoices) test(`durable ${cardKind} dele
       evidenceRefs: [{ snapshotId: digest, path: "docs/evidence.md", sha256: digest }] }),
     execute: async (context, _evidence, decide) => {
       assert.equal(context.request.cardKind, cardKind);
-      assert.deepEqual(context.request.durableWorkflow, { generation: 7, multiple: cardKind === "appointment" });
+      assert.deepEqual(context.request.durableWorkflow, { generation: 7, multiple, ...(questions ? { proposalQuestions: questions } : {}) });
       assert.deepEqual(context.tools, ["decide_pending_request"]);
       assert.equal(context.productionWriteAuthority, false);
       const binding = { requestId, baseDigest: digest, delegationRevision: h.delegation.get().revision, reason: "Verified evidence supports this choice" };
       assert.equal((await decide({ ...binding, disposition: "reject" })).ok, false);
-      const valid = decide({ ...binding, disposition: "select", selected });
-      assert.equal((await decide({ ...binding, disposition: "select", selected })).ok, false);
+      if (questions) {
+        for (const invalid of [["accept", "keep-record"], ["accept", "browser", "terminal"], ["revise", "terminal"]]) {
+          assert.equal((await decide({ ...binding, disposition: "select", selected: invalid })).ok, false);
+        }
+      }
+      const valid = decide({ ...binding, disposition: "select", selected: submitted });
+      assert.equal((await decide({ ...binding, disposition: "select", selected: submitted })).ok, false);
       reviewGate.resolve();
       assert.equal((await valid).ok, true);
     },
@@ -123,6 +136,7 @@ for (const [cardKind, options] of durableChoices) test(`durable ${cardKind} dele
     assert.equal(delegated?.source.requestId, requestId);
     assert.equal(delegated?.source.baseDigest, digest);
     assert.equal(delegated?.isCurrent(), true);
+    assert.deepEqual(delegated?.source.selected, selected);
     assert.deepEqual(answer.kind === "choice" ? answer.selected : [], selected);
     attempts++;
     return { ok: true, decisionId: "persisted-decision" };
@@ -130,7 +144,8 @@ for (const [cardKind, options] of durableChoices) test(`durable ${cardKind} dele
   const request: CustomerInputRequest = cardKind === "merge-main"
     ? buildMergeMainCardRequest({ workflowId: "fixture", flowId: "test", releaseId: "release", mainBaseOid: "base",
       branchTipOid: "tip", branchBaseOid: "base", nonMainBaseline: false, fileCount: 1, diffStat: "feature.txt", mergeKind: "merge", highRiskNotes: [] })
-    : { kind: "choice", title: cardKind, cardKind, application: true, sourceRoleId: "application", multiple: cardKind === "appointment",
+    : { kind: "choice", title: cardKind, cardKind, application: true, sourceRoleId: "application", multiple,
+      ...(questions ? { proposalQuestions: questions } : {}),
       options: options.map(id => ({ id, label: id })) };
   const bound: Parameters<DesktopCustomerInputFn>[1] = { ...ctx, runtime: "claude", requestId, durableDecision: { cardKind, generation: 7, host },
     ...(cardKind === "merge-main" ? { persistReleaseDecision: (choice, delegated) => persist({ kind: "choice",
@@ -145,6 +160,36 @@ for (const [cardKind, options] of durableChoices) test(`durable ${cardKind} dele
   assert.deepEqual(h.pushed, []);
   assert.equal(h.judgeCalls(), 0);
   assert.equal(h.results[0]?.actionSource?.kind, "chief-delegated");
+});
+
+test("application proposal questions require a verified binding and normalize manual answers", async () => {
+  const h = channelHarness(false);
+  const requestId = "grouped-proposal-request";
+  const request: CustomerInputRequest = { kind: "choice", title: "Current proposal", cardKind: "proposal", application: true,
+    multiple: true, proposalQuestions, options: ["accept", "revise", "reject", ...proposalQuestions.flatMap(question => question.optionIds)]
+      .map(id => ({ id, label: id })) };
+  assert.equal((await h.channel.customerInput(request, ctx))?.outcome, "unavailable");
+  assert.equal(h.pushed.length, 0);
+  const accepted: string[][] = [];
+  const result = h.channel.customerInput(request, { ...ctx, requestId, durableDecision: { cardKind: "proposal", generation: 3 },
+    persistWorkflowDecision: async answer => {
+      assert.equal(answer.kind, "choice");
+      accepted.push([...answer.selected]);
+      return { ok: true as const, decisionId: "grouped-result" };
+    } });
+  assert.deepEqual(h.pushed[0]?.request, request);
+  const answer = (selected: string[], id = requestId) => h.channel.respondDurable({ id, decision: { kind: "choice", selected } }, () => true);
+  assert.equal((await answer(["accept", "terminal"], "previous-proposal"))?.ok, undefined);
+  for (const invalid of [["accept"], ["accept", "keep-record"], ["accept", "browser", "terminal"], ["reject", "terminal"]]) {
+    assert.equal((await answer(invalid))?.ok, false);
+  }
+  assert.deepEqual(accepted, []);
+  assert.equal((await answer(["accept", "keep-record", "terminal"]))?.ok, true);
+  assert.deepEqual(accepted, [["accept", "terminal", "keep-record"]]);
+  const outcome = await result;
+  assert.equal(outcome?.outcome, "answered");
+  assert.deepEqual(outcome.value.selected, accepted[0]);
+  assert.equal(h.judgeCalls(), 0);
 });
 
 test("blocked scope requires an application card and an actual current customer when delegation is off", async () => {
@@ -175,6 +220,72 @@ test("blocked scope requires an application card and an actual current customer 
   assert.equal(h.judgeCalls(), 0);
 });
 
+test("a reply-only application card accepts only original text from the current main frame", async () => {
+  const { channel, pushed } = channelHarness(false);
+  const text = "  请确认依据。\n\t第二行，原样保存！\r\n";
+  const id = "blocked-scope-reply";
+  let commits = 0;
+  const result = channel.customerInput({ kind: "choice", title: "已挂起", cardKind: BLOCKED_SCOPE_CARD_KIND,
+    sourceRoleId: "application", application: true, options: [{ id: BLOCKED_SCOPE_REPLY_OPTION, label: "直接回复" }] },
+  { ...ctx, requestId: id, durableDecision: { cardKind: BLOCKED_SCOPE_CARD_KIND, generation: 3 },
+    persistWorkflowDecision: async (answer, delegated, current) => {
+      assert.deepEqual(answer, { kind: "choice", selected: [BLOCKED_SCOPE_REPLY_OPTION], replyText: text });
+      assert.equal(delegated, undefined);
+      assert.equal(current?.(), true);
+      commits++;
+      return { ok: true, decisionId: id };
+    } });
+  assert.equal(pushed.length, 1);
+  const respond = (decision: unknown, current = true) => channel.respondDurable({ id, decision }, () => current);
+  for (const invalid of [" \n\t", "abc\u0000", "abc\u0085", "字".repeat(4001)]) {
+    assert.equal((await respond({ kind: "reply", text: invalid }))?.ok, false);
+  }
+  assert.equal((await respond({ kind: "reply", text, selected: ["wait"] }))?.ok, false);
+  assert.equal((await respond({ kind: "choice", selected: [BLOCKED_SCOPE_REPLY_OPTION] }))?.ok, false);
+  assert.equal((await respond({ kind: "reply", text }, false))?.ok, false);
+  assert.equal(commits, 0);
+  assert.equal((await respond({ kind: "reply", text }))?.ok, true);
+  const outcome = await result;
+  assert.equal(outcome?.outcome, "answered");
+  assert.deepEqual(outcome.value?.selected, []);
+  assert.equal(commits, 1);
+});
+
+test("the real bounded chief tool passes a reply through without treating it as a shortcut", async () => {
+  const h = channelHarness(true);
+  const id = "blocked-scope-chief-reply";
+  const hash = "a".repeat(64);
+  const text = " 请提供原证据。\n第二行。 ";
+  let commits = 0;
+  const settled = Promise.withResolvers<{ ok: boolean; message: string }>();
+  const outcome = h.channel.customerInput({ kind: "choice", title: "需要处理", cardKind: BLOCKED_SCOPE_CARD_KIND,
+    sourceRoleId: "application", application: true,
+    options: [{ id: "wait", label: "等待" }, { id: BLOCKED_SCOPE_REPLY_OPTION, label: "直接回复" }] },
+  { ...ctx, requestId: id, durableDecision: { cardKind: BLOCKED_SCOPE_CARD_KIND, generation: 4, host: {
+    prepare: async () => ({ baseDigest: hash, context: "Current evidence", isCurrent: async () => true,
+      evidenceRefs: [{ path: "docs/quality/criteria.md", sha256: hash, snapshotId: hash }] }),
+    execute: async (context, _evidence, decide, signal) => {
+      const [tool] = buildChiefDecisionTools(decide, context);
+      const result = await tool!.handler({ name: tool!.name, args: { requestId: id, baseDigest: hash, delegationRevision: h.delegation.get().revision,
+        disposition: "select", selected: [BLOCKED_SCOPE_REPLY_OPTION], reason: text }, signal });
+      settled.resolve(result);
+    },
+  } }, persistWorkflowDecision: async (answer, delegated) => {
+    assert.deepEqual(answer, { kind: "choice", selected: [BLOCKED_SCOPE_REPLY_OPTION], replyText: text });
+    assert.equal(delegated?.source.reason, text);
+    assert.equal(delegated?.source.actorRoleId, "chief");
+    assert.equal(delegated?.isCurrent(), true);
+    commits++;
+    return { ok: true, decisionId: id };
+  } });
+  const receipt = await settled.promise;
+  assert.equal(receipt.ok, true, receipt.message);
+  assert.equal((await outcome)?.outcome, "answered");
+  assert.equal(commits, 1);
+  assert.equal(h.pushed.length, 0);
+  assert.equal(h.results.length, 0);
+});
+
 test("a customer-opened A11 stop confirmation stays in the main window with delegation enabled", async () => {
   const h = channelHarness(true);
   const requestId = "workflow-a11-explicit-stop";
@@ -192,12 +303,52 @@ test("a customer-opened A11 stop confirmation stays in the main window with dele
       return { ok: true, decisionId: requestId };
     } });
   assert.equal(h.pushed.at(-1)?.id, requestId);
+  assert.equal((await h.channel.respondDurable({ id: requestId, decision: { kind: "reply", text: "停止" } }, () => true))?.ok, false);
   const decision = { id: requestId, decision: { kind: "choice", selected: ["wait"] } };
   assert.equal((await h.channel.respondDurable(decision, () => false))?.ok, false);
   assert.equal((await h.channel.respondDurable(decision, () => true))?.ok, true);
   assert.equal((await outcome)?.outcome, "answered");
   assert.equal(decisions, 1);
   assert.equal(h.judgeCalls(), 0);
+});
+
+test("exhausted A11 scope offers only isolated retest and stop to the bounded chief", async () => {
+  const h = channelHarness(true);
+  const id = "a11-isolated-current";
+  const hash = "a".repeat(64);
+  const request: CustomerInputRequest = { kind: "choice", title: "原补测已用尽", cardKind: BLOCKED_SCOPE_CARD_KIND,
+    application: true, sourceRoleId: "application",
+    options: [{ id: A11_ISOLATED_RETEST_OPTION, label: "隔离重测一次" }, { id: "stop", label: "申请结束" }] };
+  const receipt = Promise.withResolvers<{ ok: boolean; message: string }>();
+  let persisted = 0;
+  const durable: Parameters<DesktopCustomerInputFn>[1] = { ...ctx, requestId: id, durableDecision: { cardKind: BLOCKED_SCOPE_CARD_KIND, generation: 7, host: {
+    prepare: async () => ({ baseDigest: hash, context: "Verified same-candidate proof", isCurrent: async () => true,
+      evidenceRefs: [{ snapshotId: hash, path: "docs/quality/criteria.md", sha256: hash }] }),
+    execute: async (context, _evidence, decide, signal) => {
+      assert.deepEqual(context.request.options.map(option => option.id), [A11_ISOLATED_RETEST_OPTION, "stop"]);
+      const [tool] = buildChiefDecisionTools(decide, context);
+      const call = (selected: string[]) => tool!.handler({ name: tool!.name, args: { requestId: id, baseDigest: hash,
+        delegationRevision: h.delegation.get().revision, disposition: "select", selected, reason: "当前可核对隔离路径" }, signal });
+      assert.equal((await call(["wait"])).ok, false);
+      assert.equal((await call([BLOCKED_SCOPE_REPLY_OPTION])).ok, false);
+      receipt.resolve(await call([A11_ISOLATED_RETEST_OPTION]));
+    },
+  } satisfies ChiefDecisionHost }, persistWorkflowDecision: (async (answer, delegated) => {
+    assert.deepEqual(answer, { kind: "choice", selected: [A11_ISOLATED_RETEST_OPTION] });
+    assert.equal(delegated?.source.actorRoleId, "chief");
+    assert.equal(delegated?.isCurrent(), true);
+    persisted++;
+    return { ok: true, decisionId: id };
+  }) satisfies NonNullable<Parameters<DesktopCustomerInputFn>[1]["persistWorkflowDecision"]> };
+  for (const other of ["wait", BLOCKED_SCOPE_REPLY_OPTION]) {
+    const invalid: CustomerInputRequest = { ...request, options: [...request.options, { id: other, label: other }] };
+    assert.equal((await h.channel.customerInput(invalid, durable))?.outcome, "unavailable");
+  }
+  const outcome = h.channel.customerInput(request, durable);
+  const decided = await receipt.promise;
+  assert.equal(decided.ok, true, decided.message);
+  assert.equal((await outcome)?.outcome, "answered");
+  assert.equal(persisted, 1);
 });
 
 test("B2 evidence approval uses the existing main-window gateway and exact scope binding", async () => {
@@ -222,6 +373,7 @@ test("B2 evidence approval uses the existing main-window gateway and exact scope
   const durable = { store: async () => store, activate() { activations++; } } as unknown as DesktopDurableWorkflow;
   await presentB2EvidenceScopeCard({ durable, view, chief: "chief", customer: h.channel.customerInput, isRegistered: () => active });
   assert.equal(h.pushed.at(-1)?.id, binding.requestId);
+  assert.equal((await h.channel.respondDurable({ id: binding.requestId, decision: { kind: "reply", text: "批准" } }, () => true))?.ok, false);
   const decision = { id: binding.requestId, decision: { kind: "choice", selected: ["route"] } };
   assert.equal((await h.channel.respondDurable(decision, () => false))?.ok, false);
   assert.equal(settled, undefined);

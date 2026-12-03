@@ -1,12 +1,10 @@
 /**
- * 任务与运行日志面板（E 批，B-10 收口）：任务卡、状态/短报、收口动作、角色日志徽标/视图、
- * 终止/安全重派入口。数据只经 preload 白名单 IPC；失败如实显示，不伪造成功。
+ * 项目交付、任务记录和角色运行日志。
  */
 
 import { useEffect, useMemo, useState } from "react";
 import { ListChecks, RefreshCw } from "lucide-react";
-import { DurableWorkflowPanel } from "@/chat/DurableWorkflowPanel";
-import { ProjectStatePanel } from "@/chat/ProjectStatePanel";
+import { DirectDeliveryPanel } from "@/chat/DirectDeliveryPanel";
 import { useChatStore } from "@/chat/chat-store";
 import { findRole, roleDisplayName } from "@/chat/role-view";
 import {
@@ -15,8 +13,7 @@ import {
   roleLogBadgeView,
 } from "@/chat/role-log-view";
 import { getDesktopBridge } from "@/lib/platform";
-import { useUiStore } from "@/stores/ui-store";
-import { translate, useLocaleState, useT } from "@/i18n";
+import { useLocaleState, useT } from "@/i18n";
 import type { Locale } from "@/i18n";
 
 interface TaskCard {
@@ -70,14 +67,12 @@ export function TaskCenterPanel() {
   const roleBusy = useChatStore((s) => s.roleBusy);
   const pending = useChatStore((s) => s.pendingOperator);
   const paneVersions = useChatStore((s) => s.paneVersions);
-  const runtime = useUiStore((s) => s.runtime);
   const [tasks, setTasks] = useState<TaskList>({ tasks: [], errors: 0, unclosed: 0 });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [selectedRole, setSelectedRole] = useState<string>("");
   const [logText, setLogText] = useState("");
   const [logError, setLogError] = useState("");
-  const [armed, setArmed] = useState("");
 
   const roleName = (roleId: string): string => {
     const role = findRole(roles, roleId);
@@ -156,64 +151,9 @@ export function TaskCenterPanel() {
     locale,
   );
 
-  const action = async (key: string, run: () => Promise<unknown>) => {
-    if (armed !== key) {
-      setArmed(key);
-      return;
-    }
-    setArmed("");
-    setError("");
-    try {
-      const result = asRecord(await run());
-      if (result.ok !== true) {
-        setError(typeof result.message === "string" ? result.message : t("ui.taskCenter.logUnavailable", { detail: "" }));
-      }
-      await refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const closeTask = (task: TaskCard, outcome: "accepted" | "rework" | "rejected") => {
-    const bridge = getDesktopBridge();
-    if (!projectRoot || !bridge?.closeTask) return;
-    const key = `${task.taskId}:close:${outcome}`;
-    void action(key, () => bridge.closeTask!({ projectRoot, taskId: task.taskId, outcome }) as Promise<unknown>);
-  };
-
-  const terminate = (task: TaskCard) => {
-    const bridge = getDesktopBridge();
-    if (!projectRoot || !bridge?.terminateRoleRun) return;
-    const key = `${task.taskId}:terminate`;
-    void action(key, () =>
-      bridge.terminateRoleRun!({ projectRoot, roleId: task.targetRoleId, runtime, taskId: task.taskId }) as Promise<unknown>,
-    );
-  };
-
-  const redispatch = (task: TaskCard) => {
-    const bridge = getDesktopBridge();
-    if (!projectRoot || !bridge?.redispatchTask) return;
-    const key = `${task.taskId}:redispatch`;
-    void action(key, () => bridge.redispatchTask!({ projectRoot, taskId: task.taskId }) as Promise<unknown>);
-  };
-
   return (
     <div className="task-center">
-      <ProjectStatePanel />
-      {projectRoot ? <DurableWorkflowPanel key={projectRoot} projectRoot={projectRoot} /> : null}
-      <div className="tc-tools">
-        <span className="tc-title">
-          <ListChecks size={14} strokeWidth={1.5} aria-hidden="true" />
-          {t("ui.taskCenter.title")}
-        </span>
-        {tasks.unclosed > 0 ? (
-          <span className="tc-unclosed">{t("ui.taskCenter.unclosed", { count: tasks.unclosed })}</span>
-        ) : null}
-        <button type="button" className="tc-refresh" onClick={() => void refresh()} disabled={loading}>
-          <RefreshCw size={12} strokeWidth={1.5} aria-hidden="true" />
-          {t("ui.taskCenter.refresh")}
-        </button>
-      </div>
+      {projectRoot ? <DirectDeliveryPanel key={projectRoot} projectRoot={projectRoot} /> : null}
       {error ? (
         <p className="tc-error" role="alert">
           {error}
@@ -226,7 +166,19 @@ export function TaskCenterPanel() {
       ) : null}
 
       <section className="tc-section" aria-label={t("ui.taskCenter.tasks")}>
-        <h3 className="dc-heading">{t("ui.taskCenter.tasks")}</h3>
+        <div className="tc-tools">
+          <h3 className="dc-heading tc-title">
+            <ListChecks size={15} strokeWidth={1.6} aria-hidden="true" />
+            {t("ui.taskCenter.tasks")}
+          </h3>
+          {tasks.unclosed > 0 ? (
+            <span className="tc-unclosed">{t("ui.taskCenter.unclosed", { count: tasks.unclosed })}</span>
+          ) : null}
+          <button type="button" className="tc-refresh" onClick={() => void refresh()} disabled={loading}>
+            <RefreshCw size={12} strokeWidth={1.5} aria-hidden="true" />
+            {t("ui.taskCenter.refresh")}
+          </button>
+        </div>
         {tasks.tasks.length === 0 ? (
           <p className="tc-empty">{t("ui.taskCenter.empty")}</p>
         ) : (
@@ -254,25 +206,6 @@ export function TaskCenterPanel() {
                     {task.lastReport.status ?? ""} · {task.lastReport.summary}
                   </p>
                 ) : null}
-                {task.closed ? null : (
-                  <div className="task-actions">
-                    <button type="button" onClick={() => closeTask(task, "accepted")}>
-                      {armed === `${task.taskId}:close:accepted` ? t("ui.taskCenter.confirmClose") : t("ui.taskCenter.accept")}
-                    </button>
-                    <button type="button" onClick={() => closeTask(task, "rework")}>
-                      {t("ui.taskCenter.rework")}
-                    </button>
-                    <button type="button" onClick={() => closeTask(task, "rejected")}>
-                      {t("ui.taskCenter.reject")}
-                    </button>
-                    <button type="button" onClick={() => terminate(task)}>
-                      {armed === `${task.taskId}:terminate` ? t("ui.taskCenter.confirmTerminate") : t("ui.taskCenter.terminate")}
-                    </button>
-                    <button type="button" onClick={() => redispatch(task)}>
-                      {t("ui.taskCenter.redispatch")}
-                    </button>
-                  </div>
-                )}
               </li>
             ))}
           </ul>

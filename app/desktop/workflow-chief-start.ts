@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { createDiagnosticLogger } from "../../src/common/shared/diagnostics.ts";
+import type { RuntimeKind } from "../../src/common/shared/runtime-shared.ts";
 import type { DurableRequestWorkflowStartFn, DurableResult, DurableStartProposal } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputRequest } from "../../src/model/runtime.ts";
 import { durableDecisionProvenance, type ChiefDecisionExecutor, type DesktopCustomerInputFn } from "./customer-input.ts";
-import { durableFailure, durableHash, type DesktopDurableWorkflow } from "./durable-workflow.ts";
+import { durableFailure, durableHash, type DesktopDurableView, type DesktopDurableWorkflow } from "./durable-workflow.ts";
 import { mainT } from "./i18n.ts";
 import { isRuntimeKind } from "./runtime-config.ts";
 import type { LiveSession, TrustedWorkflowCustomerInput } from "./session/contracts/session-types.ts";
@@ -27,6 +28,7 @@ interface StartDependencies {
   customer?: DesktopCustomerInputFn;
   executeDecision?(projectRoot: string, runtime: unknown): ChiefDecisionExecutor | undefined;
   selection(projectRoot: string): StartWindow | undefined;
+  directSelection?(projectRoot: string): StartWindow | undefined;
   hasActiveTurn(projectRoot: string): boolean;
   hasPendingCard?(projectRoot: string): boolean;
   hasActiveRun(projectRoot: string): Promise<boolean>;
@@ -57,16 +59,40 @@ export class WorkflowChiefStart {
   }
 
   issueInput(projectRoot: string, text: string, isMainFrameCurrent?: () => boolean): TrustedWorkflowCustomerInput | undefined {
-    const selected = this.dependencies.selection(projectRoot);
+    return this.issueSelectedInput(projectRoot, text, () => this.dependencies.selection(projectRoot), isMainFrameCurrent, randomUUID());
+  }
+
+  private issueSelectedInput(projectRoot: string, text: string, selection: () => StartWindow | undefined,
+    isMainFrameCurrent: (() => boolean) | undefined, inputId: string): TrustedWorkflowCustomerInput | undefined {
+    const selected = selection();
     if (!selected || !isMainFrameCurrent?.() || !text.trim() || text.length > 12_000) return undefined;
-    const grant = Object.freeze({ inputId: randomUUID(), projectRoot, selectionId: selected.selectionId, text, digest: durableHash(text) });
-    this.grants.set(grant, isMainFrameCurrent);
+    const grant = Object.freeze({ inputId, projectRoot, selectionId: selected.selectionId, text, digest: durableHash(text) });
+    this.grants.set(grant, () => isMainFrameCurrent() && selection()?.selectionId === grant.selectionId);
     return grant;
   }
 
   isInputCurrent(projectRoot: string, input: TrustedWorkflowCustomerInput): boolean {
-    return input.projectRoot === projectRoot && this.grants.get(input)?.() === true
-      && this.dependencies.selection(projectRoot)?.selectionId === input.selectionId;
+    return input.projectRoot === projectRoot && this.grants.get(input)?.() === true;
+  }
+
+  async startExecutionContract(input: { projectRoot: string; definitionId: string; source: "project" | "preset"; expectedDigest: string;
+    requestId: string; text: string; runtime: RuntimeKind }, isMainFrameCurrent: () => boolean): Promise<DurableResult<DesktopDurableView>> {
+    const { projectRoot, definitionId, source, expectedDigest, requestId, text, runtime } = input;
+    const grant = this.issueSelectedInput(projectRoot, text, () => this.dependencies.directSelection?.(projectRoot), isMainFrameCurrent,
+      "execution-contract-input:" + durableHash(JSON.stringify([projectRoot, requestId])));
+    if (!grant) return durableFailure("workflow-start-input-unverified", "在当前项目主窗口填写原始需求后启动。");
+    const current = () => this.isInputCurrent(projectRoot, grant) && !this.dependencies.hasActiveTurn(projectRoot)
+      && !this.dependencies.hasPendingCard?.(projectRoot);
+    if (!current() || await this.dependencies.hasActiveRun(projectRoot) || !current()) {
+      return durableFailure("workflow-start-context-unavailable", "启动前请完成本项目仍在处理的回合、决定或运行。");
+    }
+    const store = await this.dependencies.durable.store();
+    if (!current()) return durableFailure("workflow-start-input-unverified", "当前项目或启动窗口已变化。");
+    const result = await store.startExecutionContractWorkflow({ projectRoot, definitionId, source, expectedDigest, requestId,
+      requirement: { inputId: grant.inputId, text: grant.text, digest: grant.digest, runtime } }, current);
+    if (!result.ok) return result;
+    if (result.value.status === "waiting") this.dependencies.durable.activate();
+    return { ok: true, value: this.dependencies.durable.view(result.value) };
   }
 
   requestForSession(

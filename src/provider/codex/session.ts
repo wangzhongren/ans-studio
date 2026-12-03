@@ -484,7 +484,7 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
     if (prepared) role = prepared.role;
     // 判断会话不拼接项目技能注入节：判断只按稳定 rubric + 按需 judge_read_file 读证据，
     // 不让角色/技能文本进入系统提示（普通角色会话逐字不变）。
-    const installedSkills = judgeMode ? "" : renderInstalledSkillsSection(options.projectRoot, role.id);
+    const installedSkills = judgeMode || options.projectSkills === false ? "" : renderInstalledSkillsSection(options.projectRoot, role.id);
     // 治理权力矩阵提示段（C4c，governance-authority-matrix）：由编排（C3）在会话绑定时经
     // `RuntimeProviderOptions.contextSections` 传入**已渲染**的纯展示文本。适配器只做哑拼接：
     // 不解析、不清洗、不截断、不追加声明（数据化/限长属 C1b 渲染器与 C3 快照）。

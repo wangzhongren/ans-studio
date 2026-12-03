@@ -15,9 +15,11 @@ import {
   type DurableResult,
   type DurableScopeDecision,
   type DurableWorkflowBridge,
+  type DurableWorkflowRecovery,
 } from "@/chat/ipc";
 import { runtimeLabel } from "@/chat/runtime-config";
 import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import { useLocaleState, useT, type MessageKey } from "@/i18n";
 import { useDecisionCenterStore } from "@/stores/decision-center-store";
 import { useUiStore } from "@/stores/ui-store";
@@ -53,6 +55,27 @@ const actionKeys: Readonly<Record<string, MessageKey>> = {
   "b4-customer-merge-main": "ui.durableWorkflow.action.b4",
   "readonly-report": "ui.durableWorkflow.action.readonlyReport",
   "wait-for-review": "ui.durableWorkflow.action.readonlyReview",
+};
+
+const contractMilestones = {
+  "zh-CN": ["执行契约", "开工准备", "实施与返工", "独立验收与交付"],
+  "en-US": ["Execution contract", "Team preparation", "Implementation and rework", "Independent review and delivery"],
+} as const;
+
+const contractActions: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
+  "author-execution-contract": 0,
+  "confirm-execution-contract": 0,
+  "retry-execution-contract": 0,
+  "provision-execution-contract-roles": 1,
+  "establish-execution-contract-baseline": 1,
+  "independent-standard": 1,
+  "operations-implementation": 2,
+  "retry-implementation": 2,
+  "independent-assessment": 3,
+  "open-environment-recovery": 3,
+  "operations-environment-recovery": 3,
+  "archive-acceptance": 3,
+  "customer-publish": 3,
 };
 
 const approvalKeys: Readonly<Record<string, MessageKey>> = {
@@ -134,6 +157,42 @@ function ScopeDecision({ decision }: { decision: DurableScopeDecision }) {
         <Fact label={t("ui.durableWorkflow.recordedAt")} value={decision.recordedAt} />
       </dl>
     </details>
+  );
+}
+
+function AcceptedMissingEvidence({ rows }: {
+  rows: NonNullable<DurableDeliveryView["delivery"]["acceptedMissingEvidence"]>;
+}) {
+  const headingId = useId();
+  const locale = useLocaleState((state) => state.locale);
+  const copy = locale === "zh-CN" ? {
+    heading: "客户接受未验证",
+    decision: "客户决定",
+    existingEvidence: "已有证据",
+  } : {
+    heading: "Customer accepted as unverified",
+    decision: "Customer decision",
+    existingEvidence: "Existing evidence",
+  };
+
+  return (
+    <section className="ps-section" aria-labelledby={headingId} data-delivery-accepted-missing-evidence>
+      <h3 id={headingId} className="ps-heading">{copy.heading}</h3>
+      <ul className="ps-list">
+        {rows.map((row) => (
+          <li className="ps-row" key={row.rowId}>
+            <p className="ps-primary m-0">{[row.requirementId, row.behavior].filter(Boolean).join(" · ")}</p>
+            <p className="ps-secondary m-0">{[row.source, ...row.paths].filter(Boolean).join(" · ")}</p>
+            <p className="ps-primary m-0 whitespace-pre-wrap">{row.reason}</p>
+            <p className="ps-primary m-0 whitespace-pre-wrap">{row.impact}</p>
+            {row.existingEvidenceIds.length > 0 && (
+              <p className="ps-secondary m-0">{copy.existingEvidence} · {row.existingEvidenceIds.join(", ")}</p>
+            )}
+            <p className="ps-secondary m-0">{copy.decision} · <code>{row.decisionKey}</code></p>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 
@@ -251,6 +310,9 @@ function DeliveryExplanation({
             ))}
             <Fact label={t("ui.durableWorkflow.recordedAt")} value={view.delivery.createdAt} />
           </dl>
+          {!!view.delivery.acceptedMissingEvidence?.length && (
+            <AcceptedMissingEvidence rows={view.delivery.acceptedMissingEvidence} />
+          )}
           {view.delivery.runtimeVerification === "not-independently-verified" ? (
             <p className="ps-note">{t("ui.durableWorkflow.runtimeUnverified")}</p>
           ) : null}
@@ -275,15 +337,112 @@ function DeliveryExplanation({
   );
 }
 
-function InstanceStatus({ instance, projectRoot, bridge, drawerOpen }: {
+function BlockedWorkflowRecovery({
+  recovery, projectRoot, projectId, instanceId, bridge, onRefresh,
+}: {
+  recovery: DurableWorkflowRecovery;
+  projectRoot: string;
+  projectId: string;
+  instanceId: string;
+  bridge: DurableWorkflowBridge;
+  onRefresh: () => void;
+}) {
+  const locale = useLocaleState((state) => state.locale);
+  const copy = locale === "zh-CN" ? {
+    open: "恢复取证报告",
+    confirm: "确认恢复",
+    cancel: "取消",
+    ask: "从原工单续交取证报告，沿用已有测试回执。",
+    starting: "正在启动恢复",
+    running: "已继续原取证工单",
+    failed: "恢复失败",
+  } : {
+    open: "Resume evidence report",
+    confirm: "Confirm recovery",
+    cancel: "Cancel",
+    ask: "Resume the original evidence report task using the existing test receipts.",
+    starting: "Starting recovery",
+    running: "Original evidence task resumed",
+    failed: "Recovery failed",
+  };
+  const section = useRef<HTMLElement>(null);
+  const inFlight = useRef(false);
+  const [confirming, setConfirming] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [result, setResult] = useState<DurableWorkflowRecovery>();
+  const [error, setError] = useState<true | DurableProblem>();
+  const current = recovery.state === "eligible" ? result ?? recovery : recovery;
+  const isCurrent = () => Boolean(section.current?.isConnected &&
+    section.current.closest<HTMLDetailsElement>("details[data-durable-workflow]")?.open &&
+    useUiStore.getState().drawerOpen && useChatStore.getState().projectRoot === projectRoot);
+
+  const confirm = async () => {
+    if (!confirming || inFlight.current || !isCurrent() || current.state !== "eligible") return;
+    inFlight.current = true;
+    setConfirming(false);
+    setSending(true);
+    setError(undefined);
+    try {
+      const response = await bridge.recoverBlockedDurableWorkflow?.({
+        projectRoot, projectId, instanceId, failureFactKey: recovery.failureFactKey,
+      });
+      if (!isCurrent()) return;
+      if (response?.ok && response.value.failureFactKey === recovery.failureFactKey) {
+        setResult(response.value);
+        onRefresh();
+      } else {
+        setError(response && !response.ok ? response : true);
+      }
+    } catch {
+      if (isCurrent()) setError(true);
+    } finally {
+      inFlight.current = false;
+      if (section.current?.isConnected) setSending(false);
+    }
+  };
+
+  const state = sending ? "starting" : current.state;
+  return (
+    <section ref={section} className="ps-section" aria-label={copy.open} data-durable-recovery={state}>
+      {state === "eligible" && !confirming ? (
+        <Button type="button" variant="outline" size="sm" className="self-start"
+          onClick={() => { setError(undefined); setConfirming(true); }}>
+          {copy.open}
+        </Button>
+      ) : null}
+      {state === "eligible" && confirming ? (
+        <>
+          <p className="ps-note">{copy.ask}</p>
+          <div className="ps-tools">
+            <Button type="button" variant="outline" size="sm" onClick={() => void confirm()}>{copy.confirm}</Button>
+            <Button type="button" variant="ghost" size="sm" onClick={() => setConfirming(false)}>{copy.cancel}</Button>
+          </div>
+        </>
+      ) : null}
+      {state !== "eligible" ? (
+        <p className={state === "failed" ? "ps-error break-all" : "ps-note break-all"} role="status">
+          {[copy[state], current.message].filter(Boolean).join(" · ")}
+        </p>
+      ) : null}
+      {error && state === "eligible" ? (
+        <p className="ps-error break-all" role="status">{error === true ? copy.failed : detail(error)}</p>
+      ) : null}
+    </section>
+  );
+}
+
+function InstanceStatus({ instance, projectRoot, bridge, drawerOpen, projectionCurrent, onRefresh }: {
   instance: DesktopDurableInstance;
   projectRoot: string;
   bridge: DurableWorkflowBridge;
   drawerOpen: boolean;
+  projectionCurrent: boolean;
+  onRefresh: () => void;
 }) {
   const t = useT();
   const locale = useLocaleState((state) => state.locale);
   const runtime = useUiStore((state) => state.runtime);
+  const roles = useChatStore((state) => state.roles);
   const approval = instance.approval;
   const canOpenApproval = useChatStore((state) =>
     approval?.status === "pending" && Boolean(state.pendingOperator[approval.requestId]),
@@ -292,8 +451,21 @@ function InstanceStatus({ instance, projectRoot, bridge, drawerOpen }: {
   const phaseKey = instance.action ? actionKeys[instance.action] : undefined;
   const approvalKey = approval ? approvalKeys[approval.status] : undefined;
   const pendingTasks = instance.pendingTasks?.filter(({ state }) => state === "pending" || state === "reported");
+  const contractMilestone = instance.action && Object.hasOwn(contractActions, instance.action)
+    ? contractActions[instance.action]
+    : instance.status === "delivered" ? 3 : undefined;
   return (
     <>
+      {instance.executionContractState ? (
+        <ol className="m-0 list-decimal space-y-1 pl-6" aria-label={t("ui.durableWorkflow.phase")} data-contract-milestones>
+          {contractMilestones[locale].map((label, index) => (
+            <li key={label} aria-current={index === contractMilestone ? "step" : undefined}
+              className={index === contractMilestone ? "ps-primary font-semibold" : "ps-secondary"}>
+              {label}
+            </li>
+          ))}
+        </ol>
+      ) : null}
       <dl className="m-0 grid grid-cols-2 gap-1">
         <Fact label={t("ui.durableWorkflow.instance")} value={instance.instanceId} wide />
         <Fact label={t("ui.durableWorkflow.owner")} value={instance.owner === "dapr" ? "Dapr" : instance.owner} />
@@ -326,6 +498,17 @@ function InstanceStatus({ instance, projectRoot, bridge, drawerOpen }: {
         ) : null}
       </dl>
       {instance.flowId ? <p className="ps-focus">{t("ui.versionChange.flow", { flowId: instance.flowId })}</p> : null}
+      {drawerOpen && projectionCurrent && bridge.recoverBlockedDurableWorkflow && instance.projectId && instance.blockedWorkflowRecovery ? (
+        <BlockedWorkflowRecovery
+          key={JSON.stringify([projectRoot, instance.projectId, instance.instanceId, instance.blockedWorkflowRecovery.failureFactKey])}
+          recovery={instance.blockedWorkflowRecovery}
+          projectRoot={projectRoot}
+          projectId={instance.projectId}
+          instanceId={instance.instanceId}
+          bridge={bridge}
+          onRefresh={onRefresh}
+        />
+      ) : null}
       {pendingTasks?.length ? (
         <section className="ps-section" aria-label={t("ui.durableWorkflow.pendingTasks")} data-durable-pending-tasks>
           <h3 className="ps-heading">{t("ui.durableWorkflow.pendingTasks")}</h3>
@@ -336,7 +519,8 @@ function InstanceStatus({ instance, projectRoot, bridge, drawerOpen }: {
                   taskId: task.taskId,
                   status: pendingTaskKeys[task.state] ? t(pendingTaskKeys[task.state]) : task.state,
                 })}</span>
-                <span className="ps-secondary">{task.roleId} · {task.stepId} · {t("ui.durableWorkflow.attempt")} {task.attempt}</span>
+                <span className="ps-secondary">{(instance.executionContractState && roles.find((role) =>
+                  role.builtIn === true && role.roleId === task.roleId)?.displayName) || task.roleId} · {task.stepId} · {t("ui.durableWorkflow.attempt")} {task.attempt}</span>
               </li>
             ))}
           </ul>
@@ -544,18 +728,27 @@ function WorkflowDefinitions({
   bridge,
   projectRoot,
   refreshVersion,
+  canStart,
+  onStarted,
 }: {
   bridge: DurableWorkflowBridge;
   projectRoot: string;
   refreshVersion: number;
+  canStart: boolean;
+  onStarted: (view: DesktopDurableView) => void;
 }) {
   const t = useT();
+  const runtime = useUiStore((state) => state.runtime);
   const definitionLabelId = useId();
+  const requirementLabelId = useId();
   const [definitions, setDefinitions] = useState<DesktopDurableDefinition[]>();
   const [listError, setListError] = useState<true | DurableProblem>();
   const [selection, setSelection] = useState<DesktopDurableDefinition>();
   const [validated, setValidated] = useState<DesktopDurableDefinition>();
   const [error, setError] = useState<true | DurableProblem>();
+  const [requirement, setRequirement] = useState("");
+  const [startUnknown, setStartUnknown] = useState(false);
+  const startRequest = useRef<{ key: string; id: string } | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const mounted = useRef(false);
   const busyLock = useRef(false);
@@ -587,7 +780,12 @@ function WorkflowDefinitions({
       }
       const listed = result.value.definitions;
       setDefinitions(listed);
-      setSelection((previous) => previous?.source === "preset" ? projectOverride(listed, previous) ?? previous : previous);
+      setSelection((previous) => {
+        if (previous) return previous.source === "preset" ? projectOverride(listed, previous) ?? previous : previous;
+        const supported = listed.filter((definition) => definition.executionContract?.version === 1 && definition.digest && !definition.error &&
+          (definition.source === "project" || !projectOverride(listed, definition)));
+        return supported.length === 1 ? supported[0] : undefined;
+      });
     }).catch(() => {
       if (current && revision === listRevision.current) setListError(true);
     });
@@ -646,6 +844,37 @@ function WorkflowDefinitions({
 
   const issue = error || listError;
   const definition = selected && (validated ?? selected);
+  const startable = definition?.executionContract?.version === 1 && !definition.error && definition.digest && definition;
+  const start = async () => {
+    if (!startable || !bridge.startDurableWorkflow || !canStart || !requirement.trim() || busyLock.current) return;
+    const { id, source, digest } = startable;
+    if (!digest) return;
+    const key = JSON.stringify([projectRoot, id, source, digest, runtime, requirement]);
+    if (startRequest.current?.key !== key) startRequest.current = { key, id: crypto.randomUUID() };
+    busyLock.current = true;
+    setBusy(true);
+    setError(undefined);
+    setStartUnknown(false);
+    try {
+      const result = await bridge.startDurableWorkflow({
+        projectRoot, definitionId: id, source, expectedDigest: digest, requestId: startRequest.current.id,
+        text: requirement, runtime,
+      });
+      if (!mounted.current) return;
+      if (!result.ok) setError(result);
+      else if (!result.value.instance) setStartUnknown(true);
+      else {
+        startRequest.current = undefined;
+        setRequirement("");
+        onStarted(result.value);
+      }
+    } catch {
+      if (mounted.current) setStartUnknown(true);
+    } finally {
+      busyLock.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  };
   return (
     <section className="ps-section" aria-label={t("ui.durableWorkflow.definitions")} aria-busy={busy}>
       {issue ? (
@@ -696,6 +925,17 @@ function WorkflowDefinitions({
             </dl>
           ) : null}
           {validated ? <p className="ps-note" role="status">{t("ui.durableWorkflow.validated")}</p> : null}
+          {startable && canStart && bridge.startDurableWorkflow ? (
+            <form className="ps-section" data-execution-contract-start onSubmit={(event) => { event.preventDefault(); void start(); }}>
+              <label className="ps-heading" htmlFor={requirementLabelId}>{t("ui.durableWorkflow.originalRequest")}</label>
+              <Textarea id={requirementLabelId} rows={4} maxLength={12_000} value={requirement} disabled={busy}
+                onChange={(event) => { setRequirement(event.target.value); setStartUnknown(false); setError(undefined); }} />
+              {startUnknown ? <p className="ps-error" role="status">{t("ui.durableWorkflow.startUnknown")}</p> : null}
+              <Button type="submit" size="sm" className="self-start" disabled={busy || !requirement.trim()}>
+                {t(startUnknown ? "ui.durableWorkflow.retryStart" : "ui.durableWorkflow.start")}
+              </Button>
+            </form>
+          ) : null}
           <div className="ps-tools">
             <Button type="button" variant="outline" size="sm" disabled={!selected || busy} onClick={() => void validate()}>
               {t("ui.durableWorkflow.validate")}
@@ -802,7 +1042,9 @@ export function DurableWorkflowPanel({ projectRoot }: { projectRoot: string }) {
             <p className="ps-error break-all" role="status">{detail(control)}</p>
           ) : null}
           {view?.instance ? (
-            <InstanceStatus instance={view.instance} projectRoot={projectRoot} bridge={bridge} drawerOpen={drawerOpen} />
+            <InstanceStatus instance={view.instance} projectRoot={projectRoot} bridge={bridge}
+              drawerOpen={drawerOpen} projectionCurrent={!projectionError}
+              onRefresh={() => setRefreshVersion((value) => value + 1)} />
           ) : null}
           {view && !view.instance ? (
             <p className="ps-note" role="status">{t(instanceId ? "ui.durableWorkflow.notFound" : "ui.durableWorkflow.empty")}</p>
@@ -837,7 +1079,15 @@ export function DurableWorkflowPanel({ projectRoot }: { projectRoot: string }) {
           <details className="ps-details" data-workflow-definitions onToggle={(event) => setShowDefinitions(event.currentTarget.open)}>
             <summary>{t("ui.durableWorkflow.definitions")}</summary>
             {showDefinitions && drawerOpen ? (
-              <WorkflowDefinitions bridge={bridge} projectRoot={projectRoot} refreshVersion={refreshVersion} />
+              <WorkflowDefinitions bridge={bridge} projectRoot={projectRoot} refreshVersion={refreshVersion}
+                canStart={Boolean(view && !projectionError && !instanceId && view.instance?.status !== "waiting")}
+                onStarted={(started) => {
+                  const id = started.instance?.instanceId;
+                  if (!id) return;
+                  setInstanceInput(id);
+                  changeInstance(id);
+                  setView(started);
+                }} />
             ) : null}
           </details>
         </>

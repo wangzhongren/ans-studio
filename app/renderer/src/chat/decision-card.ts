@@ -61,6 +61,14 @@ export function isWorkflowStartCard(request: unknown): boolean {
   return ids.includes("approve-workflow-start") && ids.includes("reject-workflow-start");
 }
 
+export function isExecutionContractCard(request: unknown): boolean {
+  const req = asRecord(request);
+  if (req.kind !== "choice" || req.cardKind !== "execution-contract" || req.application !== true ||
+      req.sourceRoleId !== "application" || req.multiple === true || !Array.isArray(req.options) || req.options.length !== 3) return false;
+  const ids = req.options.map((option) => asRecord(option).id);
+  return ["approve-execution-contract", "revise-execution-contract", "reject-execution-contract"].every((id) => ids.includes(id));
+}
+
 /** decision 卡卡面视图（纯函数；locale 决定三处共享 i18n 文案）。 */
 export function decisionCardView(
   request: unknown,

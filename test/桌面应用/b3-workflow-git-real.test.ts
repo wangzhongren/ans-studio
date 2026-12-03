@@ -19,6 +19,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -27,12 +28,152 @@ import {
   acquireProjectGitCriticalSection,
   createDesktopBaselineGitPort,
   createDesktopReleaseGitPort,
+  createDesktopTaskGitPort,
+  integrateExecutionTaskCommits,
+  prepareExecutionTaskWorktree,
   projectGitCriticalSectionOwner,
+  verifyExecutionTaskCommit,
+  verifyExecutionTaskWorktree,
 } from "../../app/desktop/workflow-git.ts";
 import { taskBranchName } from "../../src/common/编排/workflow-service.ts";
 import type { GitOid } from "../../src/model/trunk.ts";
 
 const WORKFLOW = "wf-b3git00000000000000000001";
+
+test("execution contract verifies two private Git indexes and integrates one candidate", async () => {
+  const directory = await tempRoot("ans-execution-git-");
+  const projectRoot = path.join(directory, "project");
+  try {
+    await fs.mkdir(projectRoot);
+    initRepo(projectRoot);
+    await writeFile(projectRoot, ".gitignore", ".ans/\n");
+    await writeFile(projectRoot, "src/a.ts", "export const a = 0;\n");
+    await writeFile(projectRoot, "src/remove.ts", "export const removed = 0;\n");
+    const baseOid = commitAll(projectRoot, "project baseline");
+    const branch = taskBranchName(WORKFLOW);
+    git(projectRoot, "switch", "-c", branch);
+    const grant = { projectRoot, workflowId: WORKFLOW, parentTaskId: "parent-task", contractSha256: "a".repeat(64), baseOid };
+    const first = { ...grant, taskId: "worker-one", workItemId: "work-one", worktreeRoot: path.join(directory, "worker-one"),
+      paths: ["src/a.ts", "src/remove.ts"] };
+    const second = { ...grant, taskId: "worker-two", workItemId: "work-two", worktreeRoot: path.join(directory, "worker-two"),
+      paths: ["lib/"] };
+
+    const firstPrepared = await prepareExecutionTaskWorktree(first);
+    const secondPrepared = await prepareExecutionTaskWorktree(second);
+    if (!firstPrepared.ok || !secondPrepared.ok) {
+      assert.fail(JSON.stringify([firstPrepared, secondPrepared]));
+    }
+    const [one, two] = [firstPrepared.value, secondPrepared.value];
+    assert.notEqual(one.indexPath, two.indexPath);
+    assert.notEqual(one.branch, two.branch);
+    assert.equal(one.commonDir, two.commonDir);
+    assert.ok(!one.branch.startsWith(branch + "/"));
+    assert.equal(git(projectRoot, "rev-parse", "HEAD"), baseOid);
+    assert.deepEqual(await prepareExecutionTaskWorktree({ ...first, reconcileOnly: true }), firstPrepared);
+    assert.equal((await verifyExecutionTaskWorktree({ ...one, indexPath: two.indexPath })).ok, false);
+
+    await Promise.all([
+      writeFile(one.worktreeRoot, "src/a.ts", "export const a = 1;\n"),
+      writeFile(two.worktreeRoot, "lib/b.ts", "export const b = 2;\n"),
+      fs.unlink(path.join(one.worktreeRoot, "src/remove.ts")),
+    ]);
+    assert.equal(await fs.readFile(path.join(projectRoot, "src/a.ts"), "utf8"), "export const a = 0;\n");
+    git(one.worktreeRoot, "add", "--", "src/a.ts", "src/remove.ts");
+    git(two.worktreeRoot, "add", "--", "lib/b.ts");
+    assert.equal(git(one.worktreeRoot, "diff", "--cached", "--name-only"), "src/a.ts\nsrc/remove.ts");
+    assert.equal(git(two.worktreeRoot, "diff", "--cached", "--name-only"), "lib/b.ts");
+    assert.equal(git(projectRoot, "diff", "--cached", "--name-only"), "");
+    const port = createDesktopTaskGitPort();
+    const workerCommits = await Promise.all([
+      port.commit({ projectRoot: one.worktreeRoot, message: "Worker one" }),
+      port.commit({ projectRoot: two.worktreeRoot, message: "Worker two" }),
+    ]);
+    assert.deepEqual(workerCommits.map(result => result.exitCode), [0, 0], JSON.stringify(workerCommits));
+    const oneOid = git(one.worktreeRoot, "rev-parse", "HEAD");
+    const twoOid = git(two.worktreeRoot, "rev-parse", "HEAD");
+    assert.equal((await verifyExecutionTaskCommit(one, twoOid)).ok, false);
+    const verifiedOne = await verifyExecutionTaskCommit(one, oneOid);
+    assert.ok(verifiedOne.ok, JSON.stringify(verifiedOne));
+    assert.deepEqual(verifiedOne.value.changedPaths, ["src/a.ts", "src/remove.ts"]);
+
+    const integration = { ...grant, worktreeRoot: path.join(directory, "integration"), operationKey: "integration:round-1",
+      commits: [{ binding: two, commitOid: twoOid }, { binding: one, commitOid: oneOid }] };
+    assert.equal((await integrateExecutionTaskCommits({ ...integration, reconcileOnly: true })).ok, false);
+    await writeFile(projectRoot, "src/a.ts", "pending edit\n");
+    const dirty = await integrateExecutionTaskCommits(integration);
+    assert.equal(dirty.ok, false);
+    if (!dirty.ok) assert.equal(dirty.code, "execution-integration-primary-dirty");
+    assert.equal(await fs.readFile(path.join(projectRoot, "src/a.ts"), "utf8"), "pending edit\n");
+    await writeFile(projectRoot, "src/a.ts", "export const a = 0;\n");
+    const stagedRefs = path.join(projectRoot, ".git", "refs", "ans", "execution-integration");
+    const interrupted = await integrateExecutionTaskCommits(integration, () => !existsSync(stagedRefs));
+    assert.equal(interrupted.ok, false);
+    const stagedOid = git(projectRoot, "for-each-ref", "--format=%(objectname)", "refs/ans/execution-integration/");
+    assert.match(stagedOid, /^[a-f\d]{40}$/);
+    assert.equal(git(projectRoot, "rev-parse", "HEAD"), baseOid);
+    const readback = await integrateExecutionTaskCommits({ ...integration, reconcileOnly: true });
+    assert.equal(readback.ok, false);
+    if (!readback.ok) assert.equal(readback.code, "execution-integration-not-applied");
+    assert.equal(git(projectRoot, "rev-parse", "HEAD"), baseOid);
+    const done = await integrateExecutionTaskCommits(integration);
+    assert.ok(done.ok, JSON.stringify(done));
+    assert.equal(done.value.candidateOid, stagedOid);
+    assert.equal(done.value.replay, true);
+    assert.deepEqual(done.value.changedPaths, ["lib/b.ts", "src/a.ts", "src/remove.ts"]);
+    assert.equal(git(projectRoot, "rev-parse", "HEAD"), done.value.candidateOid);
+    assert.equal(git(projectRoot, "rev-parse", "HEAD^"), baseOid);
+    assert.equal(git(projectRoot, "rev-parse", "main"), baseOid);
+    assert.equal(git(projectRoot, "rev-list", "--count", `${baseOid}..HEAD`), "1");
+    assert.equal(git(projectRoot, "status", "--porcelain"), "");
+    assert.equal(await fs.readFile(path.join(projectRoot, "src/a.ts"), "utf8"), "export const a = 1;\n");
+    assert.equal(await fs.readFile(path.join(projectRoot, "lib/b.ts"), "utf8"), "export const b = 2;\n");
+    await assert.rejects(fs.access(path.join(projectRoot, "src/remove.ts")), { code: "ENOENT" });
+    assert.deepEqual(await integrateExecutionTaskCommits({ ...integration, commits: [...integration.commits].reverse(), reconcileOnly: true }),
+      { ok: true, value: { ...done.value, replay: true } });
+    assert.equal((await integrateExecutionTaskCommits({ ...integration, commits: integration.commits.slice(0, 1) })).ok, false);
+    assert.equal(git(projectRoot, "rev-parse", "HEAD"), done.value.candidateOid);
+  } finally {
+    assert.equal(path.dirname(projectRoot), directory);
+    await cleanup(directory);
+  }
+});
+
+test("execution helper rejects path moves, out-of-scope commits and unproved worktrees", async () => {
+  const directory = await tempRoot("ans-execution-guard-");
+  const projectRoot = path.join(directory, "project");
+  try {
+    await fs.mkdir(projectRoot);
+    initRepo(projectRoot);
+    await writeFile(projectRoot, ".gitignore", ".ans/\n");
+    await writeFile(projectRoot, "src/a.ts", "export const a = 0;\n");
+    await writeFile(projectRoot, "src/other.ts", "export const other = 0;\n");
+    const baseOid = commitAll(projectRoot, "baseline");
+    git(projectRoot, "switch", "-c", taskBranchName(WORKFLOW));
+    const input = { projectRoot, workflowId: WORKFLOW, parentTaskId: "parent-task", taskId: "test-worker", workItemId: "work-item",
+      contractSha256: "b".repeat(64), baseOid, worktreeRoot: path.join(directory, "worker"), paths: ["src/a.ts"] };
+    assert.equal((await prepareExecutionTaskWorktree({ ...input, worktreeRoot: path.join(projectRoot, "outside-task") })).ok, false);
+    assert.equal((await prepareExecutionTaskWorktree({ ...input, paths: ["src/../.git/config"] })).ok, false);
+    assert.equal((await prepareExecutionTaskWorktree({ ...input, reconcileOnly: true })).ok, false);
+    await assert.rejects(fs.access(input.worktreeRoot), { code: "ENOENT" });
+    git(projectRoot, "config", "filter.untrusted.smudge", "exit 1");
+    assert.equal((await prepareExecutionTaskWorktree(input)).ok, false);
+    git(projectRoot, "config", "--unset", "filter.untrusted.smudge");
+    const prepared = await prepareExecutionTaskWorktree(input);
+    assert.ok(prepared.ok, JSON.stringify(prepared));
+    await writeFile(input.worktreeRoot, "src/other.ts", "export const other = 1;\n");
+    assert.equal((await verifyExecutionTaskWorktree(prepared.value)).ok, false);
+    git(input.worktreeRoot, "-c", "core.longpaths=true", "add", "--", "src/other.ts");
+    git(input.worktreeRoot, "-c", "core.longpaths=true", "commit", "-m", "outside assigned write path");
+    const forbidden = git(input.worktreeRoot, "rev-parse", "HEAD");
+    assert.equal((await verifyExecutionTaskWorktree(prepared.value)).ok, false);
+    assert.equal((await verifyExecutionTaskCommit(prepared.value, forbidden)).ok, false);
+    assert.equal((await prepareExecutionTaskWorktree({ ...input, workItemId: "stale-grant", reconcileOnly: true })).ok, false);
+    assert.equal(git(projectRoot, "rev-parse", "HEAD"), baseOid);
+  } finally {
+    assert.equal(path.dirname(projectRoot), directory);
+    await cleanup(directory);
+  }
+});
 
 function git(root: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();

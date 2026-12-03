@@ -60,6 +60,21 @@ test("team plan: real roster owns modules; explicit writesets and dependencies f
   const missing = structuredClone(input) as unknown as Record<string, unknown>;
   const rows = missing.roleRows as Array<Record<string, unknown>>; delete rows[0]!.dependsOn;
   assert.equal(parseTeamPlan(text(missing), context).ok, false);
+  const fileOnly = structuredClone(context);
+  const builder = fileOnly.rosterFacts.roles[0]!;
+  const module = fileOnly.rosterFacts.modules.find(row => builder.modules.includes(row.id))!;
+  module.paths = ['bin/mm2hhmm.js', 'lib/convert.js'];
+  builder.modules = [module.id];
+  const outside = structuredClone(input);
+  outside.roleRows[0]!.modules = builder.modules;
+  outside.roleRows[0]!.writesets = ['bin/', 'lib/'];
+  const rejected = parseTeamPlan(text(outside), fileOnly);
+  assert.ok(!rejected.ok);
+  assert.deepEqual(rejected.writesetViolation, { roleId: builder.id, rejectedPaths: ['bin/', 'lib/'], approvedRoots: ['bin/mm2hhmm.js', 'lib/convert.js'] });
+  assert.match(rejected.reason, /"bin\/".*"lib\/"/u);
+  assert.match(rejected.reason, /"bin\/mm2hhmm.js"（文件）.*"lib\/convert.js"（文件）/u);
+  outside.roleRows[0]!.writesets = ['bin/mm2hhmm.js', 'lib/convert.js'];
+  assert.equal(parseTeamPlan(text(outside), fileOnly).ok, true);
 });
 
 const ROSTER_TEXT = [

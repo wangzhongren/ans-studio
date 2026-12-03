@@ -436,6 +436,47 @@ test("openRoleSession：su + shellOperatorOnly ⇒ arm；项目角色误传/与 
   }
 });
 
+test("openRoleSession: a bound host denial stops both approved and normally allowed shell before classification", async () => {
+  const project = makeTempProject();
+  const adapter = capsCapturingAdapter();
+  const prompts: OperatorPrompt[] = [];
+  const audit = createMemoryAuditSink();
+  let classifications = 0;
+  const handle = await openRoleSession({
+    roleId: "su",
+    project,
+    shellOperatorOnly: {
+      rules: RULES,
+      auditSink: audit,
+      operatorChannel: operatorStub({ outcome: "allow", operatorId: "客户" }, prompts),
+      classifyShell: (argv) => {
+        classifications++;
+        return argv[0] === "ls" ? { decision: "allow", ruleId: "readonly:ls" } : { decision: "review", ruleId: "operator:node" };
+      },
+      writeGuard: (req) => req.turnId === "only-disposition"
+        ? { kind: "deny", reason: "原取证回执处置回合禁止执行命令。", targets: [] }
+        : { kind: "pass" },
+    },
+  }, { createAdapter: adapter.createAdapter });
+  try {
+    const gate = adapter.caps()?.shellGate;
+    assert.ok(gate);
+    const cwd = project.projectRoot;
+    for (const argv of [["ls"], ["node", "--test", "test/terminal.test.mjs"]]) {
+      const denied = await gate({ command: argv.join(" "), argv, cwd, toolCallId: argv[0]!, turnId: "only-disposition" });
+      assert.deepEqual(denied, { allow: false, by: "write-guard", reason: "原取证回执处置回合禁止执行命令。" });
+    }
+    assert.equal(classifications, 0);
+    assert.deepEqual(prompts, []);
+    assert.deepEqual(audit.records.map(record => [record.conclusion, record.execution]), [["deny", "未执行"], ["deny", "未执行"]]);
+    assert.equal((await gate({ command: "ls", argv: ["ls"], cwd, toolCallId: "normal", turnId: "normal-turn" })).allow, true);
+    assert.equal(classifications, 1);
+  } finally {
+    await handle.dispose();
+    cleanup(project);
+  }
+});
+
 // ————————————————— 2026-10-29（方案 v2.1 §6.3/§6.4，Q1 A）：写目标守卫接线 —————————————————
 
 test("不透明执行（writeGuard=opaque）⇒ 交 (a)，审阅上下文含脚本内容；不再强制客户本人（Q1/Q2 口径修正）", async () => {

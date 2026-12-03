@@ -12,6 +12,10 @@ export const DURABLE_EVIDENCE_AUDIT_EXECUTOR = 'ans-durable-evidence-audit-v1';
 export const DURABLE_EVIDENCE_AUDIT_ACTIVITY = 'ans-durable-evidence-apply-v1';
 export const DURABLE_EVIDENCE_AUDIT_ACTIVITY_CONTRACT = 3;
 export const DURABLE_EVIDENCE_AUDIT_WAKE_EVENT = 'ans-durable-evidence-fact-v1';
+export const DURABLE_EXECUTION_CONTRACT_EXECUTOR = 'ans-durable-execution-contract-v1';
+export const DURABLE_EXECUTION_CONTRACT_ACTIVITY = 'ans-durable-execution-contract-apply-v1';
+export const DURABLE_EXECUTION_CONTRACT_ACTIVITY_CONTRACT = 4;
+export const DURABLE_EXECUTION_CONTRACT_WAKE_EVENT = 'ans-durable-execution-contract-fact-v1';
 
 export type DurableAction =
   | 'b1-impact-readonly'
@@ -44,6 +48,8 @@ export interface DurableDefinition {
 
 export type DurableCapability = DurableAction
   | 'observe-existing' | 'prepare-existing-branch' | 'finish-readonly'
+  | 'author-execution-contract' | 'confirm-execution-contract' | 'retry-execution-contract' | 'provision-execution-contract-roles'
+  | 'establish-execution-contract-baseline'
   | 'product-prepare' | 'product-prepare-direct' | 'author-intent' | 'author-intent-direct' | 'confirm-intent'
   | 'planning-prepare' | 'author-proposal' | 'confirm-proposal'
   | 'personnel-prepare' | 'activate-roles' | 'team-baseline' | 'confirm-appointment'
@@ -51,7 +57,7 @@ export type DurableCapability = DurableAction
   | 'open-environment-recovery' | 'operations-environment-recovery'
   | 'customer-publish' | 'verify-stop' | 'retry-intent' | 'retry-proposal' | 'retry-implementation';
 
-export type DurableRoleSelector = 'module-owner' | 'independent-reviewer' | 'product' | 'rapporteur' | 'nominator' | 'convener';
+export type DurableRoleSelector = 'module-owner' | 'independent-reviewer' | 'chief' | 'product' | 'rapporteur' | 'nominator' | 'convener';
 export type DurableGraphStep = { terminal: DurableTerminal } | {
   action: DurableCapability;
   role?: string;
@@ -67,6 +73,7 @@ export type DurableGraphStep = { terminal: DurableTerminal } | {
 export interface DurableGraphDefinition extends Omit<DurableDefinition, 'schema' | 'steps'> {
   schema: 2;
   evidenceAudit?: { version: 1; collectorRoleId: string };
+  executionContract?: { version: 1 };
   steps: Record<string, DurableGraphStep>;
 }
 
@@ -131,7 +138,7 @@ export interface DurableEvidenceWorkOrder {
   parentTask: DurableTaskBinding;
   requirementIds: readonly string[];
   writePaths: readonly string[];
-  sourceReceipts?: readonly { receiptId: string; taskId: string; argv: readonly string[] }[];
+  sourceReceipts?: readonly { receiptId: string; taskId: string; argv: readonly string[]; requirementId?: string; case?: string; behavior?: string }[];
   approvedArtifacts?: readonly DurableEvidenceCollectionArtifact[];
 }
 
@@ -140,11 +147,129 @@ export interface DurableEvidenceCollectionArtifact {
   path: string;
   source: 'candidate-file' | 'task-command' | 'external-session';
   receiptId?: string;
+  case?: string;
+  behavior?: string;
 }
 
 export interface DurableEvidenceCollectionMissing {
   requirementId: string;
   reason: string;
+}
+
+export interface DurableMissingEvidenceRow extends DurableEvidenceCollectionMissing {
+  rowId: string;
+  behavior?: string;
+  source: NonNullable<DurableVerificationRequirement['source']>;
+  paths: readonly string[];
+  impact: string;
+  existingEvidenceIds: readonly string[];
+}
+
+export interface DurableAcceptedMissingEvidenceRow extends DurableMissingEvidenceRow {
+  decisionKey: string;
+}
+
+export interface DurableMissingEvidenceDecisionCard extends DurableDecisionBinding {
+  scopeBinding: DurableDecisionBinding;
+  basis: DurableEvidenceAuditBasis;
+  rows: readonly DurableMissingEvidenceRow[];
+}
+
+export interface DurableAcceptMissingEvidenceInput extends DurableDecisionBinding {
+  scopeBinding: DurableDecisionBinding;
+  rowIds: readonly string[];
+  provenance: { source: 'customer' };
+}
+
+export interface DurableEvidenceHandbackDiagnostic {
+  index: number;
+  reason: string;
+}
+
+export const EVIDENCE_HANDBACK_MODEL_PREFIX = 'model:evidence-handback:';
+
+export function evidenceHandbackModelKey(taskId: string, generation: number, recoveryKey?: string): string {
+  return EVIDENCE_HANDBACK_MODEL_PREFIX + taskId + ':' + generation + (recoveryKey ? ':recovery:' + recoveryKey : '');
+}
+
+export const EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX = 'model:evidence-formal-recovery:';
+export function evidenceFormalRecoveryModelKey(key: string): string {
+  return EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX + key;
+}
+
+export interface DurableEvidenceFormalRecoveryBinding {
+  key: string;
+  task: DurableTaskBinding;
+  parentTask: DurableTaskBinding;
+  basis: DurableEvidenceAuditBasis;
+  originalEffectKey: string;
+  originalTurnId: string;
+  runtime: string;
+  priorExecutionKeys: readonly string[];
+}
+
+export interface DurableEvidenceFormalRecovery extends DurableEvidenceFormalRecoveryBinding {
+  state: 'eligible' | 'granted' | 'reported';
+}
+
+export interface DurableRejectEvidenceCollectionReportInput {
+  task: DurableTaskBinding;
+  generation: number;
+  evidence: DurableEvidenceRef;
+  reportId: string;
+  turnId: string;
+  runtime: string;
+  diagnostics: readonly DurableEvidenceHandbackDiagnostic[];
+}
+
+export interface DurableEvidenceHandbackFailure {
+  reason: string;
+  responsibleRoleId: string;
+  report?: DurableRejectEvidenceCollectionReportInput;
+}
+
+export interface DurableFailEvidenceCollectionHandbackInput {
+  task: DurableTaskBinding;
+  handbackKey: string;
+  reason: string;
+}
+
+export interface DurableEvidenceCollectionHandbackBinding {
+  key: string;
+  recoveryKey?: string;
+  task: DurableTaskBinding;
+  parentTask: DurableTaskBinding;
+  basis: DurableEvidenceAuditBasis;
+  originalEffectKey: string;
+  originalReportKey: string;
+  originalReport: DurableEvidenceRef;
+  originalTurnId: string;
+  runtime: string;
+  diagnostics: readonly DurableEvidenceHandbackDiagnostic[];
+  executionKeys: readonly string[];
+}
+
+export interface DurableEvidenceCollectionHandback extends DurableEvidenceCollectionHandbackBinding {
+  state: 'pending' | 'reported' | 'failed';
+  reportKey?: string;
+  failure?: DurableEvidenceHandbackFailure;
+}
+
+export interface DurableWorkflowRecoveryCheckpoint {
+  key: string;
+  ref: DurableInstanceRef;
+  executionId: string;
+  original: { executionId: string; stepId: string; entry: number; attempt: number; activityKey: string; failureFactKey: string;
+    rejectionFactKey: string; failedReport: DurableEvidenceRef; failedReportId: string; failedTurnId: string; handbackEffectKey: string };
+  target: { stepId: string; entry: number; attempt: number };
+  handback: DurableEvidenceCollectionHandbackBinding;
+}
+
+export interface DurableWorkflowRecovery {
+  failureFactKey: string;
+  state: 'eligible' | 'starting' | 'running' | 'failed';
+  executionId?: string;
+  message?: string;
 }
 
 export interface DurableEvidenceAuditRoute {
@@ -175,8 +300,25 @@ export interface DurableEvidenceAuditRecord {
   source: 'candidate-file' | 'candidate-commit' | 'task-command';
   sourceId: string;
   sourceTask?: DurableTaskBinding;
+  case?: string;
+  behavior?: string;
+  collectionTask?: DurableTaskBinding;
+  collectionReport?: DurableEvidenceRef;
+  collectionHandback?: { key: string; originalReport: DurableEvidenceRef; originalTurnId: string; reportTurnId: string };
+  reusedCollection?: { key: string; recordId: string };
   observedAt: string;
   outcome: 'recorded' | 'executed' | 'failed';
+  commandReceipt?: {
+    argv: readonly string[];
+    exitCode: number;
+    candidateOid: string;
+    generation: number;
+    executionGeneration?: number;
+    executionStandard?: DurableEvidenceRef;
+    revalidatedScope?: readonly { sourceId: string; receipt: DurableEvidenceRef; argv: readonly string[]; tests: number }[];
+    receipt: DurableEvidenceRef;
+    testSummary?: string;
+  };
 }
 
 export interface DurableEvidenceAuditProjection {
@@ -189,8 +331,39 @@ export interface DurableEvidenceAuditProjection {
   records: readonly DurableEvidenceAuditRecord[];
   missing: readonly DurableEvidenceCollectionMissing[];
   writePaths: readonly string[];
+  actualMissing?: readonly DurableEvidenceCollectionMissing[];
+  verifiedEvidenceRows?: readonly (Pick<DurableMissingEvidenceRow, 'rowId' | 'requirementId' | 'behavior' | 'source' | 'paths'> & { evidenceIds: readonly string[] })[];
+  acceptedMissingEvidence?: readonly DurableAcceptedMissingEvidenceRow[];
+  missingEvidenceDecision?: DurableMissingEvidenceDecisionCard;
+  missingEvidenceClose?: { key: string; reportKey: string; parentTask: DurableTaskBinding };
+  handback?: DurableEvidenceCollectionHandback;
+  reuseOnly?: true;
   legacy?: true;
+  historicalCompletion?: true;
   route?: DurableEvidenceAuditRoute & { requestId: string; parentTask: DurableTaskBinding };
+}
+
+export interface DurableEvidenceCollectionReverification {
+  state: 'eligible' | 'recorded';
+  key: string;
+  task: DurableTaskBinding;
+  basis: DurableEvidenceAuditBasis;
+  reportKey: string;
+}
+
+export interface DurableAssessmentDisposition {
+  key: string;
+  kind: 'evidence' | 'rework' | 'scope' | 'unclassified';
+  task: DurableTaskBinding;
+  reportKey: string;
+  reportDocument: DurableEvidenceRef;
+  basis: DurableEvidenceAuditBasis;
+  reason: string;
+  requirements?: readonly string[];
+  rework?: DurableAcceptancePreparationRework;
+  inherited?: DurableImplementationAggregate['entries'];
+  scopeRevision?: { requirementIds: readonly string[]; paths: readonly string[] };
+  notified?: true;
 }
 
 export interface DurableDispatchEvidenceCollectionInput {
@@ -459,6 +632,7 @@ export interface DurableReleaseSnapshot {
   operatorReport: DurableEvidenceRef;
   operatorReportArtifacts?: readonly DurableEvidenceRef[];
   acceptanceArchive?: DurableEvidenceRef;
+  acceptedMissingEvidence?: readonly DurableAcceptedMissingEvidenceRow[];
 }
 
 export interface DurableReleaseRequest extends DurableDecisionBinding {
@@ -503,6 +677,7 @@ export interface DurableDelivery {
   operatorReport: DurableEvidenceRef;
   operatorReportArtifacts?: readonly DurableEvidenceRef[];
   acceptanceArchive?: DurableEvidenceRef;
+  acceptedMissingEvidence?: readonly DurableAcceptedMissingEvidenceRow[];
   runtimeVerification: 'not-independently-verified';
   createdAt: string;
   deliveredAt?: string;
@@ -532,42 +707,99 @@ export interface DurableGraphCard extends DurableDecisionBinding {
   cardKind: 'intent-confirm' | 'proposal' | 'appointment';
   documents: readonly DurableEvidenceRef[];
   options?: readonly string[];
+  proposalDecisionMode?: 'question-groups';
   decisionFields?: readonly DurableProposalDecisionField[];
   decisionProblem?: string;
   payload?: Readonly<Record<string, unknown>>;
 }
 
+export interface DurableStandardRework {
+  task: DurableTaskBinding;
+  reportKey: string;
+  report: DurableEvidenceRef;
+  turnId: string;
+  stepId: string;
+  entry: number;
+  expectedPath: string;
+  original?: DurableEvidenceRef;
+  missingOriginal?: true;
+  diagnostic: { code: string; message: string };
+  basis: {
+    definitionDigest: string;
+    governanceDigest: string;
+    baseline: { branch: string; oid: string };
+    teamPlanKey: string;
+    roster: DurableEvidenceRef;
+    proposal?: DurableProposalDecision;
+  };
+  capabilities: DurableVerificationCapabilitySnapshot;
+  capabilitiesDigest: string;
+  retriesUsed: number;
+  exhausted: boolean;
+}
+
 export type DurableCapabilityInput =
+  | { kind: 'execution-contract-submitted'; task: DurableTaskBinding; contract: DurableExecutionContract;
+      contractSha256: string; artifact: DurableEvidenceRef; inputDigest: string; capabilities: DurableVerificationCapabilitySnapshot }
+  | { kind: 'execution-contract-author-rejected'; task: DurableTaskBinding; diagnostic: DurableExecutionContractAuthorDiagnostic }
+  | { kind: 'execution-contract-author-ended'; task: DurableTaskBinding; turnId: string; rejectionKey: string; report: DurableEvidenceRef }
+  | ({ kind: 'execution-contract-decided' } & DurableExecutionContractDecisionInput)
+  | { kind: 'execution-contract-roles-prepared'; approvalKey: string; roles: readonly DurableExecutionContractPreparedRole[] }
+  | { kind: 'execution-contract-roles-blocked'; approvalKey: string; reason: string }
+  | { kind: 'execution-contract-baseline-verified'; permit: DurableExecutionContractBaselinePermit; oid: string; configSha256: string }
+  | { kind: 'execution-contract-integrated'; parentTask: DurableTaskBinding; operationKey: string; contractSha256: string;
+      proof: Omit<DurableExecutionContractIntegrationProof, 'replay'> }
+  | { kind: 'execution-contract-evidence-recorded'; basis: DurableEvidenceAuditBasis; records: readonly DurableEvidenceAuditRecord[] }
   | { kind: 'stage-request'; stage: WorkflowStage; workflowPath: 'A' | 'B'; requestDigest: string; dispatch: DurableDispatchDetails; existingPaths?: readonly string[]; reason?: string }
   | { kind: 'task-bound'; task: DurableTaskBinding; dispatch: DurableDispatchDetails; modulePaths?: readonly string[]; reviewWritePath?: string;
       verificationCapabilities?: DurableVerificationCapabilitySnapshot }
   | { kind: 'implementation-dispatch'; roleId: string; requestedRoleId?: string; workItemId: string; requestId: string; text: string;
-      rework: boolean; modulePaths?: readonly string[] }
+      rework: boolean; modulePaths?: readonly string[]; contractWorktree?: DurableExecutionTaskWorktreeBinding }
   | { kind: 'environment-missing'; missing: DurableAcceptanceEnvironmentMissing }
   | { kind: 'environment-recovery-dispatch'; dispatch: DurableAcceptanceEnvironmentDispatch }
   | { kind: 'environment-recovery-settled'; settlement: DurableAcceptanceEnvironmentSettlement }
-  | { kind: 'review-preflight-failed'; roleId: string; reason: string }
+  | { kind: 'review-preflight-failed'; roleId: string; reason: string; verificationCapabilities?: DurableVerificationCapabilitySnapshot }
+  | { kind: 'standard-rework-recorded'; task: DurableTaskBinding; requestDigest: string; rework: DurableStandardRework }
   | { kind: 'implementation-self-test'; receipt: DurableImplementationSelfTest }
   | { kind: 'blocked-scope-prepared'; scope: DurableBlockedRoutingProjection }
   | { kind: 'blocked-scope-decided'; decision: DurableBlockedScopeDecisionInput }
+  | { kind: 'blocked-scope-replied'; reply: DurableBlockedScopeReply }
   | { kind: 'blocked-scope-resumed'; requestId: string; evidence: DurableEvidenceRef; verificationCapabilities?: DurableVerificationCapabilitySnapshot;
-    evidenceAction?: 'route' | 'compromise' }
+    evidenceAction?: 'route' | 'compromise' | 'rework' }
   | { kind: 'acceptance-preparation-observed'; observation: DurableAcceptancePreparationObservation }
   | { kind: 'evidence-collection-dispatched'; workOrder: DurableEvidenceWorkOrder }
+  | { kind: 'evidence-formal-recovery-granted'; task: DurableTaskBinding; recovery: DurableEvidenceFormalRecoveryBinding }
+  | { kind: 'evidence-collection-handback-rejected'; task: DurableTaskBinding; handback: DurableEvidenceCollectionHandbackBinding }
+  | { kind: 'evidence-collection-handback-failed'; task: DurableTaskBinding; handbackKey: string; failure: DurableEvidenceHandbackFailure }
+  | { kind: 'blocked-workflow-recovered'; checkpoint: DurableWorkflowRecoveryCheckpoint }
   | { kind: 'evidence-collection-recorded'; task: DurableTaskBinding; basis: DurableEvidenceAuditBasis; reportKey: string;
       records: readonly DurableEvidenceAuditRecord[]; missing: readonly DurableEvidenceCollectionMissing[] }
+  | { kind: 'evidence-collection-revalidated'; task: DurableTaskBinding; basis: DurableEvidenceAuditBasis; reportKey: string; previousKey: string;
+      records: readonly DurableEvidenceAuditRecord[]; missing: readonly DurableEvidenceCollectionMissing[];
+      replacement?: { scopeKey: string; scope?: DurableBlockedRoutingProjection } }
   | { kind: 'evidence-execution-recorded'; task: DurableTaskBinding; basis: DurableEvidenceAuditBasis;
       receipt: DurableEvidenceRef; turnId: string; toolCallId: string; argv: readonly string[]; observedAt: string; exitCode: number }
   | { kind: 'evidence-collection-closed'; task: DurableTaskBinding; parentTask: DurableTaskBinding; reportKey: string;
       outcome: 'accepted' | 'rework' | 'rejected'; basis: DurableEvidenceAuditBasis }
   | { kind: 'evidence-audit-blocked'; basis: DurableEvidenceAuditBasis; task: DurableTaskBinding; scope: DurableBlockedRoutingProjection;
-    missing: readonly DurableEvidenceCollectionMissing[]; legacy?: true; observation?: true }
+    missing: readonly DurableEvidenceCollectionMissing[]; legacy?: true; observation?: true; assessmentDispositionKey?: string }
+  | { kind: 'customer-missing-evidence-accepted'; basis: DurableEvidenceAuditBasis; task: DurableTaskBinding; entry: number;
+      executionId: string; decision: DurableAcceptMissingEvidenceInput; rows: readonly DurableMissingEvidenceRow[];
+      acceptedAt: string; replacement?: DurableBlockedRoutingProjection }
+  | { kind: 'document-revision-limit-refused'; task: DurableTaskBinding; basis: DurableEvidenceAuditBasis; previous: DurableDecisionBinding;
+      effectKey: string; turnId: string; runtime: string; executionId: string }
+  | { kind: 'evidence-revision-limit-exhausted'; task: DurableTaskBinding; basis: DurableEvidenceAuditBasis; previous: DurableDecisionBinding;
+      effectKey: string; turnId: string; runtime: string; executionId: string; report: DurableEvidenceRef; scope: DurableBlockedRoutingProjection;
+      missing: readonly DurableEvidenceCollectionMissing[]; source: 'request-limit' | 'historical-limit'; replaces?: DurableDecisionBinding }
+  | { kind: 'assessment-disposition-recorded'; disposition: DurableAssessmentDisposition }
+  | { kind: 'assessment-disposition-notified'; dispositionKey: string }
   | { kind: 'b2-evidence-scope-prepared'; request: DurableB2EvidenceDecision }
   | { kind: 'b2-evidence-scope-decided'; request: DurableB2EvidenceDecision }
   | { kind: 'a11-disposition-updated'; disposition: DurableA11Disposition }
   | { kind: 'a11-disposition-resumed'; disposition: DurableA11Disposition }
   | { kind: 'a11-retest-observed'; disposition: DurableA11Disposition }
-  | { kind: 'task-report'; task: DurableTaskBinding; evidence: DurableEvidenceRef; recoveryKey?: string; evidenceAuditGeneration?: number }
+  | { kind: 'task-report'; task: DurableTaskBinding; evidence: DurableEvidenceRef; recoveryKey?: string; evidenceAuditGeneration?: number;
+      evidenceHandbackKey?: string }
   | { kind: 'product-intake-recovery' | 'product-intent-recovery'; evidence: DurableEvidenceRef }
   | { kind: 'product-dispatch-failed' | 'task-dispatch-failed'; task: DurableTaskBinding; reason: string }
   | { kind: 'operator-report'; parentTaskId: string; evidence: DurableEvidenceRef }
@@ -578,7 +810,8 @@ export type DurableCapabilityInput =
       delegationRevision?: number; provenance?: DurableDecisionProvenance } & DurableDecisionBinding)
   | { kind: 'role-activated'; roleId: string; documents: readonly DurableEvidenceRef[]; proposalRequestId: string }
   | { kind: 'baseline-verified'; effectKey: string; baselineOid: string; branch: string; writeSets?: readonly DurableWriteSet[]; documents?: readonly DurableEvidenceRef[] }
-  | { kind: 'archive-verified'; effectKey: string; criteria: DurableEvidenceRef; report: DurableEvidenceRef; archive: DurableEvidenceRef; tipOid: string; runtimeVerified: boolean }
+  | { kind: 'archive-verified'; effectKey: string; criteria: DurableEvidenceRef; report: DurableEvidenceRef; archive: DurableEvidenceRef; tipOid: string; runtimeVerified: boolean;
+      acceptedMissingEvidence?: readonly DurableAcceptedMissingEvidenceRow[] }
   | { kind: 'stop-verified'; reportKey: string; evidence?: DurableEvidenceRef };
 
 export interface DurableCapabilityEvent {
@@ -590,6 +823,81 @@ export interface DurableCapabilityEvent {
   input: DurableCapabilityInput;
 }
 
+export interface DurableRevisionBehaviorLengthIssue {
+  requirementId: string;
+  index: number;
+  stage: 'A12b';
+  actualLength: number;
+  limit: 256;
+}
+
+export interface DurableRevisionBehaviorLengthRepair {
+  key: string;
+  scopeDigest: string;
+  turnId: string;
+  runtime: string;
+  draft: DurableEvidenceRef;
+  diagnostics: readonly DurableRevisionBehaviorLengthIssue[];
+}
+
+export interface DurableRevisionHistoricalLengthRejection {
+  nativeSessionId: string;
+  runtime: string;
+  toolUseId: string;
+  rejectionText: string;
+  deliveryInputDigest: string;
+}
+
+export const DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX = 'model:document-revision-correction:';
+export function documentRevisionCorrectionModelKey(key: string): string {
+  return DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX + key;
+}
+
+export interface DurableDocumentRevisionReturnInput extends DurableDecisionBinding {
+  revisionId: string;
+  candidateSha256: string;
+  index: number;
+  requirementId: string;
+  clause: string;
+  reason: string;
+}
+
+export interface DurableDocumentRevisionCorrection {
+  key: string;
+  original: DurableEvidenceRef;
+  originalBehavior: string;
+  index: number;
+  requirementId: string;
+  clause: string;
+  reason: string;
+  retiredCandidate: DurableEvidenceRef;
+  retiredReview: DurableDecisionBinding;
+  originalEffectKey: string;
+  originalTurnId: string;
+  runtime: string;
+  requestedAt: string;
+  authority: 'customer';
+}
+
+export interface DurableDocumentRevisionWithdrawInput extends DurableDecisionBinding {
+  revisionId: string;
+  candidateSha256: string;
+  standardSha256: string;
+  authority: 'customer';
+}
+
+export interface DurableDocumentRevisionWithdrawal extends DurableDecisionBinding {
+  authority: 'customer';
+  candidate: DurableEvidenceRef;
+  standard: DurableEvidenceRef;
+  scopeRequestId: string;
+  candidateOid: string;
+  branch: string;
+  approvalDigest: string;
+  executionId: string;
+  authorizedAt: string;
+}
+
 export interface DurableDocumentRevision {
   id: string;
   path: string;
@@ -597,11 +905,14 @@ export interface DurableDocumentRevision {
   roleId: 'product' | 'rapporteur' | 'nominator' | 'convener' | 'verifier';
   task: DurableTaskBinding;
   origin: { stepId: string; entry: number; attempt: number; taskId: string };
-  status: 'pending' | 'awaiting-approval' | 'ready' | 'applying' | 'resumed' | 'blocked';
+  status: 'pending' | 'awaiting-approval' | 'ready' | 'applying' | 'resumed' | 'blocked' | 'withdrawing' | 'withdrawn';
   original?: DurableEvidenceRef;
   candidate?: DurableEvidenceRef;
   reviewDigest?: string;
   blockedReason?: string;
+  behaviorLengthRepair?: DurableRevisionBehaviorLengthRepair;
+  correction?: DurableDocumentRevisionCorrection;
+  withdrawal?: DurableDocumentRevisionWithdrawal;
   approval?: DurableDecisionBinding & { decision: 'approve' | 'reject'; at: string; provenance: DurableDecisionProvenance };
 }
 
@@ -610,6 +921,10 @@ export interface DurableDocumentRevisionReview extends DurableDecisionBinding {
   candidateContent: string;
   documents: readonly DurableEvidenceRef[];
   previews: readonly { original: DurableEvidenceRef; candidate: DurableEvidenceRef; content: string }[];
+  behaviorLengthChanges?: readonly { stage: 'A12b'; requirementId: string; index: number; before: string; after: string }[];
+  returnForCorrection?: { candidateSha256: string };
+  withdrawDraft?: { candidateSha256: string; standardSha256: string };
+  correction?: DurableDocumentRevisionCorrection & { candidateBehavior: string };
 }
 
 export interface DurableDocumentRevisionDecisionInput {
@@ -635,6 +950,7 @@ export interface DurablePendingTask {
   baselineOid?: string;
   reviewWritePath?: string;
   workItemId?: string;
+  contractWorktree?: DurableExecutionTaskWorktreeBinding;
   workOrder?: DurableImplementationWorkOrder;
   evidenceWorkOrder?: DurableEvidenceWorkOrder;
   evidenceAuditGeneration?: number;
@@ -670,7 +986,9 @@ export type DurableFact = FactAddress & (
   | ({ kind: 'intent-decision-applied'; source: 'host'; appliedAt: string } & DurableDecisionBinding)
   | { kind: 'effect-settled'; source: 'host'; effectKey: string }
   | { kind: 'document-revision'; source: 'host'; revisionId: string; state: DurableDocumentRevision['status'];
-      approval?: DurableDocumentRevision['approval'] }
+      approval?: DurableDocumentRevision['approval']; behaviorLengthRepair?: DurableRevisionBehaviorLengthRepair;
+      correction?: DurableDocumentRevisionCorrection; correctionReview?: { binding: DurableDecisionBinding; candidate: DurableEvidenceRef };
+      historicalLengthRejection?: DurableRevisionHistoricalLengthRejection; withdrawal?: DurableDocumentRevisionWithdrawal }
 );
 
 export interface DurableFactReceipt {
@@ -681,7 +999,8 @@ export interface DurableFactReceipt {
 }
 
 export type DurableEffect = 'dispatch' | 'model-send' | 'task-write' | 'task-commit' | 'release-merge' | 'report-delivery' | 'baseline'
-  | 'role-activation' | 'acceptance-archive' | 'environment-install' | 'acceptance-check-command'
+  | 'role-activation' | 'execution-contract-worktree' | 'execution-contract-integration'
+  | 'acceptance-archive' | 'environment-install' | 'acceptance-check-command'
   | 'acceptance-workspace-prepare' | 'acceptance-workspace-run' | 'acceptance-workspace-close' | 'acceptance-workspace-evidence'
   | 'acceptance-workspace-browser-capture' | 'a11-index-recovery';
 
@@ -733,6 +1052,143 @@ export interface DurableStartRequirement {
   text: string;
   digest: string;
   runtime: string;
+}
+
+export type DurableExecutionContractRequirement = Omit<DurableStartRequirement, 'turnId'>;
+export interface DurableStartExecutionContractInput extends Required<DurableDefinitionSelection> {
+  projectRoot: string;
+  definitionId: string;
+  requestId: string;
+  requirement: DurableExecutionContractRequirement;
+}
+
+export interface DurableExecutionContractDecisionInput extends DurableDecisionBinding {
+  decision: 'approve' | 'revise' | 'reject';
+  authority: DurableDecisionProvenance['source'];
+  provenance: DurableDecisionProvenance;
+  feedback?: string;
+}
+
+export interface DurableExecutionContractPreparedRole {
+  roleId: string;
+  effectKey: string;
+  documents: readonly DurableEvidenceRef[];
+}
+
+export interface DurableExecutionContractBaselinePermit {
+  key: string;
+  stepId: string;
+  attempt: number;
+  entry: number;
+  approvalDigest: string;
+  contractSha256: string;
+  documents: readonly DurableEvidenceRef[];
+  branch: string;
+}
+
+export interface DurableExecutionTaskWorktreeInput {
+  projectRoot: string;
+  worktreeRoot: string;
+  workflowId: string;
+  parentTaskId: string;
+  taskId: string;
+  workItemId: string;
+  contractSha256: string;
+  baseOid: string;
+  paths: readonly string[];
+  reconcileOnly?: boolean;
+}
+
+export interface DurableExecutionTaskWorktreeBinding extends Omit<DurableExecutionTaskWorktreeInput, 'reconcileOnly'> {
+  commonDir: string;
+  indexPath: string;
+  branch: string;
+}
+
+export interface DurableExecutionContractWorkerRequest {
+  parentTask: DurableTaskBinding;
+  originId: string;
+  workItemId: string;
+  roleId: string;
+  paths: readonly string[];
+  text?: string;
+  rework?: boolean;
+}
+
+export interface DurableExecutionContractWorkerReservation {
+  claim: DurableEffectClaim;
+  task: DurableTaskBinding;
+  worktree: DurableExecutionTaskWorktreeInput;
+}
+
+export interface DurableExecutionContractIntegrationRequest {
+  parentTask: DurableTaskBinding;
+  originId: string;
+}
+
+export interface DurableExecutionContractIntegrationPlan {
+  projectRoot: string;
+  workflowId: string;
+  parentTaskId: string;
+  contractSha256: string;
+  baseOid: string;
+  operationKey: string;
+  worktreeRoot: string;
+  definitionFile?: string;
+  commits: readonly { binding: DurableExecutionTaskWorktreeBinding; commitOid: string }[];
+  reconcileOnly?: boolean;
+}
+
+export interface DurableExecutionTaskCommitProof extends DurableExecutionTaskWorktreeBinding {
+  commitOid: string;
+  changedPaths: readonly string[];
+}
+
+export interface DurableExecutionContractIntegrationProof {
+  candidateOid: string;
+  baseOid: string;
+  branch: string;
+  commits: readonly DurableExecutionTaskCommitProof[];
+  changedPaths: readonly string[];
+  replay: boolean;
+}
+
+export interface DurableExecutionContractIntegrationReservation {
+  claim: DurableEffectClaim;
+  plan: DurableExecutionContractIntegrationPlan;
+}
+
+export interface DurableExecutionContractAuthorDiagnostic {
+  readonly field: string;
+  readonly message: string;
+  readonly draft?: DurableEvidenceRef;
+}
+
+export interface DurableExecutionContractReferral {
+  previousArtifact: DurableEvidenceRef;
+  previousContractSha256: string;
+  previousApprovalDigest: string;
+  candidateOid: string;
+  reportDocument: DurableEvidenceRef;
+  requirements: readonly string[];
+  reason: string;
+}
+
+export interface DurableExecutionContractProjection {
+  profile: 'execution-contract/v1';
+  state: 'planning' | 'awaiting-approval' | 'approved' | 'provisioning' | 'ready' | 'blocked' | 'rejected';
+  requirement: DurableExecutionContractRequirement;
+  plannerTask?: DurableTaskBinding;
+  formatRetry?: DurableExecutionContractAuthorDiagnostic & { readonly draft: DurableEvidenceRef };
+  referral?: DurableExecutionContractReferral;
+  capabilities?: DurableVerificationCapabilitySnapshot;
+  review?: DurableDecisionBinding & {
+    contract: DurableExecutionContract;
+    contractSha256: string;
+    artifact: DurableEvidenceRef;
+    generated: DurableExecutionContractDerivation;
+  };
+  preparedRoles?: readonly DurableExecutionContractPreparedRole[];
 }
 
 export interface DurableRequestWorkflowStartInput {
@@ -792,6 +1248,7 @@ export interface DurableProjection {
   ref: DurableInstanceRef;
   schema?: 1 | 2;
   workflowOwnedDispatch?: boolean;
+  retiredLegacyPathA?: true;
   definitionSource?: 'project' | 'preset';
   definitionFile?: string;
   definitionName: string;
@@ -805,16 +1262,26 @@ export interface DurableProjection {
   blockedRoutingEnabled?: boolean;
   verificationCapabilities?: DurableVerificationCapabilitySnapshot;
   verificationPlan?: DurableVerificationPlan;
+  standardReworkEnabled?: true;
+  standardRework?: DurableStandardRework;
   blockedRouting?: DurableBlockedRoutingProjection;
   a11Disposition?: DurableA11Disposition;
   implementationRepair?: DurableAcceptancePreparationRework;
   evidenceAudit?: DurableEvidenceAuditProjection;
+  evidenceCollectionHandback?: DurableEvidenceCollectionHandback;
+  evidenceFormalRecovery?: DurableEvidenceFormalRecovery;
+  evidenceCollectionReverification?: DurableEvidenceCollectionReverification;
+  blockedWorkflowRecovery?: DurableWorkflowRecovery;
   evidenceAuditEnabled?: true;
+  assessmentDispositionEnabled?: true;
+  assessmentDisposition?: DurableAssessmentDisposition;
   evidenceCollectorRoleId?: string;
   b2EvidenceDecision?: DurableB2EvidenceDecision;
   acceptanceEnvironment?: DurableAcceptanceEnvironmentProjection;
   acceptanceWorkspace?: DurableAcceptanceWorkspaceProjection;
   proposalDecision?: DurableProposalDecision;
+  proposalQuestionGroupsEnabled?: true;
+  executionContract?: DurableExecutionContractProjection;
   documentRevisionEnabled?: boolean;
   documentRevision?: DurableDocumentRevision;
   writeSets?: readonly DurableWriteSet[];
@@ -868,6 +1335,53 @@ export interface DurableVerificationRequirement {
   paths?: readonly string[];
 }
 
+export interface DurableExecutionContractRole {
+  readonly id: string;
+  readonly duty: string;
+  readonly writePaths: readonly string[];
+}
+
+export interface DurableExecutionContractWorkItem {
+  readonly id: string;
+  readonly roleId: string;
+  readonly paths: readonly string[];
+  readonly dependsOn: readonly string[];
+}
+
+export interface DurableExecutionContractAcceptance {
+  readonly id: string;
+  readonly behavior: string;
+  readonly stage: DurableVerificationRequirement['stage'];
+  readonly capability: typeof DURABLE_EVIDENCE_AUDIT_CAPABILITIES[number];
+  readonly evidence: readonly DurableVerificationEvidence[];
+  readonly source: NonNullable<DurableVerificationRequirement['source']>;
+  readonly workItemId?: string;
+  readonly paths?: readonly string[];
+}
+
+/** Planner's business artifact. Project, delivery, approval and generation belong to the application. */
+export interface DurableExecutionContract {
+  readonly schemaVersion: 1;
+  readonly objectives: readonly string[];
+  readonly outOfScope: readonly string[];
+  readonly roles: readonly DurableExecutionContractRole[];
+  readonly workItems: readonly DurableExecutionContractWorkItem[];
+  readonly acceptance: readonly DurableExecutionContractAcceptance[];
+}
+
+export interface DurableExecutionContractRoleDocument extends DurableEvidenceRef {
+  readonly content: string;
+}
+
+export interface DurableExecutionContractDerivation {
+  readonly contractSha256: string;
+  readonly roster: readonly { readonly roleId: string; readonly moduleIds: readonly string[]; readonly mode: 'implementation' | 'evidence' }[];
+  readonly writeSets: readonly { readonly roleId: string; readonly paths: readonly string[] }[];
+  readonly workItems: readonly (DurableExecutionContractWorkItem & { readonly moduleId: string })[];
+  readonly acceptance: readonly DurableExecutionContractAcceptance[];
+  readonly roles: readonly { readonly roleId: string; readonly documents: readonly DurableExecutionContractRoleDocument[] }[];
+}
+
 export interface DurableImplementationSelfTest {
   task: DurableTaskBinding;
   workOrderDigest: string;
@@ -902,7 +1416,7 @@ export interface DurableImplementationWorkOrder {
   deferredChecks: readonly DurableVerificationRequirement[];
 }
 
-export type DurableBlockedScopeChoice = 'wait' | 'revise' | 'stop' | 'rework' | 'route' | 'compromise';
+export type DurableBlockedScopeChoice = 'wait' | 'revise' | 'stop' | 'rework' | 'route' | 'compromise' | 'isolated-retest';
 export interface DurableBlockedScopeRequest {
   task: DurableTaskBinding;
   document: DurableEvidenceRef;
@@ -913,6 +1427,29 @@ export interface DurableBlockedScopeRequest {
 export interface DurableBlockedScopeDecisionInput extends DurableDecisionBinding {
   option: DurableBlockedScopeChoice;
   provenance: DurableDecisionProvenance;
+  afterReply?: string;
+}
+
+export interface DurableBlockedScopeReplyInput extends DurableDecisionBinding {
+  kind: 'reply';
+  text: string;
+  provenance: DurableDecisionProvenance;
+}
+
+export interface DurableBlockedScopeReply extends DurableBlockedScopeReplyInput {
+  ref: DurableInstanceRef;
+  flowId: string;
+  card: DurableDecisionBinding;
+  wait?: DurableBlockedScopeDecisionInput;
+  origin: DurableBlockedRoutingProjection['origin'];
+  document: DurableEvidenceRef;
+  workOrder?: Pick<DurableImplementationWorkOrder, 'digest' | 'paths'>;
+  candidateOid: string;
+  governanceDigest: string;
+  target: DurableTaskBinding;
+  effectKey: string;
+  deliveryText: string;
+  recoveryDispositionKey?: string;
 }
 
 export interface DurableBlockedRoutingProjection {
@@ -926,12 +1463,19 @@ export interface DurableBlockedRoutingProjection {
   capability?: DurableVerificationCapability;
   options: readonly { id: DurableBlockedScopeChoice; label: string; impact: string }[];
   decision?: DurableBlockedScopeDecisionInput;
+  replyRequest?: DurableDecisionBinding;
+  reply?: DurableBlockedScopeReply;
   resumePending?: true;
   a11DispositionKey?: string;
   a12bPrepareKey?: string;
   evidenceAuditKey?: string;
+  retiredRevisionId?: string;
+  revisionLimitExhausted?: { key: string; previousRequestId: string; limit: 16 };
+  evidenceReverificationKey?: string;
   evidenceRoute?: DurableEvidenceAuditRoute;
-  evidenceCompromise?: { requirementIds: readonly string[]; paths: readonly string[] };
+  evidenceRework?: DurableAcceptancePreparationRework;
+  evidenceCompromise?: { requirementIds: readonly string[]; paths: readonly string[]; reviewOnly?: true;
+    reasons?: readonly DurableEvidenceCollectionMissing[] };
 }
 
 export interface DurableA11GitObservation {
@@ -947,11 +1491,21 @@ export interface DurableA11GitObservation {
   files?: readonly DurableEvidenceRef[];
 }
 
+export interface DurableA11IsolatedRetestPreflight {
+  isolationDigest: string;
+}
+
 export interface DurableA11Disposition {
   key: string;
   state: 'parked' | 'resumed';
   recoveryMode?: 'native' | 'manual';
   resumeExhausted?: true;
+  isolatedRetest?: DurableA11IsolatedRetestPreflight;
+  isolatedRetestUnavailable?: string;
+  isolatedRecovery?: DurableA11IsolatedRetestPreflight & {
+    priorKey: string;
+    decision: DurableDecisionBinding;
+  };
   entry: number;
   generation: number;
   childTask: DurableTaskBinding;
@@ -1000,6 +1554,26 @@ export interface DurableReviewPreflight {
   flowId: string;
   stage: 'A12a' | 'A12b';
   path: string;
+  executionContractAuthority?: {
+    permit: DurableExecutionContractReviewPermit;
+    isCurrent: () => boolean | Promise<boolean>;
+  };
+}
+
+export interface DurableExecutionContractReviewPermit {
+  ref: DurableInstanceRef;
+  projectRoot: string;
+  stepId: string;
+  attempt: number;
+  entry: number;
+  taskId: string;
+  roleId: 'verifier';
+  stage: 'A12a' | 'A12b';
+  path: string;
+  approvalDigest: string;
+  baselineOid: string;
+  candidateOid: string;
+  managedWorktreeProtection?: { basisDigest: string; protectedGitRoots: readonly string[] };
 }
 
 export type DurableReviewPreflightFn = (input: DurableReviewPreflight) => Promise<DurableResult<true>>;

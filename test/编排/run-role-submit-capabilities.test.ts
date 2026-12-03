@@ -33,6 +33,8 @@ import type {
   ActivateRoleDocumentsFn,
   CloseCreatedTaskFn,
   RuntimeProviderOptions,
+  ReportHandbackMetadata,
+  ReportHandbackPayload,
 } from "../../src/model/runtime.ts";
 import { createDemoRuntimeAdapter } from "../../src/provider/runtime/tools.ts";
 import type { AdapterCapabilities } from "../../src/pipeline/orchestration/run-role.ts";
@@ -436,6 +438,79 @@ test("Pipeline handback turn intent: real task identity survives optional info r
   }
 });
 
+
+test("Pipeline report validator rejects only the submitted candidate and retains the newest valid report on the same turn", async () => {
+  await withRoot(async root => {
+    const captured: Captured = {};
+    const frames: SessionEvent[] = [];
+    const observed: { report: ReportHandbackPayload; metadata: ReportHandbackMetadata | undefined }[] = [];
+    const { promise: waitForOlder, resolve: resolveOlder } = Promise.withResolvers<void>();
+    const { promise: waitForClosed, resolve: resolveClosed } = Promise.withResolvers<void>();
+    const diagnostics = "第 2 条缺少 source。第 29 条候选提交由应用核验和生成。";
+    const handle = await openRoleSession({
+      roleId: "X", runtime: "claude", project: projectRole(root), autoRepin: false, persistSession: false,
+      validateTaskReport: async (report, metadata) => {
+        observed.push({ report, metadata });
+        if (report.summary === "delayed older") await waitForOlder;
+        if (report.summary === "delayed until closed") await waitForClosed;
+        if (report.evidence?.includes("invalid")) return diagnostics;
+      },
+    }, {
+      createAdapter: (gate, caps) => {
+        captured.gate = gate;
+        captured.caps = caps;
+        return {
+          async composeContext() { return { systemPrompt: "" }; },
+          async bindRole() {
+            return {
+              runtime: "claude",
+              async prompt(text, options) { options?.onTurnStarted?.({ roleId: "X", runtime: "claude", turnId: text }); },
+              async *events() { yield* frames.splice(0); },
+              async dispose() {},
+            };
+          },
+        };
+      },
+    });
+    const turnId = "actual-report-turn";
+    const metadata = { turnId, roleId: "X", runtime: "claude" } as const;
+    const first = { status: "completed", summary: "valid first", evidence: ["observable"] } as const;
+    const invalid = { status: "completed", summary: "invalid candidate", evidence: ["invalid"] } as const;
+    const testReport = (summary: string) => ({ status: "completed" as const, summary });
+    try {
+      await handle.send(turnId, { handback: { required: true, taskId: "existing-assignment" } });
+      const submit = captured.caps?.reportHandback;
+      assert.ok(submit);
+      assert.equal((await submit(testReport("unknown"), { ...metadata, turnId: "not-open" }))?.ok, false);
+      assert.equal((await submit(testReport("wrong role"), { ...metadata, roleId: "another" }))?.ok, false);
+      assert.equal(observed.length, 0);
+      assert.deepEqual(await submit({ ...invalid, evidence: [...invalid.evidence] }, metadata), { ok: false, message: diagnostics });
+      assert.deepEqual(await submit({ ...first, evidence: [...first.evidence] }, metadata), { ok: true, state: "accepted-memory" });
+      const delayed = submit(testReport("delayed older"), metadata);
+      const newer = { ...testReport("valid newest"), evidence: ["actual accepted evidence"], ignoredField: "untrusted extra" };
+      assert.deepEqual(await submit(newer, metadata), { ok: true, state: "accepted-memory" });
+      assert.deepEqual(observed.at(-1), { report: { status: "completed", summary: newer.summary, evidence: newer.evidence }, metadata });
+      resolveOlder();
+      assert.equal((await delayed)?.ok, false);
+      assert.deepEqual(await submit({ ...invalid, evidence: [...invalid.evidence] }, metadata), { ok: false, message: diagnostics });
+      const inFlight = submit(testReport("delayed until closed"), metadata);
+      frames.push({ kind: "settled", turnId, summary: "transport only", detail: { outcome: "completed" } });
+      const returned: OrchestrationEvent[] = [];
+      for await (const event of handle.events()) returned.push(event);
+      const reports = returned.filter(event => event.kind === "handback");
+      assert.equal(reports.length, 1);
+      assert.equal(reports[0]?.handback.summary, newer.summary);
+      assert.deepEqual(reports[0]?.handback.evidence, newer.evidence);
+      assert.equal(reports[0]?.handback.taskId, "existing-assignment");
+      resolveClosed();
+      assert.match((await inFlight)?.message ?? "", /轮次已关闭/);
+    } finally {
+      resolveOlder();
+      resolveClosed();
+      await handle.dispose();
+    }
+  });
+});
 
 test("Pipeline initial workflow source: actual approved Core request binds task before the real guarded write", async () => {
   // B6a（2026-11-16）：产品按真实根安装/读取 initial workflow source（git-trunk-store.ts 的

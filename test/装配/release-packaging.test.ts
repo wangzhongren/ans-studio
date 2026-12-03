@@ -417,10 +417,10 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { directDeliverySources, inspectDirectDeliveryPackage } from '../../src/common/装配/direct-delivery-package.mjs';
 
 const releaseVersion = '2.2.0';
 const releaseSourceRef = `v${releaseVersion}`;
-const releaseWorkflowFiles = ['path-a.yaml', 'path-b.yaml', 'read-only-example.yaml'];
 const sha256 = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
 function releaseGit(root: string, ...args: string[]): string {
@@ -432,12 +432,10 @@ function releaseGit(root: string, ...args: string[]): string {
 
 async function exactReleaseRepo(dir: string) {
   const root = path.join(dir, 'repository');
-  await mkdir(path.join(root, 'docs/workflows'), { recursive: true });
+  await mkdir(root);
   releaseGit(root, 'init', '--quiet');
   await writeFile(path.join(root, 'package.json'), JSON.stringify({ version: releaseVersion }));
-  for (const file of releaseWorkflowFiles) {
-    await writeFile(path.join(root, 'docs/workflows', file), `fixture: ${file}\n`);
-  }
+  await writeDeliveryFiles(root);
   const lock = path.join(root, 'package-lock.json');
   const writeLock = (version: string) => writeFile(lock, JSON.stringify({
     version: releaseVersion, packages: { '': { version } },
@@ -492,7 +490,45 @@ test('v2.2.0 preparation requires matching SHA, root versions and existing tag',
   }
 });
 
-test('v2.2.0 collection rechecks the exact checkout, package version and native Dapr proof', async () => {
+async function writeDeliveryFiles(root: string) {
+  for (const file of directDeliverySources) {
+    const absolute = path.join(root, file);
+    await mkdir(path.dirname(absolute), { recursive: true });
+    await writeFile(absolute, `fixture: ${file}\n`);
+  }
+}
+
+test('archive inspection rejects legacy binaries, workflow presets and foreign Claude packages', async () => {
+  const archive = await mkdtemp(path.join(tmpdir(), 'ans-direct-archive-'));
+  const resources = path.join(archive, 'resources');
+  try {
+    const application = path.join(resources, 'app');
+    await writeDeliveryFiles(application);
+    const inspected = await inspectDirectDeliveryPackage(resources, archive);
+    assert.equal(inspected.runtimeAssetsAbsent, true);
+    assert.equal(inspected.workflowSdkAbsent, true);
+    assert.equal(inspected.workflowPresetsAbsent, true);
+    assert.equal(inspected.sourceSha256['app/main.ts'], sha256('fixture: app/main.ts\n'));
+    const binary = path.join(archive, 'DaPrD.ExE');
+    await writeFile(binary, 'legacy');
+    await assert.rejects(inspectDirectDeliveryPackage(resources, archive), /Retired workflow runtime/);
+    await rm(binary);
+    const retiredSdk = path.join(application, 'node_modules', '@dapr', 'dapr');
+    await mkdir(retiredSdk, { recursive: true });
+    await assert.rejects(inspectDirectDeliveryPackage(resources, archive), /Retired workflow runtime/);
+    await rm(retiredSdk, { recursive: true });
+    const foreignCli = path.join(application, 'node_modules', '@anthropic-ai', 'claude-agent-sdk-foreign');
+    await mkdir(foreignCli, { recursive: true });
+    await assert.rejects(inspectDirectDeliveryPackage(resources, archive), /different platform or architecture/);
+    await rm(foreignCli, { recursive: true });
+    await mkdir(path.join(application, 'docs', 'workflows'), { recursive: true });
+    await assert.rejects(inspectDirectDeliveryPackage(resources, archive), /Retired workflow presets/);
+  } finally {
+    await rm(archive, { recursive: true, force: true });
+  }
+});
+
+test('v2.2.0 collection rechecks the exact checkout, package version and packaged direct delivery', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'ans-v22-release-collect-'));
   try {
     const { root, commit, tree, lock } = await exactReleaseRepo(dir);
@@ -500,8 +536,8 @@ test('v2.2.0 collection rechecks the exact checkout, package version and native 
     const proofs = path.join(dir, 'proofs');
     await mkdir(assets);
     await mkdir(proofs);
-    const workflows: Record<string, string> = {};
-    for (const file of releaseWorkflowFiles) workflows[file] = sha256(await readFile(path.join(root, 'docs/workflows', file)));
+    const sourceSha256 = Object.fromEntries(await Promise.all(directDeliverySources.map(async file =>
+      [file, sha256(await readFile(path.join(root, file)))])));
     const provenance = {
       sourceRef: releaseSourceRef, sourceSha: commit, overlaySha: commit, actualTree: tree,
       overlayPaths: [], excludedChanges: [], overlayPatchSha256: sha256(''),
@@ -516,17 +552,14 @@ test('v2.2.0 collection rechecks the exact checkout, package version and native 
       const bytes = Buffer.from(`fixture ${target}`);
       const artifact = { file: artifactName, size: bytes.length, sha256: sha256(bytes) };
       const checks = {entry:true,rootMounted:true,driver:true,csp:true,cspViolations:true,dom:true,preload:true,ipc:true,importDisabled:true,missingConfiguration:true,settingsEntryDisabled:true,envPathMatches:true,console:true,load:true};
-      const suffix = platform === 'win32' ? '.exe' : '';
       const value = {
         ...provenance, packageVersion: releaseVersion, platform, arch, lockSha256: sha256(await readFile(lock)), builder: '26.15.3',
-        bundled: { daprVersion: '1.19.1', target: `${distribution}-${arch}`, workflows, license: sha256('license'),
-          files: { daprd: { file: `daprd${suffix}`, bytes: 1, sha256: sha256('daprd') },
-            scheduler: { file: `scheduler${suffix}`, bytes: 1, sha256: sha256('scheduler') } },
-          host: { passed: 3, skipped: 0, logSha256: sha256('host log') },
-          ...(suffix ? { desktop: { passed: 6, skipped: 0, logSha256: sha256('desktop log') } } : {}),
+        directDelivery: { sourceSha256, runtimeAssetsAbsent: true, workflowSdkAbsent: true, workflowPresetsAbsent: true,
+          runtime: { desktopInterfaceLoaded: true, sqliteReady: true, bundledSyntaxCheck: true, preloadDirectOnly: true, claudeSdkInitialized: true },
         },
         smoke: { ok: true, isPackaged: true, platform, arch, checks, version: releaseVersion }, process: { code: 0 },
-        nativeDependencies: {sdkImports: 'PACKAGED_SDK_IMPORTS_OK', codexVersion: 'codex-cli 0.162.1', claudeVersion: 'native fixture'}, artifact,
+        nativeDependencies: {sdkImports: 'PACKAGED_SDK_IMPORTS_OK', codexVersion: 'codex-cli 0.162.1', claudeVersion: 'native fixture',
+          claudeNative: { packageName: `@anthropic-ai/claude-agent-sdk-${target}`, packageVersion: '0.3.299', cliVersion: 'native fixture' } }, artifact,
       };
       const manifest = path.join(assets, `manifest-${target}.json`);
       packages.push({ manifest, value });
@@ -552,8 +585,10 @@ test('v2.2.0 collection rechecks the exact checkout, package version and native 
       [{ actualTree: 'a'.repeat(40) }, /source, version or empty overlay differs/],
       [{ packageVersion: '2.1.0' }, /source, version or empty overlay differs/],
       [{ lockSha256: 'a'.repeat(64) }, /source, version or empty overlay differs/],
-      [{ bundled: { ...selected.value.bundled, desktop: undefined } }, /Dapr test evidence/],
-      [{ bundled: { ...selected.value.bundled, workflows: {} } }, /Workflow source identity differs/],
+      [{ nativeDependencies: { ...selected.value.nativeDependencies, claudeNative: undefined } }, /Missing packaged Claude native CLI evidence/],
+      [{ directDelivery: { ...selected.value.directDelivery, runtime: undefined } }, /Missing packaged direct-delivery evidence/],
+      [{ directDelivery: { ...selected.value.directDelivery, runtimeAssetsAbsent: false } }, /Missing packaged direct-delivery evidence/],
+      [{ directDelivery: { ...selected.value.directDelivery, sourceSha256: {} } }, /Direct-delivery source identity differs/],
     ] as const) {
       await writeFile(selected.manifest, JSON.stringify({ ...selected.value, ...change }));
       const rejected = run();

@@ -43,7 +43,13 @@ import { runtimeLabel } from "@/chat/runtime-config";
 import { roleBadgeCount, badgeText } from "@/chat/work-view";
 import { pendingKindFor } from "@/chat/operator-view";
 import { useLocaleState, useT } from "@/i18n";
-import type { Locale } from "@/i18n";
+import type { Locale, MessageKey } from "@/i18n";
+
+const directRoleDuty: Readonly<Partial<Record<string, MessageKey>>> = {
+  chief: "ui.directDelivery.roleDuty.planning",
+  convener: "ui.directDelivery.roleDuty.execution",
+  verifier: "ui.directDelivery.roleDuty.acceptance",
+};
 
 function statusIcon(kind: string) {
   if (kind === "st-error") {
@@ -64,12 +70,14 @@ function RoleRow({
   tabbable,
   onSelect,
   locale,
+  workerCount,
 }: {
   role: RoleView;
   primary: boolean;
   tabbable: boolean;
   onSelect: () => void;
   locale: Locale;
+  workerCount: number;
 }) {
   const t = useT();
   const selectedRoleId = useUiStore((s) => s.selectedRoleId);
@@ -86,7 +94,8 @@ function RoleRow({
   // 任一 choice ⇒「待选择」，否则「等待你确认」；无 pending ⇒ null（回真实状态）。
   const pendingKind = pendingKindFor(pendingOperator, role.roleId, locale);
   const awaiting = pendingKind !== null;
-  const status = deriveRoleStatus({
+  const hasActiveWorkers = workerCount > 0;
+  const status = hasActiveWorkers ? "working" : deriveRoleStatus({
     awaitingConfirm: awaiting,
     busy: roleBusy[role.roleId] === true,
     queueDepth: (queueByRole[role.roleId] || []).length,
@@ -98,16 +107,19 @@ function RoleRow({
   // PM §十三/§十七：状态标签只表达状态；唯一可见数字徽标是 .ti-count（当前+排队）。
   // 等待态文案用未决种类替换，不附带数量；作答/失效后 pending 清空即回真实状态。
   const badge = statusBadge(status, 0, locale);
-  const statusLabel =
-    status === "awaiting-confirm" && pendingKind ? pendingKind : badge.label;
+  const statusLabel = hasActiveWorkers ? t("ui.directDelivery.activeWorkers", { count: workerCount })
+    : status === "awaiting-confirm" && pendingKind ? pendingKind : badge.label;
   const statusView = roleStatusChipView(status, locale, statusLabel);
   const workCount = roleBadgeCount(
     roleBusy[role.roleId] === true,
     (queueByRole[role.roleId] || []).length,
   );
+  const duty = role.builtIn ? directRoleDuty[role.roleId] : undefined;
   const description = [
-    primary ? t("ui.sidebar.primaryHint") : "",
-    gov ? gov.builtinNote : role.builtIn ? t("ui.sidebar.builtinRoleNote") : "",
+    duty ? t(duty) : gov?.power,
+    role.groupDuty,
+    primary && !duty ? t("ui.sidebar.primaryHint") : "",
+    !duty && role.builtIn ? gov?.builtinNote || t("ui.sidebar.builtinRoleNote") : "",
   ]
     .filter(Boolean)
     .join(locale === "zh-CN" ? "；" : "; ");
@@ -127,50 +139,48 @@ function RoleRow({
       data-primary={primary ? "true" : undefined}
       data-builtin={role.builtIn ? "true" : undefined}
       data-status={status}
+      data-active-workers={workerCount || undefined}
       tabIndex={tabbable ? 0 : -1}
       aria-current={active ? "true" : undefined}
+      aria-label={hasActiveWorkers ? `${displayName} · ${statusLabel}` : undefined}
       aria-description={description || undefined}
       title={displayName + (description ? (locale === "zh-CN" ? "；" : "; ") + description : "")}
       onClick={onSelect}
     >
       <span className="ti-icon" aria-hidden="true">
-        <span className={"ti-avatar" + (statusView.avatarClass ? " " + statusView.avatarClass : "")}>
+        <span className={"ti-avatar" + (statusView.avatarClass && !hasActiveWorkers ? " " + statusView.avatarClass : "")}>
           {Array.from(displayName).slice(0, 1).join("")}
         </span>
       </span>
       <span className="ti-main">
-        <span className="ti-name">{displayName}</span>
-        {workCount > 0 ? (
-          <span
-            className="ti-count"
-            title={
-              t("ui.sidebar.busyAria", {
+        <span className="ti-title">
+          <span className="ti-name">{displayName}</span>
+          {workCount > 0 && !hasActiveWorkers ? (
+            <span
+              className="ti-count"
+              title={t("ui.sidebar.busyAria", {
                 busy: roleBusy[role.roleId] === true ? 1 : 0,
                 queued: (queueByRole[role.roleId] || []).length,
-              })
-            }
-            aria-label={
-              t("ui.sidebar.busyAria", {
+              })}
+              aria-label={t("ui.sidebar.busyAria", {
                 busy: roleBusy[role.roleId] === true ? 1 : 0,
                 queued: (queueByRole[role.roleId] || []).length,
-              })
-            }
-          >
-            {badgeText(workCount)}
-          </span>
-        ) : null}
-        {gov ? <span className="ti-power">{gov.power}</span> : null}
-        {role.groupDuty ? <span className="ti-group-duty">{role.groupDuty}</span> : null}
+              })}
+            >
+              {badgeText(workCount)}
+            </span>
+          ) : null}
+          <span className="ti-runtime">{runtimeLabel}</span>
+        </span>
         <span className="ti-sub">
-          <span>{runtimeLabel}</span>
           <RoleStatusChip
             className={statusView.chipClass}
             label={statusView.label}
-            title={statusView.title}
+            title={hasActiveWorkers ? statusLabel : statusView.title}
             dot={statusView.dot}
             status={status}
             icon={
-              statusView.working ? (
+              statusView.working && !hasActiveWorkers ? (
                 <BusySpinner />
               ) : (
                 statusIcon(badge.className)
@@ -178,15 +188,12 @@ function RoleRow({
             }
           />
         </span>
-        {gov || role.builtIn ? (
-          <span className="ti-builtin">{gov?.builtinNote || t("ui.sidebar.builtinRoleNote")}</span>
-        ) : null}
       </span>
     </button>
   );
 }
 
-export function Sidebar() {
+export function Sidebar({ activeWorkerCount }: { activeWorkerCount: number }) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const sidebarWidth = useUiStore((s) => s.sidebarWidth);
@@ -403,6 +410,7 @@ export function Sidebar() {
                   tabbable={role.roleId === activeId}
                   onSelect={() => void selectRole(role.roleId)}
                   locale={locale}
+                  workerCount={role.builtIn === true && role.roleId === "convener" ? activeWorkerCount : 0}
                 />
               ))}
             </Fragment>

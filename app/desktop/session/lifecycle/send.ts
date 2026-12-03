@@ -12,11 +12,12 @@ import { createGitRoleRuntime, createDirectRoleRuntime, recordTaskObservation, p
 import type { OrchestrationEvent, HandbackEvent } from "../../../../src/common/编排/handback.ts";
 import { createDiagnosticLogger, getDiagnosticsStatus } from "../../../../src/common/shared/diagnostics.ts";
 import { mainT } from "../../i18n.ts";
-import { durableHash, recordWorkflowNotice } from "../../durable-workflow.ts";
-import { a11ResumeKey, a11RetestReviewWakeKey } from "../../durable-workflow-a.ts";
-import { preflightDesktopA11RetestDelivery } from "../../durable-blocked-routing.ts";
+import roleText from "../../durable-workflow-role-text.json" with { type: "json" };
+import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableHash, recordWorkflowNotice } from "../../durable-workflow.ts";
+import { a11ResumeKey, evidenceFormalRecoveryForDelivery, a11RetestReviewWakeKey, blockedScopeReplyDeliveryCurrent, documentRevisionCorrectionForDelivery, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
+import { preflightDesktopA11RetestDelivery, verifyDesktopA11Isolation } from "../../durable-blocked-routing.ts";
 import { desktopQueuedAcceptanceIsCurrent } from "../../durable-acceptance-workspace.ts";
-import { DURABLE_EVIDENCE_AUDIT_EXECUTOR, DURABLE_GRAPH_EXECUTOR } from "../../../../src/model/durable-workflow.ts";
+import { DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX, DURABLE_EVIDENCE_AUDIT_EXECUTOR, DURABLE_EXECUTION_CONTRACT_EXECUTOR, DURABLE_GRAPH_EXECUTOR, EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX, EVIDENCE_HANDBACK_MODEL_PREFIX, evidenceHandbackModelKey } from "../../../../src/model/durable-workflow.ts";
 import type { WriteGate, RuntimeAdapter, ShellGate, OperatorChannelFn, CustomerInputFn, CustomerInputRequest, CustomerInputMetadata, CustomerInputOutcome, PromptTurnStartedMetadata, ShellJudgeFn, GovernanceJudgeFn, ViewImageFn, ContractCheckFn, ContractCheckInput, EvidenceCheckFn, EvidenceCheckInput, CriteriaRef, GovernanceCardKind, ShellEscalationPresentFn, ShellEscalationCardRequest, ProjectStateFn, ProjectNoteFn, RequestVersionDecisionFn, VersionDecisionEvent, SubmitVersionChangeFn, SubmitVersionChangeInput, SubmitVersionChangeResult, SubmitRefactorFn, SubmitRefactorInput, SubmitRefactorResult, RequestStableWriteFn, RequestStableWriteInput, RequestStableWriteResult, WorkflowDocumentRef, WorkflowStage } from "../../../../src/model/runtime.ts";
 import type { DispatchTaskPayload, DispatchReceipt, DispatchTaskFn, PromptOptions, TaskStateEvent, RoleActivityLogPayload, RoleActivityLogFn, TerminateRoleRunFn, RedispatchTaskFn, WorkflowEvent, WorkflowArtifactRef, BasisEvent } from "../../../../src/model/runtime.ts";
 import type {
@@ -342,12 +343,65 @@ export class LifecycleSend {
         throw new Error("workflow-owner-conflict: This turn is outside the active durable workflow.");
       }
       const store = await durable.store();
+      const graph = sent.ref.executor === DURABLE_GRAPH_EXECUTOR || sent.ref.executor === DURABLE_EVIDENCE_AUDIT_EXECUTOR
+        || sent.ref.executor === DURABLE_EXECUTION_CONTRACT_EXECUTOR;
       const view = store.lookup(sent.ref);
       const disposition = view?.a11Disposition;
       const retest = disposition?.retest && sent.intent.task?.taskId === disposition.childTask.taskId ? disposition : undefined;
       const review = disposition?.retest && sent.intent.task?.taskId === disposition.parentTask.taskId
         && sent.intent.key.startsWith(`model:a11-wake:${disposition.childTask.taskId}:`);
       const selected = () => !!sent.selectionId && sent.selectionId === this.deps.getRegisteredProjectLifecycle?.(entry.projectRoot)?.selectionId;
+      const isDocumentCorrection = sent.intent.key.startsWith(DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX);
+      const documentCorrectionCurrent = () => {
+        const live = store.lookup(sent.ref);
+        const correction = documentRevisionCorrectionForDelivery(live, sent.intent.key, sent.intent.task, entry.runtime);
+        return correction && sent.intent.task && selected() && live?.stepId === sent.intent.stepId && live.attempt === sent.intent.attempt
+          && live.documentRevision && sent.assignmentTaskId === live.documentRevision.task.taskId
+          && sent.intent.expected?.revisionCorrectionKey === correction.key ? { revisionId: live.documentRevision.id, key: correction.key } : undefined;
+      };
+      const documentCorrection = isDocumentCorrection ? documentCorrectionCurrent() : undefined;
+      if (isDocumentCorrection && !documentCorrection) {
+        origin.assignmentRejectionCode = "effect-attempt-retired";
+        throw new Error(roleText.documentRevision.decisionEvidenceChanged);
+      }
+      const isFormalRecovery = sent.intent.key.startsWith(EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX);
+      const formalCurrent = () => {
+        const live = store.lookup(sent.ref);
+        const recovery = evidenceFormalRecoveryForDelivery(live, sent.intent.key, sent.intent.task, entry.runtime);
+        return recovery && selected() && live?.stepId === sent.intent.stepId && live.attempt === sent.intent.attempt
+          && sent.assignmentTaskId === recovery.task.taskId && sent.intent.expected?.evidenceFormalRecoveryKey === recovery.key
+          ? recovery : undefined;
+      };
+      const formalRecovery = isFormalRecovery ? formalCurrent() : undefined;
+      if (isFormalRecovery && !formalRecovery) {
+        origin.assignmentRejectionCode = "effect-attempt-retired";
+        throw new Error(roleText.pathA.evidenceHandbackScopeRetired);
+      }
+      const correction = sent.intent.key.startsWith(EVIDENCE_HANDBACK_MODEL_PREFIX);
+      const handback = correction ? view?.evidenceCollectionHandback : undefined;
+      const correctionCurrent = () => {
+        const live = store.lookup(sent.ref);
+        return !!handback && selected() && live?.status === "waiting" && live.engine === "healthy"
+          && live.stepId === sent.intent.stepId && live.attempt === sent.intent.attempt
+          && live.evidenceCollectionHandback?.key === handback.key && live.evidenceCollectionHandback.state === "pending"
+          && sent.intent.key === evidenceHandbackModelKey(handback.task.taskId, handback.basis.generation, handback.recoveryKey)
+          && workflowTaskBindingMatches(sent.intent.task, handback.task) && handback.runtime === entry.runtime;
+      };
+      const failCorrection = async (reason: string) => {
+        if (!handback || !correctionCurrent()) return;
+        const failed = await store.failEvidenceCollectionHandback(sent.ref, { task: handback.task, handbackKey: handback.key, reason }, correctionCurrent);
+        if (failed.ok) durable.activate();
+      };
+      if (correction && !correctionCurrent()) {
+        origin.assignmentRejectionCode = "effect-attempt-retired";
+        throw new Error(roleText.pathA.evidenceHandbackScopeRetired);
+      }
+      const scopeReply = sent.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX);
+      const replyCurrent = () => !scopeReply || selected() && blockedScopeReplyDeliveryCurrent(store.lookup(sent.ref), sent.intent);
+      if (!replyCurrent()) {
+        origin.assignmentRejectionCode = "effect-attempt-retired";
+        throw new Error("workflow-blocked-reply-retired: 当前项目、卡点或原责任任务已变化。");
+      }
       const reviewCurrent = () => !review || selected() && sent.intent.key === `model:${a11RetestReviewWakeKey(store.lookup(sent.ref))}`;
       const retestCurrent = () => {
         const view = store.lookup(sent.ref);
@@ -357,8 +411,16 @@ export class LifecycleSend {
           && selected();
       };
       if (retest && !retestCurrent() || !reviewCurrent()) throw new Error("workflow-a11-retest-delivery-retired: 原 A11 补测投递已失效。");
+      const isolatedRecovery = retest?.isolatedRecovery;
       if (retest && view) {
-        const blocker = await preflightDesktopA11RetestDelivery(store, view, retest);
+        let blocker = await preflightDesktopA11RetestDelivery(store, view, retest);
+        if (!blocker && isolatedRecovery) {
+          const isolated = await verifyDesktopA11Isolation(view, retest, this.deps);
+          if (!isolated.ok) blocker = isolated.message;
+          else if (entry.runtime !== "claude") {
+            blocker = "原属主的 Claude 会话隔离在授权后发生变化。";
+          }
+        }
         if (!current() || !retestCurrent()) throw new Error("workflow-a11-retest-delivery-retired: 原 A11 补测投递已失效。");
         if (blocker) {
           const failed = await store.failA11Retest(sent.ref, retest.key, blocker, retestCurrent);
@@ -366,9 +428,24 @@ export class LifecycleSend {
           throw new Error(`workflow-a11-retest-delivery-unavailable: ${blocker}`);
         }
       }
-      const claim = await store.claimEffect(sent.ref, sent.intent);
+      const claim = isolatedRecovery && view && retest
+        ? await store.claimA11IsolatedRetestDelivery(sent.ref, {
+          ...sent.intent, expected: { ...sent.intent.expected, isolationDigest: isolatedRecovery.isolationDigest },
+        }, () => current() && retestCurrent(), () => verifyDesktopA11Isolation(view, retest, this.deps))
+        : await store.claimEffect(sent.ref, handback ? {
+          ...sent.intent, expected: { ...sent.intent.expected, evidenceHandbackKey: handback.key },
+        } : sent.intent);
       if (!claim.ok) {
-        if ((sent.ref.executor === DURABLE_GRAPH_EXECUTOR || sent.ref.executor === DURABLE_EVIDENCE_AUDIT_EXECUTOR) && (claim.code === "effect-attempt-retired"
+        if (formalRecovery || documentCorrection) origin.assignmentRejectionCode = "effect-attempt-retired";
+        if (correction) {
+          await failCorrection(claim.message);
+          origin.assignmentRejectionCode = "effect-attempt-retired";
+        }
+        if (isolatedRecovery && retest && current() && retestCurrent()) {
+          const failed = await store.failA11Retest(sent.ref, retest.key, claim.message, retestCurrent);
+          if (failed.ok) durable.activate();
+        }
+        if (graph && (claim.code === "effect-attempt-retired"
           || sent.intent.task?.stage === "A12b" && ["acceptance-preparation-dispatch-held", "acceptance-preparation-generation-stale", "evidence-audit-dispatch-held", "evidence-audit-generation-stale", "evidence-audit-execution-retired", "evidence-audit-legacy-blocked"].includes(claim.code))) {
           origin.assignmentRejectionCode = "effect-attempt-retired";
           if (claim.code !== "effect-attempt-retired") durable.activate();
@@ -379,11 +456,42 @@ export class LifecycleSend {
       }
       if (!claim.value.execute) {
         if (claim.value.state === "succeeded") return;
+        if (formalRecovery || documentCorrection) origin.assignmentRejectionCode = "effect-attempt-retired";
         throw new Error("workflow-send-uncertain: An earlier execution must be reconciled.");
       }
       const { key: effectKey, token } = claim.value;
       const task = sent.intent.task;
-      if (task?.stage === "A12b" && (!selected()
+      if (documentCorrection) {
+        const checked = await store.verifyDocumentRevisionCorrection(sent.ref, documentCorrection.revisionId, documentCorrection.key);
+        if (!checked.ok || !documentCorrectionCurrent()) {
+          const evidence = checked.ok ? roleText.documentRevision.decisionEvidenceChanged : checked.message;
+          origin.assignmentRejectionCode = "effect-attempt-retired";
+          await store.settleEffect(sent.ref, { key: effectKey, token, outcome: "not-started", evidence });
+          durable.activate();
+          throw new Error(evidence);
+        }
+      }
+      if (formalRecovery) {
+        const verified = await store.verifyEvidenceFormalRecovery(sent.ref, formalRecovery.task, formalRecovery.key);
+        if (!verified.ok || !formalCurrent()) {
+          const reason = verified.ok ? roleText.pathA.evidenceHandbackScopeRetired : verified.message;
+          origin.assignmentRejectionCode = "effect-attempt-retired";
+          await store.settleEffect(sent.ref, { key: effectKey, token, outcome: "not-started", evidence: reason });
+          durable.activate();
+          throw new Error(reason);
+        }
+      }
+      if (handback) {
+        const verified = await store.verifyEvidenceCollectionHandback(sent.ref, handback.task, handback.key);
+        if (!verified.ok || !correctionCurrent()) {
+          const reason = verified.ok ? roleText.pathA.evidenceHandbackScopeRetired : verified.message;
+          origin.assignmentRejectionCode = "effect-attempt-retired";
+          const settled = await store.settleEffect(sent.ref, { key: effectKey, token, outcome: "not-started", evidence: reason });
+          if (settled.ok) await failCorrection(reason);
+          throw new Error(reason);
+        }
+      }
+      if (!scopeReply && task?.stage === "A12b" && (!selected()
         || !await desktopQueuedAcceptanceIsCurrent(durable, entry.projectRoot, origin.clientMessageId).catch(() => false)
         || !selected())) {
         origin.assignmentRejectionCode = "effect-attempt-retired";
@@ -391,13 +499,14 @@ export class LifecycleSend {
         durable.activate();
         throw new Error("evidence-audit-generation-stale: 当前 A12b 证据或冻结回执已发生变化。");
       }
-      if (!current() || retest && !retestCurrent() || !reviewCurrent()) {
+      if (!current() || formalRecovery && !formalCurrent() || documentCorrection && !documentCorrectionCurrent()
+        || correction && !correctionCurrent() || retest && !retestCurrent() || !reviewCurrent() || !replyCurrent()) {
+        if (scopeReply || correction || formalRecovery || documentCorrection) origin.assignmentRejectionCode = "effect-attempt-retired";
         await store.settleEffect(sent.ref, { key: effectKey, token, outcome: "not-started", evidence: "session changes before model send" });
         throw new Error("workflow-send-session-changed: The intended session is no longer current.");
       }
-      const graph = sent.ref.executor === DURABLE_GRAPH_EXECUTOR || sent.ref.executor === DURABLE_EVIDENCE_AUDIT_EXECUTOR;
       const stage = sent.intent.task?.stage;
-      const directProduct = graph && (stage === "A1" || stage === "A2")
+      const directProduct = !scopeReply && graph && (stage === "A1" || stage === "A2")
         && sent.intent.task?.roleId === "product" && sent.intent.task.parentTaskId === sent.ref.instanceId;
       const writeAcknowledgement = (turnId: string) => store.settleEffect(sent.ref, { key: effectKey, token,
         outcome: "succeeded", evidence: directProduct
@@ -420,15 +529,19 @@ export class LifecycleSend {
       try {
         await entry.handle.send(text, promptOptions);
       } catch (error) {
+        if (formalRecovery || documentCorrection) origin.assignmentRejectionCode = "effect-attempt-retired";
         if (graph && !directProduct && origin.turnId) writeAcknowledgement(origin.turnId);
         else {
           const settled = await store.settleEffect(sent.ref, { key: effectKey, token, outcome: "unknown",
             evidence: "model send failed after the host entered the effect boundary",
             ...(origin.turnId ? { result: { turnId: origin.turnId } } : {}) });
-          if (settled.ok && retest) {
+          if (settled.ok && correction) {
+            origin.assignmentRejectionCode = "effect-attempt-retired";
+            await failCorrection(roleText.pathA.evidenceHandbackDeliveryUncertain);
+          } else if (settled.ok && retest) {
             const failed = await store.failA11Retest(sent.ref, retest.key, "补测送达已进入实际执行边界，无法核对原回合。", retestCurrent);
             if (failed.ok) durable.activate();
-          } else if (settled.ok && (directProduct && stage === "A2" || sent.workflowOwnedDispatch)) {
+          } else if (settled.ok && !scopeReply && (directProduct && stage === "A2" || sent.workflowOwnedDispatch)) {
             const chief = chiefTaskRoleIdOf(entry.projectRoot, this.deps);
             const taskId = sent.intent.task?.taskId;
             const summary = `${stage ?? sent.intent.stepId} 工作流投递结果待核对（${sent.ref.instanceId}${taskId ? `，任务 #${taskId}` : ""}）。发送已进入运行时边界，请幕僚核对原回执。`;
@@ -453,6 +566,12 @@ export class LifecycleSend {
         evidence: turnId ? "runtime acknowledged the model turn and send returned" : "missing runtime turn receipt",
         ...(turnId ? { result: { turnId } } : {}),
       });
+      if ((formalRecovery || documentCorrection) && !turnId) origin.assignmentRejectionCode = "effect-attempt-retired";
+      if (correction && receipt.ok && !turnId) await failCorrection(roleText.pathA.evidenceHandbackDeliveryUncertain);
+      if (isolatedRecovery && retest && receipt.ok && !turnId && retestCurrent()) {
+        const failed = await store.failA11Retest(sent.ref, retest.key, "原隔离补测送达未获得可核对的实际回合回执。", retestCurrent);
+        if (failed.ok) durable.activate();
+      }
       if (!receipt.ok || !turnId) throw new Error("workflow-send-uncertain: The model send receipt could not establish delivery.");
     } else {
       await entry.handle.send(text, promptOptions);

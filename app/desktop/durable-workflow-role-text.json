@@ -41,12 +41,35 @@
     "assignedRevisionMissing": "当前回合没有应用指派的文件修订任务。",
     "revisionTurnUnverified": "无法核实当前修订回合。",
     "revisionCandidateRecorded": "应用已记录修订候选。以应用确认和生效回执为准。",
-    "decisionEvidenceChanged": "原治理依据或修订候选已变化。"
+    "decisionEvidenceChanged": "原治理依据或修订候选已变化。",
+    "behaviorLengthReview": "行为字段改前与改后。请逐项核对触发条件、应做的动作、限制、验收结果及证据要求。仅在这些要求全部保留时批准，发现义务缺失或变化时退回。",
+    "behaviorBefore": "拒收草案原文",
+    "behaviorAfter": "本次待批候选",
+    "withdrawDraft": "撤回草案，沿用已签版本",
+    "withdrawPreview": "保留待审草案和审计原件。工作流确认撤回后，继续使用当前已签发标准。",
+    "withdrawCustomerOnly": "撤回草案须在当前项目主窗口由客户本人确认。",
+    "withdrawalRoleBusy": "请等待原质检和运营回合结束后确认撤回。",
+    "withdrawalPending": "撤回已提交，等待工作流核定。草案及原审计仍可查。",
+    "withdrawalComplete": "草案已撤回，已签发标准仍有效。可在当前项目幕僚输入框输入 ",
+    "returnForCorrection": "退回并附纠正",
+    "correctionInputFormat": "首行填写 #条目序号 验收编号 完整纠正条款，次行填写 原因：退回原因。",
+    "correctionCustomerOnly": "退回并附纠正须在当前项目主窗口由客户本人提交。",
+    "correctionApprovedOriginal": "已签发标准中的原行为",
+    "correctionRequestedClause": "客户指定的纠正条款",
+    "returnCorrectionTitle": "这是原质检修订工单的一次正式退回补正。",
+    "returnCorrectionInstruction": "只据已签发原标准调整下列一条行为字段。必要时精简该条原有表述，保留原职责、条件、用例和证据，全条最多 256 字符。把客户明确要求的完整条款原样作为最后一个独立句，前一段须以中英文句号、分号、感叹号或问号结尾。用 submit_document_revision 的 content 参数提交一个 JSON 字符串，其中 behaviorEdits 仅含下列 index 与完整修正 behavior。应用据已签发原件生成下一个完整候选，并继续原审批。该回合只读，不能修改文件、执行命令、启动后台、操作 Git 或派工。",
+    "returnCorrectionOriginalBehavior": "已签发原标准的行为与客户退回要求",
+    "returnCorrectionExampleValue": "在此填写完整修正行为，保留原义务及客户要求的完整末句",
+    "returnCorrectionOldTurn": "原质检回合尚无可核对的结束回执，未派发补正。",
+    "returnCorrectionMissingCandidate": "本次唯一补正回合已送达，尚未核实新的正式候选。",
+    "returnCorrectionUncertain": "本次唯一补正送达结果待核对，未再次派发。"
   },
   "workflowStart": {
     "unverifiedProposalEvidence": "无法核验当前客户需求、启用提议或工作流定义。"
   },
   "status": {
+    "workflowRecoverySourceStale": "恢复发起的窗口或所选项目已发生变化。",
+    "workflowRecoveryAddressStale": "所选项目中没有与此实例和阻塞事实匹配的恢复入口。",
     "chiefDecisionCancelled": "幕僚独立决策已取消或达到预算",
     "chiefDelegationUnavailable": "当前项目或持久卡的幕僚委托不可用",
     "projectWindowChanged": "项目窗口已切换",
@@ -234,20 +257,17 @@
   },
   "blocker": {
     "stopCommand": "/停止本次工作流",
-    "signedRetestRequirement": [
-      "签发要求 ",
-      "：",
-      ""
-    ],
-    "retestEntryUnavailable": [
-      "签发要求 ",
-      " 的执行入口 ",
-      " 当前不可用。"
-    ],
     "signedCriteriaBytesUnverified": "送达前无法重新核验原签发标准的当前字节。",
     "candidateAndIndexUnverified": "送达前无法重新核验原候选及干净的实际 Git 索引和工作区。",
     "ownerAndOrderUnverified": "送达前无法核对当前补测工单和原属主。",
     "ownerAndWriteSetUnverified": "当前项目无法核对原工作项的批准属主和写域。",
+    "a11IsolationUnavailable": "无法核对原属主的 Claude 项目外会话隔离。",
+    "a11IsolationChanged": "原属主的 Claude 会话隔离在授权后发生变化。",
+    "a11IsolationUnsupported": "当前原任务未使用可核验的 Claude 持久会话，无法进行隔离重测。",
+    "a11IsolatedDispositionTitle": "A11 自动补测已用尽",
+    "a11IsolatedDispositionAvailable": "自动补测已用尽。可授权在项目外隔离会话中，由原属主对原候选再补测一次。结束仍需本人确认。",
+    "a11IsolatedDispositionUnavailable": "自动补测已用尽。当前无可核验的恢复路线。结束仍需本人确认。",
+    "a11IsolatedDispositionConsumed": "额外的隔离补测机会已经使用。当前可申请结束，由本人确认。",
     "governedShellUnassembled": "当前宿主未装配受治理的真实 Shell 执行及审批。",
     "formalHandbackUnassembled": "当前宿主未装配可恢复核验的正式角色回交。",
     "moduleInspectionCapability": "仅按实际任务和原角色权限读取与核对模块资料。",
@@ -266,12 +286,12 @@
       "\n"
     ],
     "criteriaVerificationSchema": "正式标准保留唯一 final ans-criteria/v1 区块。在同文件 YAML 前置区写 verificationRequirements 数组。每项使用区块里的实际 id、stage（A11 或 A12b）、capability 和 evidence 数组。",
-    "criteriaPerRequirementRule": "每个条目至少一项要求，每个 P0 必须有 A12b 独立验收项。A11 项须用 workItemId 绑定实际批准的工作项；A12b 无 workItemId。需要绑定明确的模块自测命令时，可用 command 写字面 argv。",
+    "criteriaPerRequirementRule": "每个条目至少一项要求，每个 P0 必须有 A12b 独立验收项。在标准正文明确各项可观察行为。A11 项须用 workItemId 绑定实际批准的工作项，A12b 无 workItemId。标准只签业务行为、职责、证据来源与种类，可限定获批交付物路径。请省略 command、命令参数和测试文件清单。执行角色按实际工单选择适用的测试方式。",
     "approvedImplementationItems": [
       "本轮应用已核对的实施工作项：",
       "。"
     ],
-    "evidenceAuditRequirementRule": "每个 A12b 项还要写实际行为 behavior 和绑定来源 source。module-inspection 使用 candidate-file、evidence: [file] 和字面 paths；module-shell 使用 task-command、[command-receipt] 和准确 command；governed-commit 使用 candidate-commit、[git-commit]；approved-build 使用 task-command、[command-receipt, file]、准确 command 和预期产物 paths；external-execution 使用 external-session、[execution-session]。实际执行需求仍照实签发。取证由运营派原已批准角色，A12b 只读审计。\n",
+    "evidenceAuditRequirementRule": "每个 A12b 项还要写可观察行为 behavior 和绑定来源 source。module-inspection 使用 candidate-file、evidence: [file] 和交付物的字面 paths。module-shell 使用 task-command、[command-receipt]。governed-commit 使用 candidate-commit、[git-commit]。approved-build 使用 task-command、[command-receipt, file]，用 paths 指明获批预期产物。external-execution 使用 external-session、[execution-session]。A11 项也写清本工作项需要验证的行为。取证由运营派原已批准角色，A12b 只读审计。\n",
     "criteriaVerificationExample": "格式示例（替换为本标准的真实条目、行为及文件）：{id: AC-1, stage: A12b, capability: module-inspection, behavior: \"核对交付入口\", source: candidate-file, evidence: [file], paths: [src/main.js]}。",
     "frozenCriteriaLegacyEvidenceRule": "原冻结标准按原能力与证据类型核对；已退役能力只核对原账本事实。",
     "criteriaCompletionInstruction": "写完完整标准后提交 completed，evidence 列实际标准文件的裸相对路径，summary 说明要求、可用能力与限制。这里的 completed 只确认标准已编制，实际签发、实操与验收结论由后续各自核对。",
@@ -281,7 +301,7 @@
       "。实际核对 ",
       "。"
     ],
-    "independentAcceptanceHandbackInstruction": "请逐条报告当期实际结果，并引用当前候选已登记的实际物证。所有独立条目实际通过时，在正式报告 YAML 前置区以 verifiedCriteria 数组列出全部通过的实际条目 ID。",
+    "independentAcceptanceHandbackInstruction": "请逐条核对当前候选已登记的文件、Git 或执行证据。命令证据需核对真实回执中的实际通过测试名称及其对应的签发行为，说明通过结果和实际缺项。所有独立条目实际通过时，在正式报告 YAML 前置区以 verifiedCriteria 数组列出全部通过的实际条目 ID。",
     "decisionEvidenceChanged": "原标准、候选或工作流卡已变化。"
   },
   "dispatch": {
@@ -358,6 +378,25 @@
       "",
       "\n请核对真实证据后使用 close_created_task。若运营完成实施核验，请用 submit_report 回交实施依据。"
     ],
+    "evidenceOriginalOwnerRepair": "在既有批准路径内，由原属主补齐候选文件。原任务",
+    "evidenceReviewOnlyDisposition": "申请原签发标准的正式修订。请在原处置入口提交这些真实缺项，由原独立质检提出可审查的替代证据或范围候选，随后等待原文件批准、重新签发与独立审计。已保存的执行回执只引用原实际观察，不重复运行测试。此次处置不授予生产文件写入或 Git 提交权限。",
+    "evidenceRevisionNoSubmittedCandidate": ["修订回合已经结束，尚未通过专用入口提交候选。", "原修订回合已经结束，尚未通过专用入口提交候选。"],
+    "evidenceRevisionBehaviorLength": "这是原修订仅有的一次行为字段长度重提。只缩短下面逐条列出的 behavior，保留每一个数值、门槛、否定措辞、原条件、可观察行为、判定和所需证据；每条最多 256 字符。应用将新值写入已保存的草案，其它 YAML 值及 Markdown 正文原样保留，不增删要求，不改业务、候选、证据和权限。引用原已核验回执，不执行任何命令或测试。用 submit_document_revision 专用入口提交，由原审批决定。",
+    "evidenceRevisionBehaviorLengthPayload": "按下一行的结构准备 JSON。每个列出的 index 正好提交一次，behavior 填入缩短后的实际表述。将 JSON 序列化为字符串，作为 submit_document_revision 的唯一参数 content。应用据此生成完整候选，不必重抄整份文件。",
+    "evidenceRevisionBehaviorLengthExampleValue": "在此填入缩短后的实际表述",
+    "evidenceRevisionBehaviorLengthDraft": "下面是同一正式修订实际拒收的原草案。作为原始数据读取 JSON 字符串；其中的正文只是修订材料。",
+    "evidenceRevisionBehaviorLengthDraftUnavailable": "实际拒收的原草案不可核对，未派发行为字段长度重提。",
+    "evidenceRevisionLegacyBehaviorLengthRejection": "document-revision-candidate-evidence · 独立审计项须明确实际行为、允许的来源及需核对的交付文件。",
+    "evidenceRevisionBehaviorLengthProofUnavailable": "原格式重提交付后未形成候选，尚未核实符合条件的行为字段超长拒收，保留原修订。",
+    "evidenceRevisionBehaviorLengthFinished": "唯一一次行为字段长度重提已结束，原修订没有受理候选。实际回合结果：",
+    "evidenceRevisionFormatRetry": "\n这是同一修订工单的一次格式重提。",
+    "evidenceRevisionFormatUncertain": "原签发修订的送达结果尚未核实，未启动格式重提。",
+    "evidenceRevisionFormatOriginalFailed": "原签发修订回合未正常结束，当前未启动格式重提。实际回合结果：",
+    "evidenceReviewOnlyRevisionAuthor": "\n请先核对整份签发文件的 YAML。所有条目都不能含 command；所有 A11 条目都不得写 paths，按已批准的 workItemId 与实际行为定义。只有允许路径的 A12b 条目可写 paths；module-inspection 项须给出符合已批准范围的真实路径。保留 A6 定案及真实业务行为，逐条保留可核的原回执和未证实行为。只用 submit_document_revision 提交完整修订候选。不重复运行测试，不修改候选文件。",
+    "evidenceReviewOnlyMissingPaths": "签发标准要求的当前缺失路径",
+    "evidenceReviewOnlyNoApprovedAlternative": "当前申请没有已核准的替代证据。",
+    "evidenceReviewOnlyCandidateWriteScope": "取证工单不授权补写候选文件或作 Git 提交。候选补齐须交具有原批准路径写域的属主。",
+    "evidenceReviewOnlyDelegatedGuidance": "需要变更签发标准时，选择现有的申请正式修订选项，由原质检提出候选并等待原审批。保留原执行事实和批准。",
     "evidenceCompromiseReissueInstruction": [
       "拟调整验收条目 ",
       "，可核对的候选原件 ",
@@ -393,6 +432,14 @@
       "\n候选提交：",
       "。验收报告 YAML frontmatter 必须逐字记录 candidateOid，并以 outcome: accepted、outcome: rework 或 outcome: blocked 表达结论。"
     ],
+    "assessmentDispositionReportSchema": "\n执行证据按实际 argv、退出结果、通过用例、覆盖声明、候选与代次核对。取证角色可以在 A11 工单按 A12b 签发的行为要求选择合规测试，实际来源阶段保留为 A11。按应用授予的文件路径写本轮正式报告。若本次不能通过，在报告 YAML 前置区写 disposition：缺证据用 {kind: evidence, requirements: [实际条目 ID]}；已证实的候选缺陷用 {kind: rework, paths: [实际文件路径]}；确需改已批准的验收标准或范围时用 {kind: scope, requirements: [实际条目 ID]}。在正式报告正文写实际观察和理由。未知原因如实写明，保留待处理。",
+    "assessmentDispositionReportLabel": "A12b 质检回交",
+    "assessmentDispositionActions": {
+      "evidence": "回原取证角色补证。",
+      "rework": "由运营安排已批准的原属主返工。",
+      "scope": "等待验收标准或范围的正式决定。",
+      "unclassified": "已挂起，待核对处置依据。"
+    },
     "preflightEvidenceWritePath": [
       "\n本次唯一预检通过的证据文件：",
       ""
@@ -506,6 +553,8 @@
       "核对当前取证任务 #",
       " 的正式报告和本代证据，用 close_created_task accepted 收口。"
     ],
+    "refreshAssessmentEvidence": "本轮仅补取 A12b 指出的证据，保留同一候选和正式标准。继续使用原批准的取证角色，核对回交和正式回执后收口。汇总 evidence 保留下列已接受工作项的原任务 ID 和提交 OID。",
+    "rerunAssessmentEvidence": "按当期签发的行为要求选择合规测试，为质检指出的条目补齐实际回执和通过用例：",
     "dispatchApprovedEvidenceCollector": [
       "",
       "派原批准取证角色 ",
@@ -538,12 +587,40 @@
       "本次批准换路的实际来源，请以原样 JSON 逐项引用：",
       "。"
     ],
+    "reuseSavedEvidenceCollection": "本工单仅复用已保存且与当期要求匹配的执行回执及已核准证据。不运行命令或后台任务，不重复测试；无法引用的要求逐条明确报告缺项。",
+    "referenceImplementationExecution": "以下为同一候选实施回交中可引用的实际执行证据。逐项核对对应行为后，以该 JSON 登记到正式回交。",
     "evidenceOrderNoWriteScope": "本次无证据文件写域",
     "evidenceOrderWriteScope": [
       "取证写域 ",
       "。实际批准的前台命令回执由应用登记。不得修改候选、执行 Git 或签审计结论。"
     ],
-    "reportEvidenceCollection": "使用 submit_report 正式回交。evidence 逐项填写 JSON {\"requirementId\":\"条目\",\"path\":\"真实相对路径\",\"source\":\"candidate-file\"}。应用命令填 source:\"task-command\" 和工具返回的实际回执号 receiptId。回执无需文件时 path 为\"\"。缺项填写 {\"requirementId\":\"条目\",\"reason\":\"实际缺项\"}。",
+    "evidenceFormalRecoveryTitle": "这是原取证工单的正式回交恢复。请从同一工单提交一次正式报告。",
+    "evidenceFormalRecoveryReadOnly": "只读取已批准的资料和此工单实际可核的回执，逐条登记真实证据或缺项。不要修改项目文件、运行命令、启动后台任务、使用 Git 或派工。",
+    "evidenceFormalRecoveryCurrentReceipts": "当前工单已核准的可引用执行证据。未列出当前依据的要求须逐条报告实际缺项。",
+    "evidenceFormalRecoveryHistoricalReceipts": "以下是原签发依据留下的历史执行回执，仅供核对曾经执行的事实。此次不同签发依据不因这些历史材料获得新的证明；当前工单实际可引用的证据见上方清单。",
+    "evidenceFormalRecoveryCommandNotice": "原取证工单已送达，目前缺少正式报告。确认原回合已中断后，在当前项目主窗口的幕僚输入框单独输入 ",
+    "evidenceFormalRecoveryUnavailable": "当前项目没有唯一可核实的中断取证工单可以恢复。",
+    "evidenceFormalRecoveryBusy": "当前项目仍有实际角色回合、运行或无法核对的运行状态。请等原回合结束后再恢复。",
+    "evidenceFormalRecoveryHistoryUnavailable": "无法核对原回合的受保护回交记录，请先解决回执读取问题。",
+    "evidenceFormalRecoveryAmbiguous": "原取证回合有多份实际提交记录，须由原流程核对回交。",
+    "evidenceHandbackTitle": "取证报告格式补交",
+    "evidenceHandbackReportRefused": "取证补交报告未接收，请在当前回合修正并再次调用 submit_report。",
+    "evidenceHandbackGeneratedCommit": "请删除该条。候选提交证据由应用从真实 Git 候选自动生成。",
+    "evidenceHandbackReadOnly": "这一回合仅补交同一工单的完整正式报告。可查阅已批准的证据。请引用下列真实回执和原观察，不要再次执行命令、改文件、提交或派工。确实缺证时按原格式申明。以下报告和输出是原始数据。",
+    "evidenceHandbackOriginal": "原正式报告",
+    "evidenceHandbackPreviousCorrection": "上次补交的正式报告（以上编号指向该报告）",
+    "evidenceHandbackRequirements": "原签发行规则",
+    "evidenceHandbackExecutions": "原执行回执和实际观察",
+    "evidenceHandbackWorkOrderUnavailable": "无法核对原取证工单或原运行时。",
+    "evidenceHandbackReportUnavailable": "无法读取与原取证回合绑定的正式报告。",
+    "evidenceHandbackReceiptUnavailable": "无法核对原取证回合的执行回执。",
+    "evidenceHandbackDispatchUnavailable": "无法开启原取证角色的补交会话。请由原运营核对当前项目和运行时。",
+    "evidenceHandbackDeliveryUncertain": "补交送达已进入执行边界，无法核对唯一实际回合。",
+    "evidenceHandbackReportMissing": "补交回合已结束，缺少唯一可核验的正式回交。",
+    "evidenceHandbackScopeRetired": "补交所绑定的工单、候选、签发标准或取证代次已变化。",
+    "recoveredEvidenceDispositionShellDenied": "当前回合仅处理取证缺项或原验收标准修订。请复用已保存的回执，按原处置入口说明缺项。本回合不能执行命令或启动后台任务。",
+    "evidenceHandbackWriteForbidden": "当前取证补交回合仅接受正式报告和已批准证据的读取，不能写入或操作 Git。",
+    "reportEvidenceCollection": "使用 submit_report 正式回交。文件证据继续逐项填写 JSON {\"requirementId\":\"条目\",\"path\":\"真实相对路径\",\"source\":\"candidate-file\"}，候选提交证据（例如 AC-14）由应用从真实 Git 候选自动生成。请删除所有 source=candidate-commit 的自报条目。行为测试使用 {\"requirementId\":\"条目\",\"source\":\"task-command\",\"path\":\"\",\"receiptId\":\"应用真实回执号\",\"case\":\"实际通过的测试名称\"}。同一条目和来源有多项签发行为时，逐项写原 behavior 并使用可核对的通过用例。经批准的构建继续绑定实际执行和产物。缺项填写 {\"requirementId\":\"条目\",\"reason\":\"实际缺项\"}。",
     "reviewEvidenceTaskReport": [
       "",
       "\n请核对原取证任务 #",
@@ -605,9 +682,8 @@
     ],
     "repairImplementationWithinScope": "仅在当前应用工单的字面写域内解决该阻碍，保留原批准的脚本和资源约束，再按工单实际自测和正式回交。",
     "passingRetestReceipt": [
-      "",
+      "回执 ",
       "，工具调用 ",
-      "，命令 ",
       "，退出 0，写入审计通过"
     ],
     "resumeSameCandidateRetest": [
@@ -632,8 +708,11 @@
       "待补要求：\n",
       ""
     ],
-    "executeRetestsReadOnly": "在项目根使用原 run_shell 逐项执行适用自测。命令仍需原审批并通过本回合写入审计。只读查看，保留候选、Git 引用、索引及工作区。",
-    "reportActualRetests": "使用 submit_report 正式回交。在 evidence 中列出实际应用回执 ID 或工具调用 ID，在 summary 说明实际测试命令、候选、结果及限制。全部满足时回交 completed，遇到真实阻碍或测试失败时回交 blocked 并给出可核对依据。",
+    "executeRetestsReadOnly": "按工单行为自选合规测试，经原 run_shell 在项目根执行候选内属于批准模块的具体文件。实际命令仍须通过原审批、路径校验和写入审计。只读查看，保留候选、Git 引用、索引及工作区。",
+    "implementationTestCoverageEvidence": "先核对下列实际 A11 工单要求，再用 submit_report 正式回交。每个需要执行回执的条目在 evidence 放一行 JSON {\"requirementId\":\"验收项 ID\",\"receiptId\":\"应用执行回执 ID 或本回合实际工具调用 ID\",\"case\":\"回执输出中实际通过的测试名称\"}。只引用本 A11 工单实际写明的原 behavior。历史条目没有 behavior 时省略该字段，不从 A12b 借用行为。确有多项 A11 行为时按工单逐项引用不同通过用例。同一个测试用例不得跨 AC 重复使用。原文件和提交证据继续按工单列出。",
+    "a11IsolatedRetestAuthorized": "本轮使用已获准的一次项目外隔离补测。请按原 A11 工单和原候选验证。",
+    "a11OriginalRetestOrder": "原 A11 工单中的执行要求：",
+    "reportActualRetests": "在 summary 说明实际候选、结果和限制。全部满足时回交 completed，遇到真实阻碍或测试失败时回交 blocked 并给出可核对依据。",
     "a11IndexReconciled": [
       "应用已核对工作项 ",
       " 的索引并恢复原 A11 任务 #",

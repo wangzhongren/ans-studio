@@ -17,6 +17,7 @@ import os from "node:os";
 import { createHash } from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { probeDirectDeliveryPackage, probePackagedClaude, retiredWorkflowSdk } from "../../src/common/装配/direct-delivery-package.mjs";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const output = path.resolve(process.argv[2] ?? path.join(repoRoot, "release-output", "local"));
@@ -46,7 +47,7 @@ if (archives.length !== 1) {
 const archive = path.join(output, archives[0]);
 
 const packageJson = JSON.parse(await readFile(path.join(repoRoot, "package.json"), "utf8"));
-const dependencies = Object.keys(packageJson.dependencies ?? {});
+const dependencies = Object.keys(packageJson.dependencies ?? {}).filter(dep => dep !== retiredWorkflowSdk);
 const devDependencies = Object.keys(packageJson.devDependencies ?? {});
 
 const temp = await mkdtemp(path.join(os.tmpdir(), "ans-local-smoke-"));
@@ -169,6 +170,8 @@ for (const dep of dependencies) {
 // —— 隔离 HOME 的 packaged smoke ——
 let smoke = null;
 let smokeProcess = null;
+let directDelivery = null;
+let claudeNative = null;
 if (failures.length === 0 && !(await exists(executable))) {
   failures.push(`缺少可执行文件：${executable}`);
 }
@@ -188,6 +191,13 @@ if (failures.length === 0) {
   env.LOCALAPPDATA = path.join(home, "AppData", "Local");
   await mkdir(env.APPDATA, { recursive: true });
   await mkdir(env.LOCALAPPDATA, { recursive: true });
+
+  try {
+    directDelivery = await probeDirectDeliveryPackage({ resources, executable, scratch: home, env });
+    claudeNative = await probePackagedClaude({ resources, scratch: home, env });
+  } catch (error) {
+    failures.push(`直连交付包验证失败：${error.message}`);
+  }
 
   // Phase 5B：生产入口已切到包内 dist/index.html；仍传 smoke-only 入口覆盖，
   // 使 smoke 明确锁定构建产物入口（而非依赖主进程默认值）。
@@ -251,6 +261,8 @@ const evidence = {
     "app/preload.cjs": await hashPackaged("app/preload.cjs"),
     "app/renderer/dist/index.html": await hashPackaged("app/renderer/dist/index.html"),
   },
+  directDelivery,
+  claudeNative,
   environment: {
     platform: process.platform,
     arch: expectedArch,
@@ -277,6 +289,8 @@ if (failures.length) {
     distEntry: "app/renderer/dist/index.html",
     devDependenciesPackaged: content.devDependenciesNotPackaged.filter((item) => item.present).map((item) => item.dep),
     productionDependenciesPresent: content.productionDependenciesPresent.length,
+    directDelivery: directDelivery.runtime,
+    claudeNative,
     smoke: { ok: smoke?.ok, isPackaged: smoke?.isPackaged, arch: smoke?.arch, platform: smoke?.platform },
     evidence: path.join(output, "local-smoke.json"),
   }, null, 2));

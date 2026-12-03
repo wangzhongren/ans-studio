@@ -26,16 +26,20 @@ import path from "node:path";
 
 import { SessionManager } from "../../app/desktop/session.ts";
 import { buildProjectConfig } from "../../app/desktop/project.ts";
+import { completeGraphBaseline, resumeGraphBaseline } from "../../app/desktop/durable-workflow-a.ts";
+import type { DesktopDurableWorkflow } from "../../app/desktop/durable-workflow.ts";
 import { createDesktopBaselineGitPort } from "../../app/desktop/workflow-git.ts";
 import { buildGovernedTools } from "../../src/provider/runtime/tools.ts";
 import { isDirectActionReceipt } from "../../src/model/trunk.ts";
 import {
   appendBasisEvent,
   appendWorkflowEvent,
+  preflightTeamPlanFixed,
   readBasisLedger,
   readWorkflowLedger,
   taskBranchName,
 } from "../../src/common/编排/workflow-service.ts";
+import { teamBaselineCorrectionKey } from "../../src/common/编排/workflow-preconditions.ts";
 import { deriveWorkflowView } from "../../src/common/编排/workflow-state.ts";
 import { appendTaskEvent, readTaskState, taskEvent } from "../../src/common/编排/task-state.ts";
 import type {
@@ -49,6 +53,8 @@ import type {
   WriteGate,
 } from "../../src/model/runtime.ts";
 import type { ProjectListing } from "../../src/service/role/resolve-role.ts";
+import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, type DurableCapabilityEvent, type DurableEffectIntent, type DurableEffectOutcome,
+  type DurableEffectRecord, type DurableProjection, type DurableTaskBinding } from "../../src/model/durable-workflow.ts";
 import type { RoleSessionHandle, RoleSessionSendOptions } from "../../src/pipeline/orchestration/run-role.ts";
 import type { OrchestrationEvent } from "../../src/common/编排/handback.ts";
 
@@ -369,6 +375,10 @@ test("A9：fixed complete_team_plan → 真实 BaselineGitPort（init/gitignore/
     const convener = h.inputs.find((input) => input.roleId === "convener");
     assert.equal(typeof convener?.completeTeamPlan, "function", "fixed 会话应注入 complete_team_plan（v4 应用实现）");
     const live = liveSource(h.mgr, root, "convener", { taskId: "t-a9" });
+    const wrongWorkflow = await (convener!.completeTeamPlan as CompleteTeamPlanFn)({ operationId: "op-a9-wrong-id", flowId: FLOW,
+      workflowId: "another-workflow", plan: { path: "docs/scheduling/snake-team-v1.md", version: 1, sha256: sha(plan) } });
+    assert.equal((wrongWorkflow as { code?: string }).code, "plan-workflow-conflict");
+    await assert.rejects(fs.stat(path.join(root, ".git")), { code: "ENOENT" });
     const receipt = await convener!.completeTeamPlan!({
       operationId: "op-a9-fixed-1", flowId: FLOW,
       plan: { path: "docs/scheduling/snake-team-v1.md", version: 1, sha256: sha(plan) },
@@ -448,6 +458,114 @@ test("A9：fixed complete_team_plan → 真实 BaselineGitPort（init/gitignore/
     await h.mgr.stop(null);
     await cleanup(root);
   }
+});
+
+test("durable A9 preflights before claiming Git and reconciles only the exact corrected operation", async () => {
+  const root = await tempRoot("ans-durable-a9-correction-");
+  try {
+    await seedWorkflowToA9(root);
+    const good = await seedA9Docs(root);
+    const planPath = "docs/scheduling/snake-team-v1.md";
+    const bad = good.replace("writesets: [src/core/]", "writesets: [src/, bin/]");
+    await writeFile(root, planPath, bad);
+    const ref = { projectId: "local-test", instanceId: WF, definitionId: "path-a", definitionVersion: 11,
+      definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+    const task: DurableTaskBinding = { taskId: "original-a9", roleId: "convener", stage: "A9", stageAttempt: 1,
+      executionAttempt: 1, parentTaskId: ref.instanceId };
+    const stepId = "establish-team-baseline";
+    const view: DurableProjection = { schema: 2, ref, projectRoot: root, status: "waiting", engine: "healthy", stepId, stepName: "A9",
+      action: "team-baseline", attempt: 1, flowId: FLOW, definitionName: "Path A", metadata: {}, pendingFacts: 0, workflowOwnedDispatch: true,
+      pendingTasks: [{ task, taskId: task.taskId, roleId: task.roleId, state: "pending", stepId, attempt: 1, flowId: FLOW,
+        capability: "team-baseline", dispatch: { actor: "application", flowId: FLOW, text: "Prepare the current team plan" } }] };
+    const source = { roleId: task.roleId, originId: "actual-turn", parentTaskId: task.taskId };
+    const plan = { path: planPath, version: 1, sha256: sha(good) };
+    const effects: DurableEffectRecord[] = [];
+    const closed = new Map<string, DurableCapabilityEvent>();
+    let simulateCrash = false;
+    const store = {
+      lookup: () => view,
+      readEvidence: async (_root: string, relative: string) => {
+        try { return { ok: true as const, value: { path: relative, sha256: sha(await fs.readFile(path.join(root, relative), "utf8")) } }; }
+        catch { return { ok: false as const, code: "missing", message: "Missing material" }; }
+      },
+      preflightTeamBaseline: async (_ref: typeof ref, input: { operationId: string; plan: typeof plan }, isCurrent: () => boolean) => {
+        assert.equal(isCurrent(), true);
+        const result = await preflightTeamPlanFixed({ projectRoot: root, flowId: FLOW, workflowId: WF, ...input });
+        return result.ok ? { ...result, entry: 12 } : result;
+      },
+      listEffects: () => effects,
+      claimEffect: async (_ref: typeof ref, intent: DurableEffectIntent) => {
+        assert.equal(effects.some(row => row.intent.key === intent.key), false);
+        effects.push({ intent, token: "corrected-operation-token", state: "claimed" });
+        if (simulateCrash) throw new Error("host stopped after claim");
+        return { ok: true, value: { token: "corrected-operation-token", execute: true } };
+      },
+      settleEffect: async (_ref: typeof ref, result: DurableEffectOutcome) => {
+        const effect = effects.find(row => row.intent.key === result.key && row.token === result.token);
+        assert.ok(effect);
+        effect.state = result.outcome;
+        effect.result = result;
+        return { ok: true };
+      },
+      withDomainOperation: async (_ref: typeof ref, request: { reconcileEffectKey?: string }, run: () => Promise<unknown>) => {
+        assert.equal(request.reconcileEffectKey, effects.at(-1)?.intent.key);
+        return { ok: true, value: await run() };
+      },
+      bindRepository: async () => ({ ok: true }),
+      submitCapability: async (_ref: typeof ref, event: DurableCapabilityEvent) => {
+        closed.set(event.key, event);
+        return { ok: true, value: { state: "consumed" } };
+      },
+      block: () => {},
+    };
+    const durable = { store: async () => store } as unknown as DesktopDurableWorkflow;
+    const live = { view, source, current: () => true, delivery: { intent: { task } } } as Parameters<typeof completeGraphBaseline>[1];
+    const request = { projectRoot: root, flowId: FLOW, workflowId: WF, operationId: "corrected-plan", plan, port: createDesktopBaselineGitPort() };
+    const badSubmission = await completeGraphBaseline(durable, live, { ...request, plan: { ...plan, sha256: sha(bad) } });
+    if (badSubmission.ok) assert.fail("Invalid plan must fail before a claim");
+    assert.equal(badSubmission.code, "baseline-team-plan-invalid");
+    assert.match(badSubmission.message, /snake-team-v1\.md.*qa-project.*src\/.*bin\//s);
+    assert.equal(effects.length, 0);
+    await assert.rejects(fs.stat(path.join(root, ".git")), { code: "ENOENT" });
+    const oldKey = `git:baseline:${stepId}:1`, oldToken = "old-operation-token";
+    const notStarted: DurableEffectRecord = { intent: { key: oldKey, kind: "baseline", stepId, attempt: 1, task,
+      expected: { ...source, workflowId: WF, operationId: "old-plan", repositoryBefore: "absent", mainBefore: "", branch: taskBranchName(WF),
+        planPath, planVersion: "1", planSha256: sha(bad) } }, token: oldToken, state: "not-started",
+      result: { key: oldKey, token: oldToken, outcome: "not-started", evidence: badSubmission.message } };
+    effects.push(notStarted);
+    const v2 = good.replace("version: 1", "version: 2");
+    const v2Path = "docs/scheduling/snake-team-v2.md";
+    await writeFile(root, v2Path, v2);
+    const wrongPath = await completeGraphBaseline(durable, live, { ...request, plan: { path: v2Path, version: 2, sha256: sha(v2) } });
+    assert.equal(!wrongPath.ok && wrongPath.code, "workflow-baseline-correction-conflict");
+    await fs.unlink(path.join(root, v2Path));
+    await writeFile(root, planPath, good);
+    const staleDigest = await completeGraphBaseline(durable, live, { ...request, plan: { ...plan, sha256: sha(bad) } });
+    assert.equal(!staleDigest.ok && staleDigest.code, "baseline-plan-hash-drift");
+    assert.equal(effects.length, 1);
+    simulateCrash = true;
+    await assert.rejects(completeGraphBaseline(durable, live, request), /host stopped after claim/);
+    const correction = effects[1]!;
+    const correctedKey = teamBaselineCorrectionKey(oldKey, oldToken, plan);
+    assert.equal(correction.intent.key, correctedKey);
+    assert.equal(correction.intent.expected?.previousBaselineKey, oldKey);
+    assert.equal(correction.intent.expected?.previousBaselineToken, oldToken);
+    assert.equal(correction.intent.expected?.baselineEntry, "12");
+    assert.equal(correction.state, "claimed");
+    const conflict = await completeGraphBaseline(durable, live, { ...request, operationId: "another-operation" });
+    assert.equal(!conflict.ok && conflict.code, "workflow-baseline-conflict");
+    await assert.rejects(fs.stat(path.join(root, ".git")), { code: "ENOENT" });
+    await resumeGraphBaseline(durable, view);
+    assert.equal(correction.state, "succeeded");
+    assert.equal(notStarted.state, "not-started");
+    assert.equal(git(root, "symbolic-ref", "--short", "HEAD"), taskBranchName(WF));
+    assert.equal(git(root, "rev-list", "--count", "HEAD"), "1");
+    assert.equal((await readBasisLedger(root)).events.filter(event => event.kind === "basis.recorded").length, 1);
+    const replay = await completeGraphBaseline(durable, live, request);
+    assert.equal(replay.ok && replay.replay, true);
+    assert.equal(effects.length, 2);
+    assert.deepEqual([...closed.keys()], [`baseline-verified:${correctedKey}`]);
+  } finally { await cleanup(root); }
 });
 
 test("A9 失败面（AC-16）：dirty 工作区 ⇒ fixed 失败 code=baseline-repository-dirty（stage.blocked A9、不弹卡、不写 basis）", async () => {

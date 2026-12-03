@@ -18,6 +18,7 @@ import type { ProjectDocumentRef, ProjectDocumentScope, DocumentReadErrorCode, R
 
 import type { BoundarySection1 } from "../../src/model/boundary.ts";
 import type { ProjectListing } from "../../src/service/role/resolve-role.ts";
+import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE, type GovernanceRoleProfile } from "../../src/model/role.ts";
 import type { RoleSessionHandle, RoleSessionAbortResult } from "../../src/pipeline/orchestration/run-role.ts";
 import { prepareChiefDecisionEvidence } from "../../src/pipeline/orchestration/run-role.ts";
 import type { GovernanceFunction, GovernanceModel, ProjectConfig } from "../../src/model/role.ts";
@@ -140,6 +141,7 @@ export interface RoleView {
   readonly group?: string;
   readonly groupDuty?: string;
   roleId: string;
+  displayName?: string;
   cardPath: string;
   boundaryPath: string;
   cardText: string;
@@ -160,6 +162,7 @@ export interface ListProjectResult {
   documentReadUnavailable?: DocumentReadErrorCode;
   projectRoot: string;
   roles: RoleView[];
+  governanceRoleProfile?: GovernanceRoleProfile;
   warnings: string[];
   /**
    * 项目是否已 bootstrap（枚举到**项目角色**）。**原样转自门禁引擎 `listProject` 的 `hasRoles`**
@@ -469,13 +472,17 @@ import {
   type DesktopDurableView,
   type DesktopDurableWorkflow,
 } from "./durable-workflow.ts";
-import type { DurableRequestWorkflowStartFn, DurableResult } from "../../src/model/durable-workflow.ts";
+import type { DurableRequestWorkflowStartFn, DurableResult, DurableWorkflowRecovery } from "../../src/model/durable-workflow.ts";
 import { WorkflowChiefStart, type DesktopWorkflowStartProposal } from "./workflow-chief-start.ts";
-import { A11_STOP_COMMAND, openWorkflowStopConfirmation } from "./durable-blocked-routing.ts";
+import { A11_STOP_COMMAND, BLOCKED_SCOPE_REPLY_COMMAND, EVIDENCE_FORMAL_RECOVERY_COMMAND, EVIDENCE_REVERIFICATION_COMMAND, openWorkflowBlockedScopeReply, openWorkflowStopConfirmation, requestDesktopEvidenceFormalRecovery, reverifyDesktopEvidenceCollection, submitDesktopA11BlockedReply } from "./durable-blocked-routing.ts";
 import { MERGE_MAIN_OPTION_IDS } from "./customer-input.ts";
+import type { DesktopDirectDelivery, DirectDeliveryProjectPorts } from "./direct-delivery.ts";
+import { runDirectRole } from "./direct-delivery-roles.ts";
+import type { DirectDeliveryResult } from "../../src/model/direct-delivery.ts";
 
 export interface DesktopDeps {
   durableWorkflow?: DesktopDurableWorkflow;
+  directDelivery?: DesktopDirectDelivery;
   pickWorkflowDefinition?: () => Promise<string | null>;
   /** 系统文件夹选择器（由主进程用 electron dialog 注入；测试可注入假实现）。 */
   pickDirectory: () => Promise<string | null>;
@@ -485,7 +492,7 @@ export interface DesktopDeps {
   emitEvent: (envelope: SessionEventEnvelope) => void;
   emitPersistenceChange?: (update: PersistenceUpdated) => void;
   // —— 可注入的下游实现（默认用真实实现；单测可替换以隔离）——
-  listProjectFn?: (root: string) => Promise<ProjectListing>;
+  listProjectFn?: (root: string, profile?: GovernanceRoleProfile) => Promise<ProjectListing>;
   openRoleSessionFn?: (
     input: {
       roleId: string;
@@ -773,14 +780,19 @@ export interface DesktopInterface {
   getSessionPersistence(input: unknown): Promise<PersistenceReply<PersistenceValues['getSessionPersistence']>>;
   pickProject(): Promise<string | null>;
   readProjectDocument(input: unknown): Promise<ReadProjectDocumentResult>;
+  directDeliveryStart(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryResult>;
+  directDeliveryRead(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryResult>;
+  directDeliveryRetry(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryResult>;
+  directDeliveryDecide(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryResult>;
   listDurableWorkflows(input: unknown): Promise<DurableResult<{ definitions: DesktopDurableDefinition[]; controlPlane: DesktopDurableView["controlPlane"] }>>;
   validateDurableWorkflow(input: unknown): Promise<DurableResult<DesktopDurableDefinition>>;
   copyDurableWorkflowPreset(input: unknown): Promise<DurableResult<DesktopDurableDefinition>>;
   importDurableWorkflow(input: unknown): Promise<DurableResult<DesktopDurableDefinition>>;
-  startDurableWorkflow(input: unknown): Promise<DurableResult<DesktopDurableView>>;
+  startDurableWorkflow(input: unknown, isMainFrameCurrent?: () => boolean): Promise<DurableResult<DesktopDurableView>>;
   listWorkflowStartProposals(input: unknown): Promise<DurableResult<DesktopWorkflowStartProposal[]>>;
   revokeWorkflowStartProposal(input: unknown, isMainFrameCurrent?: () => boolean): Promise<DurableResult<DesktopWorkflowStartProposal>>;
   getDurableWorkflowProjection(input: unknown): Promise<DurableResult<DesktopDurableView>>;
+  recoverBlockedDurableWorkflow(input: unknown, isMainFrameCurrent: () => boolean): Promise<DurableResult<DurableWorkflowRecovery>>;
   readDurableWorkflowDelivery(input: unknown): Promise<DurableResult<DesktopDurableDeliveryView>>;
   acknowledgeDurableWorkflowDelivery(input: unknown): Promise<DurableResult<DesktopDurableDeliverySummary>>;
   replayDurableReleaseDecision(input: unknown): Promise<{ ok: boolean; error?: string } | undefined>;
@@ -1027,7 +1039,7 @@ function emptyProjectStateView(projectRoot: string, message: string): ProjectSta
 }
 
 export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
-  const listProjectFn = deps.listProjectFn ?? realListProject;
+  const listProjectFn = (root: string) => (deps.listProjectFn ?? realListProject)(root, EXECUTION_CONTRACT_GOVERNANCE_PROFILE);
   const openRoleSessionFn = deps.openRoleSessionFn ?? realOpenRoleSession;
   const createPiAdapterFactoryFn = deps.createPiAdapterFactoryFn ?? realCreatePiAdapterFactory;
   const createDemoAdapterFn = deps.createDemoAdapterFn ?? createChatDemoAdapter;
@@ -1101,9 +1113,14 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
   let nativeSelection: { selectionId: string; root: string; selectedAt: string } | undefined;
   let registeredProjectLifecycle: { selectionId: string; selectedRoot: string; projectRoot: string; source: "native-directory-selection";
     selectedAt: string; listingGeneration: number } | undefined;
+  let directProject: ProjectConfig | undefined;
 
   // Only synchronous source-state changes run here; the native dialog and document IO stay outside.
   const changeProjectSource = (additionalRoots: readonly string[], apply: () => void): void => {
+    if (deps.directDelivery) {
+      apply();
+      return;
+    }
     const roots = [...new Set([importedProjectRoot, registeredProjectLifecycle?.projectRoot, nativeSelection?.root,
       ...additionalRoots].filter((root): root is string => typeof root === "string" && root !== "")
       .map(root => process.platform === "win32" ? path.resolve(root).toLowerCase() : path.resolve(root)))].sort();
@@ -2164,7 +2181,10 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     customer: deps.customerInput,
     executeDecision: (projectRoot, runtime) => manager.durableDecisionExecutor(projectRoot, runtime),
     selection: projectRoot => importedProjectRoot === projectRoot && registeredProjectLifecycle?.projectRoot === projectRoot
-      && listingCache.get(projectRoot)?.governanceModel === "trio" ? registeredProjectLifecycle : undefined,
+      && listingCache.get(projectRoot)?.governanceModel === "trio"
+      ? registeredProjectLifecycle : undefined,
+    directSelection: projectRoot => importedProjectRoot === projectRoot && registeredProjectLifecycle?.projectRoot === projectRoot
+      ? registeredProjectLifecycle : undefined,
     hasActiveTurn: projectRoot => manager.hasActiveRoleTurn(projectRoot),
     hasPendingCard: deps.hasPendingProjectCard,
     hasActiveRun: async projectRoot => {
@@ -2485,13 +2505,137 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     }
   }
 
+  const directFailure = (code: string, message: string): DirectDeliveryResult => ({ ok: false, code, message });
+  const directSelection = (projectRoot: unknown) => {
+    const registered = registeredProjectLifecycle;
+    return registered && registered.projectRoot === projectRoot && importedProjectRoot === projectRoot &&
+      directProject?.projectRoot === projectRoot ? { registered, project: directProject } : undefined;
+  };
+
+  function directPorts(projectRoot: unknown, isFrameCurrent = () => true): DirectDeliveryProjectPorts | undefined {
+    const selection = directSelection(projectRoot);
+    if (!selection) return;
+    const { registered, project } = selection;
+    const isCurrent = () => isFrameCurrent() && directSelection(registered.projectRoot)?.registered.selectionId === registered.selectionId;
+    const decide: NonNullable<DirectDeliveryProjectPorts["decide"]> = async ({ delivery, approval, allowedOptions, recommendedOption, signal }) => {
+      const mode = decisionJudgeSwitch.get();
+      if (!mode.enabled || !isCurrent() || signal.aborted || !allowedOptions.length) return;
+      try {
+        const { id, kind, summary, details } = approval;
+        const raw = await runDirectRole({ project, roleId: "chief", runtime: delivery.runtime, runtimeOptions: deps.runtimeOptions, signal,
+          prompt: ["你是获授权的规划角色。就本次开工、处置或交付决定评估当前材料。",
+            "依据契约、证据和客户原文，从应用许可的 options 中选择一个处置。推荐项供参考。格式修正须保留原需求及范围。",
+            "只返回 JSON {\"id\":\"选项 ID\",\"detail\":\"简明判断理由\"}。材料不足或不宜代决策时，返回 {} 由客户决定。",
+            JSON.stringify({ requirement: delivery.requirement, approval: { id, kind, summary, details, options: allowedOptions },
+              recommendedOption })].join("\n"),
+        });
+        const now = decisionJudgeSwitch.get();
+        if (!isCurrent() || signal.aborted || !now.enabled || now.revision !== mode.revision) return;
+        const result = durableRequest(JSON.parse(raw.replace(/^```(?:json)?\s*|\s*```$/gi, "")));
+        const option = allowedOptions.find(value => value.id === result.id);
+        const detail = typeof result.detail === "string" && result.detail.trim().length <= 6000 ? result.detail.trim() : "";
+        if (option && detail) return { id: option.id, detail };
+      } catch (error) {
+        createDiagnosticLogger({ component: "desktop.direct-delivery", projectRoot: project.projectRoot }).error("delivery.delegation.failed", error);
+      }
+    };
+    return {
+      project, isCurrent, runtimeOptions: deps.runtimeOptions, shellArming: deps.shellArming,
+      shellOperatorChannel: deps.shellOperatorChannel && ((prompt, metadata) => {
+        if (!isCurrent() || !metadata || metadata.projectRoot !== project.projectRoot) {
+          return { outcome: "unavailable", reason: "原项目已切换，无法显示命令批准。" };
+        }
+        let judge = metadata.judge;
+        try {
+          if (!judge && shellJudgeSwitch.isEnabled()) judge = createShellJudgeFn({ project, runtime: metadata.runtime,
+            runtimeOptions: deps.runtimeOptions, createAdapter: (runtimeFactory ?? realCreateRuntimeAdapterFactory)(project, metadata.runtime, deps.runtimeOptions) });
+        } catch (error) {
+          createDiagnosticLogger({ component: "desktop.direct-delivery", projectRoot: project.projectRoot }).error("delivery.shell-judge.failed", error);
+        }
+        return deps.shellOperatorChannel!(prompt, { ...metadata, judge });
+      }),
+      get decide() { return decisionJudgeSwitch.isEnabled() && isCurrent() ? decide : undefined; },
+    };
+  }
+
+  async function directCall(input: unknown, isMainFrameCurrent: () => boolean,
+    operation: (delivery: DesktopDirectDelivery, request: Record<string, unknown>, ports: DirectDeliveryProjectPorts) => Promise<DirectDeliveryResult>,
+  ): Promise<DirectDeliveryResult> {
+    if (!isMainFrameCurrent()) return directFailure("delivery-source-invalid", "请求来源无效。");
+    const request = durableRequest(input);
+    const ports = directPorts(request.projectRoot, isMainFrameCurrent);
+    const delivery = deps.directDelivery;
+    if (!delivery || !ports) return directFailure("delivery-project-unselected", "请使用应用的目录选择器打开此项目。");
+    try {
+      const result = await operation(delivery, request, ports);
+      return isMainFrameCurrent() && ports.isCurrent?.() === true ? result
+        : directFailure("delivery-project-changed", "项目已切换。请在原项目核对操作结果。");
+    } catch (error) {
+      createDiagnosticLogger({ component: "desktop.direct-delivery", projectRoot: ports.project.projectRoot }).error("delivery.request.failed", error);
+      return directFailure("delivery-operation-failed", "无法完成项目交付操作。请刷新后查看当前工单。");
+    }
+  }
+
+  function resumeSelectedDelivery(): void {
+    const ports = directPorts(importedProjectRoot);
+    if (!deps.directDelivery || !ports) return;
+    void deps.directDelivery.resume(ports).catch(error => {
+      createDiagnosticLogger({ component: "desktop.direct-delivery", projectRoot: ports.project.projectRoot }).error("delivery.resume.failed", error);
+    });
+  }
+
   return {
+    directDeliveryStart: (input, isCurrent) => directCall(input, isCurrent, async (delivery, request, ports) => {
+      const { requestId, requirement, runtime, images } = request;
+      if (!durableIdentifier(requestId) || typeof requirement !== "string" || !requirement.trim() || requirement.length > 32_000
+        || !isRuntimeKind(runtime) || runtime === "demo" || (images !== undefined && (!Array.isArray(images) || images.length > 8))) {
+        return directFailure("delivery-input-invalid", "请提供需求原文和有效的模型设置。最多可附八张图片。");
+      }
+      const validated: PromptImage[] = [];
+      for (const image of images ?? []) {
+        const raw = durableRequest(image);
+        const decoded = decodeImageBase64(raw.data);
+        if (!decoded.ok) return directFailure("delivery-image-invalid", decoded.error);
+        const mimeType = sniffImageMime(decoded.buffer);
+        if (mimeType === null) return directFailure("delivery-image-invalid", mainT("main.interface.imageNotSentUnsupported", { mimes: ALLOWED_IMAGE_MIMES.join(" / ") }));
+        const check = validateImage(mimeType, decoded.buffer.length);
+        if (!check.ok) return directFailure("delivery-image-invalid", check.error);
+        validated.push({ type: "image", data: String(raw.data), mimeType });
+      }
+      if (!isCurrent() || !ports.isCurrent?.()) return directFailure("delivery-project-changed", "项目已切换，请回到原项目提交。");
+      return delivery.start({ projectRoot: ports.project.projectRoot, requestId, runtime, requirement,
+        ...(validated.length ? { images: validated } : {}) }, ports);
+    }),
+    directDeliveryRead: (input, isCurrent) => directCall(input, isCurrent, (delivery, _request, ports) =>
+      delivery.read(ports.project.projectRoot, ports)),
+    directDeliveryRetry: (input, isCurrent) => directCall(input, isCurrent, (delivery, request, ports) =>
+      durableIdentifier(request.jobId) ? delivery.retry(ports.project.projectRoot, request.jobId, ports)
+        : Promise.resolve(directFailure("delivery-job-invalid", "工单标识无效。"))),
+    directDeliveryDecide: (input, isCurrent) => directCall(input, isCurrent, (delivery, request, ports) => {
+      const { deliveryId, approvalId, option, detail } = request;
+      if (!durableIdentifier(deliveryId) || !durableIdentifier(approvalId) || !durableIdentifier(option)
+        || (detail !== undefined && (typeof detail !== "string" || detail.length > 6000))) {
+        return Promise.resolve(directFailure("delivery-decision-invalid", "批准事项、选项或说明无效。"));
+      }
+      return delivery.decide(ports.project.projectRoot, deliveryId, approvalId, option, detail, ports);
+    }),
     retryReportSave: input => persistenceCall('retryReportSave', input),
     getReportSaveState: input => persistenceCall('getReportSaveState', input),
     retryDeliveryHistorySave: input => persistenceCall('retryDeliveryHistorySave', input),
     getDeliveryReceipt: input => persistenceCall('getDeliveryReceipt', input),
     getSessionPersistence: input => persistenceCall('getSessionPersistence', input),
     async pickProject(): Promise<string | null> {
+      if (deps.directDelivery) {
+        const sequence = ++nativeSelectionSequence;
+        const root = await deps.pickDirectory();
+        if (!root || sequence !== nativeSelectionSequence) return null;
+        await documentReader.grantNativeSelection(root);
+        if (sequence !== nativeSelectionSequence) return null;
+        registeredProjectLifecycle = undefined;
+        directProject = undefined;
+        nativeSelection = { selectionId: randomUUID(), root, selectedAt: new Date().toISOString() };
+        return root;
+      }
       let selection = 0;
       changeProjectSource([], () => {
         openedDeliveryViews.clear();
@@ -2538,7 +2682,23 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
       if (!isCurrent()) return durableFailure("workflow-project-unselected", "The selected project changed.");
       return durable.importDefinition(projectRoot, selectedFile);
     }),
-    startDurableWorkflow: async () => durableFailure("workflow-start-confirmation-required", mainT("main.workflowStart.approvalRequired")),
+    startDurableWorkflow: async (input, isMainFrameCurrent) => {
+      const request = durableRequest(input);
+      if (typeof request.text !== "string") return durableFailure("workflow-start-confirmation-required", mainT("main.workflowStart.approvalRequired"));
+      return durableCall(input, async (_durable, projectRoot, fields, isSelected) => {
+        const { definitionId, requestId, runtime, text } = fields;
+        const definition = durableSelection(fields);
+        if (!definition.ok) return definition;
+        const { source, expectedDigest } = definition.value;
+        if (!workflowChiefStart || !isMainFrameCurrent?.() || !isSelected() || !source || !expectedDigest
+          || !durableIdentifier(definitionId) || !durableIdentifier(requestId) || !isRuntimeKind(runtime)
+          || typeof text !== "string" || fields.images !== undefined || fields.attachments !== undefined) {
+          return durableFailure("workflow-start-input-unverified", "请在当前项目主窗口选择工作流并单独提交原始需求正文。");
+        }
+        return workflowChiefStart.startExecutionContract({ projectRoot, definitionId, source, expectedDigest, requestId, text, runtime },
+          () => isSelected() && isMainFrameCurrent());
+      });
+    },
     listWorkflowStartProposals: input => durableCall(input, async (_durable, projectRoot, _request, isCurrent) => {
       if (!workflowChiefStart?.mode(projectRoot)) return { ok: true, value: [] };
       const proposals = await workflowChiefStart.list(projectRoot);
@@ -2556,6 +2716,14 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
         return durableFailure("workflow-instance-invalid", "Invalid workflow instance.");
       }
       return { ok: true, value: durable.view(await durable.find(projectRoot, request.instanceId)) };
+    }),
+    recoverBlockedDurableWorkflow: (input, isMainFrameCurrent) => durableCall(input, async (durable, projectRoot, request, isSelected) => {
+      const { projectId, instanceId, failureFactKey } = request;
+      if (!isMainFrameCurrent?.()) return durableFailure("workflow-source-invalid", "Invalid workflow recovery request source.");
+      if (!durableIdentifier(projectId) || !durableIdentifier(instanceId) || !durableIdentifier(failureFactKey)) {
+        return durableFailure("workflow-recovery-address-invalid", "Choose the original workflow instance and its blocked recovery address.");
+      }
+      return durable.recoverBlockedWorkflow(projectRoot, projectId, instanceId, failureFactKey, () => isSelected() && isMainFrameCurrent());
     }),
     readDurableWorkflowDelivery: input => durableCall(input, async (durable, projectRoot, request, isCurrent) => {
       const { instanceId, deliveryId } = request;
@@ -2612,6 +2780,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
         unobserveDurableProject = undefined;
         observedDurableProjectRoot = undefined;
         ++nativeSelectionSequence; nativeSelection = undefined; registeredProjectLifecycle = undefined;
+        directProject = undefined;
         documentReader.dispose();
       });
     },
@@ -2621,6 +2790,10 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
       if (typeof projectRoot !== "string" || projectRoot.trim() === "") {
         throw new Error(mainT("main.interface.missingProjectRoot"));
       }
+      if (deps.directDelivery && nativeSelection?.root !== projectRoot && registeredProjectLifecycle?.projectRoot !== projectRoot) {
+        throw new Error("请使用应用的目录选择器打开此项目。");
+      }
+      const selectedAtRequest = nativeSelection?.selectionId;
       // 门禁引擎：唯一枚举来源，界面侧不重写解析。
       const generation = ++importSequence;
       const documentSequence = documentReader.beginListing(projectRoot);
@@ -2628,10 +2801,10 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
       listingCache.set(listing.projectRoot, listing);
       // 2026-10-20 客户要求（重启后任务自动续跑）：启动/项目导入恢复持久投递队列并自动重投；
       // listProject 刷新后做一次**僵尸步骤自检**（有界、fire-and-forget、去重；不阻塞导入）。
-      void restoreDeliveryQueuesOnce();
+      if (!deps.directDelivery) void restoreDeliveryQueuesOnce();
       // B 批（2026-10-28）：重放 tasks.jsonl——未投递任务重新入队（同 taskId/去重键；已投递/已报告只展示）。
       // 与投递队列恢复同属启动/导入时机；失败只诊断，不阻塞导入。
-      void manager.restoreTasks(listing.projectRoot).then((report) => {
+      if (!deps.directDelivery) void manager.restoreTasks(listing.projectRoot).then((report) => {
         if (report.restored > 0) {
           createDiagnosticLogger({ component: "desktop.interface", projectRoot: listing.projectRoot }).record("tasks.restored", { count: report.restored });
         }
@@ -2702,9 +2875,13 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
         };
         if (r.group !== undefined) roleView = { ...roleView, group: r.group };
         if (r.groupDuty !== undefined) roleView = { ...roleView, groupDuty: r.groupDuty };
+        if (r.displayName !== undefined) roleView.displayName = r.displayName;
         // 三权（评审 §5.1/§5.6）：`governanceFunction` 原样透传（仅 trio 内置角色携带；su/项目角色不出现）。
         if (r.governanceFunction !== undefined) roleView = { ...roleView, governanceFunction: r.governanceFunction };
         roles.push(roleView);
+      }
+      if (deps.directDelivery && (generation !== importSequence || selectedAtRequest !== nativeSelection?.selectionId)) {
+        throw new Error("已选择另一个项目，请重新查看。");
       }
       if (generation === importSequence) changeProjectSource([listing.projectRoot], () => {
         importedProjectRoot = listing.projectRoot;
@@ -2713,8 +2890,9 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
         if (picked && path.resolve(picked.root) === path.resolve(listing.projectRoot)) {
           registeredProjectLifecycle = { selectionId: picked.selectionId, selectedRoot: picked.root, projectRoot: listing.projectRoot,
             source: "native-directory-selection", selectedAt: picked.selectedAt, listingGeneration: generation };
+          if (deps.directDelivery) directProject = effective.project;
           workflowChiefStart?.select(listing.projectRoot);
-          if (observedDurableProjectRoot !== listing.projectRoot) {
+          if (!deps.directDelivery && observedDurableProjectRoot !== listing.projectRoot) {
             unobserveDurableProject?.();
             unobserveDurableProject = manager.observeDurableProject(listing.projectRoot);
             observedDurableProjectRoot = listing.projectRoot;
@@ -2723,6 +2901,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
           openedDeliveryViews.clear();
           workflowChiefStart?.select();
           registeredProjectLifecycle = undefined;
+          directProject = undefined;
           nativeSelection = undefined;
           unobserveDurableProject?.();
           unobserveDurableProject = undefined;
@@ -2737,13 +2916,15 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
         { count: roles.reduce((n, role) => n + (role.rootDocs?.length ?? 0), 0), ok: true },
       );
       // 2026-10-31（run-change 触发）：active run 摘要（只读；失败如实，不伪装「无 run」）。
-      const runViews = await manager.activeRunViews(listing.projectRoot);
+      if (deps.directDelivery) resumeSelectedDelivery();
+      const runViews = deps.directDelivery ? { ok: true as const, runs: [] } : await manager.activeRunViews(listing.projectRoot);
       return {
         ...(documentListing.documentScope ? { documentScope: documentListing.documentScope } : {}),
         ...(documentListing.documentReadUnavailable ? { documentReadUnavailable: documentListing.documentReadUnavailable } : {}),
         projectRoot: listing.projectRoot,
         roles,
         warnings: listing.warnings,
+        ...(listing.governanceRoleProfile ? { governanceRoleProfile: listing.governanceRoleProfile } : {}),
         // 原样转自门禁引擎（单一来源）：hasRoles 供「尚未 bootstrap」判断、primaryRoleId 供主位/默认选中、
         // governanceModel 供三权/旧模型提示（评审 §5.4/§5.6）。
         hasRoles: listing.hasRoles,
@@ -3103,6 +3284,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
       const reply = decisionJudgeSwitch.set(input);
       if (reply.ok === true) {
         await preferencesService.setJudgeSwitch("decision", reply.enabled === true);
+        if (reply.enabled) resumeSelectedDelivery();
       }
       return { ...reply, available: true };
     },
@@ -3180,6 +3362,14 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
 
     async openSession(input): Promise<OpenResult> {
       if (!input || typeof input.projectRoot !== "string" || typeof input.roleId !== "string" || !isRuntimeKind(input.runtime)) return { ok: false, error: mainT("main.interface.sessionRequestInvalid") };
+      if (deps.directDelivery) {
+        const selected = directSelection(input.projectRoot);
+        if (!selected || input.runtime === "demo" || !listingCache.get(input.projectRoot)?.roles.some(role => role.roleId === input.roleId)) {
+          return { ok: false, error: mainT("main.interface.sessionRequestInvalid") };
+        }
+        void persistProjectRuntime(deps.runtimeStatePath, input.projectRoot, input.runtime).catch(() => undefined);
+        return { ok: true, projectRoot: input.projectRoot, runtime: input.runtime };
+      }
       // Host task binding is supplied by actual dispatch, never by renderer open-session input.
       const result = await manager.open({ projectRoot: input.projectRoot, roleId: input.roleId, runtime: input.runtime });
       // 客户在界面上选定的引擎也是「应用内已选」的事实：成功开会话后记住（per-project；demo 不参与自动派发）。
@@ -3198,11 +3388,53 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
       const customerMetadata: SessionMessageMetadata | undefined = typeof input?.metadata?.clientMessageId === "string"
         ? { clientMessageId: input.metadata.clientMessageId } : undefined;
       const text = input && typeof input.text === "string" ? input.text : "";
+      const marker = parseDirectiveMarker(text);
+      if (deps.directDelivery && (!isMainFrameCurrent?.() || !directSelection(customerTarget.projectRoot) || !marker)) {
+        return { ok: false, error: "请在规划会话通过项目交付入口提交需求。" };
+      }
       const ordinaryMetadata = () => {
         const workflowInput = workflowChiefStart?.issueInput(customerTarget.projectRoot, text, isMainFrameCurrent);
         return workflowInput ? { ...customerMetadata, workflowInput } : customerMetadata;
       };
       const rawImages = input && Array.isArray(input.images) ? input.images : [];
+      if (text.trim() === EVIDENCE_REVERIFICATION_COMMAND) {
+        if (rawImages.length || !isMainFrameCurrent?.()) {
+          return { ok: false, error: "请在当前项目主窗口的幕僚输入框单独输入复核原取证回执指令。" };
+        }
+        const result = await durableCall({ projectRoot: customerTarget.projectRoot }, (durable, projectRoot, _request, isSelected) =>
+          reverifyDesktopEvidenceCollection(durable, projectRoot, () => isSelected() && isMainFrameCurrent()));
+        return result.ok ? { ok: true } : { ok: false, error: result.message };
+      }
+      if (text.trim() === EVIDENCE_FORMAL_RECOVERY_COMMAND) {
+        if (rawImages.length || !isMainFrameCurrent?.()) {
+          return { ok: false, error: "请在当前项目主窗口的幕僚输入框单独输入恢复中断回交指令。" };
+        }
+        const result = await durableCall({ projectRoot: customerTarget.projectRoot }, (durable, projectRoot, _request, isSelected) =>
+          requestDesktopEvidenceFormalRecovery({ durable, projectRoot,
+            isCurrent: () => isSelected() && isMainFrameCurrent(),
+            hasActiveTurn: () => manager.hasActiveRoleTurn(projectRoot),
+            hasActiveRun: async () => {
+              const runs = await manager.activeRunViews(projectRoot);
+              return !runs.ok || runs.runs.length !== 0;
+            },
+            readReports: async (roleId, runtime) => {
+              const history = await getSessionHistory({ projectRoot, roleId, runtime }, {
+                credentialEnvNames: [...(deps.runtimeOptions?.extraCredentialEnvVars ?? []), ...(deps.runtimeOptions?.apiKeyEnvVar ? [deps.runtimeOptions.apiKeyEnvVar] : [])],
+              });
+              return !history.error && !history.reportErrors?.length ? history.reports ?? [] : undefined;
+            },
+          }));
+        return result.ok ? { ok: true } : { ok: false, error: result.message };
+      }
+      if (text.trim() === BLOCKED_SCOPE_REPLY_COMMAND) {
+        if (rawImages.length || !isMainFrameCurrent?.()) {
+          return { ok: false, error: "请在当前项目主窗口的幕僚输入框单独输入回复指令。" };
+        }
+        const result = await durableCall({ projectRoot: customerTarget.projectRoot }, (durable, projectRoot, _request, isCurrent) =>
+          openWorkflowBlockedScopeReply(durable, projectRoot, deps.customerInput,
+            runtime => manager.durableDecisionExecutor(projectRoot, runtime), () => isCurrent() && isMainFrameCurrent()));
+        return result.ok ? { ok: true } : { ok: false, error: result.message };
+      }
       if (text.trim() === A11_STOP_COMMAND) {
         if (rawImages.length || !isMainFrameCurrent?.()) {
           return { ok: false, error: "请在当前项目主窗口的幕僚输入框单独输入停止指令。" };
@@ -3214,8 +3446,6 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
       // —— 客户授权平面（C1，2026-11-03）：**先**解析标记（纯函数、零副作用），早于图片校验/manager.send。——
       // 命中：带图 ⇒ 直接拒绝（不解码、不投递、不落账）；无图 ⇒ 只调用指令控制器（绝不 manager.send/handle.send），
       // 不产生角色轮次、不写 lastUserText/inputAccepted/turnId/outcome/sessionCurrent、不发 session:events。
-      // 未命中：以下既有图片重校验与 manager.send 路径**逐字不变**。
-      const marker = parseDirectiveMarker(text);
       if (marker !== undefined) {
         if (directiveInput === undefined) {
           return { ok: false, error: mainT("ui.directive.error.capabilityUnavailable") };
@@ -3244,6 +3474,20 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
           };
         }
         return { ok: true, directive: { id: result.id, target: result.target } };
+      }
+      if (deps.durableWorkflow && !text.trimStart().startsWith("/")) {
+        const { projectRoot } = customerTarget;
+        const selection = registeredProjectLifecycle;
+        const current = () => selection?.projectRoot === projectRoot && importedProjectRoot === projectRoot
+          && registeredProjectLifecycle?.selectionId === selection.selectionId && isMainFrameCurrent?.() === true;
+        try {
+          const hasAttachments = input.images !== undefined && (!Array.isArray(input.images) || rawImages.length > 0);
+          const result = await submitDesktopA11BlockedReply(deps.durableWorkflow, projectRoot, text, hasAttachments, current);
+          if (result) return result.ok ? { ok: true } : { ok: false, error: result.message };
+        } catch (error) {
+          createDiagnosticLogger({ component: "desktop.durable-workflow", projectRoot }).error("workflow.blocked-reply.failed", error);
+          return { ok: false, error: "无法核对当前工作流的阻塞回复，请重新查看当前处置后提交。" };
+        }
       }
       // —— P0-1：**主进程重校验**（渲染侧报的图一律不可信；以真实字节为准——K-2 同一口径）——
       // 逐张：严格 base64 解码 → 魔数嗅探定类型（声明 mime 不作数）→ ≤5MB；**全过才放行**，
@@ -3302,7 +3546,9 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
 
     // P2（2026-10-30）：主进程网络状态 → SessionManager（队列保留/恢复放行）。只透传，不判定权限。
     applyNetworkState(state) {
-      manager.applyNetworkState(state);
+      if (deps.directDelivery) {
+        if (state.online) resumeSelectedDelivery();
+      } else manager.applyNetworkState(state);
     },
 
     // —————— 会话级后台任务（2026-10-25，桌面任务面板）——————
@@ -3449,7 +3695,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     },
 
     // G-2/W1：看护器的起停（主进程窗口注册后启动、窗关停止；看护缺席 ⇒ 两个方法都是 no-op）。
-    startWatchdog() { watchdogService?.start(); },
+    startWatchdog() { if (!deps.directDelivery) watchdogService?.start(); },
     stopWatchdog() { watchdogService?.stop(); },
 
     async openExternal(input: { url: string }): Promise<{ ok: boolean; error?: string }> {

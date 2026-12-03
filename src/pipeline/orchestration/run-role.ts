@@ -47,13 +47,14 @@
 // 此时**不做任务级收窄**，只用角色边界；编排把 undefined 原样传给 resolveWrite，绝不伪造全量 writeSet。
 // （确认制会话例外：其 writeSet 由发行器动态持有；其中 Section 1 预授权/旧 su 预授权目录见上。）
 
-import type { DispatchMatrixMode, GovernanceFunction, GovernanceModel, ProjectConfig, ResolvedRole } from "../../model/role.ts";
+import type { DispatchMatrixMode, GovernanceFunction, GovernanceModel, GovernanceRoleProfile, ProjectConfig, ResolvedRole } from "../../model/role.ts";
+import { isRetiredGovernanceRoleId } from "../../model/role.ts";
 import type { BoundaryEntry } from "../../model/boundary.ts";
 import { isValidConditionSlug } from "../../model/boundary.ts";
 import type { ShellRules, TaskScope, WriteDecision } from "../../model/decision.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
-import { lstat, readdir, readFile, stat } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 // C 批（方案 §6.4.1/C-06）：appointment-write 预览的 role-card 必填章节单一来源。
@@ -95,6 +96,7 @@ import {
   type FixedCloseCreatedTaskToolInput,
 } from "../../common/编排/workflow-service.ts";
 import { createShellPostAudit } from "../../common/编排/shell-post-audit.ts";
+import { createMemoryAuditSink } from "../../common/编排/shell-audit.ts";
 import { buildShellApprovalContext } from "../../common/编排/shell-approval-context.ts";
 import {
   stableWriteDecision,
@@ -147,7 +149,8 @@ import type {
   WorkerRoleInput,
 } from "../../model/governance-matrix.ts";
 import { isChiefDecisionExecutionContext, isRuntimeSessionDrained } from "../../model/runtime.ts";
-import type { DurableA11GitObservation, DurableDomainOperation, DurableEvidenceRef, DurableRequestWorkflowStartFn } from "../../model/durable-workflow.ts";
+import type { DurableA11GitObservation, DurableDomainOperation, DurableEvidenceRef, DurableRequestWorkflowStartFn,
+  DurableReviewPreflight } from "../../model/durable-workflow.ts";
 import { implementationTestCommand, verifyImplementationRetestInputs } from "../../service/durable-workflow/public.ts";
 import type { PrepareImplementationSelfTest } from "../../common/编排/shell-gate.ts";
 import type {
@@ -161,6 +164,7 @@ import type {
   GovernedPackageLockGenerator,
   RequestDocumentRevisionFn,
   SubmitDocumentRevisionFn,
+  SubmitExecutionContractFn,
   WriteGateContext,
   RoleSession,
   RuntimeAdapter,
@@ -210,6 +214,7 @@ import type {
   PromptTurnStartedMetadata,
   ReportHandbackFn,
   ReportHandbackMetadata,
+  ReportHandbackPayload,
   ReportHandbackReceipt,
   ReportSaveResultV1,
   ReportSaveStateV1,
@@ -234,6 +239,7 @@ import type {
 } from "../../model/runtime.ts";
 import { GOVERNANCE_SLUG_PATTERN, WORKFLOW_LEDGER_SCHEMA, governanceCardGroup } from "../../model/runtime.ts";
 import { createRuntimeAdapter, createBlockedRoleCapabilityCallbacks, isRuntimeEditReadProbe, inspectRuntimeFileGateContext, projectRuntimeLiveHandback, projectRuntimeLegacyHistory, inspectRuntimeConstructionFailure, recheckRuntimeConstructionFailure, discardRuntimeRolePreparation, inspectRuntimeCoreRegistry, type RuntimeSessionOptions } from "../../service/runtime/session.ts";
+import { verifyClaudeNativeSessionIsolation as verifyRuntimeClaudeNativeSessionIsolation } from "../../service/runtime/session.ts";
 import { createTrunkService, type DecisionEvidenceInput, type PreparedIntentConfirmation } from "../../service/trunk/public/trunk-service.ts";
 import { RUNTIME_KINDS } from "../../common/shared/runtime-shared.ts";
 import {
@@ -375,6 +381,9 @@ export interface AdapterCapabilities {
   runtime?: RuntimeKind;
   persistSession?: boolean;
   durableFixedWorkflow?: boolean;
+  executionContractProfile?: GovernanceRoleProfile;
+  submitExecutionContract?: SubmitExecutionContractFn;
+  executionContractWorker?: RuntimeSessionOptions["executionContractWorker"];
   /**
    * 图片查看能力（`view_image`「注入才注册」，2026-10-26 客户要求；两轮附件设计）——**通用只读能力**：
    * 项目角色与内置治理角色在调用方提供时**都注入**（不按角色收窄；与只给 su 的安装/看护类能力不同）。
@@ -522,7 +531,7 @@ export interface AdapterCapabilities {
 
 export type ImplementationRetestGuard = (context: { turnId: string; toolCallId: string }) => Promise<
   { mode: "ordinary" } | { mode: "denied" } | { mode: "retest"; key: string; candidateOid: string; branch: string;
-    workOrderDigest: string; standard: DurableEvidenceRef; modulePaths: readonly string[]; approvedCommands: readonly (readonly string[] | undefined)[];
+    workOrderDigest: string; standard: DurableEvidenceRef; modulePaths: readonly string[];
     isCurrent(): boolean; observeGit(): Promise<DurableA11GitObservation> }
 >;
 
@@ -963,9 +972,12 @@ export interface TaskGitShellRuntimeInput {
   /** 执行端口（桌面注入；`acquireCriticalSection` 与发布合并同一把项目级锁）。 */
   port?: TaskGitShellPort;
   /** Desktop-resolved prototype scope from the current, authoritative task binding. */
-  durableScope?(input: { projectRoot: string; taskId: string; roleId: string }): TaskGitScope | undefined | Promise<TaskGitScope | undefined>;
+  durableScope?(input: { projectRoot: string; taskId: string; roleId: string }):
+    DurableTaskGitScope | undefined | Promise<DurableTaskGitScope | undefined>;
   durableWriteScope?(input: { projectRoot: string; taskId: string; roleId: string }): readonly string[] | undefined | Promise<readonly string[] | undefined>;
 }
+
+type DurableTaskGitScope = Omit<TaskGitScope, "executionContractWorktree"> & { worktreeRoot?: string; indexPath?: string };
 
 /** 任务级 Git 写集解析结果（稳定码复用 v5 `git-task-scope-*`；本层只做诊断/不注入）。 */
 export type ResolveTaskGitScopeResult =
@@ -1277,6 +1289,128 @@ async function fixedIntentCardDuplicateReason(
   return undefined;
 }
 
+const directDeliveryDuties = new Map([
+  ["chief", "读取客户原始需求与项目资料，回交一份可批准的执行契约。明确范围、派工依赖、写域与可取证的验收要求。"],
+  ["convener", "依据获批契约组织 Worker。回交属主、依赖安排、补证或返工建议。应用校验并实际签发工单。"],
+  ["verifier", "独立核对应用提供的冻结候选和证据，逐项回交结论、缺陷或证据缺项。仅依据当前候选的实际证据。"],
+]);
+
+/** Read-only roles need the registry identity and project bytes, with no legacy state or Git authority. */
+export async function openDirectDeliveryGovernanceSession(input: { roleId: string; project: ProjectConfig; runtime: RuntimeKind },
+  runtimeOptions?: RuntimeAdapterFactoryOptions): Promise<RoleSession> {
+  const { roleId, project, runtime } = input;
+  const duty = directDeliveryDuties.get(roleId);
+  const spec = governanceRoleOf(roleId, "execution-contract/v1");
+  if (!duty || !spec) throw new Error("Unavailable direct-delivery governance role");
+  const projectRoot = await realpath(project.projectRoot);
+  const boundarySource = "只读工单";
+  const role: ResolvedRole = { id: roleId, kind: "built-in-governance", cardText: `# ${spec.displayName}\n\n${duty}`,
+    location: { card: "", boundary: "" }, boundarySource, governanceFunction: spec.function,
+    boundary: { entries: [], boundarySource, acceptance: { accepted: false, source: boundarySource } } };
+  const gate: WriteGate = () => ({ allowed: false, reason: "当前角色会话只读。", allowedByRoot: { skill: [], project: [] } });
+  return createRuntimeAdapter({ ...runtimeOptions, runtime, gate, projectRoot, skillRoot: projectRoot, persistSession: false,
+    directDeliveryReadOnly: roleId === "verifier" ? "snapshot" : "project" }).bindRole(role);
+}
+
+export interface DirectDeliveryWorkerScope {
+  root: string;
+  paths: readonly string[];
+  duty: string;
+  isCurrent(): boolean | Promise<boolean>;
+  claimFileWrite: ClaimFileWriteFn;
+}
+
+export type DirectSyntaxCheck = Parameters<NonNullable<RuntimeSessionOptions["observeImplementationSelfTest"]>>[0]
+  & { inputPath: string; inputSha256: string };
+
+/** Bind a new app-owned role to its private copy. No project-role lookup or legacy task is implied. */
+export async function openDirectDeliveryWorkerSession(input: {
+  roleId: string;
+  project: ProjectConfig;
+  runtime: RuntimeKind;
+  scope: DirectDeliveryWorkerScope;
+  shellOperatorChannel?: OperatorChannelFn;
+  shellArming?: Pick<AssembleShellGateOptions, "rules" | "operatorTimeoutMs" | "timeoutMs">;
+  onSelfTest?: (observation: DirectSyntaxCheck) => void | Promise<void>;
+}, runtimeOptions?: RuntimeAdapterFactoryOptions): Promise<RoleSession> {
+  const { roleId, scope, runtime } = input;
+  const [root, projectRoot] = await Promise.all([realpath(scope.root), realpath(input.project.projectRoot)]);
+  if (path.relative(root, scope.root) || isUnderOrEqual(root, projectRoot) || isUnderOrEqual(projectRoot, root)
+    || !await scope.isCurrent() || !scope.paths.length || !scope.duty.trim() || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(roleId)
+    || directDeliveryDuties.has(roleId) || isRetiredGovernanceRoleId(roleId)) throw new Error("Worker workspace or role is invalid");
+  const entryName = (value: string): boolean => value.split("/").every(part => part !== "." && part !== ".."
+    && /^[\p{L}\p{N}._@+ -]+$/u.test(part) && !part.startsWith("-") && !/[. ]$/.test(part));
+  if (scope.paths.some(value => !entryName(value.replace(/\/$/, "")) || stableWritePathOf(value)))
+    throw new Error("Worker write paths are invalid");
+
+  const entries: BoundaryEntry[] = scope.paths.map(target => ({ root: "project", path: target,
+    kind: target.endsWith("/") ? "directory" : "file", purpose: "获批工单" }));
+  const boundarySource = "应用已批准工单";
+  const role: ResolvedRole = { id: roleId, kind: "project", cardText: `# ${roleId}\n\n${scope.duty}`,
+    location: { card: "", boundary: "" }, boundarySource,
+    boundary: { entries, boundarySource, acceptance: { accepted: true, source: boundarySource } } };
+  const project = { ...input.project, projectRoot: root, skillRoot: root };
+  const protection: GitProtectionFacts = { projectRoot: root, protectedGitRoots: [path.join(root, ".git"), path.join(root, ".ans")],
+    coverage: "complete", basisDigest: createHash("sha256").update(JSON.stringify([root, scope.paths])).digest("hex"), reasons: [] };
+  const covered = (target: string) => entries.some(entry => section1EntryCovers(entry, target, []));
+  const gate: WriteGate = (target, context) => {
+    const facts = verifiedFileFacts(context, target, project, protection, true);
+    const relative = projectRelativeLexical(target, root);
+    if (!facts || !relative || !covered(relative)) return fileFactsDenied();
+    const permissions = { writeSet: [relative], conditions: [] };
+    return facts.stage === "final-write" ? resolveWriteFinal(target, role.boundary, permissions, facts)
+      : resolveWriteReadPreflight(target, role.boundary, permissions, facts);
+  };
+  const receipts = new Map<string, { inputPath: string; inputSha256: string }>();
+  const digestFile = async (relative: string) => {
+    const abs = path.join(root, relative);
+    try {
+      const facts = await lstat(abs);
+      if (!facts.isFile() || facts.nlink !== 1 || facts.size > 16 * 1024 * 1024 || path.relative(await realpath(abs), abs)) return;
+      return createHash("sha256").update(await readFile(abs)).digest("hex");
+    } catch { return; }
+  };
+
+  let shellGate: ShellGate | undefined;
+  let shellPostAudit: RuntimeSessionOptions["shellPostAudit"];
+  if (input.shellOperatorChannel && input.onSelfTest) {
+    const audit = createShellPostAudit({ projectRoot: root, forbiddenPrefixes: [], checkWrite: () => ({ allowed: false }) });
+    shellPostAudit = audit.auditAfter;
+    const operatorGate = await assembleOperatorShellGate({ project, operatorChannel: input.shellOperatorChannel,
+      rules: input.shellArming?.rules ?? { version: "direct-node-check/v1", readOnly: [], hardDenyPrograms: [], denyTokens: [] },
+      operatorTimeoutMs: input.shellArming?.operatorTimeoutMs, timeoutMs: input.shellArming?.timeoutMs,
+      classifyShell: () => ({ decision: "review", reason: "核对获批工作文件的 JavaScript 语法，不执行该文件。" }),
+      auditSink: createMemoryAuditSink(), snapshotBefore: audit.snapshotBefore,
+    });
+    shellGate = async request => {
+      const denied = { allow: false as const, by: "application", reason: "仅可检查当前工单副本内一份获批 JavaScript 文件的语法。" };
+      const [command, flag, file] = request.argv;
+      if (request.argv.length !== 3 || command !== "node" || flag !== "--check" || !file || !entryName(file)
+        || !/\.(?:js|mjs|cjs)$/i.test(file) || !covered(file) || path.relative(root, request.cwd) || !await scope.isCurrent()) return denied;
+      const hash = await digestFile(file);
+      if (!hash) return denied;
+      const decision = await operatorGate(request);
+      if (!decision.allow) return decision;
+      if (!await scope.isCurrent() || hash !== await digestFile(file)) return denied;
+      receipts.set(request.toolCallId, { inputPath: file, inputSha256: hash });
+      return decision;
+    };
+  }
+  const adapter = createRuntimeAdapter({ ...runtimeOptions, runtime, gate, projectRoot: root, skillRoot: root,
+    readRoot: root, writeRoot: root, shellCwd: root, persistSession: false,
+    directDeliveryWorker: { paths: Object.freeze([...scope.paths]), isCurrent: () => scope.isCurrent() },
+    fileGateProtocol: "host-facts-v1", fileGateProtection: protection,
+    protectedGitRoots: protection.protectedGitRoots, claimFileWrite: scope.claimFileWrite,
+    shellGate, shellPostAudit, observeImplementationSelfTest: async facts => {
+      const tested = receipts.get(facts.toolCallId);
+      receipts.delete(facts.toolCallId);
+      if (tested && await scope.isCurrent() && tested.inputSha256 === await digestFile(tested.inputPath))
+        await input.onSelfTest?.({ ...facts, ...tested });
+    },
+  });
+  return bindPreparedRuntimeRole(adapter, role, root);
+}
+
 export async function openRoleSession(
   input: {
     roleId: string;
@@ -1350,6 +1484,9 @@ export async function openRoleSession(
     projectState?: ProjectStateFn;
     requestWorkflowStart?: DurableRequestWorkflowStartFn;
     durableFixedWorkflow?: boolean;
+    executionContractProfile?: GovernanceRoleProfile;
+    executionContractWorker?: RuntimeSessionOptions["executionContractWorker"];
+    executionContractReviewer?: DurableReviewPreflight["executionContractAuthority"];
     durableImplementationController?: boolean;
     durableAcceptanceEnvironmentController?: boolean;
     durableB3EvidenceController?: boolean;
@@ -1507,11 +1644,14 @@ export async function openRoleSession(
     evidenceAuditReadPaths?: RuntimeSessionOptions["evidenceAuditReadPaths"];
     evidenceAuditReportPath?: RuntimeSessionOptions["evidenceAuditReportPath"];
     evidenceCollectionWritePaths?: RuntimeSessionOptions["evidenceCollectionWritePaths"];
+    validateTaskReport?: (normalized: ReportHandbackPayload, metadata: ReportHandbackMetadata | undefined) =>
+      string | undefined | Promise<string | undefined>;
     observeAcceptanceEnvironmentShell?: RuntimeSessionOptions["observeAcceptanceEnvironmentShell"];
     observeImplementationSelfTest?: RuntimeSessionOptions["observeImplementationSelfTest"];
     implementationRetest?: ImplementationRetestGuard;
     requestDocumentRevision?: RequestDocumentRevisionFn;
     submitDocumentRevision?: SubmitDocumentRevisionFn;
+    submitExecutionContract?: SubmitExecutionContractFn;
     workflowDomain?: <T>(operation: DurableDomainOperation, run: () => Promise<T>) => Promise<T>;
     /**
      * **R-1：审读结论工具的能力**（`report_shell_verdict`「注入才注册」）——审读会话专用，由
@@ -1559,6 +1699,18 @@ export async function openRoleSession(
   deps: RoleSessionDeps = {}
 ): Promise<RoleSessionHandle> {
   const chiefDecisionContext = input.chiefDecisionContext;
+  const executionContractProfile = input.durableFixedWorkflow && input.executionContractProfile === "execution-contract/v1"
+    ? input.executionContractProfile : undefined;
+  const governanceRoleProfile = executionContractProfile ?? input.project.governanceRoleProfile;
+  const executionContractWorker = input.executionContractWorker;
+  if (executionContractWorker && (!executionContractProfile || chiefDecisionContext || !input.taskId
+    || executionContractWorker.binding.taskId !== input.taskId
+    || path.relative(input.project.projectRoot, executionContractWorker.binding.projectRoot)
+    || !await executionContractWorker.isCurrent())) {
+    throw new Error("Actual execution-contract Worker scope is unavailable");
+  }
+  const executionRoot = executionContractWorker?.binding.worktreeRoot ?? input.project.projectRoot;
+  const executionProject = executionContractWorker ? { ...input.project, projectRoot: executionRoot } : input.project;
   if (chiefDecisionContext !== undefined && (!isChiefDecisionExecutionContext(chiefDecisionContext)
     || input.roleId !== "chief" || input.project.governanceModel !== "trio" || input.decidePendingRequest === undefined))
     throw new Error("Invalid trusted independent chief decision context");
@@ -1568,10 +1720,29 @@ export async function openRoleSession(
   log.record("session.open.start");
   // 角色/边界解析：失败即抛错（句柄式接口无退出码）。
   // 会话式入口：**允许** project.builtInRoles 声明的内置治理角色（桌面聊天）。
-  const setup = await setupRole(input.roleId, input.project, { allowBuiltInRoles: true });
+  const sessionProject = governanceRoleProfile ? { ...input.project, governanceRoleProfile } : input.project;
+  const setup = await setupRole(input.roleId, sessionProject, { allowBuiltInRoles: true });
   if (!setup.ok) {
     log.error("session.open.failed", new Error(setup.reason));
     throw new Error(setup.reason);
+  }
+  if (input.executionContractReviewer) {
+    const authority = input.executionContractReviewer;
+    if (!executionContractProfile || chiefDecisionContext || authority.permit.taskId !== input.taskId
+      || !input.claimFileWrite || !await authority.isCurrent()) throw new Error("Current execution-contract reviewer authority is unavailable");
+    const scoped = contractReviewerRole(setup.role, sessionProject, authority.permit.path, authority);
+    if (!scoped) throw new Error("Current independent verifier boundary does not cover the signed report");
+    setup.role = scoped;
+  }
+  if (executionContractWorker) {
+    const { binding } = executionContractWorker;
+    if (setup.role.kind !== "project" || setup.role.boundary.archived || !binding.paths.length
+      || !binding.paths.every(target => setup.role.boundary.entries.some(entry => entry.root === "project" && section1EntryCovers(entry, target, []))))
+      throw new Error("Actual Worker role boundary differs from its approved work item");
+    setup.role = { ...setup.role, boundary: { ...setup.role.boundary,
+      entries: binding.paths.map(target => ({ root: "project", kind: target.endsWith("/") ? "directory" : "file", path: target,
+        purpose: "当前已签实施工单" })),
+      acceptance: { accepted: true, source: "执行契约与当前独立工单 " + binding.contractSha256 } } };
   }
 
   // 底层只建**一个**会话：多轮 send 复用同一 RoleSession，绝不每轮重建。
@@ -1582,7 +1753,7 @@ export async function openRoleSession(
   const builtInGovernance = setup.role.kind === "built-in-governance";
   if (chiefDecisionContext !== undefined && (!builtInGovernance || setup.role.id !== "chief"))
     throw new Error("Independent decision execution requires the resolved built-in chief");
-  const trioSpec: GovernanceRoleSpec | undefined = governanceRoleOf(setup.role.id);
+  const trioSpec: GovernanceRoleSpec | undefined = governanceRoleOf(setup.role.id, governanceRoleProfile);
   const isTrio = trioSpec !== undefined;
   const governanceModel = input.project.governanceModel ?? "single";
   // 评审 §5.3：trio 下自动收尾/重 pin 的写权来自**应用专用边界**——三人的 Section 1 不含
@@ -1592,11 +1763,11 @@ export async function openRoleSession(
     isTrio || governanceModel === "trio"
       ? appGovernanceBoundary(setup.role.boundary.acceptance)
       : setup.role.boundary;
-  const registryCapabilities = builtInGovernance ? governanceCapabilitiesOf(setup.role.id) : undefined;
+  const registryCapabilities = builtInGovernance ? governanceCapabilitiesOf(setup.role.id, governanceRoleProfile) : undefined;
   // B 批（2026-10-28）：chief 的目标能力在运行时注入端生效（A 批未改注册表能力矩阵；D 批随目标态清理）：
   // `dispatch_task`（星形任意 worker）/`role_status`/`session_tail`。convener 的旧能力保持到 D。
   // 只叠加**新增**能力位；不改变其他角色/项目角色的注入矩阵。
-  const cap = registryCapabilities !== undefined && trioSpec?.id === "chief"
+  const cap = !governanceRoleProfile && registryCapabilities !== undefined && trioSpec?.id === "chief"
     ? { ...registryCapabilities, dispatchTask: true, roleStatus: true, sessionTail: true }
     : registryCapabilities;
   // 预授权目录（评审 §5.6）：trio 按注册表；su 用既有四棵；项目角色没有预授权。
@@ -1615,12 +1786,28 @@ export async function openRoleSession(
     input.customerInput !== undefined && (cap === undefined || cap.customerInput);
   const issued = new Set<string>();
   const conditions = conditionSlugsOf(setup.role.boundary);
-  const gitProtection = isBlankProjectRoot(input.project.projectRoot) ? blankRootGitProtectionFacts() : await readGitProtectionFacts(input.project.projectRoot);
+  const observedGitProtection = isBlankProjectRoot(executionRoot) ? blankRootGitProtectionFacts() : await readGitProtectionFacts(executionRoot);
+  const reviewerAuthority = input.executionContractReviewer;
+  const reviewerProtection = reviewerAuthority?.permit.managedWorktreeProtection;
+  if (reviewerProtection && (path.relative(executionRoot, observedGitProtection.projectRoot)
+    || JSON.stringify(reviewerProtection.protectedGitRoots) !== JSON.stringify(observedGitProtection.protectedGitRoots)
+    || !await reviewerAuthority!.isCurrent())) throw new Error("Signed review worktree protection is not current");
+  // A linked Worker has a narrower native authority than the generic Git mutation surface.
+  // The live Worker lease is checked by Core for every tool action before these fixed roots are used.
+  const gitProtection: GitProtectionFacts = executionContractWorker ? {
+    projectRoot: executionRoot, coverage: "complete", reasons: [],
+    protectedGitRoots: [...new Set([path.join(executionRoot, ".git"), path.dirname(executionContractWorker.binding.indexPath),
+      executionContractWorker.binding.commonDir, input.project.projectRoot, ...observedGitProtection.protectedGitRoots])].sort(),
+    basisDigest: createHash("sha256").update(JSON.stringify(executionContractWorker.binding)).digest("hex"),
+  } : reviewerProtection ? { projectRoot: executionRoot, coverage: "complete", reasons: [], ...reviewerProtection } : observedGitProtection;
+  if (executionContractWorker && (path.relative(executionRoot, observedGitProtection.projectRoot)
+    || !observedGitProtection.protectedGitRoots.some(root => !path.relative(root, executionContractWorker.binding.commonDir))
+    || !await executionContractWorker.isCurrent())) throw new Error("Worker file protection topology is not current");
   const roleCapabilityProtection = isBlankProjectRoot(input.project.projectRoot) ? BLANK_ROOT_HOST_PROTECTION : await readGitHostProtectionRequirement({ projectRoot: input.project.projectRoot });
   // A durable write claim needs a live file invocation even in an ordinary Git worktree.
   const managedFileProtocol = roleCapabilityProtection.state !== "unmanaged" || input.claimFileWrite !== undefined;
   const managedBoundary = structuredClone(setup.role.boundary);
-  const gateCtx = { skillRoot: input.project.skillRoot, projectRoot: input.project.projectRoot, protectedGitRoots: gitProtection.protectedGitRoots };
+  const gateCtx = { skillRoot: input.project.skillRoot, projectRoot: executionRoot, protectedGitRoots: gitProtection.protectedGitRoots };
   const staticScope = input.scope === undefined ? undefined : structuredClone(input.scope);
 
   // **Section 1 写入预授权（客户 2026-10-25 规则）**——初始可写集覆盖角色 Section 1 白名单：
@@ -1685,10 +1872,19 @@ export async function openRoleSession(
         ? { ok: true as const, scope: durableScope }
         : taskGitScopeMissing("当前持久任务没有有效的 Git 写集");
     if (resolved.ok) {
-      taskGitRuntime = {
-        scope: resolved.scope,
-        execution: createTaskGitShellExecution({ scope: resolved.scope, port: input.taskGit.port }),
-      };
+      const { taskId, workflowId, branch, paths } = resolved.scope;
+      const scope: TaskGitScope = { taskId, workflowId, branch, paths };
+      if (executionContractWorker) {
+        const { binding } = executionContractWorker;
+        if (taskId !== binding.taskId || workflowId !== binding.workflowId || branch !== binding.branch
+          || durableScope?.worktreeRoot !== binding.worktreeRoot || durableScope.indexPath !== binding.indexPath
+          || paths.length !== binding.paths.length || binding.paths.some(item => !paths.includes(item))
+          || !await executionContractWorker.isCurrent()) {
+          throw new Error("Task Git scope differs from the bound execution worktree");
+        }
+      }
+      const authorizedScope: TaskGitScope = executionContractWorker ? { ...scope, executionContractWorktree: true } : scope;
+      taskGitRuntime = { scope: authorizedScope, execution: createTaskGitShellExecution({ scope: authorizedScope, port: input.taskGit.port }) };
       log.record("taskGit.scope.ready", {
         taskId: resolved.scope.taskId,
         workflowId: resolved.scope.workflowId,
@@ -1698,6 +1894,8 @@ export async function openRoleSession(
       log.record("taskGit.scope.unavailable", { reasonCode: resolved.code });
     }
   }
+  if (executionContractWorker && (!taskGitRuntime || setup.role.kind !== "project" || input.claimFileWrite === undefined))
+    throw new Error("Execution-contract Worker must use the governed file and Git scope");
   const roleDraftWritePaths: string[] = [];
   const refreshRoleDraftScope = async () => {
     roleDraftWritePaths.splice(0);
@@ -1828,6 +2026,9 @@ export async function openRoleSession(
     && setup.role.kind === "project" && fixedTaskAssignment
     && ["A11", "B3"].includes(fixedTaskAssignment.stage ?? "") ? "collect"
     : durableAcceptanceAssignment && setup.role.id !== "convener" && !restoreAcceptanceEnvironment ? "audit" : undefined;
+  if (executionContractProfile && setup.role.kind === "project" && fixedTaskAssignment?.stage === "A11"
+    && evidenceAuditAccess !== "collect" && !executionContractWorker)
+    throw new Error("Execution-contract production task lacks its actual independent workspace");
   const observeAcceptanceEnvironmentShell = durableAcceptanceAssignment && setup.role.id !== "convener" && !evidenceAuditAccess
     ? input.observeAcceptanceEnvironmentShell : undefined;
   const observeImplementationSelfTest = evidenceAuditAccess === "collect" || input.durableFixedWorkflow === true && fixedTaskAssignment?.stage === "A11"
@@ -1839,7 +2040,24 @@ export async function openRoleSession(
   const requestDocumentRevision = durableImplementationController ? input.requestDocumentRevision : undefined;
   const submitDocumentRevision = input.durableFixedWorkflow && setup.role.kind === "built-in-governance" && fixedTaskAssignment
     && fixedTaskAssignment.taskKind !== "stage-request" && !fixedTaskAssignment.stopped ? input.submitDocumentRevision : undefined;
-  const governedPackageLock = input.governedPackageLock && input.durableFixedWorkflow === true
+  const plannerSubmit = executionContractProfile && builtInGovernance && setup.role.id === "chief"
+    && fixedTaskAssignment?.stage === "A5" && fixedTaskAssignment.open && !fixedTaskAssignment.stopped
+    && fixedTaskAssignment.taskKind !== "stage-request" ? input.submitExecutionContract : undefined;
+  const plannerRejectedTurns = new Set<string>();
+  const submitExecutionContract: SubmitExecutionContractFn | undefined = plannerSubmit && (async (request, signal) => {
+    const turnId = boundSessionForEvidence?.inspectLifecycle?.().turnId;
+    const submitted = await plannerSubmit(request, signal);
+    if (turnId && !signal?.aborted && boundSessionForEvidence?.inspectLifecycle?.().turnId === turnId) {
+      if (submitted.ok && submitted.value.state !== "ignored") plannerRejectedTurns.delete(turnId);
+      else if (!submitted.ok && /^execution-contract-(shape|permission|availability|conflict|dependency)$/.test(submitted.code))
+        plannerRejectedTurns.add(turnId);
+    }
+    return submitted;
+  });
+  if (executionContractProfile && setup.role.id === "verifier" && fixedTaskAssignment
+    && ["A12a", "A12b"].includes(fixedTaskAssignment.stage ?? "") && !input.executionContractReviewer)
+    throw new Error("Execution-contract verifier lacks current authorized review output");
+  const governedPackageLock = !executionContractWorker && input.governedPackageLock && input.durableFixedWorkflow === true
     && input.claimFileWrite !== undefined && input.taskGit?.durableScope !== undefined
     && setup.role.kind === "project" && fixedTaskAssignment?.stage === "A11" && fixedTaskAssignment.sideEffect === "code"
     && fixedTaskAssignment.taskKind !== "stage-request" && !fixedTaskAssignment.stopped
@@ -1880,19 +2098,20 @@ export async function openRoleSession(
           resolveWrite(
             p,
             setup.role.boundary,
-            scopeWithPreauthorizedWrites(staticScope, p, input.project.projectRoot, preauthorization),
+          scopeWithPreauthorizedWrites(staticScope, p, executionRoot, preauthorization),
             gateCtx,
           )
-      : buildGate(setup.role, input.project, input.scope, gitProtection.protectedGitRoots);
+      : buildGate(setup.role, executionProject, input.scope, gitProtection.protectedGitRoots);
 
   // D 批：门禁/账本撤除；仅保留 `forbiddenWritePaths`（应用治理记录/其他治理角色资料）硬拒绝，
   // 其余写入交给 `resolveWrite` 的写区/预授权判定。
   // 2026-10-29（v2.8 R6）：版本化文档只读——任何通道覆盖既有 -vN.md 一律 deny（不进审批）。
   const gate: WriteGate = (p, context) => {
-    const fileFacts = managedFileProtocol ? verifiedFileFacts(context, p, input.project, gitProtection) : undefined;
+    const rel = projectRelativeLexical(p, executionRoot);
+    const scopedProtection = !!executionContractWorker || !!reviewerProtection && rel === reviewerAuthority?.permit.path;
+    const fileFacts = managedFileProtocol ? verifiedFileFacts(context, p, executionProject, gitProtection, scopedProtection) : undefined;
     if (managedFileProtocol && !fileFacts) return fileFactsDenied();
     if (chiefDecisionContext !== undefined) return { allowed: false, reason: "Independent chief decision has no production write authority", allowedByRoot: { skill: [], project: [] } };
-    const rel = projectRelativeLexical(p, input.project.projectRoot);
     if (assignedTaskWritePaths && (rel === undefined || !assignedTaskWritePaths.some(root => root === rel || (root.endsWith("/") && rel.startsWith(root)))))
       return { allowed: false, reason: "Target is outside the actual assigned task's frozen module/current authorization intersection", allowedByRoot: { skill: [], project: [] } };
     if (trioSpec !== undefined) {
@@ -1907,9 +2126,9 @@ export async function openRoleSession(
     const stageScope = input.claimFileWrite !== undefined && !(input.workflowDomain && setup.role.kind === "built-in-governance")
       ? { writeSet: assignedTaskWritePaths && rel !== undefined ? [rel] : [], conditions: staticScope?.conditions ?? [] }
       : confirmationMode
-      ? scopeWithPreauthorizedWrites({ writeSet: [...confinedWriteSet, ...issued], conditions }, p, input.project.projectRoot, preauthorization)
-      : staticScope !== undefined ? (hasPreauthorization ? scopeWithPreauthorizedWrites(staticScope, p, input.project.projectRoot, preauthorization) : staticScope)
-      : hasPreauthorization ? scopeWithPreauthorizedWrites({ writeSet: [], conditions }, p, input.project.projectRoot, preauthorization) : undefined;
+      ? scopeWithPreauthorizedWrites({ writeSet: [...confinedWriteSet, ...issued], conditions }, p, executionRoot, preauthorization)
+      : staticScope !== undefined ? (hasPreauthorization ? scopeWithPreauthorizedWrites(staticScope, p, executionRoot, preauthorization) : staticScope)
+      : hasPreauthorization ? scopeWithPreauthorizedWrites({ writeSet: [], conditions }, p, executionRoot, preauthorization) : undefined;
     const stagedDecision = fileFacts && (fileFacts.stage === "final-write"
       ? resolveWriteFinal(p, managedBoundary, stageScope, fileFacts)
       : resolveWriteReadPreflight(p, managedBoundary, stageScope, fileFacts));
@@ -2591,7 +2810,7 @@ export async function openRoleSession(
       cwd: req.cwd,
       // 2026-11-08（W3-G / AC-22）：真实入口——只读 Git 放行仅前台 `run_shell`；后台入口维持 Git 硬拒。
       entry: req.entry ?? "run_shell",
-      projectRoot: input.project.projectRoot,
+      projectRoot: executionRoot,
       skillRoot: input.project.skillRoot,
       boundary: setup.role.boundary,
       ...(input.scope !== undefined ? { scope: input.scope } : {}),
@@ -2616,11 +2835,11 @@ export async function openRoleSession(
   const shellApprovalContextLoader = (req: ShellReviewRequest) =>
     buildShellApprovalContext({
       request: req,
-      projectRoot: input.project.projectRoot,
+      projectRoot: executionRoot,
       checkWrite: shellCheckWrite,
     });
   const shellPostAudit = createShellPostAudit({
-    projectRoot: input.project.projectRoot,
+    projectRoot: executionRoot,
     forbiddenPrefixes: trioSpec?.forbiddenWritePaths ?? [],
     checkWrite: shellCheckWrite,
     // 2026-11-04（S3/F33）：执行后审计注入同一同步冻结查询（draft 不误报 / frozen 与
@@ -2645,9 +2864,8 @@ export async function openRoleSession(
       return deny("同候选补测仅允许在原项目根使用前台命令。");
     if (matchReadonlyGit(req.argv)) return { mode: "ordinary" };
     if (!observeImplementationSelfTest) return deny("当前补测的应用回执或严格审计未装配。");
-    if (!implementationTestCommand(req.argv) || !context.approvedCommands.some(argv => argv === undefined
-      ? evidenceAuditAccess !== "collect" : argv.length === req.argv.length && argv.every((arg, index) => arg === req.argv[index]))) {
-      return deny("补测命令须匹配当前缺项的正式命令和字面 argv；可用独立只读工具核对候选。");
+    if (!implementationTestCommand(req.argv)) {
+      return deny("该前台命令不属于受治理的模块检查入口。可用独立只读工具核对候选。");
     }
     const verifyInputs = () => verifyImplementationRetestInputs(input.project.projectRoot, context.candidateOid, context.modulePaths, req.argv, context.standard);
     const checked = await verifyInputs();
@@ -2677,25 +2895,57 @@ export async function openRoleSession(
   // 交报告（C-1）：**只给回交主体（非 su）**注入 `reportHandback`——模型经 `submit_report` 交的报告
   // （`summary`/`evidence`/`status`）正常终局优先取报告值；su 不注入。无合法报告明确未报告。
   // 报告按运行时轮次保存，终局消费。无 metadata 的旧替身仅保留单轮兼容值。
-  const taskReports = new Map<string, TaskReport>();
+  let disposed = false;
+  type AcceptedReport = { report: TaskReport; sequence: number };
+  let reportSequence = 0;
+  const taskReports = new Map<string, AcceptedReport>();
   const completedTurns = new Set<string>();
-  let legacyReport: TaskReport | undefined;
+  let legacyReport: AcceptedReport | undefined;
   const turnIntents = new Map<string, HandbackIntent>();
   let legacyIntent: HandbackIntent | undefined;
-  const reportHandback = suppressHandback
+  const reportHandback: ReportHandbackFn | undefined = suppressHandback
     ? undefined
-    : (report: TaskReport, metadata?: ReportHandbackMetadata): ReportHandbackReceipt => {
+    : (report, metadata) => {
         const turnId = metadata?.turnId;
         const normalized = normalizeTaskReport(report);
-        const invalidMetadata = metadata !== undefined && (typeof turnId !== "string" || turnId === "");
+        const validate = input.validateTaskReport;
+        const intent = turnId === undefined ? legacyIntent : turnIntents.get(turnId);
+        const invalidMetadata = metadata !== undefined && (typeof turnId !== "string" || turnId === ""
+          || !!validate && (!intent || metadata.roleId !== undefined && metadata.roleId !== setup.role.id
+            || metadata.runtime !== undefined && input.runtime !== undefined && metadata.runtime !== input.runtime));
         if (normalized === undefined || invalidMetadata || (turnId !== undefined && completedTurns.has(turnId))) {
           log.record("report.ignored", { turnId, reasonCode: normalized === undefined ? "invalid-report" : invalidMetadata ? "invalid-turn" : "closed-turn" });
           return { ok: false, message: "报告无效或所属轮次已关闭，未接收。" };
         }
-        if (turnId !== undefined) taskReports.set(turnId, normalized);
-        else legacyReport = normalized;
-        log.record("report.received", { turnId, state: normalized.status, reportSource: "submit_report", count: normalized.evidence?.length ?? 0 });
-        return { ok: true, state: "accepted-memory" };
+        const sequence = ++reportSequence;
+        const accept = (): ReportHandbackReceipt => {
+          const previous = turnId === undefined ? legacyReport : taskReports.get(turnId);
+          if (previous && previous.sequence > sequence) {
+            log.record("report.ignored", { turnId, reasonCode: "newer-report" });
+            return { ok: false, message: "已接收本轮更新的有效报告，保留该报告。" };
+          }
+          const accepted = { report: normalized, sequence };
+          if (turnId !== undefined) taskReports.set(turnId, accepted);
+          else legacyReport = accepted;
+          log.record("report.received", { turnId, state: normalized.status, reportSource: "submit_report", count: normalized.evidence?.length ?? 0 });
+          return { ok: true, state: "accepted-memory" };
+        };
+        if (!validate) return accept();
+        return (async (): Promise<ReportHandbackReceipt> => {
+          let reason: string | undefined;
+          try { reason = await validate(normalized, metadata); }
+          catch { reason = "报告校验暂不可用，请在当前轮次重新提交。"; }
+          const currentIntent = turnId === undefined ? legacyIntent : turnIntents.get(turnId);
+          if (disposed || currentIntent !== intent || (turnId !== undefined && completedTurns.has(turnId))) {
+            log.record("report.ignored", { turnId, reasonCode: "closed-turn" });
+            return { ok: false, message: "报告所属轮次已关闭，未接收。" };
+          }
+          if (reason !== undefined) {
+            log.record("report.ignored", { turnId, reasonCode: "report-validation" });
+            return { ok: false, message: reason };
+          }
+          return accept();
+        })();
       };
 
   // D-1：能力面携带所选角色/runtime 的路径；实际 store 由 Service 按所选 runtime 建立。
@@ -2815,7 +3065,12 @@ export async function openRoleSession(
       log.record("shell.operatorOnly.rejected", { mode: "shellOperatorOnly", outcome: "not-armed", reasonCode: "capability-denied" });
     } else {
       try {
-        shellGate = await assembleOperatorShellGate({ project: input.project, ...input.shellOperatorOnly, ...escalationWiring, ...directiveWiring, writeGuard: shellWriteGuard, snapshotBefore: (req) => shellPostAudit.snapshotBefore(req), approvalContextLoader: shellApprovalContextLoader,
+        const hostWriteGuard = input.shellOperatorOnly.writeGuard;
+        shellGate = await assembleOperatorShellGate({ project: input.project, ...input.shellOperatorOnly, ...escalationWiring, ...directiveWiring,
+          writeGuard: (req) => {
+            const host = hostWriteGuard?.(req);
+            return host?.kind === "deny" ? host : shellWriteGuard(req);
+          }, snapshotBefore: (req) => shellPostAudit.snapshotBefore(req), approvalContextLoader: shellApprovalContextLoader,
           // 2026-11-08（I0-6）：受保护范围启用审批类放行 + 审计失败 ⇒ 拒绝（fail-closed）。
           auditFailurePolicy: roleCapabilityProtection.state === "required" ? "deny-non-readonly" : "observe" });
       } catch (err) {
@@ -2882,7 +3137,7 @@ export async function openRoleSession(
       if (taskGitRuntime !== undefined && isTaskGitShellMatchObject(match)) {
         return taskGitRuntime.execution.execute(match, budgets);
       }
-      return executeReadonlyGit(input.project.projectRoot, match, budgets);
+      return executeReadonlyGit(executionRoot, match, budgets);
     },
   };
 
@@ -2939,8 +3194,9 @@ export async function openRoleSession(
   const effectiveRedispatchTask = input.durableFixedWorkflow
     ? undefined : moduleToolValue("redispatchTask", redispatchTask, input.redispatchTask);
   const effectiveProjectNote = moduleToolValue("projectNote", projectNote, input.projectNote);
-  const requestWorkflowStart = directGovernance && setup.role.id === "chief" && !input.taskId && !input.workflowDomain
-    && moduleDeclaresTool("requestWorkflowStart") === true ? input.requestWorkflowStart : undefined;
+  const requestWorkflowStart = setup.role.id === "chief" && !input.taskId && !input.workflowDomain && chiefDecisionContext === undefined
+    && (governanceRoleProfile ? builtInGovernance : directGovernance && moduleDeclaresTool("requestWorkflowStart") === true)
+    ? input.requestWorkflowStart : undefined;
   const effectiveRequestVersionDecision = moduleToolValue("requestVersionDecision", requestVersionDecision, input.requestVersionDecision);
   const moduleSubmitVersionChange = moduleDeclaresTool("submitVersionChange");
   const legacySubmitVersionChange =
@@ -3138,7 +3394,7 @@ export async function openRoleSession(
     }
   }
   // 六角色只读工具（含 chief）：注入才注册；五个非幕僚启动时不计算（闭包惰性）。
-  const governanceMatrix = governanceMatrixEnabled
+  const governanceMatrix = governanceMatrixEnabled && !executionContractProfile
     ? createGovernanceMatrixFn({
         project: input.project,
         session: governanceMatrixSessionFlags,
@@ -3149,7 +3405,7 @@ export async function openRoleSession(
 
   // T3 B10.2：fixed 任务会话的 assignment 上下文（应用账本事实；与 legacy assignedReview 互斥）。
   const frozenFlowId = input.durableFixedWorkflow ? fixedTaskAssignment?.flowId : undefined;
-  const frozenCollectorRoleId = frozenFlowId ? input.evidenceCollectorRoleId : undefined;
+  const frozenCollectorRoleId = frozenFlowId && !executionContractProfile ? input.evidenceCollectorRoleId : undefined;
   const docFormat = input.docFormat && frozenFlowId && frozenCollectorRoleId
     ? (async (query, metadata) => {
       const result = await input.docFormat!(query, metadata);
@@ -3181,7 +3437,7 @@ export async function openRoleSession(
     // 只读资源 + path/version/sha256/bytes/应用版本元数据）。legacy `chief-workflow.md` 不改；legacy
     // 会话仍由运行时核心注入 v1（session.ts 既有行为，不在本批写集）。资源缺失/身份/版本/hash 不可核
     // ⇒ 抛错 fail-closed（与 legacy loader 同口径；不猜正文、不静默降级）。
-    if (builtInGovernance && setup.role.id === "chief" && chiefDecisionContext === undefined) {
+    if (!governanceRoleProfile && builtInGovernance && setup.role.id === "chief" && chiefDecisionContext === undefined) {
       const fixedChiefWorkflow = await loadFixedChiefWorkflowResource();
       const durableSection = /<!-- durable-chief:start -->\r?\n([\s\S]*?)\r?\n<!-- durable-chief:end -->/g;
       const sections = [...fixedChiefWorkflow.text.matchAll(durableSection)];
@@ -3205,7 +3461,9 @@ export async function openRoleSession(
       });
     }
   }
-  if (requestWorkflowStart && !input.durableFixedWorkflow) {
+  if (requestWorkflowStart && governanceRoleProfile) {
+    contextSections = [...(contextSections ?? []), "当前没有受派任务。需处理已有 Git 项目的更改时，先用 project_state 核对当前可用的路径 B，再通过 request_workflow_start 提出申请。客户确认后由应用启动。"];
+  } else if (requestWorkflowStart && !input.durableFixedWorkflow) {
     contextSections = [...(contextSections ?? []),
       "## 客户需求与工作流启用\n收到普通客户的新需求时，先用 project_state 查当前项目有效工作流目录，"
       + "按需提供 definitionId 查看定义。根据实际需求和项目条件选择定义，使用 request_workflow_start 提交目录的 ID、来源、摘要和选择理由。"
@@ -3217,6 +3475,10 @@ export async function openRoleSession(
   const capabilities: AdapterCapabilities = chiefDecisionContext !== undefined ? {
     chiefDecisionContext: structuredClone(chiefDecisionContext), decidePendingRequest: input.decidePendingRequest,
     persistSession: false, ...(input.runtime !== undefined ? { runtime: input.runtime } : {}),
+  } : executionContractProfile && builtInGovernance && setup.role.id === "chief" ? {
+    durableFixedWorkflow: true, executionContractProfile, submitExecutionContract, requestWorkflowStart,
+    ...(requestWorkflowStart && !submitExecutionContract && projectState ? { projectState } : {}),
+    roleId: setup.role.id, runtime: input.runtime, persistSession: input.persistSession, sessionDir, contextSections,
   } : submitDocumentRevision ? {
     durableFixedWorkflow: true, submitDocumentRevision,
     roleId: setup.role.id, runtime: input.runtime, persistSession: input.persistSession, sessionDir,
@@ -3224,6 +3486,8 @@ export async function openRoleSession(
     contextSections: ["当前是应用定向派发的治理文件修订任务。读取实际文件和问题，使用 submit_document_revision 提交该文件的完整候选内容。应用隔离候选并处理审批、发布与恢复。"],
   } : {
     ...(input.durableFixedWorkflow ? { durableFixedWorkflow: true } : {}),
+    ...(executionContractProfile ? { executionContractProfile } : {}),
+    ...(executionContractWorker ? { executionContractWorker } : {}),
     ...(governedInput !== undefined && !durablePersonnelActivation && !durableImplementationController && !durableAcceptanceEnvironmentController
       ? { customerInput: governedInput } : {}),
     ...(reportHandback !== undefined ? { reportHandback } : {}),
@@ -3234,7 +3498,9 @@ export async function openRoleSession(
     ...(sessionDir !== undefined ? { sessionDir } : {}),
     protectedGitRoots: gitProtection.protectedGitRoots,
     ...(managedFileProtocol ? { fileGateProtocol: "host-facts-v1" as const, fileGateProtection: gitProtection } : {}),
-    ...(input.claimFileWrite ? { claimFileWrite: input.claimFileWrite } : {}),
+    ...(input.claimFileWrite ? { claimFileWrite: reviewerAuthority ? async request =>
+      await reviewerAuthority.isCurrent() ? input.claimFileWrite!(request)
+        : { ok: false, code: "execution-contract-review-stale", message: "当期签发、候选或验收资料写域已变化。" } : input.claimFileWrite } : {}),
     ...(governedPackageLock ? { governedPackageLock } : {}),
     ...(restoreAcceptanceEnvironment ? { restoreAcceptanceEnvironment } : {}),
     ...(evidenceAuditAccess ? { evidenceAuditAccess, evidenceAuditIsCurrent: input.evidenceAuditIsCurrent,
@@ -3318,7 +3584,7 @@ export async function openRoleSession(
   try {
     const runtimeRole = input.durableFixedWorkflow && chiefDecisionContext === undefined
       ? yamlSessionRole(setup.role, fixedTaskAssignment?.stage, durableImplementationController, submitDocumentRevision !== undefined,
-        durableAcceptanceEnvironmentController ? "parent" : restoreAcceptanceEnvironment ? "child" : undefined) : setup.role;
+        durableAcceptanceEnvironmentController ? "parent" : restoreAcceptanceEnvironment ? "child" : undefined, governanceRoleProfile) : setup.role;
     session = await bindPreparedRuntimeRole(adapter, runtimeRole, input.project.projectRoot);
   } catch (err) {
     captureRoleSessionOpenFailure(err, { projectRoot: input.project.projectRoot, roleId: setup.role.id, runtime: input.runtime ?? "pi" },
@@ -3340,12 +3606,12 @@ export async function openRoleSession(
   // `repinIfBootstrapped`：创世态 = **首次收尾**（无可 pin 之物 → 零副作用）；非创世态 = 重扫更新 pin。
   const autoRepinEnabled = !submitDocumentRevision && chiefDecisionContext === undefined && (input.autoRepin ?? setup.role.kind === "built-in-governance");
 
-  let disposed = false;
   // F-5-opt1：排入的模型可见注记（下一次 send 的输入前缀；送达一次即消费——见 queueModelNotice 文档）。
   let pendingModelNotice: string | undefined;
   const persistenceSubscriptions = new Set<() => void>();
   const boundRoleId = setup.role.id;
   const protectionContext = { credentialEnvNames: trustedCredentialNames(deps.runtimeOptions) };
+  const handbackLabel = executionContractProfile ? "工单回交" : "回交 su";
 
   async function recordFinalHandback(event: HandbackEvent): Promise<HandbackEvent> {
     const handback = event.handback;
@@ -3368,7 +3634,7 @@ export async function openRoleSession(
       return { kind: "handback", summary: "报告安全显示内容生成失败。", handback,
         reportPersistence: { state: "failed", code: "INVALID", retryAvailable: false } };
     }
-    const safe: HandbackEvent = { ...event, summary: `回交 su：${liveReport.summary.text}`, liveReport };
+    const safe: HandbackEvent = { ...event, summary: `${handbackLabel}：${liveReport.summary.text}`, liveReport };
     const persistence = session.persistence;
     if (persistence === undefined || handback.turnId === undefined) {
       safe.reportPersistence = { state: "unknown-live", retryAvailable: false };
@@ -3396,7 +3662,7 @@ export async function openRoleSession(
       safe.liveReport = { source: result.report.source, taskId: result.report.taskId, origin: result.report.origin,
         status: result.report.status, summary: result.report.summary, evidence: result.report.evidence,
         evidenceOmitted: result.report.evidenceOmitted, at: result.report.at };
-      safe.summary = `回交 su：${result.report.summary.text}`;
+      safe.summary = `${handbackLabel}：${result.report.summary.text}`;
     }
     if (result.ok) {
       safe.reportPersistence = { state: "saved", reportId: result.report.reportId, retryAvailable: false };
@@ -3565,11 +3831,11 @@ export async function openRoleSession(
       : {}),
     events(): AsyncIterable<OrchestrationEvent> {
       const stream = session.events();
-      const wrapped = suppressHandback
+      const wrapped = suppressHandback && !plannerSubmit
         ? stream
         : withHandback(stream, { roleId: setup.role.id, taskId: input.taskId }, {
             projectRoot: input.project.projectRoot,
-            report: (turnId) => turnId !== undefined ? taskReports.get(turnId) : legacyReport,
+            report: (turnId) => (turnId !== undefined ? taskReports.get(turnId) : legacyReport)?.report,
             intent: (turnId) => {
               if (turnId !== undefined) return turnIntents.get(turnId);
               if (session.runtime === undefined) return legacyIntent;
@@ -3592,6 +3858,7 @@ export async function openRoleSession(
       return (async function* () {
         for await (const ev of wrapped) {
           if (ev.kind === "handback") {
+            if (suppressHandback && !plannerRejectedTurns.delete(ev.handback.turnId ?? "")) continue;
             yield await recordFinalHandback(ev);
             continue;
           }
@@ -3624,6 +3891,7 @@ export async function openRoleSession(
       for (const unsubscribe of [...persistenceSubscriptions]) unsubscribe();
       taskReports.clear();
       completedTurns.clear();
+      plannerRejectedTurns.clear();
       legacyReport = undefined;
       turnIntents.clear();
       legacyIntent = undefined;
@@ -3975,13 +4243,14 @@ function createGovernanceMatrixFn(deps: {
 function fileFactsDenied(): WriteDecision {
   return { allowed: false, reason: "file-gate-host-facts-unproven: genuine current stage, roots and Git protection basis are required", allowedByRoot: { skill: [], project: [] } };
 }
-function verifiedFileFacts(context: WriteGateContext | undefined, target: string, project: ProjectConfig, protection: GitProtectionFacts): FileGateFacts | undefined {
+function verifiedFileFacts(context: WriteGateContext | undefined, target: string, project: ProjectConfig, protection: GitProtectionFacts,
+  scopedProtection = false): FileGateFacts | undefined {
   if (!context || (context.operation !== "write" && context.operation !== "edit")
     || (context.stage !== "lexical-read" && context.stage !== "canonical-read" && context.stage !== "final-write")) return undefined;
   const facts = inspectRuntimeFileGateContext(context, target, context.operation, context.stage);
   const same = (a: string, b: string) => process.platform === "win32" ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
   if (!facts || !same(facts.projectRoot, project.projectRoot) || !same(facts.skillRoot, project.skillRoot)
-    || !checkGitProtectionFactsCurrent(protection)) return undefined;
+    || (!scopedProtection && !checkGitProtectionFactsCurrent(protection))) return undefined;
   if (facts.canonicalFacts && (facts.canonicalFacts.basisDigest !== protection.basisDigest
     || facts.canonicalFacts.coverage !== protection.coverage || facts.canonicalFacts.reasons.length !== protection.reasons.length
     || JSON.stringify(facts.canonicalFacts.protectedRoots) !== JSON.stringify(protection.protectedGitRoots))) return undefined;
@@ -4536,6 +4805,7 @@ const CARD_KIND_ROUTE_HINTS: Readonly<Record<GovernanceCardKind, string>> &
   "workflow-start": "工作流启用卡由应用在幕僚提交提议后呈现，须客户本人确认",
   "document-revision": "治理文件修订须由应用按候选摘要呈现本人确认卡",
   "workflow-blocked-scope": "此卡只能由应用绑定当前工作流实际阻塞和已批准材料生成",
+  "execution-contract": "执行契约签署卡由应用绑定当期实际 Planner 提交、项目及审批对象后呈现。",
 };
 
 /**
@@ -4771,17 +5041,31 @@ function fixedTaskAssignmentContextText(task: AssignedTaskFacts): string {
 }
 
 /** Fresh host-derived ordinary scope facts. This is not a permission or an effect capability. */
+function contractReviewerRole(role: ResolvedRole, project: ProjectConfig, target: string,
+  authority: NonNullable<DurableReviewPreflight["executionContractAuthority"]>): ResolvedRole | undefined {
+  const { permit } = authority;
+  if (project.governanceRoleProfile !== "execution-contract/v1" || role.kind !== "built-in-governance" || role.id !== "verifier"
+    || permit.roleId !== role.id || permit.path !== target || path.relative(project.projectRoot, permit.projectRoot)
+    || !role.boundary.entries.some(entry => entry.root === "project" && section1EntryCovers(entry, target, []))) return;
+  return { ...role, boundary: { ...role.boundary, entries: [{ root: "project", kind: "file", path: target, purpose: "当前签发的独立验收原件" }],
+    acceptance: { accepted: true, source: "执行契约签发 " + permit.approvalDigest } } };
+}
+
 export async function preflightDurableReviewWrite(input: {
-  project: ProjectConfig; roleId: string; path: string;
+  project: ProjectConfig; roleId: string; path: string; executionContractAuthority?: DurableReviewPreflight["executionContractAuthority"];
 }): Promise<import("../../model/durable-workflow.ts").DurableResult<true>> {
   if (!/^docs\/quality\/[a-z0-9][a-z0-9-]*-(?:criteria|report)-v[1-9][0-9]*\.md$/.test(input.path)) {
     return { ok: false, code: "workflow-review-path-invalid", message: "本次验收的规范文件路径无效。" };
   }
   const setup = await setupRole(input.roleId, input.project, { allowBuiltInRoles: true });
   if (!setup.ok) return { ok: false, code: "workflow-review-role-unavailable", message: setup.reason };
-  const trio = governanceRoleOf(setup.role.id);
+  const authority = input.executionContractAuthority;
+  const role = authority ? contractReviewerRole(setup.role, input.project, input.path, authority) : setup.role;
+  if (!role || authority && !await authority.isCurrent())
+    return { ok: false, code: "workflow-review-write-denied", message: "当前签发的验收写入范围已变化。" };
+  const trio = governanceRoleOf(setup.role.id, input.project.governanceRoleProfile);
   const forbidden = trio && forbiddenWriteDecision(trio, input.path);
-  const checked = forbidden ?? await buildGate(setup.role, input.project, { writeSet: [input.path], conditions: [] })(input.path);
+  const checked = forbidden ?? await buildGate(role, input.project, { writeSet: [input.path], conditions: [] })(input.path);
   return checked.allowed ? { ok: true, value: true }
     : { ok: false, code: "workflow-review-write-denied", message: checked.reason ?? "当前角色无法写入规范验收文件。" };
 }
@@ -4798,6 +5082,11 @@ export async function preflightDurableEnvironmentOwner(input: {
   const checked = await buildGate(setup.role, input.project, { writeSet: [path], conditions: [] })(path);
   return checked.allowed ? { ok: true, value: true }
     : { ok: false, code: "environment-owner-denied", message: checked.reason ?? "当前角色没有获批清单写域。" };
+}
+
+/** Verify the durable Claude recovery uses the host location configured by the runtime. */
+export function verifyClaudeNativeSessionIsolation(projectRoot: string, roleId: string, skillRoot?: string): Promise<string> {
+  return verifyRuntimeClaudeNativeSessionIsolation(projectRoot, roleId, skillRoot);
 }
 
 /** Inspect approved module locations against the active role's real write gate without creating files or grants. */
@@ -4929,13 +5218,18 @@ export function createRuntimeAdapterFactory(
     ...options,
     runtime, gate, projectRoot: project.projectRoot, skillRoot: project.skillRoot,
     durableFixedWorkflow: capabilities?.durableFixedWorkflow,
-    readRoot: project.projectRoot,
-    writeRoot: runtime === "demo" ? options.writeRoot : project.projectRoot,
-    shellCwd: project.projectRoot,
+    readRoot: capabilities?.executionContractWorker?.binding.worktreeRoot ?? project.projectRoot,
+    writeRoot: capabilities?.executionContractWorker?.binding.worktreeRoot ?? (runtime === "demo" ? options.writeRoot : project.projectRoot),
+    shellCwd: capabilities?.executionContractWorker?.binding.worktreeRoot ?? project.projectRoot,
+    executionContractWorker: capabilities?.executionContractWorker,
     persistSession: capabilities?.persistSession ?? options.persistSession ?? (capabilities?.sessionDir !== undefined),
     customerInput: capabilities?.customerInput,
     // 2026-10-29（v2.13）：属主 write_file/edit_file 成功后，guard 在项目锁内登记版本基线。
     versionedDocAfterWrite: async (absPath: string) => {
+      if (capabilities?.executionContractWorker) {
+        const rel = projectRelativeLexical(absPath, capabilities.executionContractWorker.binding.worktreeRoot);
+        return rel !== undefined && !stableWritePathOf(rel) && await capabilities.executionContractWorker.isCurrent();
+      }
       const rel = projectRelativeLexical(absPath, project.projectRoot);
       if (rel !== undefined && capabilities?.roleDraftWritePaths?.includes(rel)) return true;
       return options.versionedDocAfterWrite ? options.versionedDocAfterWrite(absPath)
@@ -4979,6 +5273,8 @@ export function createRuntimeAdapterFactory(
     observeImplementationSelfTest: capabilities?.observeImplementationSelfTest,
     requestDocumentRevision: capabilities?.requestDocumentRevision,
     submitDocumentRevision: capabilities?.submitDocumentRevision,
+    executionContractProfile: capabilities?.executionContractProfile,
+    submitExecutionContract: capabilities?.submitExecutionContract,
     taskGitAvailable: capabilities?.taskGitAvailable,
     submitRefactor: capabilities?.submitRefactor,
     requestStableWrite: capabilities?.requestStableWrite,
@@ -5078,6 +5374,13 @@ export async function readRoleSessionHistory(
 ): ReturnType<typeof import("../../service/runtime/session.ts").readRuntimeSessionHistory> {
   const service = await import("../../service/runtime/session.ts");
   return service.readRuntimeSessionHistory({ ...options, credentialEnvNames: context?.credentialEnvNames });
+}
+
+export async function readRoleDocumentRevisionRejections(
+  options: Parameters<typeof import("../../service/runtime/session.ts").readRuntimeDocumentRevisionRejections>[0],
+): ReturnType<typeof import("../../service/runtime/session.ts").readRuntimeDocumentRevisionRejections> {
+  const service = await import("../../service/runtime/session.ts");
+  return service.readRuntimeDocumentRevisionRejections(options);
 }
 
 /** Host-only context: renderer text/requests never choose credential names or history entries. */

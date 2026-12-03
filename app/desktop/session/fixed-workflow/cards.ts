@@ -39,12 +39,12 @@ import type { DurableCapabilityEvent, DurableFact, DurablePendingTask, DurablePr
 import type { RoleSessionHandle } from "../../../../src/pipeline/orchestration/run-role.ts";
 import { implementationTestRulesText } from "../../../../src/pipeline/orchestration/durable-workflow.ts";
 import { isFixedReleaseTriggerStage, type FixedReleaseTriggerStage } from "../../workflow.ts";
-import { evidenceOperatorBinding, completeGraphBaseline, graphTurn, operationsTasks, operationsWakeKey, parkDesktopA11Disposition, workflowTaskEffectMatches } from "../../durable-workflow-a.ts";
+import { evidenceOperatorBinding, completeGraphBaseline, graphTurn, integrateExecutionContractWork, operationsTasks, operationsWakeKey, parkDesktopA11Disposition, verifyDesktopWorkerCommit, workflowTaskEffectMatches } from "../../durable-workflow-a.ts";
 import { durableHash } from "../../durable-workflow.ts";
 import { appendTaskEvent, taskEvent } from "../../../../src/common/编排/task-state.ts";
 import type { SessionManagerDeps } from "../contracts/deps.ts";
 import type { LiveSession } from "../contracts/session-types.ts";
-import { createDesktopBaselineGitPort, verifyDurableTaskCommit } from "../git-ports.ts";
+import { createDesktopBaselineGitPort } from "../git-ports.ts";
 import { now } from "../shared/clock.ts";
 import { sessionKey } from "../shared/keys.ts";
 import { emitDeliveryNote } from "../shared/notifier.ts";
@@ -163,8 +163,8 @@ export class FixedWorkflowCards {
    * 当前真实受派任务的 workflowId）；模型只给 `{operationId,flowId,plan}`。
    * 真实 Git 由 `BaselineGitPort` 执行；B29（2026-11-11，RR22/RR25/RR26）：成功与失败都**原样返回 fixed
    * 服务形状**——成功 `{ok:true,operationId,flowId,workflowId,basisId,plan,documents,replay,
-   * stageCompleted}`，失败 `{ok:false,code,message}`（含桌面级前置 blocked）。工具层按入参形状
-   * （workflowId+plan）路由 B25 `fixedCompleteTeamPlanReceiptResult`；**不再套 legacy
+   * stageCompleted}`，失败 `{ok:false,code,message}`（含桌面级前置 blocked）。固定回执沿真实工单能力路由，
+   * **不套 legacy
    * `DirectActionReceipt`**（其成功回执要求 `targetDigest` 为 64-hex，`bas-…` basisId 永远不合形 ⇒
    * 回执恒被降级为「结果未知或回执不完整」）。失败不弹客户卡。
    */
@@ -179,10 +179,10 @@ export class FixedWorkflowCards {
     const key = this.sessionKey(projectRoot, "convener", runtime);
     const entry = this.sessions.get(key);
     const origin = entry?.origins.running;
-    const current = (): boolean => !!entry && !!origin && entry.handle === handle && this.sessions.get(key) === entry
+    const current = (): boolean => !signal?.aborted && !!entry && !!origin && entry.handle === handle && this.sessions.get(key) === entry
       && entry.origins.running === origin && entry.busy && !origin.settled
       && !entry.interactionState.lifetime.signal.aborted && !entry.interactionState.turn.signal.aborted;
-    if (!current() || !origin?.taskId || signal?.aborted) {
+    if (!current() || !origin?.taskId) {
       return blocked("plan-task-unavailable", "缺少当前真实受派运营回合或任务，未登记团队计划。");
     }
     const assigned = await inspectWorkflowAssignedTask({ projectRoot, actorRoleId: "convener", taskId: origin.taskId });
@@ -193,7 +193,10 @@ export class FixedWorkflowCards {
     if (assigned.task.workflowId === undefined) {
       return blocked("plan-task-unavailable", "fixed A9 需要受派任务绑定 workflowId（应用绑定，不采信模型自报）。");
     }
-    if (!current() || signal?.aborted) {
+    if (request.workflowId !== undefined && request.workflowId !== assigned.task.workflowId) {
+      return blocked("plan-workflow-conflict", "团队计划 workflowId 与当前受派任务不一致，未登记团队计划。");
+    }
+    if (!current()) {
       return blocked("plan-task-changed", "核验期间真实受派回合已变化，未登记团队计划。");
     }
     const planInput = {
@@ -208,10 +211,11 @@ export class FixedWorkflowCards {
       ...(request.baseDigest !== undefined ? { baseDigest: request.baseDigest } : {}),
     };
     const durable = this.deps.durableWorkflow;
-    if (durable && await durable.owns(projectRoot, assigned.task.workflowId)) {
+    if (durable && (entry && durable.isSession(entry.handle) || await durable.owns(projectRoot, assigned.task.workflowId))) {
       const live = await graphTurn(durable, () => this.sessions.get(key))();
-      if (!live || live.entry.handle !== handle || signal?.aborted) return blocked("plan-task-unavailable", "缺少当前实际工作流的运营基线任务。");
-      return completeGraphBaseline(durable, live, planInput);
+      if (!live || live.entry.handle !== handle || !current() || live.view.ref.instanceId !== assigned.task.workflowId
+        || live.source.parentTaskId !== assigned.task.taskId) return blocked("plan-task-unavailable", "缺少当前实际工作流的运营基线任务。");
+      return completeGraphBaseline(durable, live, planInput, current);
     }
     const completed = await completeTeamPlanFixed(planInput);
     // B29：成功/失败都**原样返回 fixed 服务形状**——成功 `{ok:true,operationId,flowId,workflowId,
@@ -305,7 +309,8 @@ export class FixedWorkflowCards {
     const durable = this.deps.durableWorkflow!;
     const live = await graphTurn(durable, () => [...this.sessions.values()].find(entry => entry.projectRoot === projectRoot
       && entry.roleId === actorRoleId && entry.assignedTaskId === parent.taskId && entry.origins.running?.taskId === parent.taskId))();
-    const current = () => !!live && live.current() && !signal?.aborted;
+    const current = () => !!live && live.current() && !signal?.aborted && (!view.executionContract || !!live.delivery.selectionId
+      && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === live.delivery.selectionId);
     if (!live || !current() || live.view.ref.instanceId !== ref.instanceId || live.delivery.intent.task?.taskId !== parent.taskId) {
       return fail("workflow-a11-close-forbidden", "收口需要绑定本次真实运营父任务的已投递回合。");
     }
@@ -347,13 +352,12 @@ export class FixedWorkflowCards {
       return fail("workflow-a11-retest-close-turn", "同候选补测须由原运营收到当期正式回交后核对收口。");
     }
     const commit = store.listEffects(ref, "task-commit").findLast(effect => effect.state === "succeeded" && workflowTaskEffectMatches(effect, child));
-    const parked = (close?: DurableCapabilityEvent) => parkDesktopA11Disposition(durable, view, child, current, close);
+    const parked = (close?: DurableCapabilityEvent) => view.executionContract ? Promise.resolve(false as const) : parkDesktopA11Disposition(durable, view, child, current, close);
     const onParked = (disposition: Exclude<Awaited<ReturnType<typeof parked>>, false>) => disposition.retest?.pendingReportReview
       ? fail("workflow-a11-self-test-review-parked", "应用已保全正式补测回交。核对原签发标准和同一候选后，再回到当前运营复核。")
       : disposition.retest ? fail("workflow-a11-self-test-parked", `应用已保全当前候选 ${disposition.candidateOid}，缺少以下符合原审批、运行与审计要求的工单回执。等待原属主当期正式回交后再核对接受。\n${implementationTestRulesText(disposition.retest.missingRequirements)}`)
       : fail("workflow-a11-disposition-parked", "当前 A11 工作项因实测 Git 状态已挂起。应用将核对原暂存回执或提供处置选项。");
-    const proven = commit?.intent.expected?.head === child.baseOid && commit?.intent.expected
-      ? await verifyDurableTaskCommit(projectRoot, commit.intent.expected) : undefined;
+    const proven = commit && await verifyDesktopWorkerCommit(view, child, commit);
     const indexBlocked = commit && await parked();
     if (indexBlocked) return onParked(indexBlocked);
     const candidateOid = commit?.result?.result?.oid;
@@ -378,8 +382,19 @@ export class FixedWorkflowCards {
     if (event.value.state === "ignored") return fail("workflow-a11-close-forbidden", event.value.reason ?? "原子任务已退役。");
     if (!(await this.readTasks(projectRoot)).records.get(child.taskId)?.closed) {
       const effective = store.lookup(ref)?.pendingTasks?.find(task => task.taskId === child.taskId)?.outcome ?? input.outcome;
+      const at = new Date(this.now()).toISOString();
       await appendTaskEvent(projectRoot, taskEvent("task.closed", { taskId: child.taskId, by: "convener", outcome: effective,
-        operationId: input.operationId, eventId: key, ...(input.note ? { note: input.note } : {}) }, () => new Date(this.now())));
+        operationId: input.operationId, eventId: key, ...(input.note ? { note: input.note } : {}),
+        ...(view.executionContract ? { actionSource: { kind: "role-direct" as const, actorRoleId, action: "close-created-task" as const,
+          operationId: input.operationId, applicationId: "ans-durable-workflow", baseDigest: child.report.evidence.sha256,
+          targetDigest: durableHash(JSON.stringify([child.taskId, child.report.key, effective])), at } } : {}),
+      }, () => new Date(at)));
+    }
+    if (view.executionContract && input.outcome === "accepted" && current()) {
+      if (event.value.state === "pending") await store.reconcile();
+      const integrated = await integrateExecutionContractWork(store, view, parent, live.source.originId, current);
+      if (!integrated.ok && current()) store.block(ref, integrated.code, integrated.message);
+      durable.activate();
     }
     return answer(false, false);
   }

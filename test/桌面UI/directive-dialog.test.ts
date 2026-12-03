@@ -324,17 +324,13 @@ test("A1 标记常量与共享解析器一致（模板占位符按数据渲染�
   );
 });
 
-test("源码守卫：Composer 只在能力位 true 且解析命中时抑制；res.directive/取消不画气泡", () => {
+test("源码守卫：Composer 只把已启用的明确授权指令交给专用入口，普通文本直达规划工单", () => {
   const source = read("app/renderer/src/shell/Composer.tsx");
-  const markerCall = source.indexOf("parseDirectiveMarker(rawDraft)");
-  const append = source.indexOf("appendLocalUser(roleId, displayText, clientMessageId)");
-  assert.ok(markerCall > 0, "Composer must use the shared parser for suppression");
-  assert.ok(append > markerCall, "suppression decision precedes appendLocalUser");
-  assert.ok(source.includes("ensureInitialRead(projectRoot)"));
-  assert.ok(source.includes("directivesEnabled === true"));
-  assert.ok(source.includes("res.directiveCancelled === true"));
-  assert.ok(source.includes("resultRecord(res.directive)"));
-  assert.ok(source.includes("removeOptimisticUserMessage"));
+  const send = source.slice(source.indexOf("const send = async"), source.indexOf("const onKeyDown"));
+  assert.match(send, /parseDirectiveMarker\(rawDraft\)[\s\S]*ensureInitialRead\(projectRoot\)[\s\S]*marked && useDirectiveStore.getState\(\).directivesEnabled === true/);
+  assert.match(send, /if \(directive && bridge\?\.sendSession\)[\s\S]*resultRecord\(res.directive\)[\s\S]*res.directiveCancelled === true/);
+  assert.match(send, /else if \(bridge\?\.directDeliveryStart\)[\s\S]*delivery = result\.value/);
+  assert.match(send, /if \(delivery && [^\n]+ \{[\s\S]*appendLocalUser\(roleId, input\.text, input\.id\)/);
   assert.ok(source.includes('id="btn-directive-panel"'));
 });
 

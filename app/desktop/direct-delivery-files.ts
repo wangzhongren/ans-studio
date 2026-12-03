@@ -1,0 +1,316 @@
+import path from "node:path";
+import type { DirectFileBinding, DirectFileChange, DirectFileDeliverySnapshot, DirectFileSnapshot, DirectFileWorkerReceipt } from "../../src/model/direct-delivery.ts";
+import type { DurableResult } from "../../src/model/durable-workflow.ts";
+import type { ExecutionContractPathUse } from "../../src/service/durable-workflow/execution-contract.ts";
+import {
+  checkedDirectory, checkedFile, checkedRoot, checkInventory, coversFile, fileDigest, FileDeliveryError, includesPath,
+  isAddress, isDigest, localFilePathAllowed, maxFiles, portableFilePath, readJson, readRegular, requireFileCondition,
+  same, scanFiles, stable, writeJson, writePrivate, type FileEntry,
+} from "./direct-delivery-file-store.ts";
+import { publishDirectFiles } from "./direct-delivery-file-publish.ts";
+import { prepareWorkerWorkspace, readWorkerWorkspace, verifyWorkerWorkspace } from "./direct-delivery-worker-workspace.ts";
+
+type Project = { projectRoot: string; deliveryId: string };
+type Operation = Project & { operationId: string };
+type Current = () => boolean;
+type Context = Project & { profileRoot: string; blobs: string; snapshots: string; workers: string; publications: string };
+type WorkerSettlement = { receipt: DirectFileWorkerReceipt; files: readonly FileEntry[] };
+type ExpectedWrite = { path: string; digest: string };
+type Preview = Project & { baseline: DirectFileSnapshot; candidate: DirectFileSnapshot; writePaths: readonly string[] };
+type Publication = Preview & { snapshot: DirectFileDeliverySnapshot; contractSha256: string; reportSha256: string; approval: { id: string; digest: string } };
+
+function active(current: Current): void {
+  requireFileCondition(current(), "delivery-file-authorization-changed", "项目或工单授权发生变化，请从原工单继续。");
+}
+
+async function attempt<T>(fn: () => Promise<T>): Promise<DurableResult<T>> {
+  try {
+    return { ok: true, value: await fn() };
+  } catch (error) {
+    return { ok: false, code: error instanceof FileDeliveryError ? error.code : "delivery-file-operation-failed",
+      message: error instanceof Error ? error.message : "无法核对本地工单文件。" };
+  }
+}
+
+function snapshotFor(operationId: string, files: readonly FileEntry[]): DirectFileSnapshot {
+  checkInventory(files);
+  return { id: fileDigest(stable({ operationId, files })), operationId, files };
+}
+
+function operationFile(directory: string, operationId: string): string {
+  requireFileCondition(isAddress(operationId), "delivery-operation-invalid", "缺少可核对的工单操作标识。");
+  return path.join(directory, fileDigest(operationId) + ".json");
+}
+
+function fileChanges(base: readonly FileEntry[], tip: readonly FileEntry[]): DirectFileChange[] {
+  const previous = new Map(base.map(file => [file.path, file.sha256]));
+  const next = new Map(tip.map(file => [file.path, file.sha256]));
+  const files = new Set([...previous.keys(), ...next.keys()]);
+  return [...files].sort().flatMap(path => {
+    const before = previous.get(path) ?? null;
+    const after = next.get(path) ?? null;
+    return before === after ? [] : [{ path, before, after }];
+  });
+}
+
+function verifyWorkerChanges(binding: DirectFileBinding, files: readonly FileEntry[], changes: readonly DirectFileChange[],
+  allowUnchanged: boolean | undefined, expectedWrites: readonly ExpectedWrite[] | undefined): void {
+  requireFileCondition(allowUnchanged || changes.length > 0, "delivery-worker-no-change", "Worker 尚未产生可回交的文件改动。");
+  requireFileCondition(changes.every(change => coversFile(change.path, binding.paths)),
+    "delivery-worker-out-of-scope", "Worker 有超出已批准写域的改动，请原 Worker 整理后再回交。");
+  if (expectedWrites === undefined) return;
+  const expected = new Map<string, string>();
+  for (const write of expectedWrites) {
+    requireFileCondition(portableFilePath(write.path) && !write.path.endsWith("/") && coversFile(write.path, binding.paths) && isDigest(write.digest),
+      "delivery-worker-write-receipt-drift", "受控写入回执路径或摘要无效，请原属主核对后继续。");
+    expected.set(write.path, write.digest);
+  }
+  const actual = new Map(files.map(file => [file.path, file.sha256]));
+  const unmatchedWrite = [...expected].find(([path, digest]) => actual.get(path) !== digest)?.[0];
+  const unrecordedChange = changes.find(change => expected.get(change.path) !== change.after)?.path;
+  const unmatched = unmatchedWrite ?? unrecordedChange;
+  requireFileCondition(!unmatched, "delivery-worker-write-receipt-drift", `文件与本工单的最后一条正式写入回执不一致：${unmatched}。请原属主核对后继续。`);
+}
+
+async function capture(context: Context, root: string, current: Current): Promise<FileEntry[]> {
+  return scanFiles(root, async (file, bytes) => {
+    active(current);
+    await writePrivate(path.join(context.blobs, file.sha256), bytes);
+  });
+}
+
+async function readBlob(ctx: Context, file: FileEntry): Promise<Buffer> {
+  requireFileCondition(isDigest(file.sha256), "delivery-blob-invalid", "文件原件的摘要无效。");
+  const blob = await readRegular(path.join(ctx.blobs, file.sha256), true);
+  requireFileCondition(blob && blob.hash === file.sha256 && blob.bytes.length === file.size,
+    "delivery-blob-drift", `文件原件读回不一致：${file.path}`);
+  return blob.bytes;
+}
+
+async function loadSnapshot(ctx: Context, snapshot: DirectFileSnapshot): Promise<DirectFileSnapshot> {
+  const record = await readJson<DirectFileSnapshot>(operationFile(ctx.snapshots, snapshot.operationId));
+  requireFileCondition(record && stable(record) === stable(snapshot) && snapshotFor(record.operationId, record.files).id === record.id,
+    "delivery-snapshot-drift", "已登记的文件基线或候选无法核对。");
+  return record;
+}
+
+async function persistSnapshot(ctx: Context, operationId: string, files: readonly FileEntry[]): Promise<DirectFileSnapshot> {
+  const snapshot = snapshotFor(operationId, files);
+  await writeJson(operationFile(ctx.snapshots, operationId), snapshot);
+  return snapshot;
+}
+
+async function workerDir(ctx: Context, operationId: string): Promise<string> {
+  requireFileCondition(isAddress(operationId), "delivery-operation-invalid", "缺少可核对的 Worker 操作标识。");
+  return (await checkedDirectory(ctx.workers, [fileDigest(operationId).slice(0, 24)], true))!;
+}
+
+async function readWorkerBinding(ctx: Context, dir: string, binding: DirectFileBinding): Promise<void> {
+  const saved = await readJson<DirectFileBinding>(path.join(dir, "binding.json"));
+  requireFileCondition(saved && stable(saved) === stable(binding),
+    "delivery-worker-binding-drift", "实际 Worker 工作目录或授权与原工单不一致。");
+  await readWorkerWorkspace({ ...binding, profileRoot: ctx.profileRoot }, dir, binding.workspaceRoot);
+}
+
+async function makePreview(ctx: Context, input: Preview): Promise<DirectFileDeliverySnapshot> {
+  const [baseline, candidate] = await Promise.all([loadSnapshot(ctx, input.baseline), loadSnapshot(ctx, input.candidate)]);
+  const changes = fileChanges(baseline.files, candidate.files);
+  requireFileCondition(changes.length > 0 && changes.every(change => coversFile(change.path, input.writePaths)),
+    "delivery-snapshot-out-of-scope", "候选没有可交付改动，或改动超出已批准写域。");
+  const view = { baselineId: baseline.id, candidateId: candidate.id, changes };
+  return { ...view, digest: fileDigest(stable(view)) };
+}
+
+export function directContractPathAllowed(projectRoot: string, file: string, use: ExecutionContractPathUse): boolean {
+  return use !== "evidence-write" && use !== "build-artifact" && localFilePathAllowed(projectRoot, file);
+}
+
+export function directFileDeliveryDigest(deliveryId: string, contractSha256: string, reportSha256: string, snapshot: DirectFileDeliverySnapshot): string {
+  return fileDigest(stable({ deliveryId, contractSha256, reportSha256, snapshot }));
+}
+
+/** The local filesystem port consumes trusted approvals and job bindings from the application ledger. */
+export function createDirectFilePort(workRoot: string, options: { windowsLocalAppData?: string } = {}) {
+  const inUse = new Set<string>();
+  const exclusive = async <T>(key: string, run: () => Promise<T>): Promise<T> => {
+    requireFileCondition(!inUse.has(key), "delivery-file-busy", "原工单的文件操作还在运行。");
+    inUse.add(key);
+    try { return await run(); } finally { inUse.delete(key); }
+  };
+  const context = async (input: Project): Promise<Context> => {
+    const [projectRoot, privateRoot] = await Promise.all([checkedRoot(input.projectRoot), checkedRoot(workRoot)]);
+    requireFileCondition(isAddress(input.deliveryId) && !includesPath(projectRoot, privateRoot) && !includesPath(privateRoot, projectRoot),
+      "delivery-root-overlap", "项目和应用的私有工作区必须相互独立。");
+    const box = (await checkedDirectory(privateRoot, ["direct-files", fileDigest(stable([projectRoot, input.deliveryId])).slice(0, 24)], true))!;
+    const [blobs, snapshots, workers, publications] = await Promise.all(["blobs", "snapshots", "workers", "publications"].map(name => checkedDirectory(box, [name], true)));
+    return { projectRoot, deliveryId: input.deliveryId, profileRoot: privateRoot, blobs: blobs!, snapshots: snapshots!, workers: workers!, publications: publications! };
+  };
+
+  return {
+    prepareBaseline: (input: Operation, current: Current): Promise<DurableResult<DirectFileSnapshot>> => attempt(async () => {
+      active(current);
+      const ctx = await context(input);
+      const record = operationFile(ctx.snapshots, input.operationId);
+      return exclusive(record, async () => {
+        const previous = await readJson<DirectFileSnapshot>(record);
+        if (previous) return loadSnapshot(ctx, previous);
+        const files = await capture(ctx, ctx.projectRoot, current);
+        active(current);
+        return persistSnapshot(ctx, input.operationId, files);
+      });
+    }),
+
+    prepareWorker: (input: Operation & { taskId: string; base: DirectFileSnapshot; paths: readonly string[] },
+      current: Current): Promise<DurableResult<DirectFileBinding>> => attempt(async () => {
+      active(current);
+      const ctx = await context(input);
+      const base = await loadSnapshot(ctx, input.base);
+      requireFileCondition(isAddress(input.taskId) && input.paths.length > 0 && input.paths.length <= 128 && input.paths.every(portableFilePath),
+        "delivery-worker-path-invalid", "Worker 工单没有有效的已批准写域。");
+      const dir = await workerDir(ctx, input.operationId);
+      const address = { projectRoot: ctx.projectRoot, deliveryId: ctx.deliveryId, profileRoot: ctx.profileRoot, operationId: input.operationId };
+      const bindingFor = (workspaceRoot: string): DirectFileBinding => ({ projectRoot: address.projectRoot,
+        deliveryId: address.deliveryId, operationId: address.operationId, taskId: input.taskId, workspaceRoot,
+        baseId: base.id, paths: [...input.paths].sort() });
+      return exclusive(dir, async () => {
+        const previous = await readJson<DirectFileBinding>(path.join(dir, "binding.json"));
+        if (previous) {
+          const binding = bindingFor(previous.workspaceRoot);
+          await readWorkerBinding(ctx, dir, binding);
+          await verifyWorkerWorkspace(address, dir, binding.workspaceRoot);
+          active(current);
+          return binding;
+        }
+        const { root: workspaceRoot, staging } = await prepareWorkerWorkspace(address, dir, options.windowsLocalAppData ?? process.env.LOCALAPPDATA);
+        const binding = bindingFor(workspaceRoot);
+        for (const file of base.files) {
+          active(current);
+          const target = await checkedFile(workspaceRoot, file.path, true);
+          await writePrivate(target!, await readBlob(ctx, file), 0o600, staging);
+        }
+        const readback = await scanFiles(workspaceRoot, async () => {});
+        requireFileCondition(stable(readback) === stable(base.files), "delivery-worker-copy-conflict", "Worker 副本与批准的基线不一致。");
+        active(current);
+        await writeJson(path.join(dir, "binding.json"), binding);
+        return binding;
+      });
+    }),
+
+    settleWorker: (input: { binding: DirectFileBinding; base: DirectFileSnapshot; allowUnchanged?: boolean;
+      /** Successful write receipts in observed order. The final receipt for each path is authoritative. */
+      expectedWrites?: readonly ExpectedWrite[] },
+      current: Current): Promise<DurableResult<DirectFileWorkerReceipt>> => attempt(async () => {
+      active(current);
+      const { binding } = input;
+      const ctx = await context(binding);
+      const base = await loadSnapshot(ctx, input.base);
+      const dir = await workerDir(ctx, binding.operationId);
+      await readWorkerBinding(ctx, dir, binding);
+      requireFileCondition(base.id === binding.baseId, "delivery-worker-baseline-drift", "Worker 回交引用了不同的文件基线。");
+      return exclusive(dir, async () => {
+        const saved = await readJson<WorkerSettlement>(path.join(dir, "settled.json"));
+        if (saved) {
+          checkInventory(saved.files);
+          const changes = fileChanges(base.files, saved.files);
+          const payload = { binding, changes };
+          requireFileCondition(stable(saved.receipt) === stable({ ...payload, id: fileDigest(stable({ payload, files: saved.files })) }),
+            "delivery-worker-settlement-drift", "已有回交无法与原工单副本核对。");
+          verifyWorkerChanges(binding, saved.files, changes, input.allowUnchanged, input.expectedWrites);
+          active(current);
+          return saved.receipt;
+        }
+        await verifyWorkerWorkspace({ ...binding, profileRoot: ctx.profileRoot }, dir, binding.workspaceRoot);
+        const files = await capture(ctx, binding.workspaceRoot, current);
+        const changes = fileChanges(base.files, files);
+        verifyWorkerChanges(binding, files, changes, input.allowUnchanged, input.expectedWrites);
+        const payload = { binding, changes };
+        const receipt = { ...payload, id: fileDigest(stable({ payload, files })) };
+        active(current);
+        await writeJson(path.join(dir, "settled.json"), { receipt, files });
+        return receipt;
+      });
+    }),
+
+    integrate: (input: Operation & { base: DirectFileSnapshot; workers: readonly DirectFileWorkerReceipt[] },
+      current: Current): Promise<DurableResult<DirectFileSnapshot>> => attempt(async () => {
+      active(current);
+      const ctx = await context(input);
+      const base = await loadSnapshot(ctx, input.base);
+      requireFileCondition(input.workers.length > 0 && input.workers.length <= 64, "delivery-integration-empty", "缺少本轮可整合的 Worker 回交。");
+      return exclusive(operationFile(ctx.snapshots, input.operationId), async () => {
+        const files = new Map(base.files.map(file => [file.path, file]));
+        const claimed = new Set<string>();
+        const taskIds = new Set<string>();
+        for (const receipt of input.workers) {
+          active(current);
+          const { binding } = receipt;
+          requireFileCondition(binding.baseId === base.id && same(binding.projectRoot, ctx.projectRoot) && binding.deliveryId === ctx.deliveryId
+            && !taskIds.has(binding.taskId), "delivery-integration-baseline-drift", "Worker 回交必须来自当前项目的同一轮基线和不同工单。");
+          taskIds.add(binding.taskId);
+          const dir = await workerDir(ctx, binding.operationId);
+          await readWorkerBinding(ctx, dir, binding);
+          const saved = await readJson<WorkerSettlement>(path.join(dir, "settled.json"));
+          requireFileCondition(saved && stable(saved.receipt) === stable(receipt)
+            && fileDigest(stable({ payload: { binding, changes: receipt.changes }, files: saved.files })) === receipt.id,
+          "delivery-integration-receipt-drift", "Worker 原始回交无法核对。");
+          const after = new Map(saved.files.map(file => [file.path, file]));
+          for (const change of receipt.changes) {
+            const key = change.path.toLowerCase();
+            const tip = after.get(change.path);
+            requireFileCondition(!claimed.has(key) && (files.get(change.path)?.sha256 ?? null) === change.before
+              && (tip?.sha256 ?? null) === change.after && coversFile(change.path, binding.paths),
+            "delivery-integration-conflict", `Worker 回交的文件冲突：${change.path}`);
+            claimed.add(key);
+            if (tip) {
+              await readBlob(ctx, tip);
+              files.set(change.path, tip);
+            } else files.delete(change.path);
+          }
+        }
+        active(current);
+        const entries = [...files.values()].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+        return persistSnapshot(ctx, input.operationId, entries);
+      });
+    }),
+
+    readCandidate: (input: Project & { snapshot: DirectFileSnapshot; paths: readonly string[] }):
+      Promise<DurableResult<{ path: string; sha256: string; size: number; text?: string }[]>> => attempt(async () => {
+      const ctx = await context(input);
+      const snapshot = await loadSnapshot(ctx, input.snapshot);
+      requireFileCondition(input.paths.length <= maxFiles && input.paths.every(file => portableFilePath(file) && !file.endsWith("/")),
+        "delivery-candidate-selection-invalid", "候选证据路径不在可核验范围内。");
+      const selected = new Set(input.paths);
+      let budget = 96 * 1024;
+      const result: { path: string; sha256: string; size: number; text?: string }[] = [];
+      for (const file of snapshot.files.filter(file => selected.has(file.path))) {
+        const bytes = await readBlob(ctx, file);
+        let text: string | undefined;
+        if (bytes.length <= Math.min(budget, 24 * 1024) && !bytes.includes(0)) {
+          try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { /* Binary evidence is measured by digest. */ }
+        }
+        if (text !== undefined) budget -= bytes.length;
+        result.push({ ...file, ...(text === undefined ? {} : { text }) });
+      }
+      return result;
+    }),
+
+    preview: (input: Preview): Promise<DurableResult<DirectFileDeliverySnapshot>> => attempt(async () => makePreview(await context(input), input)),
+
+    publish: (input: Publication, current: Current): Promise<DurableResult<{ id: string; files: readonly string[] }>> => attempt(async () => {
+      active(current);
+      const ctx = await context(input);
+      const preview = await makePreview(ctx, input);
+      requireFileCondition(isAddress(input.approval.id) && isDigest(input.contractSha256) && isDigest(input.reportSha256)
+        && stable(preview) === stable(input.snapshot) && directFileDeliveryDigest(ctx.deliveryId, input.contractSha256, input.reportSha256, preview) === input.approval.digest,
+      "delivery-publish-approval-drift", "交付批准须对应同一契约、验收报告和候选文件。");
+      const files = new Map(input.candidate.files.map(file => [file.path, file]));
+      return exclusive(ctx.projectRoot, () => publishDirectFiles({ projectRoot: ctx.projectRoot, journalRoot: ctx.publications,
+        approvalId: input.approval.id, approvalDigest: input.approval.digest, changes: preview.changes,
+        readAfter: async (file: string) => {
+          const entry = files.get(file);
+          requireFileCondition(entry, "delivery-candidate-file-missing", `候选文件原件缺失：${file}`);
+          return readBlob(ctx, entry);
+        }, current }));
+    }),
+  };
+}

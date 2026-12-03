@@ -265,7 +265,7 @@ test("fixed 视图：`builtInRoleMatrixSummaryOf` legacy 同引用、fixed 独�
 
 // —————————————————————— 接口评审拒绝项 / 工具闭集 ——————————————————————
 
-test("G-IR 拒绝发布工具，幕僚启动 v1.1 仅增加一项", () => {
+test("发布仍由应用执行，登记启动和契约提交工具", () => {
   const sources = [
     join(REPO_ROOT, "src", "model", "role.ts"),
     join(REPO_ROOT, "src", "common", "门禁引擎", "governance-roles.ts"),
@@ -276,8 +276,9 @@ test("G-IR 拒绝发布工具，幕僚启动 v1.1 仅增加一项", () => {
     const source = readFileSync(file, "utf8");
     assert.doesNotMatch(source, /requestReleaseMerge|request_release_merge/, `${file} 不得出现 requestReleaseMerge`);
   }
-  assert.equal(ROLE_TOOL_CATALOG.length, 15);
+  assert.equal(ROLE_TOOL_CATALOG.length, 16);
   assert.equal(ROLE_TOOL_CATALOG[14]?.id, "requestWorkflowStart");
+  assert.equal(ROLE_TOOL_CATALOG[15]?.id, "submitExecutionContract");
   assert.equal(ROLE_TOOL_CATALOG.some((entry) => /release/i.test(entry.id) || /release/i.test(entry.name)), false);
 });
 

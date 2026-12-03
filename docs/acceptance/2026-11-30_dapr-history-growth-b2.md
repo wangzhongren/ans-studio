@@ -1,0 +1,21 @@
+# Dapr 历史膨胀与读取失败 · B2 独立验收
+
+2026-11-30。ANS 独立验收。生产候选 `c6c8c0d12d147e639858d02bc4b7d8fdae02133d`，树 `fd64988fa7388da02cbed95661647f3f4ff165fc`。测试提交 `1f3d7f24d8bb0800480353a977007e8c473aa435`，树 `6545b5bacff97f178eaa73f866441441ab3a735d`，只变一份原生夹具。基线 `8d2bff4a0926a80b98c2db285ccfb141358bb2cd`。独立核对写集和 `git diff --check`。[B1](2026-11-30_dapr-history-growth-b1.md) [客户确认](../communication/2026-11-30_dapr-history-growth.md) [调度](../scheduling/2026-11-30_dapr-history-growth-task-plan.md)
+
+## 结论
+
+Dapr 长历史读取和已确认唤醒重复投递两项修复通过独立验收。Windows x64 的内置运行时可读回原历史并恢复同一实例。原肉鸽已通过原 V5 审批并继续取证，当前卡在业务证据不足，仍未开始 A12b、合并或送达。四份原执行回执完整，无新增游戏测试。
+
+| 检查 | 实际结果 |
+| --- | --- |
+| H1 边界与完整读 | 在隔离副本用真实官方 Dapr 1.19.1 验证旧终态 17,714 行可读，恢复执行在 32,765 历史加四个查询键时因 32,769 个绑定变量超限读取失败。修复版每批最多 900 键，加一个 TTL 参数，在同一只读事务合并。用实际改版二进制和原 SDK 同读执行状态及整段历史，取得全部 32,765 事件。API 的解码序列摘要 `b30a765e6596c5af420f3b377bfc4d1f3b00e519888319a1bcf580d2615ad5ec` 与原始数据逐事件解码一致。组件 3/3 核并发写入及过期截点、后批报错与后批取消，不把部分结果报作成功。 |
+| H2 历史保真 | 独立用只读 SQLite 对照原生读取前后隔离副本，按键和值合算 32,765 行 SHA-256 均为 `fe5394e83f7bb08b7d6f89785f7c9f65e7ffa4360737e01dbb9ee7b7154ee33b`。原 17,714 行终态 SHA-256 `79ab9d55df93a859efb476bf94028f37d8f6c74018b411be000f03f3a3e0e4d1` 保持。复算基线 6,860 条唤醒、42 个业务键，最频繁的一键有 1,997 条持久唤醒记录。实盘恢复后同一引擎执行追加到 32,824 行，前 32,765 行的键和值摘要仍相同。 |
+| H3 已确认不重送 | 精确原生测试中三个已获 ACK 的事实仍待业务消费，含两个实例。重开 Dapr 后连续观察 16.416 秒，三个键的持久唤醒数量维持 1、2、1。后续有效请求、绑定和评审各投递一次，真实引擎完成，旧阶段事实无作用。实盘原 140、166、184 的历史尝试 2003、532、349 均未新增。较基线新增 12 条唤醒，全属不同键，206 和 209 各一次。 |
+| H4 不确定送达与重启 | 原生分别注入实际发出前失败、Dapr 已接收但 ACK 丢失和最终确定 ACK，应用观察为三次尝试、Dapr 仅留下两条唤醒，后续业务归约只生效一次。独立复跑账本 5/5，覆盖认领持久后重开、旧认领迟到、较长离线到恢复、跨执行拒绝、超 100 条旧记录不挤占有效实例。已知 ACK 停止重发，未知结果按持久退避保持可达，退避上限为 300 秒。 |
+| H5 真实原项目 | 原业务 `dw-addb9d624d5ac97dabb8e7fadde594322f7d` 的恢复执行 `dw-recovery-457fec9d47af5bbb2f285867114d9f9b7b774a73` 恢复健康，沿原 A11 `implement` entry 14、attempt 2。04:04:36.330 UTC 的原 V5 批准及签发状态实际生效，物理文件 SHA-256 为已授权的 `074fa2f7a9baefb6ac20e53a5a8c8a04482b2247420e95504e7a135d0a512833`。事实 204–207 记录格式退回、原角色补交及登记，208 送原运营。04:07:34 UTC 的事实 209 确认待证据 AC-1 至 AC-11、AC-13、AC-15 至 AC-17，共 15 个编号。事实 207 保留 AC-12 两件文件和 AC-14 候选提交证据。事实 126–129 的原键、摘要、退出及归属逐项保持，实盘角色日志未见新增前后台命令，执行事实总数四。业务候选、主干未变，无 A12b、合并、送达单或 ACK。 |
+
+## 构建及验证证据
+
+- 组件固定官方 Dapr v1.19.1 源提交 `cfb5ee090dda7cfc26145c7703605d831350aa2a`，Go 1.26.10。Windows x64 实测版本 `1.19.1-ans.sqlite-batch.1`，`daprd` SHA-256 `385f39bcb5d553673c2cfe6741943132e588a8c7b77de15b1f9a975787621a4b`，官方 Scheduler `ac5a2fb1fc82fbca3063e1e3cc8442f3a74554da5cd0d7e4208323b73d41d9f4`，内置清单 `07f6dca670a1c2e8896f5345356290f1e59caa1823c772320b73d05b3519db27`。桌面包内运行时实测，宿主使用 16 MiB 消息配置承载现场历史。macOS 未进行原生验证。[运行时清单](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/release-output/dapr-assets/win-x64/dapr-runtime/manifest.json>) [长历史读取](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/release-output/dapr-history-repair/native-read-packaged.jsonl>) [真实读测试](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/release-output/dapr-history-repair/native-read-probe.mjs>)
+- 最终原生出箱用例 1/1，36.945 秒。第 132 行含 ACK、两次原生进程、安静观察窗口、失联及继续归约。运行前后生产和夹具摘要相同，二进制、补丁和清单经独立复算。TAP SHA-256 `d58a1333efecdd6e0b11d2b86c667cebeb018d65b3f926b4239e99d308c496aa`。[最终出箱 TAP](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/release-output/dapr-history-repair/drh-t-native-nUt7CB/native-drh-transport.tap>) [原生运行元数据](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/release-output/dapr-history-repair/drh-t-native-nUt7CB/native-drh-transport.json>)
+- 精确内置宿主原生 4/4，组件 3/3。独立出箱与现有账本 5/5。干净导出装配复测 101 通过、0 失败、3 项原生测试跳过，基线 101 通过、0 失败、2 项跳过。最初共享工作树的 CLI 失败在干净候选没有复现。已跳过的宿主范围有上述原生运行补证。[内置宿主](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/release-output/dapr-history-repair/dapr-host-packaged.tap>) [组件测试](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/release-output/dapr-history-repair/go-sqlite-probes.txt>) [干净候选装配](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/release-output/dapr-history-repair/assembly-regression-clean-candidate.txt>) [装配基线](<C:/Users/51054/.codex/worktrees/a6-multiple-questions/ans-studio-durable/release-output/dapr-history-repair/assembly-regression-baseline.txt>)

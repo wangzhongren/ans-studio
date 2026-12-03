@@ -1809,6 +1809,7 @@ export function buildReadonlyGitBody(match: ReadonlyGitMatch): string[] {
 
 /** 固定路径任务分支前缀（v1.3 §6.1：`ans/task/<workflowId>`；与编排 `taskBranchName` 同一冻结命名）。 */
 export const TASK_GIT_BRANCH_PREFIX = "ans/task/";
+const EXECUTION_CONTRACT_WORKTREE_BRANCH = /^ans\/contract-worker\/[0-9a-f]{64}$/;
 
 /**
  * 任务级 Git 写事实（应用注入；A 路径 = 团队计划 `roleRows[].writesets` ∩ 模块属主，
@@ -1817,8 +1818,10 @@ export const TASK_GIT_BRANCH_PREFIX = "ans/task/";
 export interface TaskGitScope {
   readonly taskId: string;
   readonly workflowId: string;
-  /** 必须恰为 `ans/task/<workflowId>`（非任务分支 ⇒ 拒）。 */
+  /** 常规任务分支，或由真实工作区租约绑定的执行契约 Worker 分支。 */
   readonly branch: string;
+  /** 仅宿主验证独立工作区租约后设置。 */
+  readonly executionContractWorktree?: true;
   /** 字面文件路径或以 `/` 结尾的目录范围；空/非法/含治理写区 ⇒ scope 非法（fail-closed）。 */
   readonly paths: readonly string[];
 }
@@ -1934,7 +1937,11 @@ export function taskGitScopeError(facts: unknown): string | undefined {
     return TASK_GIT_CODES.scopeInvalid;
   }
   if (typeof f.workflowId !== "string" || !TASK_GIT_WORKFLOW_ID_RE.test(f.workflowId)) return TASK_GIT_CODES.scopeInvalid;
-  if (typeof f.branch !== "string" || f.branch !== `${TASK_GIT_BRANCH_PREFIX}${f.workflowId}`) return TASK_GIT_CODES.scopeInvalid;
+  if (typeof f.branch !== "string") return TASK_GIT_CODES.scopeInvalid;
+  const validBranch = f.executionContractWorktree === true
+    ? EXECUTION_CONTRACT_WORKTREE_BRANCH.test(f.branch)
+    : f.executionContractWorktree === undefined && f.branch === `${TASK_GIT_BRANCH_PREFIX}${f.workflowId}`;
+  if (!validBranch) return TASK_GIT_CODES.scopeInvalid;
   if (!Array.isArray(f.paths) || f.paths.length === 0 || f.paths.length > 512) return TASK_GIT_CODES.scopeInvalid;
   const seen = new Set<string>();
   for (const value of f.paths) {

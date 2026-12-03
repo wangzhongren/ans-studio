@@ -11,10 +11,10 @@ import {
   type ActiveRoleEvidence,
 } from "../../src/model/trunk.ts";
 import {
-  isChiefDecisionExecutionContext, isJudgeD3Resolution, requestResolvedD3DecisionId, RUN_CHANGE_MODES,
+  governanceCardGroup, GOVERNANCE_APP_OWNED_CARD_KINDS, isChiefDecisionExecutionContext, isJudgeD3Resolution, requestResolvedD3DecisionId, RUN_CHANGE_MODES,
   type ActivateRoleDocumentsInput, type ChiefDecisionExecutionContext, type CloseCreatedTaskInput,
   type CompleteTeamPlanInput, type DecidePendingRequestInput, type DirectSubmitVersionChangeInput,
-  type GovernanceJudgeAudit, type SelectRunChangeInput, type SubmitVersionChangeFn,
+  type GovernanceJudgeAudit, type SelectRunChangeInput, type SubmitExecutionContractInput, type SubmitVersionChangeFn,
   type TaskStateEvent,
 } from "../../src/model/runtime.ts";
 import {
@@ -33,7 +33,7 @@ const delegated: DirectActionSource = { kind: "chief-delegated", actorRoleId: "c
 type Assert<T extends true> = T;
 type NoActor<T> = "actorRoleId" extends keyof T ? false : "source" extends keyof T ? false : true;
 type ScopeOnly = Assert<NoActor<SelectRunChangeInput> & NoActor<CompleteTeamPlanInput>
-  & NoActor<ActivateRoleDocumentsInput> & NoActor<CloseCreatedTaskInput> & NoActor<DecidePendingRequestInput>>;
+  & NoActor<ActivateRoleDocumentsInput> & NoActor<CloseCreatedTaskInput> & NoActor<DecidePendingRequestInput> & NoActor<SubmitExecutionContractInput>>;
 void (0 as unknown as ScopeOnly);
 // @ts-expect-error The new direct path must carry the expected original hash for each target.
 const missingOriginalHash: DirectSubmitVersionChangeInput["targets"][number] = { kind: "contract", path: "a.md", action: "add" };
@@ -142,6 +142,22 @@ test("bounded real-chief decision context has no production writer or alternate 
   assert.equal(isChiefDecisionExecutionContext({ ...context, tools: ["decide_pending_request", "write"] }), false);
   assert.equal(isChiefDecisionExecutionContext({ ...context, limits: { ...context.limits, maxAttempts: Infinity } }), false);
   assert.equal(isChiefDecisionExecutionContext({ ...context, request: { ...context.request, delegationRevision: -1 } }), false);
+});
+
+test("execution contract decision requires an application-owned, single-choice binding with the exact actions", () => {
+  assert.ok(GOVERNANCE_APP_OWNED_CARD_KINDS.includes("execution-contract"));
+  assert.equal(governanceCardGroup("execution-contract"), undefined);
+  const request = { requestId: "req-contract", baseDigest: digest, delegationRevision: 2, originRoleId: "chief",
+    cardKind: "execution-contract" as const, question: "Approve the current exact contract?", evidenceRefs: [ref],
+    options: ["approve-execution-contract", "revise-execution-contract", "reject-execution-contract"]
+      .map(id => ({ id, label: id })), durableWorkflow: { generation: 1, multiple: false } };
+  const context: ChiefDecisionExecutionContext = { roleId: "chief", executionId: "bounded-contract", mode: "bounded-decision",
+    productionWriteAuthority: false, tools: ["decide_pending_request"], limits: { maxTurns: 1, timeoutMs: 1000, maxAttempts: 1 }, request };
+  assert.equal(isChiefDecisionExecutionContext(context), true);
+  assert.equal(isChiefDecisionExecutionContext({ ...context, request: { ...request, durableWorkflow: undefined } }), false);
+  assert.equal(isChiefDecisionExecutionContext({ ...context, request: { ...request, evidenceRefs: [] } }), false);
+  assert.equal(isChiefDecisionExecutionContext({ ...context, request: { ...request, durableWorkflow: { ...request.durableWorkflow, multiple: true } } }), false);
+  assert.equal(isChiefDecisionExecutionContext({ ...context, request: { ...request, options: [{ id: "approve", label: "Approve" }, ...request.options.slice(1)] } }), false);
 });
 
 test("existing submit function remains callable and all three explicit run choices remain distinct", async () => {

@@ -1,0 +1,219 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { CircleCheck, RefreshCw } from "lucide-react";
+import { useT, type MessageKey } from "@/i18n";
+import {
+  getDesktopBridge,
+  type DirectDeliveryApproval,
+  type DirectDeliveryResult,
+  type DirectDeliveryView,
+} from "@/lib/platform";
+
+const approvalLabels = {
+  contract: "ui.directDelivery.contract",
+  delivery: "ui.directDelivery.delivery",
+  issue: "ui.directDelivery.issue",
+} satisfies Record<DirectDeliveryApproval["kind"], MessageKey>;
+
+const jobLabels = {
+  queued: "ui.directDelivery.queued",
+  active: "ui.directDelivery.active",
+  done: "ui.directDelivery.done",
+  attention: "ui.directDelivery.attention",
+} satisfies Record<DirectDeliveryView["jobs"][number]["status"], MessageKey>;
+
+function ApprovalCard({ approval, enabled, submit }: {
+  approval: DirectDeliveryApproval;
+  enabled: boolean;
+  submit: (option: string, detail: string) => void;
+}) {
+  const t = useT();
+  const [choice, setChoice] = useState("");
+  const [detail, setDetail] = useState("");
+  const reply = approval.options.find((option) => option.id === "reply");
+  const selected = approval.options.find((option) => option.id === choice) ?? (detail.trim() ? reply : undefined);
+
+  const decide = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (enabled && selected && (!selected.requiresDetail || detail.trim())) submit(selected.id, detail.trim());
+  };
+
+  return (
+    <form className="task-card direct-delivery-approval" onSubmit={decide}>
+      <h4 className="direct-delivery-heading">{t(approvalLabels[approval.kind])}</h4>
+      <p className="direct-delivery-body">{approval.summary}</p>
+      {approval.details ? <pre className="direct-delivery-body direct-delivery-preview">{approval.details}</pre> : null}
+      <fieldset className="direct-delivery-options" disabled={!enabled} aria-label={t(approvalLabels[approval.kind])}>
+        {approval.options.map((option) => (
+          <label className={"direct-delivery-option" + (option.id === choice ? " is-selected" : "")} key={option.id}>
+            <input type="radio" name={`delivery-${approval.id}`} value={option.id}
+              checked={option.id === choice} onChange={() => setChoice(option.id)} />
+            {option.label}
+          </label>
+        ))}
+        <label className="direct-delivery-detail">
+          {reply && !choice ? reply.label : t("ui.directDelivery.detail")}
+          <textarea rows={2} value={detail} required={selected?.requiresDetail === true}
+            onChange={(event) => setDetail(event.target.value)} />
+        </label>
+        <div className="task-actions">
+          <button type="submit" disabled={!selected || (selected.requiresDetail === true && !detail.trim())}>
+            {t("ui.directDelivery.confirm")}
+          </button>
+        </div>
+      </fieldset>
+    </form>
+  );
+}
+
+export function DirectDeliveryPanel({ projectRoot }: { projectRoot: string }) {
+  const t = useT();
+  const bridge = getDesktopBridge();
+  const [delivery, setDelivery] = useState<DirectDeliveryView | null>();
+  const [readError, setReadError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const active = useRef({ version: 0, reading: false, writing: false });
+
+  const refresh = useCallback(async () => {
+    const operation = active.current;
+    if (!bridge?.directDeliveryRead || operation.reading || operation.writing) return;
+    operation.reading = true;
+    const version = ++operation.version;
+    try {
+      const result = await bridge.directDeliveryRead({ projectRoot });
+      if (version !== operation.version) return;
+      if (result.ok) {
+        setDelivery(result.value);
+        setReadError("");
+      } else setReadError(result.message);
+    } catch (error) {
+      if (version === operation.version) setReadError(String(error));
+    } finally {
+      operation.reading = false;
+    }
+  }, [bridge, projectRoot]);
+
+  useEffect(() => {
+    if (!bridge?.directDeliveryRead) return;
+    const operation = active.current;
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 2000);
+    return () => {
+      window.clearInterval(timer);
+      operation.version++;
+    };
+  }, [bridge, refresh]);
+
+  const act = async (run: () => Promise<DirectDeliveryResult>) => {
+    const operation = active.current;
+    if (operation.writing) return;
+    operation.writing = true;
+    const version = ++operation.version;
+    setBusy(true);
+    setActionError("");
+    try {
+      const result = await run();
+      if (version !== operation.version) return;
+      if (result.ok) {
+        setDelivery(result.value);
+        setReadError("");
+      } else setActionError(result.message);
+    } catch (error) {
+      if (version === operation.version) setActionError(String(error));
+    } finally {
+      operation.writing = false;
+      if (version === operation.version) {
+        setBusy(false);
+        void refresh();
+      }
+    }
+  };
+
+  const approval = delivery?.approval;
+  const decide = (option: string, detail: string) => {
+    if (!delivery || !approval || !bridge?.directDeliveryDecide) return;
+    const decideDelivery = bridge.directDeliveryDecide;
+    void act(() => decideDelivery({ projectRoot, deliveryId: delivery.id, approvalId: approval.id,
+      option, ...(detail ? { detail } : {}) }));
+  };
+  const retry = (jobId: string) => {
+    const retryDelivery = bridge?.directDeliveryRetry;
+    if (retryDelivery) void act(() => retryDelivery({ projectRoot, jobId }));
+  };
+  const roleLabel = (role: string) => {
+    if (role === "规划") return t("ui.directDelivery.planning");
+    if (role === "执行") return t("ui.directDelivery.execution");
+    if (role === "验收") return t("ui.directDelivery.acceptance");
+    return role;
+  };
+
+  return (
+    <section className="direct-delivery" aria-label={t("ui.directDelivery.title")}>
+      <div className="tc-tools">
+        <h3 className="tc-title direct-delivery-heading">{t("ui.directDelivery.title")}</h3>
+        {bridge?.directDeliveryRead ? (
+          <button type="button" className="tc-refresh" onClick={() => void refresh()} disabled={busy}>
+            <RefreshCw size={12} strokeWidth={1.5} aria-hidden="true" />
+            {t("ui.taskCenter.refresh")}
+          </button>
+        ) : null}
+      </div>
+      {!bridge?.directDeliveryRead ? <p className="tc-empty">{t("ui.directDelivery.unavailable")}</p> : null}
+      {readError ? <p className="tc-error" role="alert">{readError}</p> : null}
+      {actionError ? <p className="tc-error" role="alert">{actionError}</p> : null}
+      {delivery === null ? <p className="tc-empty">{t("ui.directDelivery.empty")}</p> : null}
+      {delivery ? (
+        <>
+          <details className="task-card direct-delivery-disclosure">
+            <summary>{t("ui.directDelivery.requirement")}</summary>
+            <p className="direct-delivery-body">{delivery.requirement}</p>
+          </details>
+          {delivery.summary && !delivery.receipt ? <p className="direct-delivery-body" role="status">{delivery.summary}</p> : null}
+          {approval ? <ApprovalCard key={approval.id} approval={approval} enabled={!!bridge?.directDeliveryDecide && !busy} submit={decide} /> : null}
+          {delivery.receipt ? (
+            <section className="task-card direct-delivery-receipt" aria-label={t("ui.directDelivery.receipt")}>
+              <h4 className="direct-delivery-heading"><CircleCheck size={16} strokeWidth={1.7} aria-hidden="true" />{t("ui.directDelivery.receipt")}</h4>
+              <p className="direct-delivery-body" role="status">{delivery.receipt.summary}</p>
+              <p className="direct-delivery-candidate-label">{t("ui.directDelivery.candidateDigest")}</p>
+              <code className="direct-delivery-body direct-delivery-digest">{delivery.receipt.digest}</code>
+              {delivery.receipt.files?.length ? (
+                <details className="direct-delivery-disclosure">
+                  <summary>{t("ui.directDelivery.filesWritten")}</summary>
+                  <ul>{delivery.receipt.files.map((file) => <li key={file}><code>{file}</code></li>)}</ul>
+                </details>
+              ) : null}
+            </section>
+          ) : null}
+          {delivery.lastDecision ? (
+            <section className="task-card" aria-label={t("ui.directDelivery.latestDecision")}>
+              <div className="task-head">
+                <h4 className="direct-delivery-heading">{t("ui.directDelivery.latestDecision")}</h4>
+                <span className="task-target">{t(delivery.lastDecision.actor === "delegated"
+                  ? "ui.directDelivery.decisionSource.delegated" : "ui.directDelivery.decisionSource.customer")}</span>
+              </div>
+              <p className="task-text">{delivery.lastDecision.label}</p>
+              {delivery.lastDecision.detail ? <p className="direct-delivery-body">{delivery.lastDecision.detail}</p> : null}
+            </section>
+          ) : null}
+          <ul className="task-list">
+            {delivery.jobs.map((job) => (
+              <li className={`task-card is-${job.status}`} key={job.id} data-delivery-job={job.id}>
+                <div className="task-head">
+                  <span className="task-status">{t(jobLabels[job.status])}</span>
+                  <span className="task-target">{roleLabel(job.role)}</span>
+                </div>
+                <p className="task-text">{job.title}</p>
+                {job.detail ? <p className="direct-delivery-body">{job.detail}</p> : null}
+                {!approval && job.status === "attention" && job.retryable && bridge?.directDeliveryRetry ? (
+                  <div className="task-actions">
+                    <button type="button" disabled={busy} onClick={() => retry(job.id)}>{t("ui.directDelivery.retry")}</button>
+                  </div>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : null}
+    </section>
+  );
+}

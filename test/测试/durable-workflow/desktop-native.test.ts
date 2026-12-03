@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rmdir, symlink, unlink } from "node:fs/promises";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { DaprWorkflowClient } from "@dapr/dapr";
 import { MERGE_MAIN_OPTION_IDS } from "../../../app/desktop/customer-input.ts";
 import { readTaskState } from "../../../src/common/编排/task-state.ts";
-import { analysis, app, daprdListener, fix, fixture, git, modelFixture, operatorReport, resourceRoot, sqliteSnapshot,
+import { analysis, app, businessDb, daprdListener, fix, fixture, git, modelFixture, operatorReport, resourceRoot, sqliteSnapshot,
   successful, target, until, unwrap, write, type Log } from "./fixture.ts";
 
 const windowsDapr = {
@@ -340,4 +344,148 @@ test("Native Desktop blocks unsupported repo-local Git config before any instanc
   assert.equal(git(f.root, "rev-parse", "main"), f.baselineOid);
   assert.equal(git(f.root, "branch", "--format=%(refname:short)"), "main");
   log("git-protection-blocked", { result, view, baselineOid: f.baselineOid, tasks: tasks.records.size });
+});
+
+test("Native Windows Dapr keeps acknowledged outbox facts pending without resending them", windowsDapr, async t => {
+  const f = await fixture({ installLegacyPathB: false, nativeProjectSelection: true });
+  const other = await fixture({ installLegacyPathB: false, nativeProjectSelection: true });
+  const log: Log = (event, value) => t.diagnostic(JSON.stringify({ at: new Date().toISOString(), event, value }));
+  const model = modelFixture(async () => assert.fail("The read-only outbox scenario must not launch a model or test command."), log);
+  // Supply controlled business facts through the store while the real desktop controller keeps reconciling.
+  const open = () => app(f, model, log, { pauseProjection: () => true });
+  let handle = await open();
+  let store = await handle.durable.store();
+  const seen: { instanceId: string; key: string; result: "before-rpc-failure" | "lost-ack" | "ack"; at: number }[] = [];
+  const accepted = "native-drh-accepted";
+  const ambiguous = "native-drh-ambiguous";
+  const second = "native-drh-second-instance";
+  const raiseEvent = DaprWorkflowClient.prototype.raiseEvent;
+  DaprWorkflowClient.prototype.raiseEvent = async function (instanceId, eventName, payload, signal) {
+    if (!payload || typeof payload !== "object" || !("key" in payload) || typeof payload.key !== "string" || !payload.key.startsWith("native-drh-")) {
+      return raiseEvent.call(this, instanceId, eventName, payload, signal);
+    }
+    const key = payload.key;
+    const attempt = seen.filter(item => item.key === key).length + 1;
+    const at = Date.now();
+    if (key === ambiguous && attempt === 1) {
+      seen.push({ instanceId, key, result: "before-rpc-failure", at });
+      throw new Error("Isolated test lost connectivity before sending this wake.");
+    }
+    await raiseEvent.call(this, instanceId, eventName, payload, signal);
+    if (key === ambiguous && attempt === 2) {
+      seen.push({ instanceId, key, result: "lost-ack", at });
+      throw new Error("Isolated test discarded the successful native Dapr acknowledgement.");
+    }
+    seen.push({ instanceId, key, result: "ack", at });
+  };
+  t.after(async () => {
+    try { await handle.close(); }
+    finally { DaprWorkflowClient.prototype.raiseEvent = raiseEvent; }
+  });
+
+  const main = unwrap(await store.start({ projectRoot: f.root, definitionId: "read-only-example", requestId: "native-drh-main" })).ref;
+  const sibling = unwrap(await store.start({ projectRoot: other.root, definitionId: "read-only-example", requestId: "native-drh-sibling" })).ref;
+  const address = { stepId: "inspect", attempt: 1 } as const;
+  const binding = (taskId: string) => ({ stage: "readonly" as const, stageAttempt: 1, executionAttempt: 1, parentTaskId: "parent", taskId, roleId: "module-owner" });
+  const submitReport = async (ref: typeof main, key: string) => {
+    const evidence = unwrap(store.storeEvidence(ref, { report: key }));
+    return unwrap(await store.submit(ref, { ...address, kind: "task-report", source: "host", key, task: binding(key), evidence }));
+  };
+  const row = (ref: typeof main, key: string) => businessDb(f, db => db.prepare(
+    "SELECT o.phase,o.attempts,o.next_at,f.state FROM outbox o JOIN fact f USING(instance_id,business_key) WHERE o.instance_id=? AND o.business_key=?",
+  ).get(ref.instanceId, key));
+  const history = (ref: typeof main, key: string) => {
+    const db = new DatabaseSync(path.join(f.userDataRoot, "dapr", "workflow.db"), { readOnly: true });
+    try {
+      db.exec("PRAGMA busy_timeout = 2000");
+      const marker = Buffer.from(JSON.stringify({ key }).slice(1, -1));
+      return db.prepare("SELECT key,value FROM state WHERE key GLOB ? ORDER BY key").all(`*||${ref.instanceId}||history-*`)
+        .flatMap(item => {
+          const bytes = Buffer.from(String(item.value), "base64");
+          return bytes.includes(marker) ? [{ key: item.key, sha256: createHash("sha256").update(bytes).digest("hex") }] : [];
+        });
+    } finally { db.close(); }
+  };
+  assert.equal((await submitReport(main, accepted)).state, "pending");
+  assert.equal((await submitReport(main, ambiguous)).state, "pending");
+  assert.equal((await submitReport(sibling, second)).state, "pending");
+  for (const [ref, key] of [[main, accepted], [main, ambiguous], [sibling, second]] as const) {
+    assert.equal(row(ref, key)?.phase, "pending");
+    assert.equal(row(ref, key)?.attempts, 0);
+  }
+  handle.durable.activate();
+  const unknown = new Map<number, { nextAt: number; observedAt: number }>();
+  const settled = await until("real Dapr acknowledgements with all three unbound business facts still pending", async () => {
+    const retry = row(main, ambiguous);
+    if (retry?.phase === "unknown" && retry.state === "pending" && !unknown.has(Number(retry.attempts))) {
+      unknown.set(Number(retry.attempts), { nextAt: Number(retry.next_at), observedAt: Date.now() });
+    }
+    const rows = [row(main, accepted), retry, row(sibling, second)];
+    if (rows.every(item => item?.phase === "accepted" && item.state === "pending")) return rows;
+  }, model.errors);
+  const sent = (key: string) => seen.filter(item => item.key === key).map(item => item.result);
+  assert.deepEqual(sent(accepted), ["ack"]);
+  assert.deepEqual(sent(ambiguous), ["before-rpc-failure", "lost-ack", "ack"]);
+  assert.deepEqual(sent(second), ["ack"]);
+  assert.deepEqual([...unknown.keys()], [1, 2]);
+  const retries = seen.filter(item => item.key === ambiguous);
+  assert.ok(retries[1]!.at - retries[0]!.at >= 500 && retries[2]!.at - retries[1]!.at >= 1_000);
+  assert.ok(seen.findIndex(item => item.key === second) < seen.findLastIndex(item => item.key === ambiguous));
+  assert.deepEqual(settled.map(item => item?.attempts), [1, 3, 1]);
+  const oldEvents = await until("the local SQLite history contains only the acknowledged network deliveries", async () => {
+    const records = [history(main, accepted), history(main, ambiguous), history(sibling, second)];
+    if (records.map(item => item.length).join(",") === "1,2,1") return records;
+  }, model.errors);
+  const before = await daprdListener(f);
+  assert.ok(before);
+  await handle.close();
+  handle = await open();
+  store = await handle.durable.store();
+  const after = await until("reopened Desktop/Dapr on the same SQLite ledgers", async () => {
+    if (store.lookup(main)?.engine !== "healthy" || store.lookup(sibling)?.engine !== "healthy") return;
+    return daprdListener(f);
+  }, model.errors);
+  assert.notEqual(after.pid, before.pid);
+  const from = Date.now();
+  for (let probe = 0; probe < 9; probe++) {
+    await delay(1_800);
+    await store.reconcile();
+    assert.deepEqual([row(main, accepted), row(main, ambiguous), row(sibling, second)], settled);
+    assert.deepEqual([history(main, accepted), history(main, ambiguous), history(sibling, second)], oldEvents);
+  }
+  const quietMs = Date.now() - from;
+  assert.ok(quietMs >= 15_000);
+  assert.equal(seen.length, 5);
+
+  // Let the existing workflow timer finish so it cannot consume the new fact before its own wake.
+  await until("the inspector's native timer activity is already recorded", async () => businessDb(f, db => db.prepare(
+    "SELECT 1 FROM activity WHERE instance_id=? AND business_key='timer:0'",
+  ).get(main.instanceId)), model.errors);
+  const stage = "native-drh-stage-request";
+  const dispatch = { text: "Read the already captured isolated report." };
+  unwrap(await store.submit(main, { ...address, kind: "stage-request", source: "chief", key: stage, sourceTaskId: "customer",
+    requestDigest: createHash("sha256").update(dispatch.text).digest("hex"), dispatch }));
+  const state = (ref: typeof main, key: string) => store.listFacts(ref).find(item => item.fact.key === key)?.receipt.state;
+  await until("a new wake is consumed independently of old accepted rows", async () =>
+    state(main, stage) === "consumed" && history(main, stage).length === 1 || undefined, model.errors);
+  assert.deepEqual(sent(stage), ["ack"]);
+  unwrap(await store.submit(main, { ...address, kind: "task-bound", source: "host", key: "native-drh-bind", task: binding(accepted) }));
+  await until("the original accepted report advances the same instance", async () => store.lookup(main)?.stepId === "review" || undefined, model.errors);
+  assert.equal(state(main, accepted), "consumed");
+  assert.equal((await submitReport(main, accepted)).state, "consumed");
+  assert.equal((await submitReport(main, "native-drh-old-address")).state, "ignored");
+  await until("the review entry's first native activity has already waited for a decision", async () => businessDb(f, db => db.prepare(
+    "SELECT 1 FROM activity WHERE instance_id=? AND business_key='apply:1:0' AND json_extract(data,'$.entry')=1",
+  ).get(main.instanceId)), model.errors);
+  const review = "native-drh-review";
+  unwrap(await store.submit(main, { kind: "readonly-review", source: "convener", key: review, stepId: "review", attempt: 1,
+    reportKey: accepted, outcome: "accepted" }));
+  await until("the new review completes the same actual execution", async () =>
+    store.lookup(main)?.status === "completed" && history(main, review).length === 1 || undefined, model.errors);
+  assert.deepEqual(sent("native-drh-old-address"), []);
+  assert.deepEqual([history(main, accepted), history(main, ambiguous), history(sibling, second)], oldEvents);
+  assert.equal(store.lookup(sibling)?.status, "waiting");
+  assert.equal(git(f.root, "rev-parse", "HEAD"), f.baselineOid);
+  log("native-dapr-outbox-transport-restart-and-business-progress", { main, sibling, before, after, quietMs, settled,
+    unknown: [...unknown], oldEvents, newEvents: [history(main, stage), history(main, review)], seen });
 });

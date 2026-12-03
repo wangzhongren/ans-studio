@@ -31,9 +31,10 @@ import type { RuntimeKind } from "../../../../src/common/shared/runtime-shared.t
 import { isRuntimeKind } from "../../runtime-config.ts";
 import type { DurableEvidenceRef, DurableProjection, DurableReleaseRequest, DurableReleaseSnapshot } from "../../../../src/model/durable-workflow.ts";
 import type { FixedReleaseTriggerStage } from "../../workflow.ts";
-import { buildMergeMainCardRequest, durableDecisionProvenance, mergeMainCardRequestId, toMergeMainCardDecision } from "../../customer-input.ts";
+import { buildMergeMainCardRequest, customerAcceptedMissingEvidenceText, durableDecisionProvenance, mergeMainCardRequestId, toMergeMainCardDecision } from "../../customer-input.ts";
 import { createDesktopReleaseGitPort, mergeDurableMain, previewDurableMerge, verifyDurableMerge } from "../git-ports.ts";
 import { durableHash } from "../../durable-workflow.ts";
+import { graphImplementationTip } from "../../durable-workflow-a.ts";
 import { emitDeliveryNote } from "../shared/notifier.ts";
 import { chiefTaskRoleIdOf, handbackOwnerRoleId } from "../shared/roles.ts";
 import type { FixedWorkflowPorts, FixedWorkflowRefs } from "./route.ts";
@@ -196,9 +197,8 @@ export class FixedWorkflowRelease {
     const { projectRoot, baseline, implementation, ref } = projection;
     if (!baseline || !implementation) return { ok: false, code: "release-workflow-not-ready", message: "Release prerequisites are missing." };
     const store = await this.deps.durableWorkflow!.store();
-    const latest = store.listEffects(ref, "task-commit").filter(effect =>
-      effect.state === "succeeded" && effect.intent.task?.taskId === implementation.task.taskId).at(-1);
-    const expectedTip = latest?.result?.result?.oid;
+    const expectedTip = projection.executionContract ? graphImplementationTip(store, projection) : store.listEffects(ref, "task-commit")
+      .filter(effect => effect.state === "succeeded" && effect.intent.task?.taskId === implementation.task.taskId).at(-1)?.result?.result?.oid;
     const report = store.getEvidence(ref, implementation.operatorReport) as { artifacts?: DurableEvidenceRef[] } | undefined;
     if (typeof expectedTip !== "string" || !report) {
       return { ok: false, code: "release-evidence-missing", message: "The actual implementation commit and operator report must be available." };
@@ -218,6 +218,7 @@ export class FixedWorkflowRelease {
       operatorReportArtifacts.push(current.value);
     }
     let acceptanceArchive: DurableEvidenceRef | undefined;
+    let acceptedMissingEvidence: DurableReleaseSnapshot["acceptedMissingEvidence"];
     if (projection.action === "customer-publish") {
       const archived = store.listCapabilityEvents(ref).findLast(row => row.receipt.state === "consumed"
         && row.event.input.kind === "archive-verified" && row.event.input.tipOid === tipOid)?.event.input;
@@ -231,11 +232,15 @@ export class FixedWorkflowRelease {
         }
       }
       acceptanceArchive = archived.archive;
+      acceptedMissingEvidence = archived.acceptedMissingEvidence;
+      if (JSON.stringify(acceptedMissingEvidence ?? []) !== JSON.stringify(projection.evidenceAudit?.acceptedMissingEvidence ?? [])) {
+        return { ok: false, code: "release-archive-drift", message: "归档的客户接受未验证清单与当前独立审计不一致。" };
+      }
     }
     return { ok: true, snapshot: { mainOid, branch: baseline.branch, tipOid, baselineOid: baseline.oid,
       files, diffDigest, b3CloseKey: implementation.key, operatorReport: implementation.operatorReport,
       ...(operatorReportArtifacts.length ? { operatorReportArtifacts } : {}),
-      ...(acceptanceArchive ? { acceptanceArchive } : {}) }, diffStat };
+      ...(acceptanceArchive ? { acceptanceArchive } : {}), ...(acceptedMissingEvidence?.length ? { acceptedMissingEvidence } : {}) }, diffStat };
   }
 
   private sameDurableSnapshot(a: DurableReleaseSnapshot, b: DurableReleaseSnapshot): boolean {
@@ -243,7 +248,8 @@ export class FixedWorkflowRelease {
       && a.diffDigest === b.diffDigest && a.b3CloseKey === b.b3CloseKey && a.operatorReport.sha256 === b.operatorReport.sha256
       && a.operatorReport.path === b.operatorReport.path && JSON.stringify(a.files) === JSON.stringify(b.files)
       && JSON.stringify(a.operatorReportArtifacts ?? []) === JSON.stringify(b.operatorReportArtifacts ?? [])
-      && a.acceptanceArchive?.path === b.acceptanceArchive?.path && a.acceptanceArchive?.sha256 === b.acceptanceArchive?.sha256;
+      && a.acceptanceArchive?.path === b.acceptanceArchive?.path && a.acceptanceArchive?.sha256 === b.acceptanceArchive?.sha256
+      && JSON.stringify(a.acceptedMissingEvidence ?? []) === JSON.stringify(b.acceptedMissingEvidence ?? []);
   }
 
   private presentDurableCard(projection: DurableProjection, release: DurableReleaseRequest, diffStat: string): void {
@@ -263,7 +269,12 @@ export class FixedWorkflowRelease {
       nonMainBaseline: snapshot.baselineOid !== snapshot.mainOid, fileCount: snapshot.files.length,
       diffStat, mergeKind: "merge", highRiskNotes: ["仅本地合并。请核对正式报告中未在运行期验证的内容。"],
     });
-    request.question = "是否由应用将已验收的当前候选合并到本地 main？";
+    if (snapshot.acceptedMissingEvidence?.length) {
+      request.question = "是否由应用将已完成独立审计、列明客户接受未验证项的候选合并到本地 main？";
+      request.preview = [request.preview, customerAcceptedMissingEvidenceText(snapshot.acceptedMissingEvidence)].filter(Boolean).join("\n\n");
+    } else {
+      request.question = "是否由应用将已验收的当前候选合并到本地 main？";
+    }
     const roleId = this.chiefTaskRoleIdOf(projectRoot) ?? "chief";
     const runtime = projection.metadata.runtime;
     const durable = this.deps.durableWorkflow!;

@@ -1,24 +1,27 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { access, copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { MERGE_MAIN_OPTION_IDS } from "../../../app/desktop/customer-input.ts";
+import { ACCEPT_MISSING_EVIDENCE_OPTION, MERGE_MAIN_OPTION_IDS, OTHER_EVIDENCE_ACTIONS_OPTION } from "../../../app/desktop/customer-input.ts";
 import { WORKFLOW_START_OPTION_IDS } from "../../../app/desktop/workflow-chief-start.ts";
 import type { ShellJudgeResultPayload } from "../../../app/desktop/operator-channel.ts";
 import type { A11IndexExpectation } from "../../../app/desktop/workflow-git.ts";
 import { readRoleLog } from "../../../src/common/编排/role-log.ts";
 import { appendTaskEvent, readTaskState, taskEvent } from "../../../src/common/编排/task-state.ts";
 import { loadLatestRoster, proposalDecisionChoiceId, rosterDirectoriesFor } from "../../../src/common/编排/workflow-preconditions.ts";
-import { DEFAULT_EVIDENCE_COLLECTOR, type DurableAcceptanceWorkspaceBrowserCaptureReceipt, type DurableAcceptanceWorkspaceEvidenceReceipt, type DurableAcceptanceWorkspaceRunReceipt,
-  type DurableImplementationSelfTest, type DurableVerificationRequirement } from "../../../src/model/durable-workflow.ts";
+import { readBasisLedger } from "../../../src/common/编排/workflow-service.ts";
+import { DEFAULT_EVIDENCE_COLLECTOR, documentRevisionCorrectionModelKey, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableAcceptanceWorkspaceBrowserCaptureReceipt, type DurableAcceptanceWorkspaceEvidenceReceipt, type DurableAcceptanceWorkspaceRunReceipt,
+  type DurableEvidenceWorkOrder, type DurableImplementationSelfTest, type DurableInstanceRef, type DurableVerificationRequirement,
+  type DurableWorkflowRecoveryCheckpoint } from "../../../src/model/durable-workflow.ts";
 import type { AcceptanceEnvironmentReviewScope, AcceptanceWorkspaceReviewScope, ImplementationSelfTestObservation,
   ShellJudgeRequest } from "../../../src/model/runtime.ts";
+import type { StoredInstance } from "../../../src/provider/durable-workflow/public.ts";
 import { legacyPathA, legacyPathADirectA1, legacyPathAWorkflowOwned, pathAV7Source } from "../../编排/durable-workflow/fixture.ts";
-import { app, businessDb, daprdListener, decideBounded, emptyFixture, evidenceCollectorRoleFiles, fixture as governedFixture, git, historicalR19Resources, modelFixture, resourceRoot, sqliteSnapshot,
+import { app, businessDb, daprdListener, daprExecutionHistory, decideBounded, emptyFixture, evidenceCollectorRoleFiles, fixture as governedFixture, git, historicalR19Resources, modelFixture, resourceRoot, sqliteSnapshot,
   successful, target, until, unwrap, workflowShellFixture, workflowShellManifest, workflowShellScript, workflowShellSource,
   write, type Log, type ModelTurn } from "./fixture.ts";
 
@@ -26,6 +29,8 @@ const windowsDapr = { skip: !resourceRoot && "Set ANS_W5_DAPR_ROOT to the verifi
 const legacyFlowId = "snake";
 const goal = "Build one local threshold module";
 const baselineInterruption = "w5-a9-after-git-before-effect";
+const a9ApprovedFiles = [target, "src/time/format.ts"] as const;
+const a9UnapprovedRoots = ["src/core/", "src/time/"] as const;
 const lightweightDecision = "acceptanceIntensity=lightweight；运行期未验证（静态证据接受）";
 const outsideStandard = "src/core/unauthorized-standard.ts";
 const legacyADefinitionDigest = "5720643fd48f2660bf0ade4c82125fa364c235125b0f54c99adcb687a7b6da6d";
@@ -176,10 +181,76 @@ const r15SelfTestPath = "src/core/threshold.test.mjs";
 const r15SelfTestArgv = ["node", "--test", r15SelfTestPath] as const;
 const r16Mode = process.env.ANS_R16_A11_MODE;
 const r16SeedFile = process.env.ANS_R16_A11_SEED_FILE;
-const r17Mode = process.env.ANS_R17_A11_MODE;
+const configuredR17Mode = process.env.ANS_R17_A11_MODE;
+const blockedScopeFreeText = "请继续补齐原工单需要的自测回执。\n保留已批准的验收标准、交付范围和命令权限！";
+const blockedScopeBusinessOptionIds = (options: readonly { id: string }[]) => options.filter(option => option.id !== "reply-text").map(option => option.id);
 const r17CheckArgv = ["node", "--check", r15SelfTestPath] as const;
 const r17DirectArgv = ["node", r15SelfTestPath] as const;
 const r20Command = ["node", "--check", target] as const;
+const a12aReworkBehaviors = ["threshold-syntax", "threshold-behavior"] as const;
+const approvedThresholdCase = "approved threshold export reflects the committed module";
+const correctedCollectorSummary = "Corrected the evidence format using the already verified candidate and original execution receipt.";
+const evidenceDispositionReply = "Use the original per-file receipts and seek a formal disposition for the signed directory run and absent release index.";
+const exhaustedRevisionReply = "Record the existing signed evidence and explain which criteria remain open without a new test or revision.";
+const additionalSignedEvidenceBehavior = "Observe the separately signed upper-threshold behavior.";
+const evidenceDispositionMissingPath = "src/evidence/release-index.md";
+const evidenceDispositionMissingIds = ["AC-13", "AC-15", "AC-16"] as const;
+const formalEvidenceRecoveryPrompt = "这是原取证工单的正式回交恢复。";
+const formalEvidenceRecoverySummary = "Recovered the formal report on the current signed basis and listed each unresolved requirement.";
+const receiptReuseRequest = "/复核原取证回执";
+const receiptReuseReport = "The current signed standard can only use the exact cases in the original same-candidate receipts.";
+const preservedRouteArtifact = { requirementId: "AC-12", path: r15SelfTestPath, source: "candidate-file" } as const;
+const preservedRouteReport = "Reviewed the newly authorized candidate file. The report adds only its observed evidence.";
+const withdrawRevisionOption = "withdraw-document-revision";
+const withdrawalDraftNote = "This distinct unsigned draft is retained for audit after withdrawal.";
+const revisionFormatPrompt = "这是同一修订工单的一次格式重提。";
+const revisionLengthPrompt = "这是原修订仅有的一次行为字段长度重提。";
+const revisionReceiptObligation = "若取证方取得核心属主当期回执 ID，应在 receipts.json 引用并补核";
+const revisionReturnPrompt = "这是原质检修订工单的一次正式退回补正。";
+const revisionReturnReason = "只补回遗漏的核心属主回执条件。其余签发行、命令及正文沿用。";
+const retiredRevisionNote = "The retired draft wrongly adds a candidate-wide conclusion unsupported by the signed standard.";
+
+function revisionReturnFixture(standard: string) {
+  const line = /^verificationRequirements: (.+)$/m.exec(standard);
+  assert.ok(line?.[1]);
+  const requirements = JSON.parse(line[1]) as DurableVerificationRequirement[];
+  const index = requirements.findIndex(item => item.id === "AC-15" && item.stage === "A12b");
+  const originalBehavior = requirements[index]?.behavior;
+  assert.ok(originalBehavior && originalBehavior.endsWith("."));
+  const behavior = `${originalBehavior} ${revisionReceiptObligation}。`;
+  const exact = standard.replace(JSON.stringify(originalBehavior), JSON.stringify(behavior));
+  assert.notEqual(exact, standard);
+  return { index: index + 1, originalBehavior, behavior, exact };
+}
+
+function behaviorLengthRevisionFixture(standard: string) {
+  const first = "Independently observe every test case in the src/core/ directory. Check the full case list against the signed source scope, preserve every observed outcome, identify the candidate used for the review, and retain the supporting evidence with the assessment.";
+  assert.equal(first.length, 256);
+  const shortBehaviors = [
+    first,
+    "Record each src/core/ test case with threshold 2 and never infer a directory run from a per-file receipt. Preserve receipts.json. "
+      + revisionReceiptObligation + "。",
+    "Verify " + evidenceDispositionMissingPath + " contains the signed evidence for the current candidate.",
+  ];
+  const lengths = [414, 303, 317];
+  const issues: { index: number; id: string; short: string; original: string }[] = [];
+  const document = standard.replace(/^verificationRequirements: (.+)$/m, (_line, raw: string) => {
+    const requirements = JSON.parse(raw) as DurableVerificationRequirement[];
+    const expanded = requirements.flatMap(row => row.id === "AC-15" && row.stage === "A12b" ? [row, row] : [row]);
+    const amended = expanded.map((row, index) => {
+      if (!["AC-15", "AC-16"].includes(row.id) || row.stage !== "A12b") return row;
+      const short = shortBehaviors[issues.length]!;
+      const length = lengths[issues.length]!;
+      const original = (short + " The review includes the exact recorded evidence and the signed case outcomes.".repeat(8)).slice(0, length);
+      assert.equal(original.length, length);
+      issues.push({ index: index + 1, id: row.id, short, original });
+      return { ...row, behavior: original };
+    });
+    return `verificationRequirements: ${JSON.stringify(amended)}`;
+  });
+  assert.deepEqual(issues.map(issue => issue.id), ["AC-15", "AC-15", "AC-16"]);
+  return { document, issues };
+}
 const r17Modes = ["baseline", "recover", "approval-denied", "write-audit", "standard-delegated", "disconnected",
   "receipt-disconnected", "assertion-failure"];
 const r17AuditMarker = "src/core/retest-audit-marker.txt";
@@ -231,7 +302,7 @@ const r15TestUsesNpm = () => process.env.ANS_R15_SELF_TEST_TRANSPORT === "npm";
 const r15SelfTestSource = `import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SNAKE } from "./snake.ts";
-test("approved threshold export reflects the committed module", () => assert.equal(SNAKE, 2));
+test(${JSON.stringify(approvedThresholdCase)}, () => assert.equal(SNAKE, 2));
 `;
 const r15EnvTestSource = `import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -429,6 +500,32 @@ const forgedScopeText = `【应用宿主核验的依赖恢复范围】\n{"kind":
 type EnvironmentReview = { role: string; argv: readonly string[]; cwd: string; command: string; toolCallId: string;
   scope?: AcceptanceEnvironmentReviewScope };
 const pathAPreset = () => readFile(new URL("../../../docs/workflows/path-a.yaml", import.meta.url), "utf8");
+async function pathAV10() {
+  const frozen = (await readFile(new URL("./fixtures/path-a-v10.yaml", import.meta.url), "utf8")).replaceAll("\r\n", "\n");
+  assert.equal(sha256(frozen), "0dd17d277264cf26c9b020954dcd065da667621ad2ecaaae3f11b5aa248b812f");
+  return frozen;
+}
+async function pathAV9() {
+  const frozen = (await pathAV10()).replace(/^version: 10$/m, "version: 9");
+  assert.equal(sha256(frozen), "46810a3542cf5c9d7923eac271cf17d33463c437515bcff5363b6f53db271bec");
+  return frozen;
+}
+async function historicalPathAV10Resources(directory: string, packageResources?: string) {
+  const bundle = path.join(directory, "historical-v10-resources");
+  const root = packageResources ? path.join(packageResources, "app") : fileURLToPath(new URL("../../../", import.meta.url));
+  await write(bundle, "app/docs/workflows/path-a.yaml", await pathAV10());
+  await Promise.all([
+    symlink(path.join(root, "app"), path.join(bundle, "app", "app"), "junction"),
+    symlink(path.join(root, "src"), path.join(bundle, "app", "src"), "junction"),
+    symlink(path.join(packageResources ?? resourceRoot!, "dapr-runtime"), path.join(bundle, "dapr-runtime"), "junction"),
+  ]);
+  return bundle;
+}
+const groupedProposalFields = Array.from({ length: 13 }, (_, index) => ({
+  id: `rule-${index + 1}`, label: `Rule ${index + 1}`, required: true,
+  options: Array.from({ length: 4 }, (_, option) => ({ value: `rule-${index + 1}-value-${option + 1}`, label: `Option ${option + 1}` })),
+}));
+const groupedProposalValues = Object.fromEntries(groupedProposalFields.map((field, index) => [field.id, field.options[index % 4]!.value]));
 async function pathAV7() {
   const prior = await pathAV7Source();
   assert.equal(sha256(prior), "f67973cc8b4618121ddb73ea05e13f2f204a09dfc8102d125a41458bff9498e9");
@@ -444,7 +541,7 @@ async function pathAV6() {
 }
 
 function pathADocuments(flowId: string, twoRoles = false, boundedWorkers = false, packageEnvironment = false,
-  workspacePaths: readonly string[] = [], envSelfTest = false, evidenceAudit = false, customReview = false) {
+  workspacePaths: readonly string[] = [], envSelfTest = false, evidenceAudit = false, customReview = false, a9Correction = false) {
   const intentId = `${flowId}-intent`;
   const paths = {
     intent: `docs/product/${flowId}-intent-v1.md`, entry: `docs/intents/${intentId}.md`, proposal: `docs/proposals/${flowId}-proposal-v1.md`,
@@ -457,12 +554,15 @@ function pathADocuments(flowId: string, twoRoles = false, boundedWorkers = false
     ? `paths: [${[packageManifest, packageLock, ...workspacePaths].join(", ")}]` : "path: env/";
   const environmentContract = packageEnvironment ? packageManifest : "env/local.json";
   const evidenceRoot = `docs/verification/${flowId}/`;
-  const moduleRows = `  - id: core\n    name: Core\n    purpose: Local threshold\n    path: src/core/\n    category: core\n    publicContract: ${target}\n    architectureSource: ${paths.architecture}`
+  const corePath = a9Correction ? target : "src/core/";
+  const workerModules = a9Correction ? "core, time-format" : "core";
+  const moduleRows = `  - id: core\n    name: Core\n    purpose: Local threshold\n    path: ${corePath}\n    category: core\n    publicContract: ${target}\n    architectureSource: ${paths.architecture}`
+    + (a9Correction ? `\n  - id: time-format\n    name: Time format\n    purpose: Render the exact formatted result\n    path: ${a9ApprovedFiles[1]}\n    category: core\n    publicContract: ${a9ApprovedFiles[1]}\n    architectureSource: ${paths.architecture}` : "")
     + (twoRoles ? `\n  - id: checks\n    name: Checks\n    purpose: Threshold verification\n    path: src/checks/\n    category: core\n    publicContract: src/checks/check.ts\n    architectureSource: ${paths.architecture}` : "")
     + (boundedWorkers ? `\n  - id: env-resources\n    name: Local environment\n    purpose: Isolated native fixture configuration\n    ${environmentModulePaths}\n    category: env\n    publicContract: ${environmentContract}\n    architectureSource: ${paths.architecture}\n  - id: entry-index\n    name: Local entry\n    purpose: Isolated entry index\n    path: entry/\n    category: entry\n    publicContract: ${environmentEntry}\n    architectureSource: ${paths.architecture}` : "")
     + (envSelfTest ? `\n  - id: env-tests\n    name: Environment tests\n    purpose: Module self-test\n    path: ${r15EnvTestRoot}\n    category: test\n    publicContract: ${r15EnvTestPath}\n    architectureSource: ${paths.architecture}` : "")
     + (evidenceAudit ? `\n  - id: acceptance-evidence\n    name: Evidence\n    purpose: Register current candidate evidence\n    path: ${evidenceRoot}\n    category: evidence\n    publicContract: ${evidenceRoot}index.md\n    architectureSource: ${paths.architecture}` : "");
-  const roleRows = "  - id: worker\n    displayName: Worker\n    purpose: Core implementation\n    capability: TypeScript\n    modules: [core]"
+  const roleRows = `  - id: worker\n    displayName: Worker\n    purpose: Core implementation\n    capability: TypeScript\n    modules: [${workerModules}]`
     + (twoRoles ? "\n  - id: helper\n    displayName: Helper\n    purpose: Threshold verification\n    capability: TypeScript\n    modules: [checks]"
       + (customReview ? "\n    review: true" : "") : "")
     + (boundedWorkers ? `\n  - id: env-bootstrap\n    displayName: Environment\n    purpose: Local environment and entry\n    capability: Local configuration\n    modules: [${r15EnvModules(envSelfTest)}]` : "")
@@ -470,7 +570,7 @@ function pathADocuments(flowId: string, twoRoles = false, boundedWorkers = false
   const moduleList = header("project-modules/v2", `modules:\n${moduleRows}`) + "# Modules\n";
   const envChoice = boundedWorkers ? "  omitted: false" : "  omitted: true\n  omissionReason: Local native workflow fixture";
   let roster = header("project-roster/v4", `intent: ${paths.intent}\nproposal: ${paths.proposal}\narchitecture: ${paths.architecture}\nenvBootstrap:\n${envChoice}\nroles:\n${roleRows}\nmodules:\n${moduleRows}`)
-    + `# Roster\n## 人员+模块拓扑图\n\`\`\`topology\nschema: project-topology/v2\nmanagement: [convener, worker${twoRoles ? ", helper" : ""}${boundedWorkers ? ", env-bootstrap" : ""}]\nmodules:\n  - id: core\n    path: src/core/\n    roleId: worker${twoRoles ? "\n  - id: checks\n    path: src/checks/\n    roleId: helper" : ""}${boundedWorkers ? `\n  - id: env-resources\n    ${environmentModulePaths}\n    roleId: env-bootstrap\n  - id: entry-index\n    path: entry/\n    roleId: env-bootstrap` : ""}${envSelfTest ? `\n  - id: env-tests\n    path: ${r15EnvTestRoot}\n    roleId: env-bootstrap` : ""}\nroles:\n  - id: worker\n    modules: [core]${twoRoles ? "\n  - id: helper\n    modules: [checks]" : ""}${boundedWorkers ? `\n  - id: env-bootstrap\n    modules: [${r15EnvModules(envSelfTest)}]` : ""}\n\`\`\`\n`;
+    + `# Roster\n## 人员+模块拓扑图\n\`\`\`topology\nschema: project-topology/v2\nmanagement: [convener, worker${twoRoles ? ", helper" : ""}${boundedWorkers ? ", env-bootstrap" : ""}]\nmodules:\n  - id: core\n    path: ${corePath}\n    roleId: worker${a9Correction ? `\n  - id: time-format\n    path: ${a9ApprovedFiles[1]}\n    roleId: worker` : ""}${twoRoles ? "\n  - id: checks\n    path: src/checks/\n    roleId: helper" : ""}${boundedWorkers ? `\n  - id: env-resources\n    ${environmentModulePaths}\n    roleId: env-bootstrap\n  - id: entry-index\n    path: entry/\n    roleId: env-bootstrap` : ""}${envSelfTest ? `\n  - id: env-tests\n    path: ${r15EnvTestRoot}\n    roleId: env-bootstrap` : ""}\nroles:\n  - id: worker\n    modules: [${workerModules}]${twoRoles ? "\n  - id: helper\n    modules: [checks]" : ""}${boundedWorkers ? `\n  - id: env-bootstrap\n    modules: [${r15EnvModules(envSelfTest)}]` : ""}\n\`\`\`\n`;
   if (evidenceAudit) {
     roster = roster.replace(/(management: \[[^\]\n]+)\]/, `$1, ${DEFAULT_EVIDENCE_COLLECTOR}]`)
       .replace(/\nroles:\n  - id: worker\n    modules:/, `\n  - id: acceptance-evidence\n    path: ${evidenceRoot}\n    roleId: ${DEFAULT_EVIDENCE_COLLECTOR}\nroles:\n  - id: ${DEFAULT_EVIDENCE_COLLECTOR}\n    modules: [acceptance-evidence]\n  - id: worker\n    modules:`);
@@ -481,6 +581,13 @@ const roleFiles = {
   card: { path: "角色卡/worker/role-card.md", content: "---\nroleId: worker\ndisplayName: Worker\n---\n# Core implementation\n" },
   boundaryMd: { path: "角色卡/worker/boundary.md", content: "# 边界\n\n## Section 1: 可修改文件与目录\n\n| 类型 | 路径 | 用途 |\n| --- | --- | --- |\n| 目录 | `src/core/` | Core |\n" },
   boundaryYaml: { path: "角色卡/worker/boundary.yaml", content: "role: worker\nentries:\n  - root: project\n    path: src/core/\n    kind: directory\n    purpose: Core\n" },
+};
+const a9RoleFiles = {
+  ...roleFiles,
+  boundaryMd: { ...roleFiles.boundaryMd, content: roleFiles.boundaryMd.content.replace("| 目录 | `src/core/` | Core |",
+    a9ApprovedFiles.map(file => `| 文件 | \`${file}\` | Core |`).join("\n")) },
+  boundaryYaml: { ...roleFiles.boundaryYaml, content: "role: worker\nentries:\n" + a9ApprovedFiles.map(file =>
+    `  - root: project\n    path: ${file}\n    kind: file\n    purpose: Core\n`).join("") },
 };
 const helperRoleFiles = {
   card: { path: "角色卡/helper/role-card.md", content: "---\nroleId: helper\ndisplayName: Helper\n---\n# Verify thresholds\n" },
@@ -1078,11 +1185,16 @@ async function assertContenderBlocked(f: Awaited<ReturnType<typeof emptyFixture>
   log("cross-process-owner-conflict", { checkpoint, originalPid: process.pid, contenderAppData: isolatedContender.userDataRoot, contender: resultData });
 }
 
-for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree", "full-chain", "project-full-chain", "direct-full-chain", "direct-a2-binding", "legacy-v2-a2-recovery", "a8-two-role-completeness", "previous-approved-a-resume", "workflow-owned-full-chain", "workflow-owned-verdict-mismatch", "workflow-owned-two-roles", "workflow-owned-revision-limit", "workflow-owned-bounded-workers", "workflow-owned-staging-recovery", "workflow-owned-reviewer-precheck",
+for (const checkpoint of ["intent-reopen", "baseline-recovery", "workflow-owned-a9-baseline-correction", "linked-worktree", "full-chain", "project-full-chain", "direct-full-chain", "direct-a2-binding", "legacy-v2-a2-recovery", "a8-two-role-completeness", "previous-approved-a-resume", "workflow-owned-full-chain", "workflow-owned-verdict-mismatch", "workflow-owned-two-roles", "workflow-owned-revision-limit", "workflow-owned-bounded-workers", "workflow-owned-staging-recovery", "workflow-owned-reviewer-precheck",
   "workflow-owned-document-revision", "workflow-owned-document-revision-rejected", "workflow-owned-v5-reopen", "workflow-owned-command-execution",
-  "workflow-owned-r16-a11-seed", "workflow-owned-r17-a11-receipts", "workflow-owned-r20-evidence-audit", "workflow-owned-r20-evidence-missing",
+  "workflow-owned-r16-a11-seed", "workflow-owned-r17-a11-receipts", "workflow-owned-r17-a11-free-reply", "workflow-owned-r20-evidence-audit", "workflow-owned-r20-evidence-missing",
   "workflow-owned-r20-evidence-external", "workflow-owned-r20-evidence-external-command", "workflow-owned-r20-evidence-external-reviewer", "workflow-owned-r20-evidence-static",
   "workflow-owned-r20-evidence-route", "workflow-owned-r20-evidence-compromise", "workflow-owned-r20-evidence-compromise-approved",
+  "workflow-owned-v10-assessment-evidence", "workflow-owned-v11-a6-groups", "workflow-owned-v11-a6-revise-invalid",
+  "workflow-owned-v11-a12a-standard-rework", "workflow-owned-v11-a12a-standard-rework-exhausted",
+  "workflow-owned-v11-commandless-evidence", "workflow-owned-v11-evidence-handback-repair", "workflow-owned-v11-blocked-workflow-recovery",
+  "workflow-owned-v11-evidence-disposition-refresh",
+  "workflow-owned-v11-a11-isolated-retest",
   "workflow-owned-r20-legacy-v8-publish",
   "workflow-owned-r21-roster-author", "workflow-owned-r21-roster-mapped", "workflow-owned-r21-roster-external", "workflow-owned-r21-roster-unconfigured",
   "workflow-owned-delegated-first", "workflow-owned-delegated-restart", "workflow-owned-delegated-intent-drift",
@@ -1091,13 +1203,21 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   "release-recovery", "standard-recovery", "archive-drift", "old-candidate", "lightweight-acceptance", "acceptance-guard",
   "intent-stale-snapshot", "intent-revision-limit"] as const) test(`Native Windows external Path A from empty directory: ${checkpoint}`, {
   ...windowsDapr,
+  ...(checkpoint === "workflow-owned-v11-evidence-disposition-refresh"
+    && (process.env.ANS_WV6_NATIVE_WITHDRAWAL === "1" || process.env.ANS_PRE_NATIVE_EVIDENCE_ROUTE === "1"
+      || process.env.ANS_CME_NATIVE_MISSING_EVIDENCE === "1") ? { timeout: 360_000 } : {}),
   skip: windowsDapr.skip || (checkpoint === `workflow-owned-environment-${classicBrowserMode}` && !process.env.ANS_R14_CLASSIC_GIT_PROJECT
     && "Set ANS_R14_CLASSIC_GIT_PROJECT to the read-only original classic-script Git source")
     || (checkpoint === `workflow-owned-environment-${r15BrowserMode}` && !process.env.ANS_R15_MISDISPATCH_TASK_STATE
       && "Set ANS_R15_MISDISPATCH_TASK_STATE to the read-only historical A11 journal")
+    || (checkpoint === "workflow-owned-v11-blocked-workflow-recovery" && !process.env.ANS_BWR_LEGACY_RESOURCES
+      && "Set ANS_BWR_LEGACY_RESOURCES to the verified pre-admission Windows source resources")
+    || (checkpoint === "workflow-owned-v11-evidence-disposition-refresh"
+      && !(process.env.ANS_BWR_LEGACY_RESOURCES && process.env.ANS_EVD_LEGACY_RESOURCES)
+      && "Set ANS_BWR_LEGACY_RESOURCES and ANS_EVD_LEGACY_RESOURCES to the verified historical Windows source resources")
     || (checkpoint === "workflow-owned-r16-a11-seed" && (!r16SeedFile || !["pending", "terminal", "guard"].includes(r16Mode ?? ""))
       && "Set ANS_R16_A11_SEED_FILE and ANS_R16_A11_MODE to pending, terminal or guard")
-    || (checkpoint === "workflow-owned-r17-a11-receipts" && !r17Modes.includes(r17Mode ?? "")
+    || (checkpoint === "workflow-owned-r17-a11-receipts" && !r17Modes.includes(configuredR17Mode ?? "")
       && `Set ANS_R17_A11_MODE to ${r17Modes.join(", ")}`)
     || (checkpoint === "workflow-owned-r20-legacy-v8-publish" && process.env.ANS_R20_RETIRED_EXECUTABLE_AVAILABLE !== "1"
       && "Requires the exact sealed R19 baseline resources for the pre-upgrade work")
@@ -1106,33 +1226,66 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     || (checkpoint.startsWith("workflow-owned-environment-workspace-static-browser-mount-") && !process.env.ANS_R14_MOUNT_GIT_PROJECT
       && "Set ANS_R14_MOUNT_GIT_PROJECT to the read-only original direct-mount Git source"),
 }, async t => {
+  const a9Correction = checkpoint === "workflow-owned-a9-baseline-correction";
+  const a9PresetRecovery = checkpoint === "baseline-recovery" && process.env.ANS_A9C_NATIVE_BASELINE_V11 === "1";
   const r16 = checkpoint === "workflow-owned-r16-a11-seed";
-  const r17 = checkpoint === "workflow-owned-r17-a11-receipts";
+  const freeReply = checkpoint === "workflow-owned-r17-a11-free-reply";
+  const isolatedRetest = checkpoint === "workflow-owned-v11-a11-isolated-retest";
+  const evidenceDisposition = checkpoint === "workflow-owned-v11-evidence-disposition-refresh";
+  const formalEvidenceRecovery = evidenceDisposition && process.env.ANS_AFR_NATIVE_REPORT_RECOVERY === "1";
+  const withdrawRevision = evidenceDisposition && process.env.ANS_WV6_NATIVE_WITHDRAWAL === "1";
+  const preserveRoute = evidenceDisposition && process.env.ANS_PRE_NATIVE_EVIDENCE_ROUTE === "1";
+  const missingEvidenceChoice = evidenceDisposition && process.env.ANS_CME_NATIVE_MISSING_EVIDENCE === "1";
+  const revisionLimitBlocker = evidenceDisposition && (missingEvidenceChoice || process.env.ANS_RLB_NATIVE_REVISION_LIMIT === "1");
+  const receiptReuse = evidenceDisposition && (withdrawRevision || preserveRoute || revisionLimitBlocker || process.env.ANS_RRV_NATIVE_RECEIPT_REUSE === "1");
+  const revisionReturnCorrection = evidenceDisposition && process.env.ANS_DRC_NATIVE_RETURN_CORRECTION === "1";
+  const revisionBehaviorLength = evidenceDisposition && process.env.ANS_RBL_NATIVE_BEHAVIOR_LENGTH === "1";
+  const blockedWorkflowRecovery = checkpoint === "workflow-owned-v11-blocked-workflow-recovery" || evidenceDisposition;
+  const evidenceHandback = checkpoint === "workflow-owned-v11-evidence-handback-repair" || blockedWorkflowRecovery;
+  let recoveryCandidate = false;
+  let dispositionCandidate = false;
+  let receiptReuseCandidate = !receiptReuse;
+  const recoveryLegacyResources = blockedWorkflowRecovery ? process.env.ANS_BWR_LEGACY_RESOURCES : undefined;
+  const dispositionLegacyResources = evidenceDisposition ? process.env.ANS_EVD_LEGACY_RESOURCES : undefined;
+  const receiptReuseBaseline = receiptReuse ? process.env.ANS_RRV_LEGACY_RESOURCES : undefined;
+  if (receiptReuse) assert.ok(receiptReuseBaseline, "Set ANS_RRV_LEGACY_RESOURCES to the exact pre-reuse Windows source resources");
+  const modelRuntime = isolatedRetest ? "claude" : "pi";
+  const commandlessEvidence = checkpoint === "workflow-owned-v11-commandless-evidence" || isolatedRetest || evidenceHandback;
+  const issueCommandless = commandlessEvidence || freeReply;
+  const r17 = checkpoint === "workflow-owned-r17-a11-receipts" || issueCommandless;
+  const r17Mode = freeReply || isolatedRetest ? "approval-denied" : commandlessEvidence ? "recover" : configuredR17Mode;
   const legacyFrozenA = checkpoint === "workflow-owned-r20-legacy-v8-publish";
   const rosterContext = checkpoint.startsWith("workflow-owned-r21-roster-");
   const rosterMapped = checkpoint === "workflow-owned-r21-roster-mapped";
   const rosterUnconfigured = checkpoint === "workflow-owned-r21-roster-unconfigured";
   const rosterBaseline = rosterContext && (rosterUnconfigured || process.env.ANS_R21_EXPECT_R20 === "1");
-  const evidenceAudit = rosterContext || checkpoint.startsWith("workflow-owned-r20-evidence-");
+  const assessmentEvidence = checkpoint === "workflow-owned-v10-assessment-evidence";
+  const groupedRevision = checkpoint === "workflow-owned-v11-a6-revise-invalid";
+  const groupedProposal = checkpoint === "workflow-owned-v11-a6-groups" || groupedRevision;
+  const standardRework = checkpoint.startsWith("workflow-owned-v11-a12a-standard-rework");
+  const standardReworkExhausted = checkpoint === "workflow-owned-v11-a12a-standard-rework-exhausted";
+  const evidenceAudit = a9Correction || a9PresetRecovery || rosterContext || checkpoint.startsWith("workflow-owned-r20-evidence-") || assessmentEvidence || groupedProposal || standardRework || issueCommandless;
   const evidenceCompromise = checkpoint.startsWith("workflow-owned-r20-evidence-compromise");
   const compromiseApproved = checkpoint === "workflow-owned-r20-evidence-compromise-approved";
   const evidenceMissing = checkpoint === "workflow-owned-r20-evidence-missing" || evidenceCompromise;
   const externalEvidence = checkpoint.startsWith("workflow-owned-r20-evidence-external") || checkpoint === "workflow-owned-r21-roster-external";
   const customReview = checkpoint === "workflow-owned-r20-evidence-external-reviewer";
   const evidenceRoute = checkpoint === "workflow-owned-r20-evidence-route";
-  const evidenceCommand = checkpoint === "workflow-owned-r20-evidence-audit" || checkpoint === "workflow-owned-r20-evidence-external-command";
-  if (r16 || r17 || checkpoint === `workflow-owned-environment-${preparationRepairMode}`) {
+  const evidenceCommand = assessmentEvidence || commandlessEvidence || checkpoint === "workflow-owned-r20-evidence-audit" || checkpoint === "workflow-owned-r20-evidence-external-command";
+  if (r16 || r17 || assessmentEvidence || checkpoint === `workflow-owned-environment-${preparationRepairMode}`) {
     const currentTestContext = process.env.NODE_TEST_CONTEXT;
     delete process.env.NODE_TEST_CONTEXT;
     t.after(() => {
       if (currentTestContext !== undefined) process.env.NODE_TEST_CONTEXT = currentTestContext;
     });
   }
-  const f = await emptyFixture(r17 ? process.env.ANS_R17_A11_SCRATCH : r16 ? process.env.ANS_R16_A11_SCRATCH : undefined);
+  const empty = await emptyFixture(r17 ? process.env.ANS_R17_A11_SCRATCH : r16 ? process.env.ANS_R16_A11_SCRATCH
+    : a9Correction || a9PresetRecovery ? process.env.ANS_A9C_NATIVE_SCRATCH : undefined);
+  const f = blockedWorkflowRecovery ? { ...empty, root: await realpath(empty.root), selectedRoot: empty.root } : empty;
   const log: Log = (event, value) => t.diagnostic(JSON.stringify({ at: new Date().toISOString(), event, value }));
   log("empty-project-input", { ...f, initialEntries: await readdir(f.root) });
   assert.deepEqual(await readdir(f.root), []);
-  const workflowOwned = checkpoint.startsWith("workflow-owned-");
+  const workflowOwned = a9PresetRecovery || checkpoint.startsWith("workflow-owned-");
   const environment = environmentModes.find(mode => checkpoint === `workflow-owned-environment-${mode}`);
   const workspace = isWorkspace(environment) ? environment : undefined;
   const nativeBrowser = isNativeBrowserWorkspace(workspace);
@@ -1276,7 +1429,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       const { cwd, argv, acceptanceEnvironmentScope: scope } = display;
       assert.deepEqual(argv, prompt.argv);
       assert.deepEqual(scope, prompt.acceptanceEnvironmentScope);
-      assert.equal(metadata.runtime, "pi");
+      assert.equal(metadata.runtime, modelRuntime);
       const review = { role: metadata.roleId, argv, cwd, command: display.command, toolCallId: prompt.toolCallId, scope };
       let allow = true;
       if (preparationRepair && metadata.roleId === "env-bootstrap" && JSON.stringify(argv) === JSON.stringify(r15EnvTestArgv)) {
@@ -1312,12 +1465,14 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
           assert.notEqual(String(replaced.ino), trusted.stagingIdentity.ino);
         }
       } else if (evidenceAudit && metadata.roleId === DEFAULT_EVIDENCE_COLLECTOR) {
-        assert.deepEqual(argv, r20Command);
+        assert.deepEqual(argv, assessmentEvidence || commandlessEvidence ? r15SelfTestArgv : r20Command);
         assert.equal(path.relative(f.root, cwd), "");
       } else if (r17 && metadata.roleId === "worker") {
         assert.ok([r17DirectArgv, r17CheckArgv, r15SelfTestArgv].some(expected => JSON.stringify(expected) === JSON.stringify(argv)));
         assert.equal(path.relative(f.root, cwd), "");
-        if (JSON.stringify(argv) === JSON.stringify(r15SelfTestArgv)) allow = r17Mode !== "approval-denied";
+        if (JSON.stringify(argv) === JSON.stringify(r15SelfTestArgv)) {
+          allow = r17Mode !== "approval-denied" || isolatedRetest && scenario.r17RetestTurns.length === 2;
+        }
       } else if ((r15 || r16) && metadata.roleId === "worker") {
         assert.deepEqual(argv, r15 && r15TestUsesNpm() ? r15NpmSelfTestArgv : r15SelfTestArgv);
         assert.equal(scope, undefined);
@@ -1379,27 +1534,34 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   const definitionImport = rosterUnconfigured || externalEvidence || importedRecovery || checkpoint === "project-full-chain" || reviewerPrecheck
     ? path.join(f.directory, "path-a.yaml") : undefined;
   const packageResources = process.env.ANS_W5_APP_RESOURCES;
+  const preset = packageResources
+    ? await readFile(path.join(packageResources, "app", "docs", "workflows", "path-a.yaml"), "utf8") : await pathAPreset();
   const usePreset = !definitionImport && !v6Project && (!workflowOwned || boundedWorkers) && version3;
+  const pinV9 = usePreset && evidenceAudit && !a9Correction && !a9PresetRecovery && !assessmentEvidence && !groupedProposal && !standardRework && !issueCommandless;
   const pinV7 = usePreset && !r15 && !r16 && !r17 && !legacyFrozenA && !preparationRepair && !v5Reopen && checkpoint !== "previous-approved-a-resume"
-    && !evidenceAudit && /^version: [89]\s*$/m.test(packageResources
-      ? await readFile(path.join(packageResources, "app", "docs", "workflows", "path-a.yaml"), "utf8") : await pathAPreset());
+    && !evidenceAudit && /^version: (?:[89]|\d{2,})\s*$/m.test(preset);
   let evidenceDefinition = externalEvidence
-    ? (packageResources ? await readFile(path.join(packageResources, "app", "docs", "workflows", "path-a.yaml"), "utf8") : await pathAPreset())
+    ? (await pathAV9())
       .replace("id: path-a", `id: ${definitionId}`).replaceAll(/\bassess\b/g, "audit-current-candidate")
     : undefined;
   if (customReview && evidenceDefinition) evidenceDefinition = evidenceDefinition.replaceAll("role: verifier", "role: independent-reviewer");
   if (definitionImport) await write(f.directory, "path-a.yaml", rosterUnconfigured ? await pathAV7() : evidenceDefinition ?? renamedRecovery ?? (reviewerPrecheck
     ? (await pathAV6()).replaceAll("role: verifier", "role: worker") : legacyPathA));
+  else if (pinV9) await write(f.root, "docs/workflows/path-a.yaml", await pathAV9());
   else if (pinV7) await write(f.root, "docs/workflows/path-a.yaml", await pathAV7());
   else if (v6Project) await write(f.root, "docs/workflows/path-a.yaml", await pathAV6());
   else if (workflowOwned && !boundedWorkers) await write(f.root, "docs/workflows/path-a.yaml", legacyPathAWorkflowOwned);
   else if (!version3) await write(f.root, "docs/workflows/path-a.yaml", selectedLegacy);
   const scenario = newPathAModel(f, log, {
-    baseline: checkpoint === "baseline-recovery", standard: checkpoint === "standard-recovery",
+    baseline: checkpoint === "baseline-recovery", a9Correction, a9PresetRecovery, standard: checkpoint === "standard-recovery",
     archive: checkpoint === "archive-drift" || checkpoint === "old-candidate", lightweight: checkpoint === "lightweight-acceptance",
     acceptanceGuard: checkpoint === "acceptance-guard", inheritedStage: checkpoint === "direct-a2-binding" ? "A2" : checkpoint === "intent-reopen" ? "A1" : undefined,
-    direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17,
-    evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA,
+    direct, twoRoles, boundedWorkers, stagingRecovery, documentRevision, commandExecution, environment, r16, r17, r17Mode,
+    freeReply, commandlessEvidence, issueCommandless, isolatedRetest, evidenceHandback, evidenceDisposition, revisionBehaviorLength, formalEvidenceRecovery,
+    revisionReturnCorrection, receiptReuse, withdrawRevision, preserveRoute, revisionLimitBlocker, missingEvidenceChoice,
+    blockedWorkflowRecovery: blockedWorkflowRecovery ? { candidate: () => recoveryCandidate } : undefined,
+    evidenceAudit, evidenceMissing, evidenceCommand, evidenceRoute, evidenceCompromise, customReview, legacyFrozenA, assessmentEvidence,
+    groupedProposal, groupedRevision, standardRework, standardReworkExhausted,
     rosterContext, rosterBaseline, rosterMapped,
     legacyA2Recovery: checkpoint === "legacy-v2-a2-recovery",
     workflowOwned,
@@ -1527,19 +1689,42 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       delegatedResults.set(binding.requestId, receipt);
     },
   });
-  const previousResources = legacyFrozenA ? historicalR19Resources : v5Reopen ? process.env.ANS_F8_PREVIOUS_PACKAGE_RESOURCES
-    : checkpoint === "previous-approved-a-resume" ? process.env.ANS_F6_PREVIOUS_PACKAGE_RESOURCES : undefined;
+  const previousResources = recoveryLegacyResources ?? (legacyFrozenA ? historicalR19Resources : v5Reopen ? process.env.ANS_F8_PREVIOUS_PACKAGE_RESOURCES
+    : checkpoint === "previous-approved-a-resume" ? process.env.ANS_F6_PREVIOUS_PACKAGE_RESOURCES : undefined);
+  const frozenPresetResources = assessmentEvidence ? await historicalPathAV10Resources(f.directory, packageResources) : undefined;
+  let holdStandardRevision = standardRework;
+  let holdBlockedReply = freeReply;
+  let holdIsolatedRecovery = isolatedRetest;
+  let holdHandback = evidenceHandback && !blockedWorkflowRecovery;
+  let holdRevisionLength = revisionBehaviorLength;
+  let holdFormalRecovery = formalEvidenceRecovery;
+  let holdRevisionCorrection = revisionReturnCorrection;
+  let holdPreservedRoute = preserveRoute;
+  let holdExhaustedReply = revisionLimitBlocker;
+  let holdMissingEvidenceClose = missingEvidenceChoice;
+  const pauseProjection = (view: import("../../../src/model/durable-workflow.ts").DurableProjection) =>
+    holdStandardRevision && view.action === "independent-standard" && !!view.standardRework?.retriesUsed
+      || holdBlockedReply && !!view.blockedRouting?.reply
+      || holdIsolatedRecovery && !!view.a11Disposition?.isolatedRecovery
+      || holdHandback && view.evidenceAudit?.handback?.state === "pending"
+      || holdRevisionLength && !!view.documentRevision?.behaviorLengthRepair && !view.documentRevision.candidate
+      || holdFormalRecovery && view.evidenceFormalRecovery?.state === "granted"
+      || holdRevisionCorrection && view.documentRevision?.status === "pending" && !!view.documentRevision.correction
+      || holdPreservedRoute && !!view.evidenceAudit?.route
+      || holdExhaustedReply && !!view.blockedRouting?.revisionLimitExhausted && !!view.blockedRouting.reply
+      || holdMissingEvidenceClose && !!view.evidenceAudit?.missingEvidenceClose;
   if (v5Reopen) assert.ok(previousResources, "Set ANS_F8_PREVIOUS_PACKAGE_RESOURCES to the verified r7 v5 package resources");
   if (checkpoint === "previous-approved-a-resume") assert.ok(previousResources, "Set ANS_F6_PREVIOUS_PACKAGE_RESOURCES to the verified previous package resources");
   let importChoice = definitionImport;
-  let handle = await app(f, scenario.model, log, { ...shellOptions, pickWorkflowDefinition: async () => importChoice ?? null, bundleResources: previousResources,
+  let handle = await app(f, scenario.model, log, { ...shellOptions, pickWorkflowDefinition: async () => importChoice ?? null, bundleResources: previousResources ?? frozenPresetResources,
+    modelRuntime, ...(standardRework || freeReply || isolatedRetest || evidenceHandback ? { pauseProjection } : {}),
     initialJudgeSwitches: { decision: false, approval: automaticShell },
     ...(r16 && r16Mode === "pending" ? { pauseA11ParentReduction: () => !!scenario.r16SourceReport } : {}),
   });
   scenario.bind(handle);
   t.after(async () => { resumeOldApproval.resolve(); scenario.pauseForRestart(); scenario.unblockFixture(); await handle.close(); });
   const definition = { projectRoot: f.root, definitionId };
-  const source = definitionImport || pinV7 || v6Project || workflowOwned && !boundedWorkers ? "project" : version3 ? "preset" : "project";
+  const source = definitionImport || pinV9 || pinV7 || v6Project || workflowOwned && !boundedWorkers ? "project" : version3 ? "preset" : "project";
   if (renamedRecovery) {
     for (const [id, invalid] of [["no-recovery-budget", renamedRecovery.replace("    maxVisits: 1\n", "")],
       ["no-recheck", renamedRecovery.replace("restored: recheck-candidate", "restored: archive")]]) {
@@ -1554,7 +1739,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   }
   const selected = unwrap(definitionImport ? await handle.desktop.importDurableWorkflow(definition)
     : await handle.desktop.validateDurableWorkflow({ ...definition, source }));
-  assert.equal(selected.version, rosterUnconfigured ? 7 : evidenceAudit ? 9 : r15 || r16 || r17 || preparationRepair || legacyFrozenA ? 8
+  assert.equal(selected.version, a9Correction || a9PresetRecovery || groupedProposal || standardRework || issueCommandless ? 11 : assessmentEvidence ? 10 : rosterUnconfigured ? 7 : evidenceAudit ? 9 : r15 || r16 || r17 || preparationRepair || legacyFrozenA ? 8
     : currentPathA ? 7 : v5Reopen ? 5 : boundedWorkers ? 6 : workflowOwned ? 4 : version3 ? 3 : version2 ? 2 : 1);
   assert.ok(selected.digest);
   if (externalEvidence) {
@@ -1587,24 +1772,31 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     }
     return view;
   };
-  const cardOf = (kind: string) => until(`real ${kind} card`, async () => {
+  const cardOf = (kind: string, supersededId?: string) => until(`real ${kind} card`, async () => {
     await projection();
     const source = (delegated && !delegatedRestart || concreteBrowserDecision && kind === "proposal" || intentCheck && kind === "intent-confirm")
       ? handle.applicationRequests : handle.cards;
-    return [...source.values()].find(card => card.request.cardKind === kind);
+    return [...source.values()].find(card => card.request.cardKind === kind && card.id !== supersededId);
   }, scenario.model.errors).catch(async error => {
     log("path-a-card-not-reached", { kind, projection: await projection(), tasks: (await readTaskState(f.root)).events,
       sqlite: sqliteSnapshot(f, instanceId), gitExists: await exists(path.join(f.root, ".git")) });
     throw error;
   });
-  const reopen = async (whileStopped?: () => void | Promise<void>, delegate = delegated && !delegatedRestart) => {
+  const reopenDesktop = async (whileStopped?: () => void | Promise<void>, delegate = delegated && !delegatedRestart) => {
     scenario.pauseForRestart();
     await handle.close();
     await whileStopped?.();
     handle = await app(f, scenario.model, log, { ...shellOptions,
+      bundleResources: !recoveryCandidate ? recoveryLegacyResources ?? frozenPresetResources
+        : !dispositionCandidate ? dispositionLegacyResources ?? frozenPresetResources
+          : !receiptReuseCandidate ? receiptReuseBaseline : frozenPresetResources,
+      modelRuntime, ...(standardRework || freeReply || isolatedRetest || evidenceHandback ? { pauseProjection } : {}),
       initialJudgeSwitches: { decision: delegate, approval: automaticShell } });
     scenario.bind(handle);
     scenario.resume();
+  };
+  const reopen = async (whileStopped?: () => void | Promise<void>, delegate = delegated && !delegatedRestart) => {
+    await reopenDesktop(whileStopped, delegate);
     const after = await until("reopened native sidecar", () => daprdListener(f), scenario.model.errors);
     const view = (await projection()).instance;
     assert.equal(view?.instanceId, instanceId);
@@ -1686,6 +1878,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     assert.equal(paths.intent, `docs/product/${boundFlow}-intent-v1.md`);
   }
   if (definitionImport) assert.equal(sha256(await readFile(path.join(f.root, `docs/workflows/${definitionId}.yaml`))), sha256(await readFile(definitionImport)));
+  else if (pinV9) assert.equal(sha256(await readFile(path.join(f.root, "docs/workflows/path-a.yaml"))), sha256(await pathAV9()));
   else if (pinV7) assert.equal(sha256(await readFile(path.join(f.root, "docs/workflows/path-a.yaml"))), sha256(await pathAV7()));
   else if (v6Project) assert.equal(sha256(await readFile(path.join(f.root, "docs/workflows/path-a.yaml"))), sha256(await pathAV6()));
   else if (workflowOwned && !boundedWorkers) assert.equal(sha256(await readFile(path.join(f.root, "docs/workflows/path-a.yaml"))), sha256(legacyPathAWorkflowOwned));
@@ -1891,8 +2084,29 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     log("r21-r20-actual-author-positive-file-write-negative-tool-read", { baseline, actual: await projection(), sqlite: sqliteSnapshot(f, instanceId) });
     return;
   }
-  const proposedCard = await cardOf("proposal");
-  const proposalCard = rosterContext && !rosterBaseline ? await reopenPendingCard(proposedCard, "proposal")
+  let proposedCard = await cardOf("proposal");
+  if (groupedRevision) {
+    const invalid = proposedCard;
+    assert.equal(invalid.request.kind, "choice");
+    assert.deepEqual(invalid.request.options.map(option => option.id), ["revise", "reject"]);
+    assert.match(invalid.request.question ?? "", /rule-7.*5.*4/);
+    const refused = await handle.respond(invalid.id, "accept", () => true);
+    assert.equal(refused.ok, false);
+    assert.equal((await handle.respond(invalid.id, "revise", () => true)).ok, true);
+    proposedCard = await cardOf("proposal", invalid.id);
+    const revision = scenario.groupedProposalRevisionTurn;
+    assert.ok(revision);
+    assert.ok(revision.text.includes(invalid.id));
+    assert.match(revision.text, /应用校验结果：定案字段 "rule-7"有 5 个选项，每题最多 4 个/);
+    assert.match(paths.proposal, /-v2\.md$/);
+    const refusedReplay = await handle.respond(invalid.id, "revise", () => true);
+    const revisionFacts = sqliteSnapshot(f, instanceId).fact?.filter(row => row.business_key === `card-decided:${invalid.id}`);
+    assert.equal(revisionFacts?.length, 1);
+    assert.equal(revisionFacts[0].state, "consumed");
+    assert.equal(JSON.parse(String(revisionFacts[0].data)).fact.event.input.decision, "revise");
+    log("v11-a6-invalid-field-revised-by-real-a5-then-represented", { invalid, refused, refusedReplay, revision, revisionFacts, proposedCard });
+  }
+  const proposalCard = groupedProposal || rosterContext && !rosterBaseline ? await reopenPendingCard(proposedCard, "proposal")
     : delegated || environment || evidenceAudit || legacyFrozenA ? proposedCard : await reopenPendingCard(proposedCard, "proposal");
   assert.equal(await exists(path.join(f.root, ".git")), false);
   const proposalRequest = (await readTaskState(f.root)).events.find(event => event.kind === "request.created" && event.requestId === proposalCard.id);
@@ -1955,6 +2169,55 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       proposalRequest, approved, selected: recommended.id });
     return;
   }
+  if (groupedProposal) {
+    assert.equal(proposalCard.request.kind, "choice");
+    const groups = proposalCard.request.proposalQuestions;
+    assert.ok(groups);
+    assert.deepEqual(groups.map(group => [group.id, group.required, group.optionIds.length]),
+      groupedProposalFields.map(field => [field.id, true, 4]));
+    const answerIds = new Set(groups.flatMap(group => group.optionIds));
+    assert.equal(answerIds.size, 52);
+    const optionIds = proposalCard.request.options.map(option => option.id);
+    assert.equal(optionIds.length, 55);
+    assert.deepEqual(optionIds.filter(id => !answerIds.has(id)), ["accept", "revise", "reject"]);
+    assert.ok([...answerIds].every(id => optionIds.includes(id)));
+    const selected = ["accept", ...groups.map((group, index) => group.optionIds[index % 4]!)];
+    const approvalKey = `card-decided:${proposalCard.id}`;
+    const approvalRows = () => sqliteSnapshot(f, instanceId).fact?.filter(row => row.business_key === approvalKey) ?? [];
+    const rejected = await handle.respond(proposalCard.id, selected.slice(0, -1), () => true);
+    assert.equal(rejected.ok, false, JSON.stringify(rejected));
+    const duplicate = await handle.respond(proposalCard.id, [...selected.slice(0, -1), groups[0]!.optionIds[1]!], () => true);
+    assert.equal(duplicate.ok, false, JSON.stringify(duplicate));
+    assert.deepEqual(approvalRows(), []);
+    const result = await handle.respond(proposalCard.id, selected, () => true);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const approved = await until("one consumed A6 approval", async () => {
+      const rows = approvalRows();
+      return rows.length === 1 && rows[0].state === "consumed" ? rows[0] : undefined;
+    }, scenario.model.errors);
+    const instance = await handle.durable.find(f.root, instanceId);
+    assert.ok(instance);
+    const decision = (await handle.durable.store()).lookup(instance.ref)?.proposalDecision;
+    assert.equal(decision?.requestId, proposalCard.id);
+    assert.equal(decision?.authority, "customer");
+    assert.deepEqual(decision?.values, groupedProposalValues);
+    assert.equal(decision?.proposal.sha256, sha256(await readFile(path.join(f.root, paths.proposal))));
+    const attempt = await handle.respond(proposalCard.id, selected, () => true);
+    assert.deepEqual(approvalRows(), [approved]);
+    const mirrors = (await readTaskState(f.root)).events.filter(event => event.kind === "request.resolved" && event.requestId === proposalCard.id);
+    assert.equal(mirrors.length, 1);
+    const mirror = mirrors[0];
+    assert.ok(mirror?.kind === "request.resolved");
+    assert.equal(mirror.choice, "accept");
+    assert.deepEqual(mirror.selectedOptionIds, selected);
+    const appointment = await cardOf("appointment");
+    assert.equal((await handle.respond(appointment.id, ["worker", "env-bootstrap", DEFAULT_EVIDENCE_COLLECTOR], () => true)).ok, true);
+    const downstream = await until("the actual A11 role receives the A6 decision values", async () =>
+      scenario.groupedProposalHandback, scenario.model.errors);
+    log("v11-a6-grouped-decision-reopened-once-and-delivered-to-a11", { requestId: proposalCard.id, groups, rejected, duplicate, attempt,
+      approved, decision, mirror, downstream });
+    return;
+  }
   const proposalChoice = concreteBrowserDecision ? proposalDecisionChoiceId(browserValues) : "accept";
   assert.equal((delegated || concreteBrowserDecision ? await answerDelegated(proposalCard, [proposalChoice]) : await handle.respond(proposalCard.id, "accept", () => true)).ok, true);
   if (rosterContext) {
@@ -2015,6 +2278,45 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     }
   }
   let recoveredBaseline: string | undefined;
+  const a9NativeAddress = async () => {
+    const current = await handle.durable.find(f.root, instanceId);
+    assert.ok(current);
+    const task = current.pendingTasks?.find(row => row.capability === "team-baseline" && row.roleId === "convener" && row.state === "pending");
+    if (current.action === "team-baseline" && current.engine === "healthy" && task) return { current, task };
+  };
+  const a9BaselineFacts = (store: Awaited<ReturnType<typeof handle.durable.store>>, ref: DurableInstanceRef) =>
+    store.listCapabilityEvents(ref).filter(row => row.event.input.kind === "baseline-verified");
+  if (a9Correction) {
+    const bad = await until("the original Operations tool returns the precise preflight refusal", async () => scenario.a9Rejected, scenario.model.errors);
+    const active = await until("the refused original A9 operation remains current", a9NativeAddress, scenario.model.errors);
+    const store = await handle.durable.store();
+    assert.equal(active.task.taskId, bad.taskId);
+    assert.equal(active.task.roleId, "convener");
+    assert.equal(await exists(path.join(f.root, ".git")), false);
+    assert.deepEqual(await store.listEffects(active.current.ref, "baseline"), []);
+    assert.deepEqual(a9BaselineFacts(store, active.current.ref), []);
+    assert.equal((await readBasisLedger(f.root)).events.some(event => event.kind === "basis.recorded" && event.workflowId === instanceId), false);
+    assert.equal([...handle.cards.values()].some(card => card.request.cardKind === "appointment"), false);
+    const before = await daprdListener(f);
+    assert.ok(before);
+    process.kill(before.pid, "SIGKILL");
+    handle.durable.activate();
+    const restored = await until("the original A9 role remains bound after a native Dapr process restart", async () => {
+      const sidecar = await daprdListener(f);
+      if (!sidecar || sidecar.pid === before.pid) return;
+      const address = await a9NativeAddress();
+      if ((await projection()).controlPlane.state === "ready" && address) return { sidecar, ...address };
+    }, scenario.model.errors);
+    assert.deepEqual(restored.current.ref, active.current.ref);
+    assert.deepEqual([restored.current.stepId, restored.current.attempt, restored.task.task],
+      [active.current.stepId, active.current.attempt, active.task.task]);
+    assert.equal(await exists(path.join(f.root, ".git")), false);
+    assert.deepEqual(store.listEffects(active.current.ref, "baseline"), []);
+    assert.deepEqual(a9BaselineFacts(store, active.current.ref), []);
+    assert.equal(sha256(await readFile(path.join(f.root, bad.planPath))), bad.planSha256);
+    log("a9c-native-original-role-survives-dapr-restart-with-no-git", { bad, before, after: restored.sidecar, task: restored.task.task });
+    scenario.releaseA9Correction();
+  }
   if (checkpoint === "baseline-recovery") {
     const interrupted = await until("actual task ref before baseline success can be recorded", async () => {
       if (!scenario.baselineInterrupted || !await exists(path.join(f.root, ".git"))) return;
@@ -2026,7 +2328,8 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       return { oid: git(f.root, "rev-parse", "HEAD"), refs: git(f.root, "show-ref"), effects };
     }, scenario.model.errors);
     assert.equal([...handle.cards.values()].some(card => card.request.cardKind === "appointment"), false);
-    await assertContenderBlocked(f, log, "git-written-before-baseline-bookkeeping", instanceId);
+    await assertContenderBlocked(f, log, "git-written-before-baseline-bookkeeping", instanceId, f.root,
+      a9PresetRecovery ? "workflow-start-send-refused" : "workflow-owner-conflict");
     const before = await daprdListener(f);
     assert.ok(before);
     const after = await reopen(() => businessDb(f, db => db.exec("DROP TRIGGER w5_interrupt_baseline"), true));
@@ -2042,6 +2345,63 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   await access(path.join(f.root, ".gitignore"));
   assert.match(git(f.root, "show", "-s", "--format=%s", baselineOid), /ANS baseline/);
   assert.equal(git(f.root, "ls-files", "--", ".ans/state"), "", "shared ownership state must be absent from the Git baseline");
+  if (a9Correction) {
+    const bad = scenario.a9Rejected;
+    const corrected = scenario.a9Corrected;
+    assert.ok(bad && corrected);
+    assert.deepEqual([corrected.taskId, corrected.turnId, corrected.planPath], [bad.taskId, bad.turnId, bad.planPath]);
+    assert.notEqual(corrected.planSha256, bad.planSha256);
+    const first = await handle.durable.find(f.root, instanceId);
+    assert.ok(first?.action === "confirm-appointment");
+    const branch = `ans/task/${instanceId}`;
+    assert.deepEqual(first.baseline, { oid: baselineOid, branch });
+    assert.equal(path.relative(await realpath(f.root), await realpath(git(f.root, "rev-parse", "--show-toplevel"))), "");
+    assert.equal(git(f.root, "rev-list", "--count", "--all"), "1");
+    const verify = async () => {
+      const store = await handle.durable.store();
+      const effects = store.listEffects(first.ref, "baseline");
+      const facts = a9BaselineFacts(store, first.ref);
+      const reports = store.listCapabilityEvents(first.ref).filter(row => row.event.input.kind === "task-report" && row.event.input.task.taskId === bad.taskId);
+      const basis = (await readBasisLedger(f.root)).events.filter(row => row.kind === "basis.recorded" && row.workflowId === instanceId);
+      assert.equal(effects.length, 1);
+      assert.equal(effects[0]?.state, "succeeded");
+      assert.equal(effects[0].intent.expected?.planSha256, corrected.planSha256);
+      assert.deepEqual(effects[0].result?.result, { branch, oid: baselineOid });
+      assert.equal(facts.length, 1);
+      assert.equal(facts[0]?.receipt.state, "consumed");
+      const fact = facts[0].event;
+      assert.equal(fact.input.kind, "baseline-verified");
+      assert.equal(fact.source.parentTaskId, bad.taskId);
+      assert.equal(fact.source.originId, bad.turnId);
+      assert.deepEqual(fact.input.writeSets?.filter(row => row.roleId === "worker"), [{ roleId: "worker", paths: [...a9ApprovedFiles] }]);
+      assert.equal(reports.length, 1);
+      assert.equal(reports[0]?.receipt.state, "consumed");
+      assert.equal(reports[0].event.source.originId, bad.turnId);
+      assert.equal(basis.length, 1);
+      const [recorded] = basis;
+      assert.ok(recorded?.kind === "basis.recorded");
+      assert.equal(recorded.recordedBy, "application");
+      assert.deepEqual(recorded.teamPlan, { path: corrected.planPath, version: 1, sha256: corrected.planSha256 });
+      assert.deepEqual([recorded.repo?.baseOid, recorded.repo?.branch], [baselineOid, branch]);
+      assert.equal(recorded.documents.find(row => row.kind === "modules")?.sha256, bad.modulesSha);
+      assert.equal(recorded.documents.find(row => row.kind === "roster")?.sha256, bad.rosterSha);
+      return { effects, facts, reports, basis };
+    };
+    const settled = await verify();
+    const refs = git(f.root, "show-ref");
+    const before = await daprdListener(f);
+    assert.ok(before);
+    const after = await reopen();
+    assert.notEqual(after.pid, before.pid);
+    const restored = await cardOf("appointment");
+    assert.equal(restored.id, appointment.id);
+    assert.equal((await projection()).instance?.action, "confirm-appointment");
+    assert.equal(git(f.root, "show-ref"), refs);
+    assert.equal(git(f.root, "rev-list", "--count", "--all"), "1");
+    assert.deepEqual(await verify(), settled);
+    log("a9c-original-native-a9-reaches-one-a10-after-formal-report", { bad, corrected, baselineOid, branch, settled, appointment: restored.id, pids: [before.pid, after.pid] });
+    return;
+  }
   if (twoRoles && !customReview) {
     const graph = businessDb(f, db => JSON.parse(String(db.prepare("SELECT data FROM instance WHERE id = ?").get(instanceId)?.data)).graph);
     assert.deepEqual([...graph.activatedRoles].sort(), ["helper", "worker"]);
@@ -2113,6 +2473,110 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     return rows.length === 1 && rows[0].state === "consumed" ? true : undefined;
   }, scenario.model.errors);
   if (!environment && !r16 && !r17 && !evidenceAudit && !legacyFrozenA) assert.equal(handle.cards.has(appointment.id), false);
+  if (standardRework) {
+    const readDurable = async () => {
+      const view = await handle.durable.find(f.root, instanceId);
+      assert.ok(view);
+      return view;
+    };
+    const ready = await until("the actual invalid A12a report schedules the original verifier's retry", async () => {
+      const view = await readDurable();
+      if (view.standardRework?.retriesUsed === 1 && view.attempt > view.standardRework.task.stageAttempt) return view;
+    }, scenario.model.errors);
+    const prior = ready.standardRework;
+    assert.ok(prior?.original);
+    assert.equal(ready.stepId, "open-standard");
+    assert.equal(ready.status, "waiting");
+    assert.equal(ready.verificationPlan, undefined);
+    assert.equal(prior.original.path, prior.expectedPath);
+    assert.equal(prior.original.sha256, sha256(await readFile(path.join(f.root, prior.original.path))));
+    assert.equal(prior.task.roleId, "verifier");
+    assert.equal(prior.task.stage, "A12a");
+    assert.match(prior.diagnostic.message, /AC-2/);
+    assert.match(prior.diagnostic.message, /command/);
+    const previousSidecar = await daprdListener(f);
+    assert.ok(previousSidecar);
+    const restartedSidecar = await reopen();
+    assert.notEqual(restartedSidecar.pid, previousSidecar.pid);
+    const restored = await readDurable();
+    assert.deepEqual(restored.standardRework, prior);
+    assert.equal(restored.attempt, ready.attempt);
+    assert.equal(restored.verificationPlan, undefined);
+    assert.equal((await readTaskState(f.root)).events.filter(event => event.kind === "task.created" && event.stage === "A12a").length, 1);
+
+    holdStandardRevision = false;
+    await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+    if (standardReworkExhausted) {
+      const blocked = await until("the actual A12a retry budget is exhausted without any A11 dispatch", async () => {
+        const view = await readDurable();
+        if (view.status === "blocked" && view.standardRework?.exhausted) return view;
+      }, scenario.model.errors);
+      assert.equal(blocked.standardRework?.retriesUsed, 2);
+      assert.equal(blocked.verificationPlan, undefined);
+      const store = await handle.durable.store();
+      const reworks = store.listCapabilityEvents(blocked.ref).flatMap(row => row.event.input.kind === "standard-rework-recorded"
+        && row.receipt.state === "consumed" ? [row.event.input.rework] : []);
+      assert.deepEqual(reworks.map(item => [item.retriesUsed, item.exhausted]), [[1, false], [2, false], [2, true]]);
+      for (const [index, item] of reworks.entries()) {
+        assert.equal(item.task.roleId, "verifier");
+        assert.ok(item.original);
+        assert.ok(item.original.path.endsWith(`-criteria-v${index + 1}.md`));
+        assert.equal(item.original.sha256, sha256(await readFile(path.join(f.root, item.original.path))));
+      }
+      await reopenDesktop();
+      await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+      const final = await readDurable();
+      assert.equal(final.status, "blocked");
+      assert.deepEqual(final.standardRework, blocked.standardRework);
+      assert.equal(final.verificationPlan, undefined);
+      const tasks = (await readTaskState(f.root)).events.filter(event => event.kind === "task.created");
+      assert.deepEqual(tasks.filter(event => event.stage === "A12a").map(task => task.taskId), reworks.map(item => item.task.taskId));
+      assert.equal(tasks.some(event => event.stage === "A11"), false);
+      log("v11-native-a12a-rework-budget-exhausted", { instanceId, reworks, blockedReason: final.blockedReason,
+        restartedSidecar, terminalSidecar: await daprdListener(f) });
+      return;
+    }
+    const signed = await until("revised A12a is signed and one real A11 turn receives it", async () => {
+      const view = await readDurable();
+      if (view.verificationPlan && scenario.standardReworkOperations) return view;
+    }, scenario.model.errors);
+    const revised = scenario.standardReworkVerifier;
+    assert.ok(revised);
+    assert.equal(revised.roleId, prior.task.roleId);
+    assert.notEqual(revised.taskId, prior.task.taskId);
+    assert.equal(revised.attempt, ready.attempt);
+    assert.ok(revised.text.includes(prior.original.path));
+    assert.ok(revised.text.includes(prior.original.sha256));
+    assert.ok(revised.text.includes(JSON.stringify(prior.diagnostic.message)));
+    assert.match(revised.writePath, /-criteria-v2\.md$/);
+    assert.ok(revised.text.includes(revised.writePath));
+    const plan = signed.verificationPlan;
+    assert.ok(plan);
+    assert.equal(plan.standard.path, revised.writePath);
+    assert.equal(plan.standard.sha256, sha256(await readFile(path.join(f.root, revised.writePath))));
+    assert.deepEqual(plan.requirements.filter(item => item.id === "AC-2").map(item => item.behavior), a12aReworkBehaviors);
+    assert.equal(plan.requirements.some(item => item.command !== undefined), false);
+    assert.equal(sha256(await readFile(path.join(f.root, prior.original.path))), prior.original.sha256);
+    assert.equal(signed.baseline?.oid, baselineOid);
+    assert.equal(signed.ref.definitionDigest, definitionDigest);
+    await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+    const finalSidecar = await reopen();
+    assert.notEqual(finalSidecar.pid, restartedSidecar.pid);
+    const final = await readDurable();
+    assert.deepEqual(final.verificationPlan, plan);
+    assert.equal(final.baseline?.oid, baselineOid);
+    const taskRows = (await readTaskState(f.root)).events.filter(event => event.kind === "task.created");
+    assert.deepEqual(taskRows.filter(event => event.stage === "A12a").map(event => [event.taskId, event.to]),
+      [[prior.task.taskId, "verifier"], [revised.taskId, "verifier"]]);
+    assert.equal(taskRows.filter(event => event.stage === "A11" && event.to === "convener").length, 1);
+    const facts = sqliteSnapshot(f, instanceId).fact;
+    for (const key of [`card-decided:${proposalCard.id}`, decisionKey]) {
+      assert.deepEqual(facts?.filter(row => row.business_key === key).map(row => row.state), ["consumed"]);
+    }
+    log("v11-native-a12a-rework-replayed-and-signed", { instanceId, prior, revised, plan, baselineOid, previousSidecar, restartedSidecar,
+      finalSidecar, downstream: scenario.standardReworkOperations, taskRows: taskRows.filter(event => event.stage === "A12a" || event.stage === "A11") });
+    return;
+  }
   if (evidenceMissing) {
     const missing = await cardOf("workflow-blocked-scope");
     assert.equal(missing.request.kind, "choice");
@@ -2239,7 +2703,64 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         failedExecution: scenario.r17FailedExecution, review, approvals, ledger: sqliteSnapshot(f, instanceId) });
       return;
     }
-    if (r17Mode !== "recover") {
+    let isolatedRecovery: { key: string; priorKey: string; requestId: string; isolationDigest: string } | undefined;
+    if (isolatedRetest) {
+      const available = await until("Claude native preflight exposes the current isolated retest choice", async () => {
+        const view = await handle.durable.find(f.root, instanceId);
+        const disposition = view?.a11Disposition;
+        const card = view?.blockedRouting && handle.cards.get(view.blockedRouting.binding.requestId);
+        if (view?.metadata.runtime === "claude" && disposition?.resumeExhausted && disposition.isolatedRetest && card?.request.kind === "choice"
+          && card.request.options.some(option => option.id === "isolated-retest")) return { view, disposition, card };
+      }, scenario.model.errors);
+      assert.equal(available.disposition.childTask.taskId, initial.childId);
+      assert.equal(available.disposition.candidateOid, initialGit.candidate);
+      assert.match(available.disposition.isolatedRetest!.isolationDigest, /^[a-f0-9]{64}$/);
+      assert.equal(available.card.request.kind, "choice");
+      assert.deepEqual(available.card.request.options.map(option => option.id), ["isolated-retest", "stop"]);
+      assert.equal((await handle.respond(available.card.id, "wait", () => true)).ok, false);
+      assert.equal((await handle.operatorResponse(available.card.id, { kind: "reply", text: blockedScopeFreeText }, () => true)).ok, false);
+      assert.equal((await handle.respond(available.card.id, "isolated-retest", () => false)).ok, false);
+      const restoredCard = await reopenPendingCard(available.card, "workflow-blocked-scope");
+      store = await handle.durable.store();
+      const attempts = await Promise.all([handle.respond(restoredCard.id, "isolated-retest", () => true),
+        handle.respond(restoredCard.id, "isolated-retest", () => true)]);
+      assert.ok(attempts.some(item => item.ok), JSON.stringify(attempts));
+      const factKey = `blocked-scope-decided:${restoredCard.id}`;
+      const resumed = await until("the isolated decision is consumed before actual owner delivery", async () => {
+        const view = await handle.durable.find(f.root, instanceId);
+        const decision = sqliteSnapshot(f, instanceId).fact?.filter(row => row.business_key === factKey);
+        if (view?.a11Disposition?.state === "resumed" && view.a11Disposition.isolatedRecovery
+          && decision?.length === 1 && decision[0].state === "consumed") return view.a11Disposition;
+      }, scenario.model.errors);
+      assert.ok(resumed.isolatedRecovery);
+      assert.equal(resumed.isolatedRecovery.priorKey, available.disposition.key);
+      assert.notEqual(resumed.key, available.disposition.key);
+      assert.equal(resumed.isolatedRecovery.isolationDigest, available.disposition.isolatedRetest?.isolationDigest);
+      assert.equal(resumed.candidateOid, initialGit.candidate);
+      assert.equal(resumed.workOrderDigest, available.disposition.workOrderDigest);
+      assert.deepEqual(resumed.standard, available.disposition.standard);
+      assert.equal(scenario.r17RetestTurns.length, 1);
+      const modelKey = `model:a11-resume:${resumed.key}`;
+      assert.equal(store.listEffects(available.view.ref, "model-send").some(effect => effect.intent.key === modelKey), false);
+      const beforeDelivery = await daprdListener(f);
+      assert.ok(beforeDelivery);
+      const afterRestart = await reopen();
+      assert.notEqual(afterRestart.pid, beforeDelivery.pid);
+      store = await handle.durable.store();
+      const healthy = await until("new sidecar recovered the accepted original scope and new recovery key", async () => {
+        const view = await handle.durable.find(f.root, instanceId);
+        if (view?.engine === "healthy") return view;
+      }, scenario.model.errors);
+      assert.deepEqual(healthy.a11Disposition, resumed);
+      assert.equal((await handle.respond(restoredCard.id, "isolated-retest", () => true)).ok, false);
+      holdIsolatedRecovery = false;
+      await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+      isolatedRecovery = { key: resumed.key, priorKey: available.disposition.key,
+        requestId: restoredCard.id, isolationDigest: resumed.isolatedRecovery.isolationDigest };
+      log("native-a11-isolated-retest-authorized-before-delivery-restart", { instanceId, attempts, prior: available.disposition,
+        resumed, beforeDelivery, afterRestart, factKey, modelKey });
+    }
+    if (r17Mode !== "recover" && !isolatedRetest) {
       const scopeKind = "workflow-blocked-scope";
       const isDelegated = r17Mode === "standard-delegated";
       const currentCard = (confirmation?: "stop") => until("the actual current missing-receipt disposition card", async () => {
@@ -2260,7 +2781,9 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       else assert.ok(disposition.retest?.blocker);
       assert.equal(card.request.cardKind, scopeKind);
       assert.equal(card.request.kind, "choice");
-      assert.deepEqual(card.request.options.map(option => option.id), ["wait", "stop"]);
+      const exhausted = disposition.resumeExhausted === true;
+      assert.deepEqual(blockedScopeBusinessOptionIds(card.request.options), exhausted ? ["stop"] : ["wait", "stop"]);
+      if (freeReply && !exhausted) assert.equal(card.request.options.filter(option => option.id === "reply-text").length, 1);
       const commands = r17Mode === "receipt-disconnected" ? [r17CheckArgv, r15SelfTestArgv] : [r17CheckArgv];
       assert.deepEqual(receipts().map(row => row.argv), commands);
       assert.deepEqual(await r16RawClosures(f.root, initial.childId), []);
@@ -2272,6 +2795,30 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         assert.equal(scenario.r17FailedExecution?.execution?.exitCode, 0);
         assert.equal(await exists(path.join(f.root, r17AuditMarker)), true);
       } else assert.deepEqual(beforeStop, initialGit);
+      if (exhausted) {
+        assert.deepEqual(card.request.options.map(option => option.id), ["stop"]);
+        assert.equal((await handle.respond(card.id, "wait", () => true)).ok, false);
+        assert.equal((await handle.operatorResponse(card.id, { kind: "reply", text: blockedScopeFreeText }, () => true)).ok, false);
+        const original = await reopenPendingCard(card, scopeKind);
+        const chief = { projectRoot: f.root, roleId: "chief", runtime: "pi" as const };
+        assert.equal((await handle.desktop.openSession(chief)).ok, true);
+        assert.equal((await handle.desktop.sendSession({ text: "/停止本次工作流", target: chief }, () => true)).ok, true);
+        const confirmation = await currentCard("stop");
+        assert.notEqual(confirmation.card.id, original.id);
+        assert.equal((await handle.respond(original.id, "stop", () => true)).ok, false);
+        assert.equal((await handle.respond(confirmation.card.id, "stop", () => false)).ok, false);
+        assert.equal((await handle.respond(confirmation.card.id, "stop", () => true)).ok, true);
+        const terminal = await until("the actual exhaustion card stops only after personal confirmation", async () => {
+          const view = await handle.durable.find(f.root, instanceId);
+          if (view?.status === "blocked") return view;
+        }, scenario.model.errors);
+        assert.equal(terminal.stepId, "blocked");
+        assert.deepEqual(await r16GitSnapshot(f.root), beforeStop);
+        assert.equal(scenario.r17RetestTurns.length, 1);
+        log("native-a11-exhausted-no-wait-or-reply-personal-stop", { instanceId, original, confirmation, disposition, terminal, beforeStop,
+          facts: sqliteSnapshot(f, instanceId).fact?.filter(row => String(row.business_key).startsWith("blocked-scope-")) });
+        return;
+      }
       if (!isDelegated) assert.equal((await handle.respond(card.id, "wait", () => false)).ok, false);
       const wait = isDelegated ? await answerDelegated(card, ["wait"]) : await handle.respond(card.id, "wait", () => true);
       assert.equal(wait.ok, true, JSON.stringify(wait));
@@ -2291,6 +2838,110 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       assert.deepEqual(await r16GitSnapshot(f.root), beforeStop);
       const chief = { projectRoot: f.root, roleId: "chief", runtime: "pi" as const };
       assert.equal((await handle.desktop.openSession(chief)).ok, true);
+      if (freeReply) {
+        const currentScope = async () => {
+          const active = await handle.durable.find(f.root, instanceId);
+          assert.ok(active?.blockedRouting);
+          return active.blockedRouting;
+        };
+        const waitingScope = await currentScope();
+        const waitDecision = waitingScope.decision;
+        const binding = waitingScope.replyRequest;
+        assert.equal(waitDecision?.option, "wait");
+        assert.ok(binding);
+        assert.notEqual(binding.requestId, card.id);
+        assert.equal(handle.cards.has(binding.requestId), false);
+        assert.equal((await handle.desktop.sendSession({ text: "/回复当前阻塞", target: chief }, () => true)).ok, true);
+        const replyCard = await until("explicit text-only card for the original wait", async () =>
+          handle.cards.get(binding.requestId), scenario.model.errors);
+        assert.equal(replyCard.request.kind, "choice");
+        assert.deepEqual(replyCard.request.options.map(option => option.id), ["reply-text"]);
+        assert.match(replyCard.request.preview ?? "", /原处置：保留原标准并等待/);
+        const submit = { kind: "reply", text: blockedScopeFreeText };
+        for (const invalid of [{ kind: "reply", text: " \n" }, { ...submit, selected: ["wait"] }, { kind: "choice", selected: ["reply-text"] }]) {
+          assert.equal((await handle.operatorResponse(replyCard.id, invalid, () => true)).ok, false);
+        }
+        assert.equal((await handle.operatorResponse(card.id, submit, () => true)).ok, false);
+        assert.equal((await handle.operatorResponse(replyCard.id, submit, () => false)).ok, false);
+        assert.equal((await currentScope()).reply, undefined);
+        const originalTasks = (await readTaskState(f.root)).events.filter(event => event.kind === "task.created");
+        const originalStandard = await readFile(path.join(f.root, paths.criteria));
+        const applied = await Promise.all([handle.operatorResponse(replyCard.id, submit, () => true),
+          handle.operatorResponse(replyCard.id, submit, () => true)]);
+        assert.ok(applied.some(result => result.ok), JSON.stringify(applied));
+        assert.equal((await handle.operatorResponse(replyCard.id, { ...submit, text: "不能覆盖已经保存的回复。" }, () => true)).ok, false);
+        const replyKey = `blocked-scope-replied:${replyCard.id}`;
+        const saved = await until("one consumed reply exists before role delivery", async () => {
+          const scope = await currentScope();
+          const rows = sqliteSnapshot(f, instanceId).fact?.filter(row => row.business_key === replyKey);
+          if (scope.reply && rows?.length === 1 && rows[0].state === "consumed") return scope.reply;
+        }, scenario.model.errors);
+        assert.equal(saved.text, blockedScopeFreeText);
+        assert.equal(saved.provenance.source, "customer");
+        assert.equal(saved.card.requestId, card.id);
+        assert.deepEqual(saved.wait, waitDecision);
+        assert.equal(saved.target.taskId, initial.parentId);
+        assert.equal(saved.target.roleId, "convener");
+        assert.equal(scenario.blockedScopeReplyTurns.length, 0);
+        assert.equal(store.listEffects(saved.ref, "model-send").some(row => row.intent.key === saved.effectKey), false);
+        const replyNotices = async () => (await readRoleLog(f.root, { roleId: "chief" })).entries
+          .filter(entry => entry.kind === "workflow.notice" && entry.ref?.startsWith(`${saved.effectKey}:`));
+        assert.deepEqual(await replyNotices(), []);
+        const beforeDelivery = await daprdListener(f);
+        assert.ok(beforeDelivery);
+        const afterDeliveryRestart = await reopen();
+        assert.notEqual(afterDeliveryRestart.pid, beforeDelivery.pid);
+        store = await handle.durable.store();
+        const awaitHealthy = () => until("the new Dapr event bridge is healthy", async () => {
+          const active = await handle.durable.find(f.root, instanceId);
+          if (active?.engine === "healthy") return active;
+        }, scenario.model.errors);
+        const restored = await awaitHealthy();
+        assert.equal(restored.stepId, "implement");
+        assert.deepEqual(restored.blockedRouting?.binding, waitingScope.binding);
+        assert.deepEqual(restored.blockedRouting?.decision, waitDecision);
+        assert.deepEqual(restored.blockedRouting?.reply, saved);
+        assert.equal((await handle.operatorResponse(replyCard.id, submit, () => true)).ok, false);
+        holdBlockedReply = false;
+        await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+        const delivered = await until("real original Operations model turn receives the saved reply exactly once", async () => {
+          const evidence = store.listEffects(saved.ref, "model-send").filter(row => row.intent.key === saved.effectKey);
+          if (evidence.length === 1 && evidence[0].state === "succeeded" && scenario.blockedScopeReplyTurns.length) return evidence[0];
+        }, scenario.model.errors);
+        const [received] = scenario.blockedScopeReplyTurns;
+        assert.ok(received);
+        assert.equal(received.roleId, "convener");
+        assert.ok(received.text.includes(blockedScopeFreeText) && received.text.includes(card.id));
+        assert.equal(delivered.intent.task?.taskId, initial.parentId);
+        assert.equal(delivered.result?.result?.turnId, received.turnId);
+        const notices = await until("distinct saved and delivered notices from the actual Operations relay", async () => {
+          const entries = await replyNotices();
+          if (entries.some(entry => entry.ref === `${saved.effectKey}:delivered`)) return entries;
+        }, scenario.model.errors);
+        assert.deepEqual(notices.map(entry => entry.ref), [`${saved.effectKey}:saved`, `${saved.effectKey}:delivered`]);
+        assert.match(notices[0].summary ?? "", /已保存，待送达/);
+        assert.match(notices[1].summary ?? "", /已送达 convener/);
+        const afterAcknowledgementRestart = await reopen();
+        assert.notEqual(afterAcknowledgementRestart.pid, afterDeliveryRestart.pid);
+        store = await handle.durable.store();
+        await awaitHealthy();
+        await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+        const after = await currentScope();
+        assert.deepEqual(after.reply, saved);
+        assert.deepEqual(after.decision, waitDecision);
+        assert.equal(scenario.blockedScopeReplyTurns.length, 1);
+        assert.deepEqual(await replyNotices(), notices);
+        assert.deepEqual(store.listEffects(saved.ref, "model-send").filter(row => row.intent.key === saved.effectKey), [delivered]);
+        const facts = sqliteSnapshot(f, instanceId).fact ?? [];
+        assert.deepEqual(facts.filter(row => String(row.business_key).startsWith("blocked-scope-decided:")), decision);
+        assert.equal(facts.filter(row => row.business_key === replyKey).length, 1);
+        assert.deepEqual((await readTaskState(f.root)).events.filter(event => event.kind === "task.created"), originalTasks);
+        assert.deepEqual(await readFile(path.join(f.root, paths.criteria)), originalStandard);
+        assert.deepEqual(await r16GitSnapshot(f.root), beforeStop);
+        log("native-blocked-scope-wait-free-reply-delivered-once", { instanceId, disposition, card: card.id, replyCard: replyCard.id, decision,
+          applied, saved, received, delivered, notices, beforeDelivery, afterDeliveryRestart, afterAcknowledgementRestart });
+        return;
+      }
       assert.equal((await handle.desktop.sendSession({ text: "/停止本次工作流", target: chief }, () => true)).ok, true);
       const confirmation = await currentCard("stop");
       assert.notEqual(confirmation.card.id, card.id);
@@ -2307,17 +2958,1237 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
         terminal, receipts: receipts(), failedExecution: scenario.r17FailedExecution, approvals, ledger: sqliteSnapshot(f, instanceId) });
       return;
     }
+    let recovery: { checkpoint: DurableWorkflowRecoveryCheckpoint; verifyOldFacts(): void; verifyOldHistory(): void } | undefined;
+    const rejected = evidenceHandback ? await until("the malformed collector report is durably rejected before retry delivery", async () => {
+      const live = await handle.durable.find(f.root, instanceId);
+      const handback = live?.evidenceAudit?.handback;
+      if (handback?.state === "pending" || blockedWorkflowRecovery && handback?.state === "failed") return handback;
+    }, scenario.model.errors) : undefined;
+    if (rejected) {
+      const original = scenario.originalCollection;
+      assert.ok(original);
+      assert.deepEqual(rejected.task, original.order.task);
+      assert.deepEqual(rejected.parentTask, original.order.parentTask);
+      assert.deepEqual(rejected.basis, original.order.basis);
+      assert.equal(rejected.originalTurnId, original.turnId);
+      assert.equal(rejected.runtime, modelRuntime);
+      assert.deepEqual([...rejected.executionKeys].sort(), [...original.receiptIds].sort());
+      assert.deepEqual(rejected.diagnostics.map(item => item.index), [1, 2, 3]);
+      for (const issue of rejected.diagnostics.slice(0, 2)) assert.match(issue.reason, /裸路径或说明.*JSON 对象/);
+      assert.match(rejected.diagnostics[2]!.reason, /requirementId/);
+      const rejectedReport = store.getEvidence(active.ref, rejected.originalReport) as { report?: {
+        reportId: string; evidence: readonly { text: string }[]; source: { turnId: string };
+      } } | undefined;
+      assert.ok(rejectedReport?.report);
+      assert.equal(rejected.originalReportKey, `report:${rejectedReport.report.reportId}`);
+      assert.equal(rejectedReport.report.source.turnId, original.turnId);
+      assert.deepEqual(rejectedReport.report.evidence.map(row => row.text), original.invalidEvidence);
+      const badFacts = store.listCapabilityEvents(active.ref);
+      assert.equal(badFacts.some(row => row.event.key === rejected.originalReportKey), false);
+      assert.equal(badFacts.some(row => row.event.input.kind === "evidence-collection-recorded"), false);
+      const recoveryKey = `model:evidence-handback:${rejected.task.taskId}:${rejected.basis.generation}`;
+      assert.ok(store.listEffects(active.ref, "model-send").some(row => row.intent.key === rejected.originalEffectKey
+        && row.state === "succeeded" && row.result?.result?.turnId === original.turnId));
+      assert.deepEqual(scenario.collectionRepairTurns, []);
+      if (!blockedWorkflowRecovery) {
+        assert.equal(store.listEffects(active.ref, "model-send").some(row => row.intent.key === recoveryKey), false);
+        const beforeRestart = await daprdListener(f);
+        assert.ok(beforeRestart);
+        const afterRestart = await reopen(() => { holdHandback = false; });
+        assert.notEqual(afterRestart.pid, beforeRestart.pid);
+        store = await handle.durable.store();
+        log("ech-durable-rejection-before-original-role-delivery-reopened", { rejected, recoveryKey, rejectedReport, beforeRestart, afterRestart });
+      }
+      if (blockedWorkflowRecovery) {
+        const terminal = await until("the prior release commits a real format-repair failure and terminal engine history", async () => {
+          const view = await handle.durable.find(f.root, instanceId);
+          if (view?.status !== "blocked") return;
+          const history = daprExecutionHistory(f, instanceId);
+          const completion = history.findLast(row => row.terminal);
+          if (history.some(row => row.completedBlocked) && completion?.terminal) return { view, terminalResult: completion.terminal };
+        }, scenario.model.errors);
+        assert.equal(terminal.view.stepId, "blocked");
+        const failure = store.listCapabilityEvents(terminal.view.ref).find(row =>
+          row.event.input.kind === "evidence-collection-handback-failed" && row.event.input.handbackKey === rejected.key);
+        assert.ok(failure?.event.input.kind === "evidence-collection-handback-failed");
+        assert.equal(failure.event.input.failure.responsibleRoleId, rejected.parentTask.roleId);
+        assert.deepEqual(failure.event.input.task, original.order.task);
+        assert.deepEqual(failure.event.input.failure.report?.diagnostics.map(row => row.index), [original.correctEvidence.length + 1]);
+        const terminalEntry = (JSON.parse(terminal.terminalResult) as { entry: number }).entry;
+        const gitBefore = await r16GitSnapshot(f.root);
+        const oldFacts = sqliteSnapshot(f, instanceId).fact ?? [];
+        assert.ok(oldFacts.length > 0);
+        const verifyOldFacts = () => {
+          const after = new Map(sqliteSnapshot(f, instanceId).fact?.map(row => [row.business_key, row]));
+          for (const row of oldFacts) assert.deepEqual(after.get(row.business_key), row, String(row.business_key));
+        };
+        const ownerBefore = await store.owner(f.root);
+        recoveryCandidate = true;
+        holdHandback = true;
+        await reopenDesktop();
+        const historicalRows = daprExecutionHistory(f, instanceId);
+        const verifyOldHistory = () => assert.deepEqual(daprExecutionHistory(f, instanceId), historicalRows);
+        log("bwr-historical-dapr-terminal-with-four-original-executions", { fact: failure.event.key, oldExecution: instanceId,
+          terminal: historicalRows.filter(row => row.terminal || row.completedBlocked).slice(-2), count: historicalRows.length,
+          executionKeys: original.receiptIds, ownerBefore });
+        store = await handle.durable.store();
+        const eligible = await until("the current native desktop offers the original terminal checkpoint", async () => {
+          const current = (await projection()).instance;
+          if (current?.blockedWorkflowRecovery?.state === "eligible") return current.blockedWorkflowRecovery;
+        }, scenario.model.errors);
+        assert.equal(eligible.failureFactKey, failure.event.key);
+        const request = { ...selector, projectId, failureFactKey: eligible.failureFactKey };
+        const stale = await handle.desktop.recoverBlockedDurableWorkflow({ ...request, failureFactKey: "stale" }, () => true);
+        assert.equal(stale.ok, false);
+        const wrongWindow = await handle.desktop.recoverBlockedDurableWorkflow(request, () => false);
+        assert.equal(wrongWindow.ok, false);
+        const wrongProject = await handle.desktop.recoverBlockedDurableWorkflow({ ...request, projectId: "different-project" }, () => true);
+        assert.equal(wrongProject.ok, false);
+        const standardFile = path.join(f.root, original.order.basis.standard.path);
+        const standardBytes = await readFile(standardFile);
+        let drifted;
+        try {
+          await writeFile(standardFile, Buffer.concat([standardBytes, Buffer.from("\nUnapproved test change.\n")]));
+          drifted = await handle.desktop.recoverBlockedDurableWorkflow(request, () => true);
+          assert.equal(drifted.ok, false);
+          if (!drifted.ok) assert.match(drifted.message, /签发标准|字节与固定摘要不匹配/);
+        } finally {
+          await writeFile(standardFile, standardBytes);
+        }
+        assert.equal((await projection()).instance?.blockedWorkflowRecovery?.state, "eligible");
+        verifyOldFacts();
+        verifyOldHistory();
+        log("bwr-recovery-address-window-project-and-physical-standard-refused", { stale, wrongWindow, wrongProject, drifted });
+        const [first, repeat] = await Promise.all(
+          [handle.desktop.recoverBlockedDurableWorkflow(request, () => true), handle.desktop.recoverBlockedDurableWorkflow(request, () => true)]);
+        const resumed = unwrap(first);
+        assert.ok(resumed.executionId && resumed.executionId !== instanceId);
+        assert.equal(unwrap(repeat).executionId, resumed.executionId);
+        const checkpoint = businessDb(f, db => {
+          const row = db.prepare("SELECT data FROM instance WHERE id=?").get(instanceId);
+          return (JSON.parse(String(row?.data)) as { recovery?: DurableWorkflowRecoveryCheckpoint }).recovery;
+        });
+        assert.ok(checkpoint);
+        assert.equal(checkpoint.ref.instanceId, instanceId);
+        assert.equal(checkpoint.original.executionId, instanceId);
+        assert.equal(checkpoint.original.entry, terminalEntry);
+        assert.equal(checkpoint.original.failureFactKey, failure.event.key);
+        assert.equal(checkpoint.executionId, resumed.executionId);
+        assert.ok(checkpoint.target.entry > checkpoint.original.entry);
+        assert.deepEqual(checkpoint.handback.task, original.order.task);
+        assert.deepEqual(checkpoint.handback.basis, original.order.basis);
+        assert.deepEqual([...checkpoint.handback.executionKeys].sort(), [...original.receiptIds].sort());
+        assert.equal(sqliteSnapshot(f, instanceId).fact?.filter(row => row.business_key === checkpoint.key).length, 1);
+        assert.equal((await store.owner(f.root))?.instanceId, instanceId);
+        assert.deepEqual(await r16GitSnapshot(f.root), gitBefore);
+        assert.deepEqual(scenario.collectionRepairTurns, []);
+        verifyOldFacts();
+        verifyOldHistory();
+        const boot = await until("the formal recovery starts the isolated native sidecar", () => daprdListener(f), scenario.model.errors);
+        const restored = await reopen(() => { holdHandback = false; });
+        assert.notEqual(restored.pid, boot.pid);
+        store = await handle.durable.store();
+        recovery = { checkpoint, verifyOldFacts, verifyOldHistory };
+        log("bwr-original-workflow-reserved-once-and-restored-before-report", { checkpoint, resumed, repeat, boot, restored });
+      }
+    }
+    if (evidenceDisposition) {
+      assert.ok(recovery && scenario.originalCollection);
+      const original = scenario.originalCollection;
+      const oldCard = await cardOf("workflow-blocked-scope");
+      assert.equal(oldCard.request.kind, "choice");
+      assert.deepEqual(oldCard.request.options.map(option => option.id).sort(), ["reply-text", "stop", "wait"]);
+      const readCurrent = async () => {
+        const view = await handle.durable.find(f.root, instanceId);
+        assert.ok(view);
+        return view;
+      };
+      const originalBlock = await readCurrent();
+      assert.ok(originalBlock.blockedRouting && originalBlock.evidenceAudit);
+      assert.equal(originalBlock.blockedRouting.binding.requestId, oldCard.id);
+      assert.deepEqual(originalBlock.blockedRouting.options.map(option => option.id).sort(), ["stop", "wait"]);
+      assert.equal(originalBlock.blockedRouting.replyRequest?.requestId, oldCard.id);
+      assert.deepEqual([...new Set(originalBlock.evidenceAudit.missing.map(item => item.requirementId))].sort(), [...evidenceDispositionMissingIds]);
+      const priorGit = await r16GitSnapshot(f.root);
+      const originalStandard = await readFile(path.join(f.root, original.order.basis.standard.path));
+      assert.equal(priorGit.candidate, original.order.basis.candidateOid);
+      assert.equal(await exists(path.join(f.root, evidenceDispositionMissingPath)), false);
+      const submitted = { kind: "reply", text: evidenceDispositionReply };
+      assert.equal((await handle.operatorResponse(oldCard.id, submitted, () => true)).ok, true);
+      const replied = await until("the prior free reply is saved and delivered to the real Operations turn", async () => {
+        const current = await readCurrent();
+        const reply = current.blockedRouting?.reply;
+        const delivered = reply && store.listEffects(current.ref, "model-send").find(row => row.intent.key === reply.effectKey);
+        if (reply && delivered?.state === "succeeded" && scenario.blockedScopeReplyTurns.length) return { reply, delivered };
+      }, scenario.model.errors);
+      assert.equal(replied.reply.recoveryDispositionKey, recovery.checkpoint.key);
+      assert.equal(replied.reply.target.roleId, "convener");
+      const oldReplyKey = "blocked-scope-replied:" + oldCard.id;
+      const protectedFactKeys = new Set([
+        "evidence-audit-blocked:" + originalBlock.blockedRouting.evidenceAuditKey,
+        oldReplyKey,
+        ...original.receiptIds,
+      ]);
+      const preservedFacts = () => sqliteSnapshot(f, instanceId).fact?.filter(row => protectedFactKeys.has(String(row.business_key)));
+      const oldFacts = preservedFacts();
+      assert.equal(oldFacts?.length, protectedFactKeys.size);
+      const verifyProtectedFact = (before: Record<string, unknown>, after: Record<string, unknown> | undefined) => {
+        if ((preserveRoute || revisionLimitBlocker) && before.business_key === oldReplyKey && before.state === "pending" && after?.state === "consumed") {
+          const saved = JSON.parse(String(before.data)) as { receipt: { key: string; state: string } };
+          assert.equal(saved.receipt.key, oldReplyKey);
+          assert.equal(saved.receipt.state, "pending");
+          saved.receipt.state = "consumed";
+          assert.deepEqual({ ...after }, { ...before, state: "consumed", data: JSON.stringify(saved) });
+        } else {
+          assert.deepEqual(after, before);
+        }
+      };
+      const oldEffect = replied.delivered;
+      const approvedExecutions = approvals.length;
+      log("evd-legacy-wait-reply-and-delivery-with-four-per-file-receipts", { oldCard, replied, oldFacts });
+
+      dispositionCandidate = true;
+      const sidecar = await daprdListener(f);
+      assert.ok(sidecar);
+      const restarted = await reopen();
+      assert.notEqual(restarted.pid, sidecar.pid);
+      store = await handle.durable.store();
+      const disposition = await until("the current candidate replaces the original answered scope", async () => {
+        const current = await readCurrent();
+        const scope = current.blockedRouting;
+        const card = scope && handle.cards.get(scope.binding.requestId);
+        if (current.evidenceAudit && scope?.evidenceCompromise?.reviewOnly && card) return { current, scope, card };
+      }, scenario.model.errors);
+      assert.notEqual(disposition.card.id, oldCard.id);
+      assert.equal(disposition.scope.binding.generation, originalBlock.blockedRouting.binding.generation + 1);
+      assert.deepEqual(disposition.scope.origin, originalBlock.blockedRouting.origin);
+      assert.equal(disposition.scope.reply, undefined);
+      assert.equal(disposition.current.evidenceAudit?.basis.candidateOid, original.order.basis.candidateOid);
+      assert.deepEqual(disposition.current.evidenceAudit?.basis.standard, original.order.basis.standard);
+      assert.deepEqual([...disposition.scope.evidenceCompromise!.requirementIds].sort(), [...evidenceDispositionMissingIds]);
+      assert.deepEqual(disposition.scope.evidenceCompromise!.paths, [evidenceDispositionMissingPath]);
+      assert.deepEqual(disposition.scope.evidenceCompromise!.reasons?.map(row => row.requirementId).sort(), [...evidenceDispositionMissingIds]);
+      assert.equal(disposition.scope.evidenceRework, undefined);
+      assert.equal(disposition.card.request.kind, "choice");
+      assert.deepEqual(disposition.scope.options.map(option => option.id).sort(), ["compromise", "stop"]);
+      assert.deepEqual(disposition.card.request.options.map(option => option.id).sort(), ["compromise", "reply-text", "stop"]);
+      assert.equal((await handle.operatorResponse(oldCard.id, submitted, () => true)).ok, false);
+      const restartedFacts = preservedFacts();
+      assert.equal(restartedFacts?.length, oldFacts.length);
+      for (const [index, before] of oldFacts.entries()) verifyProtectedFact(before, restartedFacts[index]);
+      assert.deepEqual(store.listEffects(originalBlock.ref, "model-send").filter(row => row.intent.key === replied.reply.effectKey), [oldEffect]);
+      assert.deepEqual(scenario.blockedScopeReplyTurns.map(turn => turn.turnId), [oldEffect.result?.result?.turnId]);
+      await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+      assert.equal((await readCurrent()).blockedRouting?.binding.requestId, disposition.card.id);
+      assert.equal((await handle.respond(disposition.card.id, "compromise", () => false)).ok, false);
+      assert.equal((await handle.respond(disposition.card.id, "compromise", () => true)).ok, true);
+      let lengthRecovery: Awaited<ReturnType<typeof readCurrent>>["documentRevision"];
+      if (revisionBehaviorLength) {
+        lengthRecovery = await until("the actual format retry records the oversized original with no candidate", async () => {
+          const current = await readCurrent();
+          if (current.documentRevision?.behaviorLengthRepair && !current.documentRevision.candidate) return current.documentRevision;
+        }, scenario.model.errors);
+        const repair = lengthRecovery.behaviorLengthRepair!;
+        const expected = behaviorLengthRevisionFixture(originalStandard.toString("utf8"));
+        assert.deepEqual(repair.diagnostics, expected.issues.map(item => ({
+          requirementId: item.id, index: item.index, stage: "A12b", actualLength: item.original.length, limit: 256,
+        })));
+        const proof = store.getEvidence(originalBlock.ref, repair.draft) as { content: string; originalBehaviors: unknown };
+        assert.equal(proof.content, expected.document);
+        assert.deepEqual(proof.originalBehaviors, expected.issues.map(item => ({ index: item.index, behavior: item.original })));
+        const sends = store.listEffects(originalBlock.ref, "model-send");
+        assert.equal(sends.find(row => row.intent.key === `model:revision-format-retry:${lengthRecovery?.id}`)?.result?.result?.turnId, repair.turnId);
+        assert.equal(sends.some(row => row.intent.key === `model:revision-behavior-length-retry:${lengthRecovery?.id}`), false);
+        assert.deepEqual(await readFile(path.join(f.root, original.order.basis.standard.path)), originalStandard);
+        const beforeLength = await daprdListener(f);
+        assert.ok(beforeLength);
+        const afterLength = await reopen(() => { holdRevisionLength = false; });
+        assert.notEqual(afterLength.pid, beforeLength.pid);
+        store = await handle.durable.store();
+        await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+        log("rbl-actual-overlength-proof-restored-before-specialized-delivery", { lengthRecovery, beforeLength, afterLength });
+      }
+      const revision = await cardOf("document-revision");
+      assert.notEqual(revision.id, disposition.card.id);
+      assert.ok(revision.request.kind === "choice" && revision.request.options.some(option => option.id === "approve-document-revision"));
+      if (revisionReturnCorrection) {
+        assert.equal(revision.request.options.find(option => option.id === "reply-text")?.label, "退回并附纠正");
+        const old = (await readCurrent()).documentRevision;
+        assert.ok(old?.original && old.candidate && old.reviewDigest);
+        assert.equal(old.status, "awaiting-approval");
+        const review = unwrap(await store.readDocumentRevisionReview(originalBlock.ref, old.id));
+        assert.equal(review.requestId, revision.id);
+        assert.equal(review.returnForCorrection?.candidateSha256, old.candidate.sha256);
+        const receipts = () => (sqliteSnapshot(f, instanceId).fact ?? []).filter(row => String(row.business_key).startsWith("evidence-execution:"));
+        const receiptRows = receipts();
+        assert.equal(receiptRows.length, 4);
+        const draftFact = () => (sqliteSnapshot(f, instanceId).fact ?? []).find(row => row.business_key === `document-revision:${old.id}:awaiting-approval`);
+        const draftBytes = (digest: string) => {
+          const content = businessDb(f, db => db.prepare("SELECT content FROM evidence WHERE instance_id=? AND digest=?").get(instanceId, digest)?.content);
+          assert.ok(content instanceof Uint8Array);
+          return Buffer.from(content).toString("utf8");
+        };
+        const initialFact = draftFact();
+        assert.equal(initialFact?.state, "consumed");
+        const retired = draftBytes(old.candidate.sha256);
+        assert.ok(retired.includes(retiredRevisionNote));
+        assert.equal(sha256(retired), old.candidate.sha256);
+        const originalAck = store.listEffects(originalBlock.ref, "model-send").find(row => row.intent.key === `model:${old.task.taskId}`);
+        assert.equal(originalAck?.state, "succeeded");
+        const signed = originalStandard.toString("utf8");
+        const expected = revisionReturnFixture(signed);
+        const reply = (index: number) => ({ kind: "reply", text: `#${index} AC-15 ${revisionReceiptObligation}\n原因：${revisionReturnReason}` });
+        const fullPath = path.join(f.root, old.candidate.path);
+        assert.equal(await exists(fullPath), false);
+        assert.equal((await handle.operatorResponse(revision.id, reply(expected.index), () => false)).ok, false);
+        assert.equal((await handle.operatorResponse(revision.id, reply(expected.index - 1), () => true)).ok, false);
+        assert.deepEqual((await readCurrent()).documentRevision, old);
+        const returned = await handle.operatorResponse(revision.id, reply(expected.index), () => true);
+        assert.equal(returned.ok, true, JSON.stringify(returned));
+        const pending = await until("the formal customer correction retires the exact previous review", async () => {
+          const document = (await readCurrent()).documentRevision;
+          if (document?.status === "pending" && document.correction) return document;
+        }, scenario.model.errors);
+        const correction = pending.correction!;
+        assert.equal(pending.id, old.id);
+        assert.deepEqual(pending.task, old.task);
+        assert.deepEqual(pending.origin, old.origin);
+        assert.equal(pending.candidate, undefined);
+        assert.equal(pending.approval, undefined);
+        assert.deepEqual(correction.retiredCandidate, old.candidate);
+        assert.deepEqual(correction.retiredReview, { requestId: revision.id, generation: review.generation, digest: review.digest });
+        assert.deepEqual(correction.original, old.original);
+        assert.equal(correction.index, expected.index);
+        assert.equal(correction.originalBehavior, expected.originalBehavior);
+        assert.equal(correction.clause, revisionReceiptObligation);
+        assert.equal(correction.reason, revisionReturnReason);
+        assert.equal(correction.originalTurnId, originalAck?.result?.result?.turnId);
+        assert.equal((await handle.respond(revision.id, "approve-document-revision", () => true)).ok, false);
+        assert.equal((await store.readDocumentRevisionReview(originalBlock.ref, old.id)).ok, false);
+        const correctionKey = documentRevisionCorrectionModelKey(correction.key);
+        const effects = () => store.listEffects(originalBlock.ref, "model-send")
+          .filter(row => row.intent.key === correction.originalEffectKey || row.intent.key === correctionKey);
+        assert.deepEqual(effects(), [originalAck]);
+        assert.equal(await exists(fullPath), false);
+        await until("the old verifier turn genuinely ends before the correction can start", async () => {
+          const logs = await readRoleLog(f.root, { roleId: "verifier", limit: 120 });
+          if (logs.ok) return logs.entries.find(event => event.kind === "turn.end" && event.turnId === correction.originalTurnId
+            && (event.status === "completed" || event.status === "aborted"));
+        }, scenario.model.errors);
+        const beforeCorrection = await daprdListener(f);
+        assert.ok(beforeCorrection);
+        const afterCorrection = await reopen(() => { holdRevisionCorrection = false; });
+        assert.notEqual(afterCorrection.pid, beforeCorrection.pid);
+        store = await handle.durable.store();
+        await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+        const correctedCard = await cardOf("document-revision", revision.id);
+        assert.ok(correctedCard.request.kind === "choice");
+        assert.ok(correctedCard.request.preview?.includes(`A12b AC-15 条目 #${expected.index}`));
+        assert.ok(correctedCard.request.preview?.includes(expected.originalBehavior) && correctedCard.request.preview?.includes(expected.behavior));
+        const corrected = (await readCurrent()).documentRevision;
+        assert.ok(corrected?.candidate && corrected.reviewDigest);
+        assert.deepEqual(corrected.correction, correction);
+        assert.equal(corrected.id, old.id);
+        assert.deepEqual(corrected.task, old.task);
+        assert.equal(corrected.roleId, old.roleId);
+        assert.notEqual(corrected.reviewDigest, old.reviewDigest);
+        assert.notEqual(corrected.candidate.sha256, old.candidate.sha256);
+        const exact = expected.exact.replace(/^version: (\d+)$/gm, (_line, version: string) => `version: ${Number(version) + 1}`);
+        assert.equal(draftBytes(corrected.candidate.sha256), exact);
+        assert.equal(sha256(exact), corrected.candidate.sha256);
+        assert.equal(await exists(fullPath), false);
+        assert.deepEqual(await r16GitSnapshot(f.root), priorGit);
+        const sent = effects().find(row => row.intent.key === correctionKey);
+        assert.equal(sent?.state, "succeeded");
+        assert.deepEqual(sent?.intent.task, old.task);
+        assert.equal(sent?.intent.expected?.revisionCorrectionKey, correction.key);
+        assert.deepEqual(scenario.revisionCorrectionTurns, [{ taskId: old.task.taskId, turnId: sent?.result?.result?.turnId }]);
+        const afterCandidate = await reopen();
+        assert.notEqual(afterCandidate.pid, afterCorrection.pid);
+        store = await handle.durable.store();
+        assert.equal((await cardOf("document-revision", revision.id)).id, correctedCard.id);
+        assert.equal((await handle.respond(revision.id, "approve-document-revision", () => true)).ok, false);
+        assert.equal((await handle.respond(correctedCard.id, "approve-document-revision", () => true)).ok, true);
+        const approved = await until("the corrected candidate is approved and its exact native project bytes are published", async () => {
+          const current = (await readCurrent()).documentRevision;
+          if (current?.approval?.decision === "approve" && await exists(fullPath)) return current;
+        }, scenario.model.errors);
+        assert.equal(approved.approval?.requestId, correctedCard.id);
+        assert.equal(await readFile(fullPath, "utf8"), exact);
+        assert.deepEqual(await readFile(path.join(f.root, old.original.path)), originalStandard);
+        assert.deepEqual(draftFact(), initialFact);
+        assert.equal(draftBytes(old.candidate.sha256), retired);
+        assert.deepEqual(effects().sort((left, right) => left.intent.key.localeCompare(right.intent.key)),
+          [originalAck!, sent!].sort((left, right) => left.intent.key.localeCompare(right.intent.key)));
+        assert.equal(scenario.revisionCorrectionTurns.length, 1);
+        assert.deepEqual(receipts(), receiptRows);
+        assert.equal(approvals.length, approvedExecutions);
+        log("drc-native-main-window-retire-restart-exact-correction-and-new-approval", { instanceId, old, retiredReview: review.requestId,
+          correction, sent, corrected, approved, approvedExecutions, receiptKeys: receiptRows.map(row => row.business_key),
+          pids: [beforeCorrection.pid, afterCorrection.pid, afterCandidate.pid] });
+        return;
+      }
+      if (revisionBehaviorLength) {
+        const preview = revision.request.preview ?? "";
+        for (const issue of behaviorLengthRevisionFixture(originalStandard.toString("utf8")).issues) {
+          assert.ok(preview.includes(`A12b ${issue.id} 条目 #${issue.index}\n拒收草案原文\n${issue.original}\n本次待批候选\n${issue.short}`));
+        }
+      }
+      assert.deepEqual(await readFile(path.join(f.root, original.order.basis.standard.path)), originalStandard);
+      const requestReceiptReuse = (fromMain: boolean, projectRoot = f.root) => handle.desktop.sendSession({
+        text: receiptReuseRequest, target: { projectRoot, roleId: "chief", runtime: modelRuntime },
+      }, () => fromMain);
+      if (receiptReuse && !withdrawRevision && !preserveRoute && !revisionLimitBlocker) {
+        const awaitingApproval = (await readCurrent()).documentRevision;
+        assert.equal(awaitingApproval?.status, "awaiting-approval");
+        await reopen(() => { receiptReuseCandidate = true; });
+        store = await handle.durable.store();
+        await until("the frozen candidate sees an active workflow and the pending independent revision", async () => {
+          const current = await readCurrent();
+          if (current.engine === "healthy" && current.documentRevision?.status === "awaiting-approval") return current;
+        }, scenario.model.errors);
+        const premature = await requestReceiptReuse(true);
+        assert.equal(premature.ok, false, JSON.stringify(premature));
+        assert.match(premature.error ?? "", /正式修订仍待处理/);
+        assert.equal((await readCurrent()).evidenceCollectionReverification?.state, undefined);
+        assert.deepEqual((await readCurrent()).documentRevision, awaitingApproval);
+        await reopen(() => { receiptReuseCandidate = false; });
+        store = await handle.durable.store();
+        assert.equal((await cardOf("document-revision")).id, revision.id);
+      }
+      assert.equal((await handle.respond(revision.id, "approve-document-revision", () => false)).ok, false);
+      assert.equal((await handle.respond(revision.id, "approve-document-revision", () => true)).ok, true);
+      const approved = await until("the actual original document approval is durably accepted", async () => {
+        const current = await readCurrent();
+        if (current.documentRevision?.approval?.decision === "approve") return current;
+      }, scenario.model.errors);
+      assert.ok(approved.documentRevision);
+      assert.equal(approved.documentRevision.roleId, "verifier");
+      if (lengthRecovery) {
+        assert.equal(approved.documentRevision.id, lengthRecovery.id);
+        assert.deepEqual(approved.documentRevision.task, lengthRecovery.task);
+        const originalKey = `model:${lengthRecovery.task.taskId}`;
+        const genericKey = `model:revision-format-retry:${lengthRecovery.id}`;
+        const specializedKey = `model:revision-behavior-length-retry:${lengthRecovery.id}`;
+        const effects = store.listEffects(originalBlock.ref, "model-send").filter(row =>
+          [originalKey, genericKey, specializedKey].includes(row.intent.key));
+        assert.deepEqual(effects.map(row => row.intent.key).sort(), [originalKey, genericKey, specializedKey].sort());
+        assert.ok(effects.every(row => row.state === "succeeded"));
+        assert.equal(new Set(effects.map(row => row.result?.result?.turnId)).size, 3);
+        assert.equal(effects.find(row => row.intent.key === specializedKey)?.intent.expected?.revisionBehaviorLengthRepairKey,
+          lengthRecovery.behaviorLengthRepair?.key);
+        const digest = approved.documentRevision.candidate?.sha256;
+        assert.ok(digest);
+        const candidate = businessDb(f, db => db.prepare("SELECT content FROM evidence WHERE instance_id=? AND digest=?").get(instanceId, digest)?.content);
+        assert.ok(candidate instanceof Uint8Array);
+        const expected = behaviorLengthRevisionFixture(originalStandard.toString("utf8"));
+        const submitted = Buffer.from(candidate).toString("utf8");
+        for (const item of expected.issues) assert.ok(submitted.includes(item.short) && !submitted.includes(item.original));
+        assert.equal(sha256(submitted), digest);
+        log("rbl-one-specialized-format-delivery-and-original-approval", { revision: approved.documentRevision, effects, digest });
+      }
+      if (!receiptReuse) assert.deepEqual(preservedFacts(), oldFacts);
+      assert.deepEqual(store.listEffects(originalBlock.ref, "model-send").filter(row => row.intent.key === replied.reply.effectKey), [oldEffect]);
+      assert.equal(approvals.length, approvedExecutions);
+      assert.equal((sqliteSnapshot(f, instanceId).fact ?? []).filter(row => String(row.business_key).startsWith("evidence-execution:")).length, 4);
+      assert.equal((await readTaskState(f.root)).events.some(event => event.kind === "task.created" && event.stage === "A12b"), false);
+      assert.deepEqual(await readFile(path.join(f.root, original.order.basis.standard.path)), originalStandard);
+      assert.deepEqual(await r16GitSnapshot(f.root), priorGit);
+      recovery.verifyOldFacts();
+      recovery.verifyOldHistory();
+      log("evd-current-mixed-evidence-refresh-reaches-original-formal-approval", { disposition, revision, approved, restarted,
+        priorGit, preservedFacts: preservedFacts(), approvals: approvedExecutions });
+      if (receiptReuse) {
+        const expectedReuseGaps = preserveRoute ? [preservedRouteArtifact.requirementId, ...evidenceDispositionMissingIds] : [...evidenceDispositionMissingIds];
+        const persisted = preservedFacts();
+        const oldCardFact = "evidence-audit-blocked:" + originalBlock.blockedRouting.evidenceAuditKey;
+        assert.equal(persisted?.length, oldFacts?.length);
+        for (const row of oldFacts ?? []) {
+          const live = persisted?.find(item => item.business_key === row.business_key);
+          if (row.business_key !== oldCardFact) verifyProtectedFact(row, live);
+          else {
+            assert.ok(live && (live.state === row.state || row.state === "pending" && live.state === "consumed"));
+            assert.deepEqual([live.id, live.instance_id, JSON.parse(String(live.data)).fact], [row.id, row.instance_id, JSON.parse(String(row.data)).fact]);
+          }
+        }
+        const originalExecutionBytes = (digest: string) => businessDb(f, db => db.prepare("SELECT content FROM evidence WHERE instance_id=? AND digest=?")
+          .get(instanceId, digest)?.content);
+        const priorExecutionRows = (sqliteSnapshot(f, instanceId).fact ?? []).filter(row => original.receiptIds.includes(String(row.business_key)));
+        assert.equal(priorExecutionRows.length, 4);
+        const priorReceipts = store.listCapabilityEvents(originalBlock.ref).flatMap(row => {
+          const input = row.event.input;
+          if (input.kind !== "evidence-execution-recorded" || !original.receiptIds.includes(row.event.key)) return [];
+          assert.deepEqual(input.basis, original.order.basis);
+          assert.deepEqual(input.task, original.order.task);
+          assert.equal(input.turnId, original.turnId);
+          assert.equal(input.exitCode, 0);
+          const evidence = originalExecutionBytes(input.receipt.sha256);
+          assert.ok(evidence instanceof Uint8Array);
+          assert.equal(sha256(Buffer.from(evidence)), input.receipt.sha256);
+          return [{ key: row.event.key, receipt: input.receipt, argv: input.argv, sha256: sha256(Buffer.from(evidence)) }];
+        });
+        assert.equal(priorReceipts.length, 4);
+        const compromiseKey = `blocked-scope-decided:${disposition.card.id}`;
+        const historicalCompromise = () => store.listCapabilityEvents(originalBlock.ref).find(row => row.event.key === compromiseKey);
+        const priorCompromise = historicalCompromise();
+        assert.ok(priorCompromise?.event.input.kind === "blocked-scope-decided");
+        assert.equal(priorCompromise.event.input.decision.option, "compromise");
+        const preUpgrade = await until("the previous release records the current formal report with the old cases still missing", async () => {
+          const current = await readCurrent();
+          const audit = current.evidenceAudit;
+          const task = audit?.collector;
+          const registered = task && store.listCapabilityEvents(originalBlock.ref).find(row => row.receipt.state === "consumed"
+            && row.event.input.kind === "evidence-collection-recorded" && row.event.input.task.taskId === task.taskId);
+          const scope = current.blockedRouting;
+          if (current.documentRevision?.status === "resumed" && audit && task && registered?.event.input.kind === "evidence-collection-recorded"
+            && scope?.evidenceAuditKey) return { audit, task, scope, registered: registered.event.input };
+        }, scenario.model.errors);
+        assert.ok(preUpgrade.audit.missing.some(item => item.requirementId === "AC-2"));
+        assert.equal(preUpgrade.audit.records.some(row => row.source === "task-command"), false);
+        assert.equal(preUpgrade.audit.basis.standard.sha256, approved.documentRevision.candidate?.sha256);
+        const signedApprovalFact = () => (sqliteSnapshot(f, instanceId).fact ?? []).find(row =>
+          row.business_key === `document-revision:${approved.documentRevision?.id}:resumed`);
+        const priorSignedApproval = signedApprovalFact();
+        const secondCompromise = () => store.listCapabilityEvents(originalBlock.ref).find(row =>
+          row.event.key === `blocked-scope-decided:${preUpgrade.scope.binding.requestId}`);
+        if (revisionLimitBlocker) {
+          assert.equal(priorSignedApproval?.state, "consumed");
+          const scopeCardFor = (scopeId: string) => [...handle.cards.values()].findLast(card =>
+            (card.id === scopeId || card.id.startsWith(scopeId + ":")) && card.request.kind === "choice" && !card.request.multiple);
+          const readRevisions = () => businessDb(f, db => {
+            const row = db.prepare("SELECT data FROM instance WHERE id=?").get(instanceId);
+            return (JSON.parse(String(row?.data)) as StoredInstance).graph?.documentRevisions ?? [];
+          });
+          const beforeSeed = readRevisions();
+          assert.equal(beforeSeed.length, 1);
+          const [signedRevision] = beforeSeed;
+          assert.ok(signedRevision?.original && signedRevision.status === "resumed");
+          const seededIds = Array.from({ length: 15 }, (_, index) => `fixture-withdrawn-revision-${index + 1}`);
+          // Fill the quota with inert fixture history while the isolated desktop and sidecar are stopped.
+          await reopen(() => {
+            businessDb(f, db => {
+              const row = db.prepare("SELECT data FROM instance WHERE id=?").get(instanceId);
+              const value = JSON.parse(String(row?.data)) as StoredInstance;
+              assert.deepEqual(value.graph?.documentRevisions, beforeSeed);
+              value.graph!.documentRevisions = [...seededIds.map(id => ({ id, path: signedRevision.path, reason: id, roleId: signedRevision.roleId,
+                task: { ...signedRevision.task, taskId: id }, origin: { ...signedRevision.origin, entry: 0 }, status: "withdrawn" as const,
+                original: signedRevision.original, requestedBy: signedRevision.requestedBy, basis: signedRevision.basis })), signedRevision];
+              assert.equal(db.prepare("UPDATE instance SET data=? WHERE id=?").run(JSON.stringify(value), instanceId).changes, 1);
+            }, true);
+            receiptReuseCandidate = true;
+          });
+          store = await handle.durable.store();
+          const cappedHistory = readRevisions();
+          assert.deepEqual(cappedHistory.map(row => row.id), [...seededIds, signedRevision.id]);
+          const previousScopeId = preUpgrade.scope.binding.requestId;
+          const oldGap = await until("the current native release presents the inherited exact signed compromise card at its quota", async () =>
+            scopeCardFor(previousScopeId), scenario.model.errors);
+          assert.ok(oldGap.request.kind === "choice" && oldGap.request.options.some(option => option.id === "compromise"));
+          assert.equal((await handle.respond(oldGap.id, "compromise", () => true)).ok, true);
+          const scopeModelKey = `model:a11-scope-revise:${previousScopeId}`;
+          const scopeAck = () => store.listEffects(originalBlock.ref, "model-send").find(row => row.intent.key === scopeModelKey);
+          const prior = await until("the actual Operations turn receives the cap rejection and formally ends blocked", async () => {
+            const decision = secondCompromise();
+            const delivered = scopeAck();
+            const denied = scenario.revisionLimitRefusals[0];
+            if (decision?.event.input.kind !== "blocked-scope-decided" || decision.event.input.decision.option !== "compromise"
+              || (decision.receipt.state !== "pending" && decision.receipt.state !== "consumed")
+              || delivered?.state !== "succeeded" || !denied || denied.turnId !== delivered.result?.result?.turnId) return;
+            assert.deepEqual(delivered.intent.task, preUpgrade.scope.origin.task);
+            const history = await handle.desktop.getSessionHistory({ ...selector, roleId: "convener", runtime: modelRuntime });
+            const blockedReport = history.reports?.find(report => report.origin === "submitted-report" && report.source.turnId === denied.turnId
+              && report.taskId === preUpgrade.scope.origin.task.taskId && report.status === "blocked");
+            const role = await readRoleLog(f.root, { roleId: "convener", limit: 120 });
+            if (blockedReport && role.entries.some(row => row.kind === "turn.end" && row.turnId === denied.turnId && row.status === "completed")) {
+              return { decision, delivered, denied, blockedReport };
+            }
+          }, scenario.model.errors);
+          assert.equal(scenario.revisionLimitRefusals.length, 1);
+          assert.deepEqual(readRevisions(), cappedHistory);
+          const oldAuditFact = () => store.listCapabilityEvents(originalBlock.ref).find(row =>
+            row.event.key === `evidence-audit-blocked:${preUpgrade.scope.evidenceAuditKey}`)?.event;
+          const oldAuditEvent = oldAuditFact();
+          assert.ok(oldAuditEvent);
+          log("rlb-native-cap-and-settled-blocked-report", { seededHistory: seededIds, signed: signedRevision.id, prior });
+          const signedBytes = await readFile(path.join(f.root, preUpgrade.audit.basis.standard.path));
+          const beforeUpgrade = await daprdListener(f);
+          assert.ok(beforeUpgrade);
+          const upgraded = await reopen();
+          store = await handle.durable.store();
+          assert.notEqual(upgraded.pid, beforeUpgrade.pid);
+          const exhaustion = await until("the reopened worker consumes cap exhaustion and displays a new actionable card", async () => {
+            const current = await readCurrent();
+            const scope = current.blockedRouting;
+            const marker = scope?.revisionLimitExhausted;
+            const audit = current.evidenceAudit;
+            const card = scope && scopeCardFor(scope.binding.requestId);
+            if (!scope || !marker || !card || !scope.replyRequest || !audit) return;
+            const facts = store.listCapabilityEvents(originalBlock.ref).filter(row => row.event.input.kind === "evidence-revision-limit-exhausted");
+            if (facts.length === 1 && facts[0]?.event.key === marker.key && facts[0].receipt.state === "consumed") return { current, scope, marker, audit, card, fact: facts[0] };
+          }, scenario.model.errors);
+          assert.deepEqual([exhaustion.marker.previousRequestId, exhaustion.marker.limit], [previousScopeId, 16]);
+          assert.notEqual(exhaustion.scope.binding.requestId, previousScopeId);
+          assert.equal(exhaustion.scope.binding.generation, preUpgrade.scope.binding.generation);
+          assert.deepEqual([exhaustion.current.ref, exhaustion.current.stepId, exhaustion.current.attempt],
+            [originalBlock.ref, originalBlock.stepId, originalBlock.attempt]);
+          assert.deepEqual(exhaustion.scope.origin, preUpgrade.scope.origin);
+          assert.deepEqual([exhaustion.audit.basis, exhaustion.audit.records, exhaustion.audit.missing],
+            [preUpgrade.audit.basis, preUpgrade.audit.records, preUpgrade.audit.missing]);
+          assert.ok(exhaustion.fact.event.input.kind === "evidence-revision-limit-exhausted");
+          assert.equal(exhaustion.fact.event.input.source, "request-limit");
+          assert.equal(exhaustion.fact.event.input.turnId, prior.denied.turnId);
+          const refusals = store.listCapabilityEvents(originalBlock.ref).filter(row => row.event.input.kind === "document-revision-limit-refused");
+          assert.equal(refusals.length, 1);
+          assert.equal(refusals[0]?.receipt.state, "consumed");
+          const refusal = refusals[0].event.input;
+          assert.equal(refusal.kind, "document-revision-limit-refused");
+          assert.deepEqual([refusal.task, refusal.basis, refusal.effectKey, refusal.turnId],
+            [preUpgrade.scope.origin.task, preUpgrade.audit.basis, scopeModelKey, prior.denied.turnId]);
+          assert.ok(exhaustion.card.request.kind === "choice");
+          assert.match(`${exhaustion.card.request.question ?? ""}\n${exhaustion.card.request.preview ?? ""}`, /16|上限|额度/);
+          const options = exhaustion.card.request.options.map(option => option.id);
+          assert.ok(options.includes("reply-text") && options.includes("stop"));
+          assert.ok(options.every(id => ["route", "rework", "reply-text", "stop", ACCEPT_MISSING_EVIDENCE_OPTION, OTHER_EVIDENCE_ACTIONS_OPTION].includes(id)));
+          for (const option of ["wait", "revise", "compromise"]) assert.equal((await handle.respond(exhaustion.card.id, option, () => true)).ok, false);
+          assert.equal((await handle.respond(oldGap.id, "compromise", () => true)).ok, false);
+          if (missingEvidenceChoice) {
+            const offer = exhaustion.audit.missingEvidenceDecision;
+            assert.ok(offer && options.includes(ACCEPT_MISSING_EVIDENCE_OPTION));
+            const nextChecklist = (requestId: string) => until("the trusted main window displays the current missing evidence checklist", async () =>
+              [...handle.cards.values()].find(card => card.id.startsWith(requestId + ":") && card.request.kind === "choice" && card.request.multiple), scenario.model.errors);
+            const currentChoice = (scopeId: string) => until("the main window displays the current missing evidence entry point", async () =>
+              [...handle.cards.values()].find(card => card.id.startsWith(scopeId) && card.request.kind === "choice"
+                && !card.request.multiple && card.request.options.some(option => option.id === ACCEPT_MISSING_EVIDENCE_OPTION)), scenario.model.errors);
+            const decisions = () => store.listCapabilityEvents(originalBlock.ref).filter(row => row.event.input.kind === "customer-missing-evidence-accepted");
+            const duplicateId = offer.rows.filter(row => row.requirementId === "AC-2");
+            assert.equal(duplicateId.length, 2);
+            assert.notEqual(duplicateId[0]?.rowId, duplicateId[1]?.rowId);
+            const picked = duplicateId.find(row => row.behavior === additionalSignedEvidenceBehavior);
+            assert.ok(picked);
+            assert.equal((await handle.respond(exhaustion.card.id, ACCEPT_MISSING_EVIDENCE_OPTION, () => false)).ok, false);
+            assert.equal((await handle.respond(exhaustion.card.id, ACCEPT_MISSING_EVIDENCE_OPTION, () => true)).ok, true);
+            const checklist = await nextChecklist(offer.requestId);
+            assert.ok(checklist.request.kind === "choice" && checklist.request.multiple);
+            assert.deepEqual(checklist.request.options.map(option => option.id), offer.rows.map(row => row.rowId));
+            assert.ok(checklist.request.options.every(option => !("recommended" in option) || option.recommended !== true));
+            assert.ok(checklist.request.preview?.includes(offer.basis.candidateOid) && checklist.request.preview.includes(offer.basis.standard.sha256));
+            assert.ok(checklist.request.options.every(option => option.description?.includes("影响") && option.description.includes("缺证")));
+            for (const invalid of [[], [picked.rowId, picked.rowId], [picked.rowId, "0".repeat(64)]]) {
+              assert.equal((await handle.respond(checklist.id, invalid, () => true)).ok, false);
+            }
+            assert.equal((await handle.respond(checklist.id, picked.rowId, () => false)).ok, false);
+            const { requestId, digest, generation, scopeBinding } = offer;
+            const forged = { requestId, digest, generation, scopeBinding, rowIds: [picked.rowId], provenance: {
+              source: "delegated-chief", requestId, digest, generation, delegationRevision: 1, reason: "The customer did not authorize this decision.",
+            } };
+            assert.equal((await store.acceptMissingEvidence(originalBlock.ref, forged as unknown as Parameters<typeof store.acceptMissingEvidence>[1], () => true)).ok, false);
+            assert.deepEqual(decisions(), []);
+            const submitted = await Promise.all([handle.respond(checklist.id, picked.rowId, () => true), handle.respond(checklist.id, picked.rowId, () => true)]);
+            assert.ok(submitted.some(result => result.ok), JSON.stringify(submitted));
+            const partial = await until("the actual Dapr execution consumes one scoped choice and preserves the sibling signed obligation", async () => {
+              const current = await readCurrent();
+              const audit = current.evidenceAudit;
+              const rows = decisions();
+              if (audit?.missingEvidenceDecision && audit.acceptedMissingEvidence?.length === 1 && rows.length === 1
+                && rows[0]?.receipt.state === "consumed") return { current, audit, fact: rows[0], offer: audit.missingEvidenceDecision };
+            }, scenario.model.errors);
+            const expectedKey = `customer-missing-evidence-accepted:${offer.digest}`;
+            assert.equal(partial.fact.event.key, expectedKey);
+            assert.equal(partial.fact.event.input.kind, "customer-missing-evidence-accepted");
+            assert.deepEqual(partial.fact.event.input.decision, { requestId, digest, generation, scopeBinding, rowIds: [picked.rowId], provenance: { source: "customer" } });
+            assert.deepEqual(partial.fact.event.input.rows, [picked]);
+            assert.deepEqual(partial.audit.acceptedMissingEvidence, [{ ...picked, decisionKey: expectedKey }]);
+            assert.deepEqual(partial.offer.rows, offer.rows.filter(row => row.rowId !== picked.rowId));
+            assert.ok(partial.offer.rows.some(row => row.requirementId === picked.requirementId));
+            assert.notEqual(partial.offer.requestId, offer.requestId);
+            assert.deepEqual([partial.audit.basis, partial.audit.records], [exhaustion.audit.basis, exhaustion.audit.records]);
+            assert.equal(partial.current.stepId, originalBlock.stepId);
+            assert.equal(partial.audit.missingEvidenceClose, undefined);
+            assert.equal((await handle.respond(checklist.id, duplicateId.find(row => row.rowId !== picked.rowId)!.rowId, () => true)).ok, false);
+            log("cme-native-one-personal-choice-consumed-with-sibling-still-open", { picked, partial, submitted });
+            const restoredAfterPartial = await reopen();
+            store = await handle.durable.store();
+            assert.notEqual(restoredAfterPartial.pid, upgraded.pid);
+            const residual = await until("the reopened event bridge is healthy and presents the remaining signed obligations", async () => {
+              const current = await readCurrent();
+              if (current.engine === "healthy" && current.evidenceAudit?.missingEvidenceDecision) return current;
+            }, scenario.model.errors);
+            assert.deepEqual(residual.evidenceAudit?.acceptedMissingEvidence, partial.audit.acceptedMissingEvidence);
+            assert.deepEqual(residual.evidenceAudit?.missingEvidenceDecision, partial.offer);
+            assert.deepEqual(decisions(), [partial.fact]);
+            assert.equal((await handle.respond(checklist.id, picked.rowId, () => true)).ok, false);
+            assert.equal((await readTaskState(f.root)).events.some(event => event.kind === "task.created" && event.stage === "A12b"), false);
+            log("cme-native-personal-partial-selection-and-restart", { picked, partial, submitted, pids: [upgraded.pid, restoredAfterPartial.pid] });
+            const currentBase = await currentChoice(partial.offer.scopeBinding.requestId);
+            assert.equal((await handle.respond(currentBase.id, ACCEPT_MISSING_EVIDENCE_OPTION, () => true)).ok, true);
+            const finalList = await nextChecklist(partial.offer.requestId);
+            assert.equal((await handle.respond(finalList.id, partial.offer.rows.map(row => row.rowId), () => true)).ok, true);
+            const complete = await until("all exact choices are consumed before the original Operations formally closes", async () => {
+              const current = await readCurrent();
+              const audit = current.evidenceAudit;
+              const rows = decisions();
+              if (audit?.missingEvidenceClose && rows.length === 2 && rows.every(row => row.receipt.state === "consumed")) return { current, audit, rows };
+            }, scenario.model.errors);
+            assert.deepEqual(complete.audit.missing, []);
+            assert.deepEqual(complete.audit.actualMissing, exhaustion.audit.missing);
+            assert.deepEqual(complete.audit.acceptedMissingEvidence?.map(row => row.rowId).sort(), offer.rows.map(row => row.rowId).sort());
+            assert.deepEqual([complete.audit.basis, complete.audit.records], [exhaustion.audit.basis, exhaustion.audit.records]);
+            assert.deepEqual(complete.audit.missingEvidenceClose?.parentTask, exhaustion.scope.origin.task);
+            assert.equal(complete.current.stepId, originalBlock.stepId);
+            assert.equal((await readTaskState(f.root)).events.some(event => event.kind === "task.created" && event.stage === "A12b"), false);
+            assert.deepEqual(oldAuditFact(), oldAuditEvent);
+            assert.deepEqual(secondCompromise()?.event, prior.decision.event);
+            assert.deepEqual(scopeAck(), prior.delivered);
+            assert.deepEqual(signedApprovalFact(), priorSignedApproval);
+            assert.deepEqual(readRevisions(), cappedHistory);
+            assert.deepEqual(await readFile(path.join(f.root, preUpgrade.audit.basis.standard.path)), signedBytes);
+            assert.deepEqual(await r16GitSnapshot(f.root), priorGit);
+            assert.deepEqual((sqliteSnapshot(f, instanceId).fact ?? []).filter(row => String(row.business_key).startsWith("evidence-execution:")), priorExecutionRows);
+            assert.equal(approvals.length, approvedExecutions);
+            log("cme-native-complete-selection-still-requires-original-formal-close", { complete, initialRows: offer.rows, proofCount: priorExecutionRows.length });
+            holdMissingEvidenceClose = false;
+            await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+            const release = await cardOf("merge-main");
+            const archived = await readCurrent();
+            assert.equal(archived.evidenceAudit?.state, "audited");
+            const accepted = complete.audit.acceptedMissingEvidence;
+            assert.ok(accepted?.length);
+            assert.deepEqual(archived.evidenceAudit?.acceptedMissingEvidence, accepted);
+            assert.match(release.request.preview ?? "", /客户接受未验证/);
+            for (const item of accepted) assert.ok(release.request.preview?.includes(item.decisionKey));
+            assert.equal((await handle.respond(release.id, MERGE_MAIN_OPTION_IDS[0]!, () => false)).ok, false);
+            assert.equal((await handle.respond(release.id, MERGE_MAIN_OPTION_IDS[0]!, () => true)).ok, true);
+            const done = await until("the explicitly approved native merge reaches its durable delivery", async () => {
+              const current = (await projection()).instance;
+              if (current?.status === "delivered" && current.delivery?.state === "pending") return current.delivery;
+            }, scenario.model.errors);
+            const readDelivery = { ...selector, deliveryId: done.id };
+            const viewing = unwrap(await handle.desktop.readDurableWorkflowDelivery(readDelivery));
+            assert.deepEqual(viewing.delivery.acceptedMissingEvidence, accepted);
+            assert.ok(viewing.delivery.acceptanceArchive);
+            const archive = await readFile(path.join(f.root, viewing.delivery.acceptanceArchive.path));
+            assert.equal(sha256(archive), viewing.delivery.acceptanceArchive.sha256);
+            for (const item of accepted) assert.ok(archive.includes(Buffer.from(item.rowId)) && archive.includes(Buffer.from(item.decisionKey)));
+            assert.equal(viewing.delivery.mergeOid, git(f.root, "rev-parse", "main"));
+            const acknowledged = unwrap(await handle.desktop.acknowledgeDurableWorkflowDelivery({ ...readDelivery, viewToken: viewing.viewToken }));
+            assert.equal(acknowledged.state, "delivered");
+            assert.deepEqual((sqliteSnapshot(f, instanceId).fact ?? []).filter(row => String(row.business_key).startsWith("evidence-execution:")), priorExecutionRows);
+            assert.equal(approvals.length, approvedExecutions);
+            log("cme-native-independent-audit-release-and-ack", { archived, accepted, delivery: viewing.delivery, acknowledged });
+            return;
+          }
+          const sendPlain = (fromMain: boolean, text = exhaustedRevisionReply) => handle.desktop.sendSession({
+            text, target: { projectRoot: f.root, roleId: "chief", runtime: modelRuntime },
+          }, () => fromMain);
+          const chiefTurns = async () => (await readRoleLog(f.root, { roleId: "chief", limit: 120 })).entries
+            .filter(row => row.kind === "turn.start").map(row => row.turnId);
+          const priorChiefTurns = await chiefTurns();
+          assert.equal((await sendPlain(false)).ok, false);
+          const responses = await Promise.all([sendPlain(true), sendPlain(true)]);
+          assert.ok(responses.some(result => result.ok), JSON.stringify(responses));
+          const replyFactKey = `blocked-scope-replied:${exhaustion.scope.binding.requestId}`;
+          const saved = await until("ordinary chief text is durably saved before role delivery", async () => {
+            const reply = (await readCurrent()).blockedRouting?.reply;
+            const rows = store.listCapabilityEvents(originalBlock.ref).filter(row => row.event.key === replyFactKey);
+            if (reply?.text === exhaustedRevisionReply && rows.length === 1 && rows[0]?.receipt.state === "consumed") return reply;
+          }, scenario.model.errors);
+          assert.deepEqual([saved.provenance.source, saved.requestId, saved.target], ["customer", exhaustion.scope.binding.requestId, preUpgrade.scope.origin.task]);
+          const delivery = () => store.listEffects(originalBlock.ref, "model-send").filter(row => row.intent.key === saved.effectKey);
+          assert.deepEqual(delivery(), []);
+          log("rlb-native-exhaustion-card-and-plain-reply-saved-before-restart", { marker: exhaustion.marker,
+            choice: exhaustion.card.id, options, replyFactKey, saved, responses });
+          const restoredAfterReply = await reopen();
+          store = await handle.durable.store();
+          assert.notEqual(restoredAfterReply.pid, upgraded.pid);
+          assert.deepEqual((await readCurrent()).blockedRouting?.reply, saved);
+          assert.equal((await handle.operatorResponse(exhaustion.card.id, { kind: "reply", text: "Do not replace the original reply." }, () => true)).ok, false);
+          holdExhaustedReply = false;
+          await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+          const delivered = await until("the saved plain reply actually reaches the original Operations task once", async () => {
+            const sends = delivery();
+            const turn = scenario.blockedScopeReplyTurns.find(item => item.text.includes(exhaustedRevisionReply));
+            if (sends.length === 1 && sends[0]?.state === "succeeded" && turn?.turnId === sends[0].result?.result?.turnId) return sends[0];
+          }, scenario.model.errors);
+          assert.deepEqual(delivered.intent.task, preUpgrade.scope.origin.task);
+          assert.equal((await sendPlain(true, "Do not replace the settled reply.")).ok, false);
+          assert.deepEqual(secondCompromise()?.event, prior.decision.event);
+          assert.deepEqual(scopeAck(), prior.delivered);
+          assert.deepEqual(oldAuditFact(), oldAuditEvent);
+          assert.deepEqual(signedApprovalFact(), priorSignedApproval);
+          assert.deepEqual(readRevisions(), cappedHistory);
+          assert.deepEqual(await readFile(path.join(f.root, preUpgrade.audit.basis.standard.path)), signedBytes);
+          assert.deepEqual(await r16GitSnapshot(f.root), priorGit);
+          assert.deepEqual((sqliteSnapshot(f, instanceId).fact ?? []).filter(row => String(row.business_key).startsWith("evidence-execution:")), priorExecutionRows);
+          assert.equal(scenario.blockedScopeReplyTurns.filter(item => item.text.includes(exhaustedRevisionReply)).length, 1);
+          assert.deepEqual(await chiefTurns(), priorChiefTurns);
+          assert.equal(approvals.length, approvedExecutions);
+          assert.equal((await readTaskState(f.root)).events.some(event => event.kind === "task.created" && event.stage === "A12b"), false);
+          log("rlb-native-exhaustion-after-old-cap-and-ordinary-reply-restored-before-delivery", { prior, exhaustion, saved, delivered,
+            seededHistory: seededIds, signed: signedRevision.id, pids: [beforeUpgrade.pid, upgraded.pid, restoredAfterReply.pid] });
+          return;
+        }
+        let draft: typeof approved.documentRevision | undefined;
+        if (withdrawRevision) {
+          assert.equal(priorSignedApproval?.state, "consumed");
+          const oldGap = await until("the old application shows the V2 evidence compromise card", async () =>
+            handle.cards.get(preUpgrade.scope.binding.requestId), scenario.model.errors);
+          assert.ok(oldGap.request.kind === "choice" && oldGap.request.options.some(option => option.id === "compromise"));
+          assert.equal((await handle.respond(oldGap.id, "compromise", () => true)).ok, true);
+          draft = await until("the older application produces the actual next unsigned review", async () => {
+            const current = (await readCurrent()).documentRevision;
+            if (current?.status === "awaiting-approval" && current.id !== approved.documentRevision?.id) return current;
+          }, scenario.model.errors);
+          assert.deepEqual(draft.original, preUpgrade.audit.basis.standard);
+          assert.ok(draft.candidate && draft.reviewDigest);
+          const { stepId, entry, attempt, task } = preUpgrade.scope.origin;
+          assert.deepEqual(draft.origin, { stepId, entry, attempt, taskId: task.taskId });
+          assert.equal(await exists(path.join(f.root, draft.candidate.path)), false);
+          assert.ok(secondCompromise()?.event.input.kind === "blocked-scope-decided");
+        }
+        const priorDapr = await daprdListener(f);
+        assert.ok(priorDapr);
+        const restored = await reopen(() => { receiptReuseCandidate = true; });
+        assert.notEqual(restored.pid, priorDapr.pid);
+        store = await handle.durable.store();
+        let withdrawal: { revisionId: string; factKey: string; decisionCard: string } | undefined;
+        if (draft?.candidate) {
+          const pendingCard = await cardOf("document-revision");
+          const oldReview = unwrap(await store.readDocumentRevisionReview(originalBlock.ref, draft.id));
+          assert.equal(pendingCard.id, oldReview.requestId);
+          assert.equal(oldReview.digest, draft.reviewDigest);
+          assert.deepEqual(oldReview.withdrawDraft, { candidateSha256: draft.candidate.sha256, standardSha256: draft.original?.sha256 });
+          assert.ok(pendingCard.request.kind === "choice" && pendingCard.request.options.some(option => option.id === withdrawRevisionOption));
+          assert.ok(pendingCard.request.options.some(option => option.id === "reject-document-revision"));
+          const retainedDraft = originalExecutionBytes(draft.candidate.sha256);
+          assert.ok(retainedDraft instanceof Uint8Array);
+          assert.match(Buffer.from(retainedDraft).toString("utf8"), new RegExp(withdrawalDraftNote));
+          assert.equal(sha256(Buffer.from(retainedDraft)), draft.candidate.sha256);
+          const draftKey = `document-revision:${draft.id}:awaiting-approval`;
+          const draftFact = () => (sqliteSnapshot(f, instanceId).fact ?? []).find(row => row.business_key === draftKey);
+          const oldDraftFact = draftFact();
+          assert.equal(oldDraftFact?.state, "consumed");
+          const oldCompromise = secondCompromise();
+          assert.ok(oldCompromise?.event.input.kind === "blocked-scope-decided");
+          assert.equal(oldCompromise.event.input.decision.option, "compromise");
+          const originalDraftAck = () => store.listEffects(originalBlock.ref, "model-send").find(row => row.intent.key === `model:${draft.task.taskId}`);
+          const draftAck = originalDraftAck();
+          assert.equal(draftAck?.state, "succeeded");
+          assert.equal((await handle.respond(pendingCard.id, withdrawRevisionOption, () => false)).ok, false);
+          assert.equal((await requestReceiptReuse(true)).ok, false);
+          assert.equal((await readCurrent()).documentRevision?.status, "awaiting-approval");
+          store.reconcile = async () => {};
+          const requests = await Promise.all([
+            handle.respond(pendingCard.id, withdrawRevisionOption, () => true),
+            handle.respond(pendingCard.id, withdrawRevisionOption, () => true),
+          ]);
+          assert.ok(requests.some(result => result.ok), JSON.stringify(requests));
+          const marks = () => (sqliteSnapshot(f, instanceId).fact ?? []).filter(row =>
+            ["withdrawing", "withdrawn"].some(state => row.business_key === `document-revision:${draft.id}:${state}`));
+          const preparing = (await readCurrent()).documentRevision;
+          assert.equal(preparing?.id, draft.id);
+          assert.equal(preparing?.status, "withdrawing");
+          assert.ok(preparing.withdrawal);
+          assert.deepEqual([preparing.withdrawal.requestId, preparing.withdrawal.generation, preparing.withdrawal.digest, preparing.withdrawal.authority],
+            [pendingCard.id, oldReview.generation, oldReview.digest, "customer"]);
+          assert.deepEqual([preparing.withdrawal.candidate, preparing.withdrawal.standard], [draft.candidate, preUpgrade.audit.basis.standard]);
+          assert.deepEqual([preparing.withdrawal.candidateOid, preparing.withdrawal.branch, preparing.withdrawal.scopeRequestId, preparing.withdrawal.executionId],
+            [preUpgrade.audit.basis.candidateOid, preUpgrade.audit.basis.branch, preUpgrade.scope.binding.requestId, recovery.checkpoint.executionId]);
+          assert.deepEqual(marks().map(row => [row.business_key, row.state]), [[`document-revision:${draft.id}:withdrawing`, "pending"]]);
+          assert.equal((await requestReceiptReuse(true)).ok, false);
+          assert.equal((await handle.respond(pendingCard.id, "approve-document-revision", () => true)).ok, false);
+          const afterWithdrawalRestart = await reopen();
+          assert.notEqual(afterWithdrawalRestart.pid, restored.pid);
+          store = await handle.durable.store();
+          const retired = await until("the original native Dapr execution consumes the withdrawal and retires only its scope", async () => {
+            const current = await readCurrent();
+            const applied = marks();
+            if (current.documentRevision?.status === "withdrawn" && applied.length === 2 && applied.every(row => row.state === "consumed")) {
+              return { revision: current.documentRevision, scope: current.blockedRouting, applied };
+            }
+          }, scenario.model.errors);
+          assert.equal(retired.revision.id, draft.id);
+          assert.deepEqual(retired.revision.candidate, draft.candidate);
+          assert.deepEqual(retired.revision.original, draft.original);
+          assert.equal(retired.revision.approval, undefined);
+          assert.deepEqual(retired.revision.withdrawal, preparing.withdrawal);
+          assert.deepEqual(retired.revision.origin, draft.origin);
+          assert.equal(retired.scope?.retiredRevisionId, draft.id);
+          assert.deepEqual(secondCompromise()?.event, oldCompromise.event);
+          assert.deepEqual(originalDraftAck(), draftAck);
+          assert.deepEqual(draftFact(), oldDraftFact);
+          assert.deepEqual(originalExecutionBytes(draft.candidate.sha256), retainedDraft);
+          assert.equal(await exists(path.join(f.root, draft.candidate.path)), false);
+          assert.deepEqual(signedApprovalFact(), priorSignedApproval);
+          assert.equal((await handle.respond(pendingCard.id, "approve-document-revision", () => true)).ok, false);
+          await handle.respond(pendingCard.id, withdrawRevisionOption, () => true);
+          assert.deepEqual(marks(), retired.applied);
+          withdrawal = { revisionId: draft.id, factKey: `document-revision:${draft.id}:withdrawn`, decisionCard: pendingCard.id };
+          log("wv6-native-approved-main-window-withdrawal-survives-restart", { withdrawal, oldReview, requests, preparing, retired,
+            priorSignedApproval, restored, afterWithdrawalRestart });
+        }
+        const eligible = await until("a current formal collector report stands on the truly approved revision", async () => {
+          const current = await readCurrent();
+          const review = current.evidenceCollectionReverification;
+          const settledRevision = withdrawal ? current.documentRevision?.status === "withdrawn" && current.documentRevision.id === withdrawal.revisionId
+            : current.documentRevision?.status === "resumed";
+          if (review?.state === "eligible" && current.evidenceAudit && settledRevision) return { review, current, audit: current.evidenceAudit };
+        }, scenario.model.errors);
+        const approval = approved.documentRevision.approval;
+        if (!withdrawal) assert.deepEqual(eligible.current.documentRevision?.approval, approval);
+        assert.equal(eligible.review.basis.candidateOid, priorGit.candidate);
+        assert.equal(eligible.review.basis.standard.sha256, approved.documentRevision.candidate?.sha256);
+        assert.notEqual(eligible.review.basis.standard.sha256, original.order.basis.standard.sha256);
+        assert.notEqual(eligible.review.task.taskId, original.order.task.taskId);
+        assert.equal(eligible.review.task.roleId, DEFAULT_EVIDENCE_COLLECTOR);
+        assert.deepEqual(eligible.review.task, preUpgrade.task);
+        assert.equal(eligible.review.reportKey, preUpgrade.registered.reportKey);
+        assert.ok(eligible.audit.missing.some(item => item.requirementId === "AC-2"));
+        const currentSignedPath = path.join(f.root, eligible.review.basis.standard.path);
+        const currentSigned = await readFile(currentSignedPath);
+        assert.equal(sha256(currentSigned), eligible.review.basis.standard.sha256);
+        const reviewedReceipts = () => store.listCapabilityEvents(originalBlock.ref).filter(row =>
+          row.event.input.kind === "evidence-collection-revalidated");
+        const implementationTasks = async () => (await readTaskState(f.root)).events.filter(event =>
+          event.kind === "task.created" && event.stage === "A11" && event.to === "worker");
+        const previousImplementation = await implementationTasks();
+        assert.deepEqual(reviewedReceipts(), []);
+        assert.equal((await requestReceiptReuse(false)).ok, false);
+        assert.equal((await requestReceiptReuse(true, path.join(f.directory, "unselected-receipt-reuse"))).ok, false);
+        for (const stale of [
+          { ...eligible.review, basis: original.order.basis },
+          { ...eligible.review, task: original.order.task },
+          { ...eligible.review, reportKey: `unsourced:${eligible.review.reportKey}` },
+        ]) assert.equal((await store.reverifyEvidenceCollection(originalBlock.ref, stale, () => true)).ok, false);
+        assert.deepEqual(reviewedReceipts(), []);
+        const formal = store.listCapabilityEvents(originalBlock.ref).find(row => row.event.key === eligible.review.reportKey);
+        assert.ok(formal?.event.input.kind === "task-report");
+        assert.deepEqual(formal.event.input.task, eligible.review.task);
+        const duplicate = await Promise.all([requestReceiptReuse(true), requestReceiptReuse(true)]);
+        assert.ok(duplicate.some(result => result.ok), JSON.stringify(duplicate));
+        const revalidated = await until("the released receipt review is actually recorded only once", async () => {
+          const current = await readCurrent();
+          const rows = reviewedReceipts();
+          if (current.evidenceCollectionReverification?.state === "recorded" && current.evidenceAudit
+            && rows.length === 1 && rows[0]?.receipt.state === "consumed") return { current, audit: current.evidenceAudit, record: rows[0] };
+        }, scenario.model.errors);
+        assert.equal(revalidated.current.evidenceCollectionReverification?.key, eligible.review.key);
+        assert.deepEqual([revalidated.current.stepId, revalidated.current.attempt], [eligible.current.stepId, eligible.current.attempt]);
+        assert.equal(revalidated.record.event.input.kind, "evidence-collection-revalidated");
+        assert.equal(revalidated.record.event.input.reportKey, eligible.review.reportKey);
+        assert.deepEqual(revalidated.record.event.input.task, eligible.review.task);
+        const accepted = revalidated.audit.records.filter(row => row.requirementId === "AC-2" && row.source === "task-command");
+        assert.equal(accepted.length, 1);
+        assert.equal(accepted[0]!.case, approvedThresholdCase);
+        for (const row of accepted) {
+          const originalReceipt = priorReceipts.find(receipt => receipt.key === row.sourceId);
+          assert.ok(originalReceipt && row.reusedCollection && row.commandReceipt);
+          assert.deepEqual(row.sourceTask, original.order.task);
+          assert.deepEqual(row.commandReceipt.receipt, originalReceipt.receipt);
+          assert.deepEqual(row.commandReceipt.argv, originalReceipt.argv);
+          assert.equal(row.commandReceipt.executionGeneration, original.order.basis.generation);
+          assert.deepEqual(row.commandReceipt.executionStandard, original.order.basis.standard);
+        }
+        assert.deepEqual([...new Set(revalidated.audit.missing.map(item => item.requirementId))].sort(), expectedReuseGaps);
+        assert.equal(revalidated.audit.state, "blocked");
+        const noticeRef = `workflow-exception:${instanceId}:${revalidated.current.stepId}:${revalidated.current.attempt}:evidence-reverified:${eligible.review.key}`;
+        const notice = await until("the actual Chief role activity stream records the remaining gaps", async () => {
+          const result = await readRoleLog(f.root, { roleId: "chief", matchNoticeRef: noticeRef, limit: 10 });
+          if (result.ok && result.entries.length > 0) return result.entries;
+        }, scenario.model.errors);
+        assert.equal(notice.length, 1);
+        assert.equal(notice[0]!.kind, "workflow.notice");
+        for (const term of ["AC-2", ...expectedReuseGaps]) {
+          assert.ok(notice[0]!.summary.includes(term), term);
+        }
+        const detailRefs = Array.from({ length: revalidated.audit.missing.length + 1 }, (_, index) =>
+          `evidence-reverified-detail:${eligible.review.key}:${index}`);
+        const chiefDetails = () => Promise.all(detailRefs.map(matchNoticeRef => readRoleLog(f.root, { roleId: "chief", matchNoticeRef, limit: 10 })));
+        const details = await until("the Chief has actual durable rows for each missing item and the reused execution", async () => {
+          const logs = await chiefDetails();
+          if (logs.every(log => log.ok && log.entries.length === 1)) return logs.map(log => log.entries[0]!);
+        }, scenario.model.errors);
+        for (const [index, missing] of revalidated.audit.missing.entries()) {
+          assert.equal(details[index]!.kind, "workflow.notice");
+          assert.ok(details[index]!.summary.startsWith(`${missing.requirementId} `));
+          assert.ok(details[index]!.summary.includes(missing.reason));
+        }
+        const executionDetail = details.at(-1)!;
+        assert.equal(executionDetail.kind, "workflow.notice");
+        assert.ok(executionDetail.summary.includes(`${accepted[0]!.commandReceipt!.argv.join(" ")}，退出 0`));
+        const gap = await until("the remaining gaps stay on the actual workflow decision card", async () => {
+          const current = await readCurrent();
+          const scope = current.blockedRouting;
+          const card = scope && handle.cards.get(`${scope.binding.requestId}:evidence-reverified:${eligible.review.key}`);
+          if (scope && card?.request.cardKind === "workflow-blocked-scope" && card.request.kind === "choice") {
+            return { scope, cardId: card.id, options: card.request.options, preview: card.request.preview ?? "" };
+          }
+        }, scenario.model.errors);
+        assert.notEqual(gap.scope.binding.requestId, preUpgrade.scope.binding.requestId);
+        assert.notEqual(gap.scope.binding.requestId, disposition.card.id);
+        assert.equal(gap.scope.decision, undefined);
+        assert.ok(gap.options.length > 0);
+        for (const term of [priorGit.candidate, eligible.review.basis.standard.sha256, ...expectedReuseGaps, ...accepted.map(row => row.sourceId)]) {
+          assert.ok(gap.preview.includes(term), term);
+        }
+        const afterReport = await reopen();
+        assert.notEqual(afterReport.pid, restored.pid);
+        store = await handle.durable.store();
+        await Promise.all([requestReceiptReuse(true), handle.observeNow(instanceId)]);
+        assert.deepEqual(reviewedReceipts(), [revalidated.record]);
+        assert.deepEqual((await readCurrent()).evidenceAudit?.records, revalidated.audit.records);
+        assert.deepEqual((await readRoleLog(f.root, { roleId: "chief", matchNoticeRef: noticeRef, limit: 10 })).entries, notice);
+        assert.deepEqual((await chiefDetails()).flatMap(result => result.entries), details);
+        assert.deepEqual((sqliteSnapshot(f, instanceId).fact ?? []).filter(row => String(row.business_key).startsWith("evidence-execution:")), priorExecutionRows);
+        for (const receipt of priorReceipts) {
+          const evidence = originalExecutionBytes(receipt.sha256);
+          assert.ok(evidence instanceof Uint8Array);
+          assert.equal(sha256(Buffer.from(evidence)), receipt.sha256);
+        }
+        assert.equal(approvals.length, approvedExecutions);
+        assert.deepEqual(await implementationTasks(), previousImplementation);
+        const finalRevision = (await readCurrent()).documentRevision;
+        assert.equal(finalRevision?.id, withdrawal?.revisionId ?? approved.documentRevision.id);
+        assert.equal(finalRevision?.status, withdrawal ? "withdrawn" : "resumed");
+        assert.deepEqual(finalRevision?.approval, withdrawal ? undefined : approval);
+        if (withdrawal) assert.deepEqual(signedApprovalFact(), priorSignedApproval);
+        assert.deepEqual(historicalCompromise()?.event, priorCompromise.event);
+        assert.deepEqual(await readFile(currentSignedPath), currentSigned);
+        assert.deepEqual(await readFile(path.join(f.root, original.order.basis.standard.path)), originalStandard);
+        assert.deepEqual(await r16GitSnapshot(f.root), priorGit);
+        assert.equal((await readTaskState(f.root)).events.some(event => event.kind === "task.created" && event.stage === "A12b"), false);
+        log("rrv-native-approved-unchanged-case-and-remaining-gaps-after-restart", { eligible: eligible.review, duplicate, record: revalidated.record,
+          originalReceipts: priorReceipts, accepted, missing: revalidated.audit.missing, notice, details, card: gap.cardId,
+          priorScope: preUpgrade.scope.binding.requestId, priorCompromise: priorCompromise.event.key, withdrawal, pids: [priorDapr.pid, restored.pid, afterReport.pid] });
+        if (preserveRoute) {
+          assert.deepEqual(gap.scope.evidenceRoute, { roleId: DEFAULT_EVIDENCE_COLLECTOR, artifacts: [preservedRouteArtifact],
+            fromGeneration: revalidated.audit.basis.generation });
+          const routeCard = await until("the actual route card is re-presented after reopening", async () => handle.cards.get(gap.cardId), scenario.model.errors);
+          assert.ok(routeCard.request.kind === "choice" && routeCard.request.options.some(option => option.id === "route"));
+          assert.equal((await handle.respond(routeCard.id, "route", () => false)).ok, false);
+          const selected = await Promise.all([handle.respond(routeCard.id, "route", () => true), handle.respond(routeCard.id, "route", () => true)]);
+          assert.ok(selected.some(result => result.ok), JSON.stringify(selected));
+          const routedKey = `blocked-scope-resumed:${gap.scope.binding.requestId}`;
+          const routeRows = () => store.listCapabilityEvents(originalBlock.ref).filter(row => row.event.key === routedKey);
+          const readRoutedAudit = async () => {
+            const current = await readCurrent();
+            const audit = current.evidenceAudit;
+            const rows = routeRows();
+            if (audit?.route?.requestId === gap.scope.binding.requestId && rows.length === 1 && rows[0]?.receipt.state === "consumed") {
+              return { current, audit, receipt: rows[0] };
+            }
+          };
+          const routed = await until("the true Dapr route is consumed with its next collector still undispatched", readRoutedAudit, scenario.model.errors);
+          const verifyHeldRoute = (current: typeof routed) => {
+            assert.deepEqual([current.current.ref, current.current.stepId, current.current.attempt],
+              [revalidated.current.ref, revalidated.current.stepId, revalidated.current.attempt]);
+            assert.equal(current.audit.collector, undefined);
+            assert.equal(current.audit.basis.generation, revalidated.audit.basis.generation + 1);
+            assert.deepEqual({ ...current.audit.basis, generation: revalidated.audit.basis.generation }, revalidated.audit.basis);
+            assert.deepEqual(current.audit.route?.artifacts, [preservedRouteArtifact]);
+            const canonical = (rows: typeof current.audit.records) => rows.map(row => ({ ...row,
+              ...(row.commandReceipt ? { commandReceipt: { ...row.commandReceipt, generation: revalidated.audit.basis.generation } } : {}),
+            })).sort((left, right) => left.id.localeCompare(right.id));
+            assert.deepEqual(canonical(current.audit.records), canonical(revalidated.audit.records));
+            assert.deepEqual(current.audit.missing, revalidated.audit.missing);
+          };
+          verifyHeldRoute(routed);
+          const afterRouteRestart = await reopen();
+          assert.notEqual(afterRouteRestart.pid, afterReport.pid);
+          store = await handle.durable.store();
+          const restoredRoute = await until("the same consumed route and prior audit rows survive native restart", readRoutedAudit, scenario.model.errors);
+          verifyHeldRoute(restoredRoute);
+          assert.deepEqual(restoredRoute.receipt, routed.receipt);
+          assert.equal((await handle.respond(routeCard.id, "stop", () => true)).ok, false);
+          holdPreservedRoute = false;
+          await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+          const combined = await until("the original collector formally registers the one newly supplied file", async () => {
+            const current = await readCurrent();
+            const audit = current.evidenceAudit;
+            if (!audit?.collector || audit.collector.taskId === preUpgrade.task.taskId) return;
+            const events = store.listCapabilityEvents(originalBlock.ref);
+            const rows = events.filter(row => row.event.input.kind === "evidence-collection-recorded"
+              && row.event.input.task.taskId === audit.collector?.taskId);
+            const dispatches = events.filter(row => row.event.input.kind === "evidence-collection-dispatched"
+              && row.event.input.workOrder.task.taskId === audit.collector?.taskId);
+            if (rows.length === 1 && rows[0]?.receipt.state === "consumed" && dispatches.length === 1 && dispatches[0]?.receipt.state === "consumed") {
+              return { current, audit, registration: rows[0], dispatch: dispatches[0] };
+            }
+          }, scenario.model.errors);
+          assert.equal(combined.registration.event.input.kind, "evidence-collection-recorded");
+          assert.equal(combined.dispatch.event.input.kind, "evidence-collection-dispatched");
+          assert.equal(combined.audit.collector?.roleId, DEFAULT_EVIDENCE_COLLECTOR);
+          assert.equal(combined.audit.collector?.parentTaskId, preUpgrade.task.parentTaskId);
+          assert.equal(combined.audit.basis.generation, routed.audit.basis.generation + 1);
+          assert.deepEqual({ ...combined.audit.basis, generation: revalidated.audit.basis.generation }, revalidated.audit.basis);
+          assert.equal(combined.audit.records.length, revalidated.audit.records.length + 1);
+          const retained = (row: typeof combined.audit.records[number]) => [row.requirementId, row.source, row.sourceId, row.artifact,
+            row.case, row.behavior, row.sourceTask, row.collectionTask, row.collectionReport, row.reusedCollection,
+            row.commandReceipt && { ...row.commandReceipt, generation: revalidated.audit.basis.generation }];
+          for (const before of revalidated.audit.records) {
+            const rows = combined.audit.records.filter(row => row.requirementId === before.requirementId && row.sourceId === before.sourceId);
+            assert.deepEqual(rows.map(retained), [retained(before)]);
+          }
+          const newProof = combined.audit.records.find(row => row.requirementId === preservedRouteArtifact.requirementId);
+          assert.equal(newProof?.source, "candidate-file");
+          const gitBlob = execFileSync("git", ["-C", f.root, "show", `${priorGit.candidate}:${preservedRouteArtifact.path}`], { windowsHide: true });
+          assert.deepEqual(newProof?.artifact, { path: preservedRouteArtifact.path, sha256: sha256(gitBlob) });
+          const formalHistory = await handle.desktop.getSessionHistory({ ...selector, roleId: DEFAULT_EVIDENCE_COLLECTOR, runtime: modelRuntime });
+          const newReports = formalHistory.reports?.filter(report => report.taskId === combined.audit.collector?.taskId && report.origin === "submitted-report") ?? [];
+          assert.equal(newReports.length, 1);
+          assert.equal(newReports[0]!.summary.text, preservedRouteReport);
+          assert.deepEqual(newReports[0]!.evidence.map(item => item.text), [JSON.stringify(preservedRouteArtifact)]);
+          assert.deepEqual(combined.audit.missing.map(item => item.requirementId).sort(), [...evidenceDispositionMissingIds]);
+          const residual = await until("the original Chief receives the fresh remaining-gap card", async () => {
+            const current = await readCurrent();
+            const scope = current.blockedRouting;
+            if (!scope || scope.binding.requestId === gap.scope.binding.requestId || scope.evidenceRoute) return;
+            const card = [...handle.cards.values()].find(item => item.id.startsWith(scope.binding.requestId) && item.request.cardKind === "workflow-blocked-scope");
+            const ref = `workflow-exception:${instanceId}:${current.stepId}:${current.attempt}:${scope.binding.requestId}`;
+            const chief = await readRoleLog(f.root, { roleId: "chief", matchNoticeRef: ref, limit: 10 });
+            if (card && chief.ok && chief.entries.length === 1) return { card, chief: chief.entries[0]! };
+          }, scenario.model.errors);
+          for (const id of evidenceDispositionMissingIds) assert.ok(residual.card.request.preview?.includes(id), id);
+          assert.ok(!residual.chief.summary.includes(preservedRouteArtifact.requirementId));
+          assert.equal(routeRows().length, 1);
+          assert.deepEqual(reviewedReceipts(), [revalidated.record]);
+          assert.deepEqual((sqliteSnapshot(f, instanceId).fact ?? []).filter(row => String(row.business_key).startsWith("evidence-execution:")), priorExecutionRows);
+          assert.deepEqual(await implementationTasks(), previousImplementation);
+          assert.equal(approvals.length, approvedExecutions);
+          assert.deepEqual(await r16GitSnapshot(f.root), priorGit);
+          assert.equal((await readTaskState(f.root)).events.some(event => event.kind === "task.created" && event.stage === "A12b"), false);
+          log("pre-native-route-keeps-reverified-evidence-through-restart-and-new-report", { before: revalidated.audit,
+            routed: routed.audit, restored: restoredRoute.audit, combined: combined.audit, residual, selected, newReports,
+            consumedKeys: [combined.dispatch.event.key, combined.registration.event.key], pids: [afterReport.pid, afterRouteRestart.pid] });
+        }
+        return;
+      }
+      if (formalEvidenceRecovery) {
+        const originalDelivery = await until("the new evidence work order is acknowledged while its original collector stays live", async () => {
+          const current = await readCurrent();
+          const eligible = current.evidenceFormalRecovery;
+          const oldTurn = scenario.formalOriginalTurns[0];
+          if (eligible?.state === "eligible" && oldTurn?.turnId === eligible.originalTurnId) return eligible;
+        }, scenario.model.errors);
+        assert.equal(originalDelivery.task.roleId, DEFAULT_EVIDENCE_COLLECTOR);
+        assert.notEqual(originalDelivery.task.taskId, original.order.task.taskId);
+        assert.deepEqual([...originalDelivery.priorExecutionKeys].sort(), [...original.receiptIds].sort());
+        assert.equal(originalDelivery.basis.candidateOid, priorGit.candidate);
+        assert.equal(originalDelivery.basis.standard.sha256, approved.documentRevision.candidate?.sha256);
+        const chief = { projectRoot: f.root, roleId: "chief", runtime: modelRuntime } as const;
+        const request = { text: "/恢复中断回交", target: chief };
+        const send = (fromMain: boolean) => handle.desktop.sendSession(request, () => fromMain);
+        const recoveryFact = "evidence-formal-recovery-granted:" + originalDelivery.key;
+        const recoveryModel = evidenceFormalRecoveryModelKey(originalDelivery.key);
+        const recoveryRows = () => sqliteSnapshot(f, instanceId).fact?.filter(row => row.business_key === recoveryFact);
+        const modelRows = () => store.listEffects(originalBlock.ref, "model-send").filter(row => row.intent.key === recoveryModel);
+        const getOldAck = () => store.listEffects(originalBlock.ref, "model-send").find(row => row.intent.key === originalDelivery.originalEffectKey);
+        const oldAck = getOldAck();
+        assert.equal(oldAck?.state, "succeeded");
+        assert.equal(oldAck?.result?.result?.turnId, originalDelivery.originalTurnId);
+        const beforeRevisionRecovery = await r16GitSnapshot(f.root);
+        assert.equal((await send(false)).ok, false);
+        const busy = await send(true);
+        assert.equal(busy.ok, false);
+        assert.match(busy.ok ? "" : busy.error ?? "", /仍有实际角色回合|运行/);
+        assert.deepEqual(recoveryRows(), []);
+        assert.deepEqual(modelRows(), []);
+        assert.equal((await handle.desktop.abortSession({ ...chief, roleId: DEFAULT_EVIDENCE_COLLECTOR })).ok, true);
+        const beforeAbortRestart = await daprdListener(f);
+        assert.ok(beforeAbortRestart);
+        const afterAbortRestart = await reopen();
+        assert.notEqual(afterAbortRestart.pid, beforeAbortRestart.pid);
+        store = await handle.durable.store();
+        const restored = await until("the exact interrupted work order remains eligible after native restart", async () => {
+          const current = await readCurrent();
+          if (current.evidenceFormalRecovery?.state === "eligible") return current.evidenceFormalRecovery;
+        }, scenario.model.errors);
+        assert.deepEqual(restored, originalDelivery);
+        assert.deepEqual(getOldAck(), oldAck);
+        const oldHistory = await handle.desktop.getSessionHistory({ ...selector, roleId: DEFAULT_EVIDENCE_COLLECTOR, runtime: modelRuntime });
+        assert.ok(!oldHistory.reports?.some(report => report.origin === "submitted-report" && report.taskId === restored.task.taskId
+          && report.source.turnId === restored.originalTurnId));
+        const concurrent = await Promise.all([send(true), send(true)]);
+        assert.ok(concurrent.some(result => result.ok), JSON.stringify(concurrent));
+        const granted = await until("the actual explicit request records one current formal recovery grant", async () => {
+          const current = await readCurrent();
+          if (current.evidenceFormalRecovery?.state === "granted" && recoveryRows()?.length === 1) return current.evidenceFormalRecovery;
+        }, scenario.model.errors);
+        assert.equal(granted.key, restored.key);
+        assert.deepEqual(modelRows(), []);
+        assert.deepEqual(scenario.formalRecoveryTurns, []);
+        const beforeDeliveryRestart = await daprdListener(f);
+        assert.ok(beforeDeliveryRestart);
+        const afterDeliveryRestart = await reopen(() => { holdFormalRecovery = false; });
+        assert.notEqual(afterDeliveryRestart.pid, beforeDeliveryRestart.pid);
+        store = await handle.durable.store();
+        await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+        const recorded = await until("one formal report from the original owner is durably registered", async () => {
+          const events = store.listCapabilityEvents(originalBlock.ref);
+          const reports = events.filter(row => row.event.input.kind === "task-report" && row.event.input.task.taskId === restored.task.taskId);
+          const collection = events.find(row => row.event.input.kind === "evidence-collection-recorded"
+            && row.event.input.task.taskId === restored.task.taskId);
+          if (reports.length && collection?.receipt.state === "consumed") return { reports, collection };
+        }, scenario.model.errors);
+        assert.equal(recorded.reports.length, 1);
+        assert.equal(recorded.reports[0]!.event.input.kind, "task-report");
+        assert.equal(recorded.reports[0]!.event.input.evidenceHandbackKey, restored.key);
+        assert.equal(recorded.collection.event.input.kind, "evidence-collection-recorded");
+        assert.equal(recorded.collection.event.input.reportKey, recorded.reports[0]!.event.key);
+        assert.equal(modelRows().length, 1);
+        const [newAck] = modelRows();
+        assert.equal(newAck?.state, "succeeded");
+        assert.equal(newAck?.intent.expected?.evidenceFormalRecoveryKey, restored.key);
+        assert.deepEqual(newAck?.intent.task, restored.task);
+        assert.deepEqual(scenario.formalRecoveryTurns, [recorded.reports[0]!.event.source.originId]);
+        assert.equal(newAck?.result?.result?.turnId, scenario.formalRecoveryTurns[0]);
+        assert.notEqual(newAck?.result?.result?.turnId, restored.originalTurnId);
+        const history = await handle.desktop.getSessionHistory({ ...selector, roleId: DEFAULT_EVIDENCE_COLLECTOR, runtime: modelRuntime });
+        const reports = history.reports?.filter(report => report.taskId === restored.task.taskId && report.origin === "submitted-report") ?? [];
+        assert.equal(reports.length, 1);
+        assert.equal(reports[0]!.source.turnId, scenario.formalRecoveryTurns[0]);
+        assert.equal(reports[0]!.summary.text, formalEvidenceRecoverySummary);
+        const afterReportRestart = await reopen();
+        assert.notEqual(afterReportRestart.pid, afterDeliveryRestart.pid);
+        store = await handle.durable.store();
+        await Promise.all([send(true), handle.observeNow(instanceId)]);
+        assert.equal(recoveryRows()?.length, 1);
+        assert.deepEqual(modelRows(), [newAck]);
+        assert.deepEqual(getOldAck(), oldAck);
+        const afterEvents = store.listCapabilityEvents(originalBlock.ref);
+        assert.equal(afterEvents.filter(row => row.event.input.kind === "task-report" && row.event.input.task.taskId === restored.task.taskId).length, 1);
+        assert.equal(afterEvents.find(row => row.event.key === recorded.collection.event.key)?.receipt.state, "consumed");
+        const afterFacts = preservedFacts();
+        const oldBlockKey = "evidence-audit-blocked:" + originalBlock.blockedRouting.evidenceAuditKey;
+        const priorBlockState = oldFacts.find(row => row.business_key === oldBlockKey)?.state;
+        const settledBlockState = afterFacts?.find(row => row.business_key === oldBlockKey)?.state;
+        assert.ok(priorBlockState === settledBlockState || priorBlockState === "pending" && settledBlockState === "consumed");
+        const recoveryEvidence = (rows: typeof oldFacts | undefined) => rows?.map(row => {
+          if (row.business_key !== oldBlockKey) return row;
+          const data = JSON.parse(String(row.data)) as { fact: unknown };
+          // The old card may settle after the authorized new standard arrives. Its event remains the same.
+          return { id: row.id, instance_id: row.instance_id, business_key: row.business_key, fact: data.fact };
+        });
+        assert.deepEqual(recoveryEvidence(afterFacts), recoveryEvidence(oldFacts));
+        assert.equal(approvals.length, approvedExecutions);
+        assert.equal((sqliteSnapshot(f, instanceId).fact ?? []).filter(row => String(row.business_key).startsWith("evidence-execution:")).length, 4);
+        assert.deepEqual(await r16GitSnapshot(f.root), beforeRevisionRecovery);
+        assert.deepEqual(scenario.formalRecoveryTurns, [reports[0]!.source.turnId]);
+        log("afr-ack-preserved-main-frame-restart-and-one-formal-recovery", { restored, busy, oldAck, newAck, recorded, concurrent,
+          beforeAbortRestart, afterAbortRestart, beforeDeliveryRestart, afterDeliveryRestart, afterReportRestart });
+      }
+      return;
+    }
     const advanced = await until("the same candidate returns formally through Operations and opens A12b", async () => {
       const view = await handle.durable.find(f.root, instanceId);
       if (view?.action === "independent-assessment") return view;
     }, scenario.model.errors);
-    assert.equal(scenario.r17RetestTurns.length, 1);
+    assert.equal(scenario.r17RetestTurns.length, isolatedRetest ? 2 : 1);
     const [oldReceipt, newReceipt, unexpected] = receipts();
     assert.equal(unexpected, undefined);
     assert.deepEqual(oldReceipt, scenario.r17InitialTest.receipts[0]);
     assert.deepEqual(newReceipt?.argv, r15SelfTestArgv);
     assert.equal(newReceipt?.candidateOid, initialGit.candidate);
-    assert.equal(newReceipt?.turnId, scenario.r17RetestTurns[0]);
+    assert.equal(newReceipt?.turnId, scenario.r17RetestTurns.at(-1));
     assert.notEqual(newReceipt?.turnId, oldReceipt?.turnId);
     assert.equal(newReceipt?.writeAuditPassed, true);
     assert.ok(newReceipt?.retest?.auditDigest.match(/^[a-f0-9]{64}$/));
@@ -2340,7 +4211,125 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     assert.equal(workerTask?.task.executionAttempt, newReceipt?.task.executionAttempt);
     log("r17-same-owner-candidate-and-operations-accepted", { initial, initialTest: scenario.r17InitialTest, worker, oldReceipt, newReceipt,
       approvals, advanced, ledger });
-    return;
+    if (commandlessEvidence) {
+      const plan = advanced.verificationPlan;
+      assert.ok(plan);
+      const originalStandard = await readFile(path.join(f.root, plan.standard.path));
+      assert.equal(sha256(originalStandard), plan.standard.sha256);
+      assert.equal(plan.requirements.some(requirement => requirement.command !== undefined), false);
+      const verified = await until("A12b consumes actual commandless case evidence and accepts its formal assessment", async () => {
+        const view = await handle.durable.find(f.root, instanceId);
+        const assessment = view?.pendingTasks?.find(task => task.capability === "independent-assessment" && task.state === "accepted");
+        if (view?.evidenceAudit && assessment) return { view, assessment, audit: view.evidenceAudit };
+      }, scenario.model.errors);
+      const receipt = verified.audit.records.find(record => record.requirementId === "AC-2" && record.source === "task-command");
+      assert.ok(receipt?.commandReceipt);
+      assert.equal(receipt.sourceTask?.roleId, DEFAULT_EVIDENCE_COLLECTOR);
+      assert.equal(receipt.commandReceipt.candidateOid, initialGit.candidate);
+      assert.equal(receipt.commandReceipt.exitCode, 0);
+      assert.deepEqual(receipt.commandReceipt.argv, r15SelfTestArgv);
+      const actual = store.getEvidence(verified.view.ref, receipt.commandReceipt.receipt) as ImplementationSelfTestObservation | undefined;
+      assert.ok(actual?.output?.stdout.includes(approvedThresholdCase));
+      assert.equal(verified.audit.basis.standard.sha256, plan.standard.sha256);
+      assert.deepEqual(await readFile(path.join(f.root, plan.standard.path)), originalStandard);
+      assert.equal(git(f.root, "rev-parse", "HEAD"), initialGit.candidate);
+      if (rejected) {
+        const original = scenario.originalCollection;
+        assert.ok(original);
+        assert.equal(scenario.collectionRepairTurns.length, 1);
+        const repairTurn = scenario.collectionRepairTurns[0]!;
+        const handbackKey = recovery?.checkpoint.handback.key ?? rejected.key;
+        assert.deepEqual(receipt.collectionHandback, { key: handbackKey, originalReport: rejected.originalReport,
+          originalTurnId: original.turnId, reportTurnId: repairTurn });
+        assert.ok(original.receiptIds.includes(receipt.sourceId));
+        assert.equal(approvals.filter(row => row.role === DEFAULT_EVIDENCE_COLLECTOR).length, original.receiptIds.length);
+        const executionKey = evidenceHandbackModelKey(rejected.task.taskId, rejected.basis.generation, recovery?.checkpoint.key);
+        const binding = () => {
+          const events = store.listCapabilityEvents(verified.view.ref);
+          const sends = store.listEffects(verified.view.ref, "model-send").filter(row =>
+            row.intent.key === executionKey);
+          const executions = events.filter(row => row.event.input.kind === "evidence-execution-recorded"
+            && row.event.input.task.taskId === rejected.task.taskId);
+          const collections = events.filter(row => row.event.input.kind === "evidence-collection-recorded"
+            && row.event.input.task.taskId === rejected.task.taskId);
+          const reports = events.filter(row => row.event.input.kind === "task-report" && row.event.input.evidenceHandbackKey === handbackKey
+            && row.event.source.originId === repairTurn);
+          const diagnostics = events.filter(row => row.event.input.kind === "evidence-collection-handback-rejected"
+            && row.event.input.handback.key === rejected.key);
+          return { sends, executions, collections, reports, diagnostics };
+        };
+        const completed = binding();
+        assert.deepEqual(completed.sends.map(row => [row.state, row.result?.result?.turnId, row.intent.expected?.evidenceHandbackKey]),
+          [["succeeded", repairTurn, handbackKey]]);
+        assert.deepEqual(completed.sends[0]?.intent.task, original.order.task);
+        assert.deepEqual(completed.executions.map(row => row.event.key).sort(), [...original.receiptIds].sort());
+        assert.equal(completed.collections.length, 1);
+        assert.equal(completed.reports.length, 1);
+        assert.equal(completed.reports[0]?.event.source.originId, repairTurn);
+        assert.equal(completed.diagnostics.length, 1);
+        const commit = verified.audit.records.find(record => record.requirementId === "AC-14");
+        assert.ok(commit);
+        assert.equal(commit.source, "candidate-commit");
+        assert.equal(commit.sourceId, original.order.basis.candidateOid);
+        assert.equal(commit.sourceTask, undefined);
+        assert.equal(git(f.root, "cat-file", "-t", commit.sourceId), "commit");
+        assert.equal(git(f.root, "rev-parse", `refs/heads/${original.order.basis.branch}`), commit.sourceId);
+        assert.ok(verified.audit.requirements.some(row => row.id === "AC-14" && row.source === "candidate-commit"));
+        const runtime = await handle.desktop.getSessionHistory({ ...selector, roleId: DEFAULT_EVIDENCE_COLLECTOR, runtime: modelRuntime });
+        assert.ok(runtime.reports?.some(row => `report:${row.reportId}` === rejected.originalReportKey && row.source.turnId === original.turnId));
+        const persistedRepair = runtime.reports?.filter(row => row.source.turnId === repairTurn && row.origin === "submitted-report") ?? [];
+        assert.equal(persistedRepair.length, 1);
+        assert.equal(`report:${persistedRepair[0]!.reportId}`, completed.reports[0]!.event.key);
+        assert.equal(persistedRepair[0]!.summary.text, correctedCollectorSummary);
+        assert.deepEqual(persistedRepair[0]!.evidence.map(item => item.text), original.correctEvidence);
+        const prior = await daprdListener(f);
+        assert.ok(prior);
+        const restored = await reopen();
+        assert.notEqual(restored.pid, prior.pid);
+        store = await handle.durable.store();
+        await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+        assert.deepEqual(binding(), completed);
+        assert.deepEqual(scenario.collectionRepairTurns, [repairTurn]);
+        assert.equal((await handle.durable.find(f.root, instanceId))?.pendingTasks?.find(task =>
+          task.taskId === verified.assessment.taskId)?.state, "accepted");
+        if (recovery) {
+          recovery.verifyOldFacts();
+          recovery.verifyOldHistory();
+          const history = daprExecutionHistory(f, recovery.checkpoint.executionId);
+          assert.ok(history.length, "the continued workflow must have its own Dapr history");
+          log("bwr-new-native-execution-retains-old-history-and-reaches-a12b", { checkpoint: recovery.checkpoint,
+            executions: completed.executions, newHistoryLength: history.length, assessment: verified.assessment, commit });
+        }
+        log("era-valid-report-and-automatic-git-evidence-accepted-at-a12b", { rejected, completed, receipt, commit,
+          persistedRepair, assessment: verified.assessment, prior, restored });
+      }
+      if (isolatedRecovery) {
+        const recovery = isolatedRecovery;
+        const deliveryRows = () => store.listEffects(verified.view.ref, "model-send").filter(effect =>
+          [`model:a11-resume:${recovery.key}`, `model:a11-resume:${recovery.priorKey}`].includes(effect.intent.key));
+        const entries = deliveryRows();
+        assert.equal(entries.length, 2);
+        assert.ok(entries.every(effect => effect.state === "succeeded" && effect.intent.task?.taskId === initial.childId));
+        const delivery = entries.find(effect => effect.intent.key === `model:a11-resume:${recovery.key}`);
+        assert.equal(delivery?.intent.expected?.isolationDigest, recovery.isolationDigest);
+        assert.equal(delivery?.result?.result?.turnId, newReceipt?.turnId);
+        const beforeRestart = await daprdListener(f);
+        assert.ok(beforeRestart);
+        const afterRestart = await reopen();
+        assert.notEqual(afterRestart.pid, beforeRestart.pid);
+        store = await handle.durable.store();
+        await Promise.all([handle.observeNow(instanceId), handle.observeNow(instanceId)]);
+        assert.deepEqual(deliveryRows(), entries);
+        assert.equal(scenario.r17RetestTurns.length, 2);
+        assert.deepEqual(sqliteSnapshot(f, instanceId).fact?.filter(row => row.business_key === `blocked-scope-decided:${recovery.requestId}`).map(row => row.state),
+          ["consumed"]);
+        log("native-a11-isolated-retest-delivered-once-and-advanced-after-restart", { instanceId, recovery, entries, beforeRestart, afterRestart,
+          assessment: verified.assessment, standard: plan.standard, candidate: initialGit.candidate, receipt });
+      }
+      log("v11-native-commandless-standard-a11-retest-and-a12b-accepted", { instanceId, initial, oldReceipt, newReceipt,
+        plan, assessment: verified.assessment, audit: verified.audit, verifiedCommand: receipt, actual });
+    }
+    if (!evidenceHandback) return;
   }
   if (r16) {
     const history = await until("the app saves the exact source A11 reports", async () => {
@@ -2424,7 +4413,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
     const scopeKind = "workflow-blocked-scope";
     const original = await cardOf(scopeKind);
     assert.equal(original.request.kind, "choice");
-    assert.deepEqual(original.request.options.map(option => option.id), ["wait", "stop"]);
+    assert.deepEqual(blockedScopeBusinessOptionIds(original.request.options), ["wait", "stop"]);
     const active = await handle.durable.find(f.root, instanceId);
     assert.ok(active);
     const scoped = (await handle.durable.store()).lookup(active.ref)?.blockedRouting;
@@ -3550,7 +5539,8 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
   assert.equal(archives.length, 1);
   const archive = await readFile(path.join(f.root, "docs", "acceptance", archives[0]), "utf8");
   assert.ok(archive.includes(compromiseStandard?.sha256 ?? sha256(await readFile(path.join(f.root, paths.criteria)))));
-  const acceptedReview = scenario.workspaceReportPath ?? (environment === "report-fallback" ? paths.review.replace(/-v1\.md$/, "-v2.md") : paths.review);
+  const acceptedReview = scenario.assessmentEvidenceAcceptedPath ?? scenario.workspaceReportPath
+    ?? (environment === "report-fallback" ? paths.review.replace(/-v1\.md$/, "-v2.md") : paths.review);
   assert.ok(archive.includes(sha256(await readFile(path.join(f.root, acceptedReview)))));
   if (mergeBaseDrift) {
     const branchTip = git(f.root, "rev-parse", "HEAD");
@@ -3675,7 +5665,7 @@ for (const checkpoint of ["intent-reopen", "baseline-recovery", "linked-worktree
       : commandExecution ? [target, workflowShellScript, packageManifest, environmentEntry]
       : environment ? [target, packageManifest, environmentEntry, ...(environmentLocked ? [packageLock] : []),
         ...workspacePaths, ...(r15 && !r15Scope ? [r15SelfTestPath, ...(r15RosterNative() ? [r15EnvTestPath] : [])] : [])]
-      : boundedWorkers ? [target, "env/local.json", environmentEntry] : [target]).sort());
+      : boundedWorkers ? [target, "env/local.json", environmentEntry, ...(assessmentEvidence || evidenceHandback ? [r15SelfTestPath] : [])] : [target]).sort());
   if (stagingRecovery) {
     assert.equal(git(f.root, "show", `main:${packageLock}`), (await readFile(path.join(f.root, packageLock), "utf8")).trim());
   }
@@ -4070,7 +6060,7 @@ test("R16 native A11 in-place disposition", {
     assert.deepEqual(disposition.standard, criterion);
     assert.equal(card.request.cardKind, scopeKind);
     assert.equal(card.request.kind, "choice");
-    assert.deepEqual(card.request.options.map(option => option.id), ["wait", "stop"]);
+    assert.deepEqual(blockedScopeBusinessOptionIds(card.request.options), ["wait", "stop"]);
     assert.deepEqual(await r16GitSnapshot(f.root), beforeOpen);
     if (!approvalDelegated) assert.equal((await handle.respond(card.id, "stop", () => false)).ok, false);
     if (r16Mode === "missing-standard-stop") {
@@ -4194,11 +6184,24 @@ function gitAddEffects(f: Awaited<ReturnType<typeof emptyFixture>>, instanceId: 
 }
 
 function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
-  interrupt: { baseline: boolean; standard: boolean; archive: boolean; lightweight: boolean; acceptanceGuard: boolean;
+  interrupt: { baseline: boolean; a9Correction?: boolean; a9PresetRecovery?: boolean; standard: boolean; archive: boolean; lightweight: boolean; acceptanceGuard: boolean;
     inheritedStage?: string; direct?: boolean; twoRoles?: boolean; boundedWorkers?: boolean; stagingRecovery?: boolean; documentRevision?: boolean;
     legacyA2Recovery?: boolean; workflowOwned?: boolean; wrongCandidate?: boolean; commandExecution?: ReturnType<typeof workflowShellFixture>;
-    environment?: EnvironmentMode; r16?: boolean; r17?: boolean; evidenceAudit?: boolean; evidenceMissing?: boolean;
+    environment?: EnvironmentMode; r16?: boolean; r17?: boolean; r17Mode?: string; freeReply?: boolean;
+    commandlessEvidence?: boolean; issueCommandless?: boolean; isolatedRetest?: boolean; evidenceAudit?: boolean; evidenceMissing?: boolean;
+    evidenceHandback?: boolean;
+    evidenceDisposition?: boolean;
+    revisionBehaviorLength?: boolean;
+    formalEvidenceRecovery?: boolean;
+    revisionReturnCorrection?: boolean;
+    receiptReuse?: boolean;
+    withdrawRevision?: boolean;
+    preserveRoute?: boolean;
+    revisionLimitBlocker?: boolean;
+    missingEvidenceChoice?: boolean;
+    blockedWorkflowRecovery?: { candidate(): boolean };
     evidenceCommand?: boolean; evidenceRoute?: boolean; evidenceCompromise?: boolean; customReview?: boolean; legacyFrozenA?: boolean;
+    assessmentEvidence?: boolean; groupedProposal?: boolean; groupedRevision?: boolean; standardRework?: boolean; standardReworkExhausted?: boolean;
     rosterContext?: boolean; rosterBaseline?: boolean; rosterMapped?: boolean;
     judge?(turn: ModelTurn): Promise<void>;
     replayOrdinary?(turn: ModelTurn): Promise<void>;
@@ -4206,6 +6209,21 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
   let desktop: Awaited<ReturnType<typeof app>>;
   let instanceId = "";
   let flowId = legacyFlowId;
+  const evidenceCommandArgv = interrupt.assessmentEvidence || interrupt.commandlessEvidence ? r15SelfTestArgv : r20Command;
+  let initialAudit: { taskId: string; collectorTaskId: string; candidate: string; generation: number } | undefined;
+  let originalCollection: { order: DurableEvidenceWorkOrder; turnId: string; receiptIds: string[];
+    correctEvidence: string[]; invalidEvidence: string[] } | undefined;
+  const collectionRepairTurns: string[] = [];
+  const formalOriginalTurns: { turnId: string; taskId: string }[] = [];
+  const formalRecoveryTurns: string[] = [];
+  const revisionCorrectionTurns: { turnId: string; taskId: string }[] = [];
+  let assessmentEvidenceAcceptedPath: string | undefined;
+  let groupedProposalHandback: { role: string; turnId: string; selectionDigest: string } | undefined;
+  let groupedProposalRevisionTurn: { turnId: string; text: string } | undefined;
+  let standardReworkVerifier: { roleId: string; taskId: string; attempt: number; text: string; turnId: string; writePath: string } | undefined;
+  let standardReworkOperations: { roleId: string; taskId: string; turnId: string } | undefined;
+  const blockedScopeReplyTurns: { roleId: string; text: string; turnId: string }[] = [];
+  const revisionLimitRefusals: { turnId: string; message: string }[] = [];
   const environment = interrupt.environment;
   const workspace = isWorkspace(environment) ? environment : undefined;
   const nativeBrowser = isNativeBrowserWorkspace(workspace);
@@ -4219,6 +6237,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
   const r15 = isR15Workspace(workspace);
   const r16 = interrupt.r16;
   const r17 = interrupt.r17;
+  const r17Mode = interrupt.r17Mode;
   const r15NpmTest = r15 && r15TestUsesNpm();
   const envSelfTest = preparationRepair || workspace === r15BrowserMode && r15RosterNative();
   const typedStatic = workspace === r15BrowserMode ? r15TypedStaticMode() : undefined;
@@ -4232,9 +6251,14 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
     : field ? { script: "dev", executable: "semver" } : npmCheck;
   const packageEnvironment = interrupt.stagingRecovery || !!interrupt.commandExecution || !!environment;
   let documents = pathADocuments(flowId, interrupt.twoRoles, interrupt.boundedWorkers, packageEnvironment, workspacePaths, envSelfTest,
-    interrupt.evidenceAudit, interrupt.customReview);
+    interrupt.evidenceAudit, interrupt.customReview, interrupt.a9Correction);
   let closingForRestart = false;
   let baselineInterrupted = false;
+  const correctA9 = Promise.withResolvers<void>();
+  let a9Rejected: { taskId: string; turnId: string; planPath: string; planSha256: string; modulesSha: string; rosterSha: string;
+    outputs: readonly Awaited<ReturnType<ModelTurn["call"]>>[] } | undefined;
+  let a9Corrected: { taskId: string; turnId: string; planPath: string; planSha256: string;
+    outputs: readonly Awaited<ReturnType<ModelTurn["call"]>>[] } | undefined;
   let assessmentClosed: string | undefined;
   let partialRolesReady = false;
   const secondRole = Promise.withResolvers<void>();
@@ -4283,11 +6307,18 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
     assert.equal(flowId, legacyFlowId);
     flowId = bound;
     documents = pathADocuments(bound, interrupt.twoRoles, interrupt.boundedWorkers, packageEnvironment, workspacePaths, envSelfTest,
-      interrupt.evidenceAudit, interrupt.customReview);
+      interrupt.evidenceAudit, interrupt.customReview, interrupt.a9Correction);
   }
 
   async function servedTask(turn: ModelTurn, stage: string) {
-    const taskId = taskInPrompt(turn.text);
+    let taskId = taskInPrompt(turn.text);
+    if (interrupt.missingEvidenceChoice && turn.roleId === "convener" && turn.text.startsWith("原取证任务已正式关门。")) {
+      const active = await desktop.durable.find(f.root, instanceId);
+      const binding = active?.evidenceAudit?.missingEvidenceClose?.parentTask;
+      assert.ok(binding?.stage === "A11" && binding.roleId === turn.roleId && active?.pendingTasks?.some(item =>
+        item.taskId === binding.taskId && item.roleId === binding.roleId && item.state === "pending"));
+      taskId = binding.taskId;
+    }
     assert.ok(taskId, `Expected a real task identifier in ${turn.roleId} ${stage} prompt: ${turn.text}`);
     const task = (await readTaskState(f.root)).records.get(taskId)?.created;
     assert.ok(task);
@@ -4384,6 +6415,11 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
       const state = await readTaskState(f.root);
       const children = [...state.records.values()].filter(record => record.created?.parentTaskRef?.taskId === task.taskId && record.created.stage === "A11"
         && (!interrupt.evidenceAudit || record.created.to !== DEFAULT_EVIDENCE_COLLECTOR));
+      const current = interrupt.assessmentEvidence ? await desktop.durable.find(f.root, instanceId) : undefined;
+      const disposition = current?.assessmentDisposition;
+      const evidenceRefresh = disposition?.kind === "evidence" && disposition.notified && current?.attempt === disposition.task.stageAttempt + 1
+        ? disposition : undefined;
+      if (evidenceRefresh) assert.equal(children.length, 0, "A12b evidence refresh cannot dispatch production work");
       if (interrupt.documentRevision && !documentRevisionRequested) {
         assert.equal(children.length, 0);
         assert.ok(turn.toolNames.includes("request_document_revision"));
@@ -4434,7 +6470,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
             recorded.add(child.taskId);
             return;
           }
-          if (r17 && child.created?.to === "worker" && r17Mode !== "recover") {
+          if (r17 && child.created?.to === "worker" && r17Mode !== "recover" && !(interrupt.isolatedRetest && r17RetestTurns.length === 2)) {
             assert.ok(r17Mode !== "baseline", "R16 should not wake the original parent again from the missing receipt alone");
             return;
           }
@@ -4456,7 +6492,7 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
       }
       const repair = preparationRepair ? (await desktop.durable.find(f.root, instanceId))?.implementationRepair : undefined;
       const retryEnvironment = interrupt.stagingRecovery && children.length === 1 && children[0]!.taskId === boundedFirstReport;
-      const possibleOwners = repair ? [repair.ownerTask.roleId] : ["env-bootstrap", "worker"];
+      const possibleOwners = evidenceRefresh ? [] : repair ? [repair.ownerTask.roleId] : ["env-bootstrap", "worker"];
       const nextRole = retryEnvironment ? "env-bootstrap" : possibleOwners.find(role => !children.some(child => child.created?.to === role));
       if (nextRole) {
         const params = { roleId: nextRole, moduleId: nextRole, task: `Implement the entire approved ${nextRole} work item and commit independently`,
@@ -4504,22 +6540,59 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
         // must await its original child rather than close A11 through fallback.
         return;
       }
-      assert.equal(children.length, repair ? 1 : interrupt.stagingRecovery ? 3 : 2);
-      assert.ok(children.every(child => child.reports.length === (r17 && child.created?.to === "worker" ? 2 : 1) && recorded.has(child.taskId)));
+      assert.equal(children.length, evidenceRefresh ? 0 : repair ? 1 : interrupt.stagingRecovery ? 3 : 2);
+      const expectedWorkerReports = interrupt.isolatedRetest ? 3 : 2;
+      assert.ok(children.every(child => child.reports.length === (r17 && child.created?.to === "worker" ? expectedWorkerReports : 1) && recorded.has(child.taskId)));
       const head = git(f.root, "rev-parse", "HEAD");
       const commits = git(f.root, "log", "-2", "--format=%H").split("\n");
       const references = [
         ...children.flatMap(child => [child.taskId, ...child.reports.flatMap(report => report.turnId ? [report.turnId] : [])]),
         ...(repair?.inherited.flatMap(item => [item.taskId, item.commitOid]) ?? []),
+        ...(evidenceRefresh?.inherited?.flatMap(item => [item.taskId, item.commitOid]) ?? []),
       ];
       if (interrupt.evidenceAudit) {
         const view = await desktop.durable.find(f.root, instanceId);
         const audit = view?.evidenceAudit;
         assert.ok(view && audit && audit.basis.candidateOid === head);
         assert.equal(view.implementationItems?.some(item => item.roleId === DEFAULT_EVIDENCE_COLLECTOR), false);
-        if (interrupt.evidenceCompromise && turn.text.includes("本次已有效选择申请修订")) {
+        if (interrupt.missingEvidenceChoice && (turn.text.includes("所选缺证已由本人逐项接受") || turn.text.includes("原取证任务已正式关门"))) {
+          assert.ok(audit.missingEvidenceClose && audit.acceptedMissingEvidence?.length && !audit.missing.length && audit.collector);
+          if (turn.text.includes("所选缺证已由本人逐项接受")) {
+            await successful(turn, "close_created_task", { operationId: `cme-collector-close-${audit.collector.taskId}`,
+              taskId: audit.collector.taskId, outcome: "accepted" });
+            log("cme-native-original-collector-formally-closed", { task: audit.collector, turnId: turn.turnId });
+          } else {
+            await reportAs(turn, `Original Operations confirms ${audit.acceptedMissingEvidence.length} customer-accepted unverified obligations. ${references.join(" ")} ${commits.join(" ")} final HEAD ${head}`,
+              [...references, ...commits, target, "env/local.json", environmentEntry]);
+            log("cme-native-original-operations-formal-report", { task, turnId: turn.turnId, close: audit.missingEvidenceClose });
+          }
+          return;
+        }
+        if ((interrupt.evidenceCompromise || interrupt.evidenceDisposition) && turn.text.includes("本次已有效选择申请修订")) {
+          if (interrupt.evidenceDisposition) {
+            assert.match(turn.text, /申请原签发标准的正式修订/);
+            assert.match(turn.text, /不重复运行测试/);
+            assert.ok(turn.text.includes(evidenceDispositionMissingPath));
+          }
+          if (interrupt.revisionLimitBlocker && audit.basis.standard.path !== paths.criteria) {
+            assert.ok(turn.turnId && audit.collector && view.blockedRouting);
+            const wakeKey = `model:a11-scope-revise:${view.blockedRouting.binding.requestId}`;
+            const durable = await desktop.durable.store();
+            await until("the current native revision turn has an exact acknowledged effect", async () =>
+              durable.listEffects(view.ref, "model-send").find(row => row.intent.key === wakeKey && row.state === "succeeded"
+                && row.result?.result?.turnId === turn.turnId), [], 10_000);
+            const denied = await turn.call("request_document_revision", { path: audit.basis.standard.path,
+              reason: "Review the remaining signed evidence limitations after the previous approved revision." });
+            assert.equal(denied.ok, false);
+            assert.match(denied.message, /修订次数已达到限制/);
+            revisionLimitRefusals.push({ turnId: turn.turnId, message: denied.message });
+            await reportAs(turn, "The original signed evidence is still incomplete. The formal revision tool reached the configured quota.", [audit.collector.taskId], "blocked");
+            return;
+          }
           await successful(turn, "request_document_revision", { path: audit.basis.standard.path,
-            reason: "AC-3 的受信外部实跑来源不可用。申请客户审议改为核对原候选源文件；失去三圈实跑覆盖。" });
+            reason: interrupt.evidenceDisposition
+              ? "AC-13/15 signed directory behavior is unproved by the four existing per-file receipts. AC-16 has no candidate index file. Submit the current limitations for formal review."
+              : "AC-3 的受信外部实跑来源不可用。申请客户审议改为核对原候选源文件；失去三圈实跑覆盖。" });
           return;
         }
         const child = view.pendingTasks?.find(item => item.taskId === audit.collector?.taskId);
@@ -4538,6 +6611,10 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
           await reportAs(turn, "AC-3 缺可信外部执行来源，无法证明同一场次的输入与完整结果。", [child.taskId], "blocked");
           return;
         }
+        if (interrupt.evidenceDisposition && child.report && audit.missing.length) {
+          await reportAs(turn, "Formal evidence leaves the signed directory execution and candidate index unproved.", [child.taskId], "blocked");
+          return;
+        }
         if (interrupt.evidenceRoute && audit.missing.some(item => item.requirementId === "AC-1") && child.report && !child.evidenceWorkOrder?.approvedArtifacts?.length) {
           await reportAs(turn, "AC-1 当前正式回交缺原件。请核对是否有同候选同标准的实际取证来源。", [child.taskId], "blocked");
           return;
@@ -4548,7 +6625,14 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
         }
         if (audit.state !== "ready") return;
         assert.equal(child.state, "accepted");
-        assert.deepEqual(audit.records.map(row => row.requirementId).sort(), [...new Set(audit.requirements.map(row => row.id))].sort());
+        const recorded = audit.records.map(row => row.requirementId);
+        assert.deepEqual((interrupt.blockedWorkflowRecovery ? [...new Set(recorded)] : recorded).sort(),
+          [...new Set(audit.requirements.map(row => row.id))].sort());
+        if (interrupt.blockedWorkflowRecovery) {
+          assert.ok(originalCollection);
+          assert.deepEqual(audit.records.filter(row => row.source === "task-command").map(row => row.sourceId).sort(),
+            [...originalCollection.receiptIds].sort());
+        }
         log("r20-evidence-ledger-ready-before-audit", { audit, child, parentTaskId: task.taskId, turnId: turn.turnId });
       }
       log("c3-a11-complete-approved-items", { parent: task, children, commits, head });
@@ -4602,18 +6686,68 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
       const rosterSha = await sha(paths.roster);
       const environmentWriteSet = packageEnvironment
         ? [packageManifest, packageLock, ...workspacePaths, "entry/", ...(envSelfTest ? [r15EnvTestRoot] : [])].join(", ") : "env/, entry/";
-      const roleRows = "  - roleId: worker\n    modules: [core]\n    writesets: [src/core/]\n    dependsOn: []"
+      const initialWrites = interrupt.a9Correction ? a9UnapprovedRoots.join(", ") : "src/core/";
+      const roleRows = `  - roleId: worker\n    modules: [${interrupt.a9Correction ? "core, time-format" : "core"}]\n    writesets: [${initialWrites}]\n    dependsOn: []`
         + (interrupt.twoRoles ? "\n  - roleId: helper\n    modules: [checks]\n    writesets: [src/checks/]\n    dependsOn: []" : "")
         + (interrupt.boundedWorkers ? `\n  - roleId: env-bootstrap\n    modules: [${r15EnvModules(envSelfTest)}]\n    writesets: [${environmentWriteSet}]\n    dependsOn: []` : "")
         + (interrupt.evidenceAudit ? `\n  - roleId: ${DEFAULT_EVIDENCE_COLLECTOR}\n    modules: [acceptance-evidence]\n    writesets: [${documents.evidenceRoot}]\n    dependsOn: []` : "");
-      await writeAs(turn, paths.plan, header("teamPlanSchema:3", `modules:\n  path: ${paths.modules}\n  sha256: ${modulesSha}\nroster:\n  path: ${paths.roster}\n  sha256: ${rosterSha}\nroleRows:\n${roleRows}`) + "# Team plan\n");
+      const planText = header("teamPlanSchema:3", `modules:\n  path: ${paths.modules}\n  sha256: ${modulesSha}\nroster:\n  path: ${paths.roster}\n  sha256: ${rosterSha}\nroleRows:\n${roleRows}`) + "# Team plan\n";
+      await writeAs(turn, paths.plan, planText);
       const request = { operationId: "w5-a9-git-baseline", flowId, workflowId: instanceId,
         plan: { path: paths.plan, version: 1, sha256: await sha(paths.plan) } };
+      if (interrupt.a9Correction) {
+        assert.ok(turn.turnId);
+        const active = await desktop.durable.find(f.root, instanceId);
+        assert.ok(active && active.action === "team-baseline");
+        const store = await desktop.durable.store();
+        await until("the fixed A9 model delivery is acknowledged on the actual current turn", async () =>
+          store.listEffects(active.ref, "model-send").find(effect => effect.state === "succeeded"
+            && effect.intent.task?.taskId === task.taskId && effect.result?.result?.turnId === turn.turnId), [], 10_000);
+        const { workflowId, ...hostBoundRequest } = request;
+        assert.equal(workflowId, instanceId);
+        const foreign = await turn.call("complete_team_plan", { ...request, workflowId: `dw-${"f".repeat(34)}` });
+        const omitted = await turn.call("complete_team_plan", hostBoundRequest);
+        const matching = await turn.call("complete_team_plan", request);
+        assert.equal(foreign.ok, false, foreign.message);
+        for (const denied of [omitted, matching]) {
+          assert.equal(denied.ok, false, denied.message);
+          assert.match(denied.message, /baseline-team-plan-invalid/);
+          for (const expected of ["worker", paths.plan, request.plan.sha256, ...a9UnapprovedRoots, ...a9ApprovedFiles]) {
+            assert.ok(denied.message.includes(expected), `${expected} omitted from ${denied.message}`);
+          }
+        }
+        a9Rejected = { taskId: task.taskId, turnId: turn.turnId, planPath: paths.plan, planSha256: request.plan.sha256,
+          modulesSha, rosterSha, outputs: [foreign, omitted, matching] };
+        log("a9c-invalid-native-tool-refuses-exact-paths-before-git", a9Rejected);
+        await correctA9.promise;
+        if (closingForRestart || turn.signal.aborted) return;
+        const correctedText = planText.replace(`writesets: [${initialWrites}]`, `writesets: [${a9ApprovedFiles.join(", ")}]`);
+        assert.notEqual(correctedText, planText);
+        await writeAs(turn, paths.plan, correctedText);
+        const corrected = { ...request, plan: { ...request.plan, sha256: await sha(paths.plan) } };
+        const oldDigest = await turn.call("complete_team_plan", request);
+        assert.equal(oldDigest.ok, false, oldDigest.message);
+        assert.equal(await exists(path.join(f.root, ".git")), false);
+        const concurrent = await Promise.all([turn.call("complete_team_plan", corrected), turn.call("complete_team_plan", corrected)]);
+        assert.ok(concurrent.some(result => result.ok), JSON.stringify(concurrent));
+        const replay = await turn.call("complete_team_plan", corrected);
+        assert.equal(replay.ok, true, replay.message);
+        const changed = await turn.call("complete_team_plan", { ...corrected, operationId: "a9c-unrelated-operation" });
+        assert.equal(changed.ok, false, changed.message);
+        a9Corrected = { taskId: task.taskId, turnId: turn.turnId, planPath: paths.plan, planSha256: corrected.plan.sha256,
+          outputs: [oldDigest, ...concurrent, replay, changed] };
+        log("a9c-native-git-baseline-completed-once-by-original-operations", a9Corrected);
+        await reportAs(turn, "A9 corrected team plan and actual application baseline are formally ready.", [paths.plan]);
+        return;
+      }
       if (interrupt.baseline) {
         const result = await turn.call("complete_team_plan", request).catch(error => ({ ok: false, message: String(error) }));
         assert.equal(result.ok, false);
         assert.ok(result.message?.includes(baselineInterruption) || result.message?.includes("结果未知或回执不完整"), result.message);
         baselineInterrupted = true;
+        if (interrupt.a9PresetRecovery && !turn.signal.aborted) {
+          await new Promise<void>(resolve => turn.signal.addEventListener("abort", () => resolve(), { once: true }));
+        }
         return;
       }
       await successful(turn, "complete_team_plan", request);
@@ -4706,6 +6840,14 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
       return;
     }
     if (stage === "A5") {
+      const version = interrupt.groupedRevision ? (await current()).instance?.attempt ?? 1 : 1;
+      if (version > 1) {
+        assert.ok(turn.turnId);
+        groupedProposalRevisionTurn = { turnId: turn.turnId, text: turn.text };
+        for (const file of ["proposal", "modules", "roster", "architecture"] as const) {
+          paths[file] = paths[file].replace(/-v1\.md$/, `-v${version}.md`);
+        }
+      }
       if (interrupt.rosterContext) {
         const formats = await Promise.all([
           turn.call("doc_format", { format: "project-modules/v2", part: "fields" }),
@@ -4722,7 +6864,9 @@ function newPathAModel(f: Awaited<ReturnType<typeof emptyFixture>>, log: Log,
         }
         log("r21-actual-a5-formats-before-author-writes", { formats, flowId, taskId: taskInPrompt(turn.text), turnId: turn.turnId });
       }
-      const decisions = hasConcreteBrowserDecision(workspace) ? `
+      const decisionFields = interrupt.groupedRevision && version === 1 ? groupedProposalFields.map((field, index) => index === 6
+        ? { ...field, options: [...field.options, { value: "rule-7-value-5", label: "Option 5" }] } : field) : groupedProposalFields;
+      const decisions = interrupt.groupedProposal ? `\ndecisionFields: ${JSON.stringify(decisionFields)}` : hasConcreteBrowserDecision(workspace) ? `
 decisionFields:
   - id: platform
     label: Runtime platform
@@ -4736,9 +6880,13 @@ decisionFields:
     options:
       - {value: 3, label: Three laps}
       - {value: 5, label: Five laps}` : "";
-      await writeAuthorDoc(paths.proposal, header("project-proposal/v2", `intent: ${paths.intent}${decisions}`) + "# Proposal\nBuild one bounded local module.\n");
-      await writeAuthorDoc(paths.modules, moduleList);
-      await writeAuthorDoc(paths.roster, workspace === intentCheckMode ? roster.replace(/(intent: .*?-intent)-v1\.md/, "$1-v2.md") : roster);
+      const reviseProposalReferences = (source: string) => version === 1 ? source : source
+        .replace(/^version: 1$/m, `version: ${version}`)
+        .replaceAll(`${flowId}-proposal-v1.md`, `${flowId}-proposal-v${version}.md`)
+        .replaceAll(`${flowId}-architecture-v1.md`, `${flowId}-architecture-v${version}.md`);
+      await writeAuthorDoc(paths.proposal, reviseProposalReferences(header("project-proposal/v2", `intent: ${paths.intent}${decisions}`)) + "# Proposal\nBuild one bounded local module.\n");
+      await writeAuthorDoc(paths.modules, reviseProposalReferences(moduleList));
+      await writeAuthorDoc(paths.roster, reviseProposalReferences(workspace === intentCheckMode ? roster.replace(/(intent: .*?-intent)-v1\.md/, "$1-v2.md") : roster));
       const staticArchitecture = mountWorkspace
         ? "\n## 静态浏览器交付\n\n- `index.html`（入口职责）为 ANS 本地静态预览入口，"
           + (workspace === mountAmbiguousMode ? "可以引用远程脚本或本地相对路径脚本，提交后再决定。" : "引用本地相对路径脚本/样式；不要求用户手动起服务、安装包管理器或外部 CDN。")
@@ -4748,7 +6896,7 @@ decisionFields:
         ? "\n## 静态浏览器交付\n\n`index.html` 从获批的 `src/race/` 和 `src/view/` 加载普通经典脚本，使用同源经典 JavaScript 和明确的行内挂载。桌面浏览器静态交付。无依赖或构建。\n"
         : staticWorkspace
         ? "\n## WebGL browser delivery\n\n`index.html` and `public/` are the native static entry and browser modules. `tools/server.mjs` is the separately delivered local startup script. The page requires no build or runtime dependencies.\n" : "";
-      await writeAuthorDoc(paths.architecture, header("project-architecture/v1", `proposal: ${paths.proposal}`)
+      await writeAuthorDoc(paths.architecture, reviseProposalReferences(header("project-architecture/v1", `proposal: ${paths.proposal}`))
         + `# Architecture\nproposal: ${paths.proposal}\n` + staticArchitecture);
       const handbackPaths = [paths.proposal, paths.modules, paths.roster, paths.architecture];
       if (interrupt.rosterContext) {
@@ -4831,16 +6979,17 @@ decisionFields:
         return;
       }
       assert.equal(await exists(path.join(f.root, ".git")), false);
-      for (const { path, content } of Object.values(roleFiles)) await writeAs(turn, path, content);
-      const decision = (await readTaskState(f.root)).events.find(event => event.kind === "request.resolved" && event.cardKind === "proposal"
+      const selectedFiles = interrupt.a9Correction ? a9RoleFiles : roleFiles;
+      for (const { path, content } of Object.values(selectedFiles)) await writeAs(turn, path, content);
+      const decision = (await readTaskState(f.root)).events.findLast(event => event.kind === "request.resolved" && event.cardKind === "proposal"
         && event.workflowId === instanceId);
       assert.ok(decision?.kind === "request.resolved" && decision.decisionId, "Expected bound A6 customer decision for activation");
       const activation = { flowId, workflowId: instanceId, proposalDecisionId: decision.decisionId,
         roster: { path: paths.roster, sha256: await sha(paths.roster) } };
-      const workerDocs = Object.fromEntries(await Promise.all(Object.entries(roleFiles).map(async ([key, doc]) =>
+      const workerDocs = Object.fromEntries(await Promise.all(Object.entries(selectedFiles).map(async ([key, doc]) =>
         [key, { path: doc.path, sha256: await sha(doc.path) }])));
       await successful(turn, "activate_role_documents", { ...activation, operationId: "w5-a8-worker", targetRoleId: "worker", documents: workerDocs });
-      const evidence = Object.values(roleFiles).map(doc => doc.path);
+      const evidence = Object.values(selectedFiles).map(doc => doc.path);
       if (interrupt.evidenceAudit) {
         const files = evidenceCollectorRoleFiles(documents.evidenceRoot);
         const collectorDocs = Object.fromEntries(Object.entries(files).map(([key, doc]) => [key, { path: doc.path, sha256: sha256(doc.content) }]));
@@ -4914,6 +7063,44 @@ decisionFields:
       return;
     }
     if (stage === "A12a") {
+      if (interrupt.standardRework) {
+        const view = await desktop.durable.find(f.root, instanceId);
+        assert.ok(view);
+        const pending = view.pendingTasks?.find(task => task.taskId === taskInPrompt(turn.text));
+        assert.ok(pending?.reviewWritePath && turn.turnId);
+        assert.equal(turn.roleId, "verifier");
+        assert.equal(pending.roleId, turn.roleId);
+        assert.equal(pending.verificationCapabilities?.stage, "A12a");
+        assert.equal(pending.verificationCapabilities?.status.find(item => item.capability === "module-shell")?.status, "available");
+        const prior = view.standardRework;
+        const version = (prior?.retriesUsed ?? 0) + 1;
+        const invalid = !prior || interrupt.standardReworkExhausted;
+        if (prior?.original) {
+          assert.notEqual(pending.reviewWritePath, prior.original.path);
+          const staleWrite = await turn.call("write_file", { path: prior.original.path, content: "Blocked attempt to replace the first formal standard.\n" });
+          assert.equal(staleWrite.ok, false, staleWrite.message);
+          assert.equal(await sha(prior.original.path), prior.original.sha256);
+          standardReworkVerifier = { roleId: turn.roleId, taskId: pending.taskId, attempt: pending.attempt,
+            text: turn.text, turnId: turn.turnId, writePath: pending.reviewWritePath };
+        }
+        const requirements: DurableVerificationRequirement[] = [
+          { id: "AC-1", stage: "A12b", capability: "module-inspection", evidence: ["file"], behavior: "threshold-source", source: "candidate-file", paths: [target] },
+          ...a12aReworkBehaviors.map(behavior => ({ id: "AC-2", stage: "A12b", capability: "module-shell", evidence: ["command-receipt"],
+            behavior, source: "task-command", ...(invalid ? { command: r20Command } : {}) } as const)),
+        ];
+        const criteria = [
+          "---", `verificationRequirements: ${JSON.stringify(requirements)}`, "---",
+          "# Independent criteria", "", "Verify the source and both current-candidate Node checks.", "",
+          "```ans-criteria", "schema: ans-criteria/v1", `flowId: ${flowId}`, `version: ${version}`, "status: final", "criteria:",
+          "  - {id: AC-1, priority: P1, title: Exact current source}",
+          "  - {id: AC-2, priority: P1, title: Both current-candidate Node checks succeed}", "```", "",
+        ].join("\n");
+        await writeAs(turn, pending.reviewWritePath, criteria);
+        await reportAs(turn, `Independent standard v${version} submitted for application verification.`, [pending.reviewWritePath]);
+        log("v11-native-a12a-standard-actual-report", { roleId: turn.roleId, task: pending.task, turnId: turn.turnId,
+          path: pending.reviewWritePath, sha256: await sha(pending.reviewWritePath), requirements });
+        return;
+      }
       if (!interrupt.workflowOwned) await implementationStarted.promise;
       if (interrupt.acceptanceGuard) {
         const denied = await turn.call("write_file", { path: outsideStandard, content: "Unauthorized source write while independently reviewing" });
@@ -4938,16 +7125,22 @@ decisionFields:
         ? "\n- AC-3：必须使用当前候选的 package-lock.json。\n" : "";
       const browserCriteria = nativeBrowser || mountWorkspace || r15 || r16 || r17 || preparationRepair || workspace === "workspace-static-browser-missing"
         ? ["", "```ans-criteria", "schema: ans-criteria/v1", `flowId: ${flowId}`, "version: 1", "status: final", "criteria:",
-          "  - {id: AC-1, priority: P1, title: Approved Git module only}",
+          `  - {id: AC-1, priority: ${interrupt.issueCommandless ? "P0" : "P1"}, title: Approved Git module only}`,
           ...(r17 ? ["  - {id: AC-2, priority: P1, title: Syntax of the tracked module test}"] : r16 ? [] : ["  - {id: AC-2, priority: P1, title: Static entry HTTP result}",
             ...(!preparationRepair ? ["  - {id: AC-3, priority: P0, title: Current browser input and screenshots}"] : [])]),
           ...(envSelfTest ? ["  - {id: AC-4, priority: P1, title: Verify the environment entry contract}"] : []),
+          ...(interrupt.evidenceHandback ? ["  - {id: AC-14, priority: P1, title: Application verifies the current candidate Git commit}"] : []),
+          ...(interrupt.evidenceDisposition ? [
+            "  - {id: AC-13, priority: P1, title: Full signed directory behavior}",
+            "  - {id: AC-15, priority: P1, title: Independent behavior from the signed directory command}",
+            "  - {id: AC-16, priority: P1, title: Required candidate release index file}",
+          ] : []),
           "```", ""].join("\n") : "";
       if (interrupt.legacyFrozenA) {
         proposalProof += `verificationRequirements: ${JSON.stringify([
           { id: "AC-1", stage: "A12b", capability: "module-inspection", evidence: ["file"] },
         ])}\n`;
-      } else if (interrupt.evidenceAudit) {
+      } else if (interrupt.evidenceAudit && !interrupt.issueCommandless) {
         const view = await desktop.durable.find(f.root, instanceId);
         assert.ok(view);
         assert.equal(turn.roleId, interrupt.customReview ? "helper" : "verifier");
@@ -4956,7 +7149,7 @@ decisionFields:
         const requirements: DurableVerificationRequirement[] = [
           { id: "AC-1", stage: "A12b", capability: "module-inspection", evidence: ["file"], behavior: "threshold-source", source: "candidate-file", paths: [target] },
           ...(interrupt.evidenceCommand ? [{ id: "AC-2", stage: "A12b", capability: "module-shell", evidence: ["command-receipt"],
-            behavior: "threshold-syntax", source: "task-command", command: r20Command } as const] : []),
+            behavior: interrupt.assessmentEvidence ? "threshold-native-test" : "threshold-syntax", source: "task-command", command: evidenceCommandArgv } as const] : []),
           ...(interrupt.evidenceMissing ? [{ id: "AC-3", stage: "A12b", capability: "external-execution", evidence: ["execution-session"],
             behavior: "same-session-three-laps", source: "external-session", ...(interrupt.evidenceCompromise ? { paths: [target] } : {}) } as const] : []),
         ];
@@ -4983,11 +7176,23 @@ decisionFields:
         assert.equal(turn.toolNames.includes(workspaceTool) || turn.toolNames.includes(browserTool), false);
         const item = view?.implementationItems?.find(row => row.roleId === "worker");
         assert.ok(item && item.paths.includes("src/core/"));
-        const requirements: DurableVerificationRequirement[] = [
-          { id: "AC-1", stage: "A11", capability: "module-shell", workItemId: item.id, command: testArgv, evidence: ["command-receipt"] },
-        ];
-        if (r17) requirements.push({ id: "AC-2", stage: "A11", capability: "module-shell", workItemId: item.id,
+        const requirements: DurableVerificationRequirement[] = interrupt.issueCommandless ? [
+          { id: "AC-1", stage: "A11", capability: "module-shell", workItemId: item.id, behavior: "threshold-behavior", source: "task-command", evidence: ["command-receipt"] },
+          { id: "AC-1", stage: "A12b", capability: "module-inspection", behavior: "threshold-source", source: "candidate-file", paths: [target], evidence: ["file"] },
+          { id: "AC-2", stage: "A12b", capability: "module-shell", behavior: "threshold-independent-observation", source: "task-command", evidence: ["command-receipt"] },
+        ] : [{ id: "AC-1", stage: "A11", capability: "module-shell", workItemId: item.id, command: testArgv, evidence: ["command-receipt"] }];
+        if (r17 && !interrupt.issueCommandless) requirements.push({ id: "AC-2", stage: "A11", capability: "module-shell", workItemId: item.id,
           command: r17CheckArgv, evidence: ["command-receipt"] });
+        if (interrupt.evidenceHandback) requirements.push({ id: "AC-14", stage: "A12b", capability: "governed-commit", evidence: ["git-commit"],
+          behavior: "current-candidate-commit", source: "candidate-commit" });
+        if (interrupt.evidenceDisposition) requirements.push(
+          { id: "AC-13", stage: "A12b", capability: "module-shell", evidence: ["command-receipt"],
+            behavior: "Pass the full suite across the src/core/ directory rather than one test file.", source: "task-command" },
+          { id: "AC-15", stage: "A12b", capability: "module-shell", evidence: ["command-receipt"],
+            behavior: "Independently observe every test case in the src/core/ directory.", source: "task-command" },
+          { id: "AC-16", stage: "A12b", capability: "module-inspection", evidence: ["file"], paths: [evidenceDispositionMissingPath],
+            behavior: "signed-release-index", source: "candidate-file" },
+        );
         if (r15) requirements.push(
           typedStatic === "required" ? { id: "AC-2", stage: "A12b", capability: "workspace-build", evidence: ["command-receipt"] }
             : { id: "AC-2", stage: "A12b", capability: "workspace-preview", evidence: ["file"] },
@@ -5002,7 +7207,7 @@ decisionFields:
         proposalProof += `verificationRequirements: ${JSON.stringify(requirements)}\n`;
         log("r15-native-a12a-capabilities-and-signed-items", { capability, requirements, taskId: taskInPrompt(turn.text), turnId: turn.turnId });
       }
-      const auditCriteria = interrupt.evidenceAudit || interrupt.legacyFrozenA
+      const auditCriteria = interrupt.evidenceAudit && !interrupt.issueCommandless || interrupt.legacyFrozenA
         ? ["", "```ans-criteria", "schema: ans-criteria/v1", `flowId: ${flowId}`, "version: 1", "status: final", "criteria:",
           "  - {id: AC-1, priority: P1, title: Current threshold source is tracked and matches candidate}",
           ...(interrupt.evidenceCommand ? ["  - {id: AC-2, priority: P1, title: Actual approved Node syntax check examines that source}"] : []),
@@ -5011,7 +7216,7 @@ decisionFields:
       const criteria = (proposalProof ? `---\n${proposalProof}---\n` : "")
         + "# Independent criteria\n\n- AC-1: Only the approved module is changed in the reviewed commit.\n"
         + npmCriterion + lockCriterion + browserCriteria + auditCriteria
-        + (interrupt.evidenceCommand ? "\n- AC-2: The exact current Git module passes an approved Node syntax check.\n" : "")
+        + (interrupt.evidenceCommand && !interrupt.issueCommandless ? `\n- AC-2: The exact current Git module passes ${interrupt.assessmentEvidence ? "the approved Node specification" : "an approved Node syntax check"}.\n` : "")
         + (interrupt.evidenceMissing ? "\n- AC-3 (P0): A trusted external session records three laps and input events in the same actual run.\n" : "")
         + (typedStatic === "conditional" ? `\n${await r15ConditionalBuildParagraph()}\n` : "");
       if (field) assert.doesNotMatch(criteria, /\bnpm\b/);
@@ -5136,15 +7341,20 @@ decisionFields:
           : turn.roleId === "env-bootstrap"
           ? [packageEnvironment ? packageManifest : "env/local.json", environmentEntry, ...(environmentLocked ? [packageLock] : []),
             ...workspacePaths, ...(envSelfTest ? [r15EnvTestPath] : [])]
-          : [target, ...(r15 || r16 || r17 ? [r15SelfTestPath] : []), ...(interrupt.commandExecution ? [workflowShellScript] : [])];
+          : [target, ...(r15 || r16 || r17 || interrupt.assessmentEvidence ? [r15SelfTestPath] : []),
+            ...(interrupt.commandExecution ? [workflowShellScript] : [])];
         assert.ok(["env-bootstrap", "worker"].includes(turn.roleId));
         assert.equal(turn.toolNames.includes("dispatch_task"), false);
         if (r17 && turn.roleId === "worker") {
           const active = await desktop.durable.find(f.root, instanceId);
           const task = active?.pendingTasks?.find(row => row.taskId === taskInPrompt(turn.text));
           assert.ok(task?.workOrder);
-          assert.deepEqual(task.workOrder.requirements.map(requirement => requirement.command), [r15SelfTestArgv, r17CheckArgv]);
-          for (const text of [task.workOrder.digest, JSON.stringify(r15SelfTestArgv), JSON.stringify(r17CheckArgv)]) {
+          if (interrupt.issueCommandless) {
+            assert.deepEqual(task.workOrder.requirements.map(requirement => [requirement.id, requirement.behavior, requirement.command]),
+              [["AC-1", "threshold-behavior", undefined]]);
+          } else assert.deepEqual(task.workOrder.requirements.map(requirement => requirement.command), [r15SelfTestArgv, r17CheckArgv]);
+          const expected = interrupt.issueCommandless ? ["AC-1", "threshold-behavior"] : [JSON.stringify(r15SelfTestArgv), JSON.stringify(r17CheckArgv)];
+          for (const text of [task.workOrder.digest, ...expected]) {
             assert.ok(turn.text.includes(text), turn.text);
           }
           log("r17-original-owner-received-exact-work-order", { task, turnId: turn.turnId, text: turn.text });
@@ -5189,7 +7399,7 @@ decisionFields:
               ? `import { writeFileSync } from "node:fs";\nif (process.env.NODE_TEST_CONTEXT) writeFileSync(${JSON.stringify(r17AuditMarker)}, "observable retest write\\n");\n` + r15SelfTestSource
             : r17 && file === r15SelfTestPath && r17Mode === "assertion-failure"
               ? r15SelfTestSource.replace("assert.equal(SNAKE, 2)", "assert.equal(SNAKE, process.env.NODE_TEST_CONTEXT ? 3 : 2)")
-            : (r15 || r16 || r17) && file === r15SelfTestPath ? r15SelfTestSource
+            : (r15 || r16 || r17 || interrupt.assessmentEvidence) && file === r15SelfTestPath ? r15SelfTestSource
             : envSelfTest && file === r15EnvTestPath ? r15EnvTestSource
             : file === packageManifest ? JSON.stringify(manifest, null, 2) + "\n"
             : file === packageLock ? lock + "\n"
@@ -5295,7 +7505,8 @@ decisionFields:
           boundedFirstReport = taskInPrompt(turn.text);
           if (!environment && !r16 && !r17 && !interrupt.evidenceAudit && !interrupt.legacyFrozenA) desktop.simulateNetwork(false);
         }
-        const tested = r17 && turn.roleId === "worker" ? r17InitialTest?.receipts.map(receipt => receipt.toolCallId) ?? [] : [];
+        const tested = r17 && turn.roleId === "worker" ? r17InitialTest?.receipts.map(receipt => interrupt.issueCommandless
+          ? JSON.stringify({ requirementId: "AC-1", receiptId: receipt.toolCallId, case: approvedThresholdCase }) : receipt.toolCallId) ?? [] : [];
         await reportAs(turn, `The approved ${turn.roleId} work item is committed at ${oid}; parent ${priorHead}.`, [...expectedFiles, oid, ...tested]);
         log("c3-a11-worker-real-independent-commit", { roleId: turn.roleId, taskId: taskInPrompt(turn.text), oid, priorHead, expectedFiles });
         return;
@@ -5323,6 +7534,52 @@ decisionFields:
         assert.ok(pending?.reviewWritePath);
         assert.equal(audit.basis.candidateOid, git(f.root, "rev-parse", "HEAD"));
         const store = await desktop.durable.store();
+        if (interrupt.assessmentEvidence) {
+          assert.equal(view.assessmentDispositionEnabled, true);
+          assert.ok(audit.collector?.taskId);
+          const command = audit.records.find(row => row.requirementId === "AC-2");
+          assert.equal(command?.sourceTask?.stage, "A11");
+          assert.equal(command?.sourceTask?.roleId, DEFAULT_EVIDENCE_COLLECTOR);
+          assert.deepEqual(command.commandReceipt?.argv, evidenceCommandArgv);
+          assert.equal(command.commandReceipt.exitCode, 0);
+          assert.equal(command.commandReceipt.candidateOid, audit.basis.candidateOid);
+          assert.equal(command.commandReceipt.generation, audit.basis.generation);
+          assert.match(command.commandReceipt.testSummary ?? "", /(?:ℹ|#) tests 1\b/);
+          const original = store.getEvidence(view.ref, command.commandReceipt.receipt) as ImplementationSelfTestObservation | undefined;
+          assert.equal(original?.outcome.exitCode, 0);
+          assert.deepEqual(original?.argv, evidenceCommandArgv);
+          assert.ok(command.commandReceipt.testSummary?.split("\n").every(line => original?.output?.stdout.includes(line)));
+          assert.ok(turn.text.includes(command.commandReceipt.receipt.sha256));
+          if (!initialAudit) {
+            initialAudit = { taskId: pending.taskId, collectorTaskId: audit.collector.taskId, candidate: audit.basis.candidateOid,
+              generation: audit.basis.generation };
+            const report = `---\ncandidateOid: ${audit.basis.candidateOid}\noutcome: blocked\ndisposition: {kind: evidence, requirements: [AC-2]}\n---\n# Audit needs a second observation\n`;
+            await writeAs(turn, pending.reviewWritePath, report);
+            await reportAs(turn, "AC-2 needs another observation on the original candidate.", [pending.reviewWritePath], "blocked");
+            log("v10-a12b-real-blocked-report", { initialAudit, report, reviewPath: pending.reviewWritePath });
+            return;
+          }
+          assert.equal(audit.basis.candidateOid, initialAudit.candidate);
+          assert.ok(audit.basis.generation > initialAudit.generation);
+          assert.notEqual(pending.taskId, initialAudit.taskId);
+          assert.notEqual(audit.collector.taskId, initialAudit.collectorTaskId);
+          const disposition = view.assessmentDisposition;
+          assert.ok(disposition?.notified && disposition.kind === "evidence");
+          assert.equal(disposition.task.taskId, initialAudit.taskId);
+          assert.deepEqual(disposition.requirements, ["AC-2"]);
+          assert.equal(disposition.reportDocument.sha256, await sha(disposition.reportDocument.path));
+          const notices = (await readRoleLog(f.root, { roleId: "chief" })).entries.filter(entry =>
+            entry.kind === "workflow.notice" && entry.ref === `assessment-disposition:${disposition.key}`);
+          assert.equal(notices.length, 1);
+          assert.ok(notices[0]?.summary?.includes(disposition.reportDocument.sha256));
+          const productionTasks = (await readTaskState(f.root)).events.filter(event =>
+            event.kind === "task.created" && event.stage === "A11" && ["worker", "env-bootstrap"].includes(event.to));
+          assert.equal(productionTasks.length, 2, "the same candidate refresh cannot start another production work item");
+          assert.equal([...desktop.cards.values()].some(card => ["workflow-blocked-scope", "merge-main"].includes(card.request.cardKind ?? "")), false);
+          assert.equal(git(f.root, "rev-parse", "main"), view.baseline?.oid);
+          assessmentEvidenceAcceptedPath = pending.reviewWritePath;
+          log("v10-a12b-original-collector-returns-with-same-candidate", { initialAudit, disposition, receipts: audit.records, notices });
+        }
         const originalSource = await readFile(path.join(f.root, target));
         const staleGeneration = await store.verifyEvidenceAudit(view.ref, audit.auditTask, audit.basis.generation - 1);
         assert.equal(staleGeneration.ok, false);
@@ -5343,7 +7600,7 @@ decisionFields:
         const rejected: { name: string; registered: boolean; response?: Awaited<ReturnType<ModelTurn["call"]>> }[] = [];
         for (const [name, params] of [
           [workspaceTool, {}], [browserTool, {}], [restoreTool, {}],
-          ["run_shell", { command: r20Command.join(" ") }],
+          ["run_shell", { command: evidenceCommandArgv.join(" ") }],
           ["start_background_task", { command: "node --version" }],
           ["write_file", { path: target, content: "outside audit authority" }],
           ["write_file", { path: documents.evidenceRoot + "forbidden-reviewer.txt", content: "outside audit authority" }],
@@ -5360,14 +7617,28 @@ decisionFields:
         }
         assert.equal(turn.toolNames.some(name => [workspaceTool, browserTool, restoreTool, "run_shell", "start_background_task"].includes(name)), false);
         assert.equal(rejected.filter(item => item.name === "write_file" && item.registered && item.response).length, 2);
-        const evidence = audit.records.map(record => {
+        const evidenceByRequirement = new Map<string, string[]>();
+        for (const record of audit.records) {
           assert.ok(turn.text.includes(record.id));
-          return JSON.stringify({ requirementId: record.requirementId, evidenceIds: [record.id] });
-        });
-        const conclusion = interrupt.evidenceCommand ? "Current Git source and its actual approved syntax check agree with the issued standard."
+          const evidenceIds = evidenceByRequirement.get(record.requirementId) ?? [];
+          evidenceIds.push(record.id);
+          evidenceByRequirement.set(record.requirementId, evidenceIds);
+        }
+        const accepted = audit.acceptedMissingEvidence ?? [];
+        for (const row of accepted) assert.ok(turn.text.includes(row.rowId) && turn.text.includes(row.decisionKey));
+        const mixed = new Set(accepted.map(row => row.requirementId));
+        const evidence = [...evidenceByRequirement].flatMap(([requirementId, evidenceIds]) => mixed.has(requirementId)
+          ? (audit.verifiedEvidenceRows ?? []).filter(row => row.requirementId === requirementId)
+            .map(row => JSON.stringify({ requirementId, rowId: row.rowId, evidenceIds: row.evidenceIds }))
+          : [JSON.stringify({ requirementId, evidenceIds })]);
+        evidence.push(...accepted.map(row => JSON.stringify({ requirementId: row.requirementId, rowId: row.rowId, decisionKey: row.decisionKey,
+          disposition: "customer-accepted-unverified" })));
+        const conclusion = interrupt.evidenceCommand ? "Current Git source and its actual approved command agree with the issued standard."
           : "Current Git source agrees with the issued static standard.";
-        const verified = [...new Set(audit.records.map(record => record.requirementId))].join(", ");
-        await writeAs(turn, pending.reviewWritePath, `---\ncandidateOid: ${audit.basis.candidateOid}\noutcome: accepted\nverifiedCriteria: [${verified}]\n---\n# Audit\n\n${conclusion}\n`);
+        const verified = [...evidenceByRequirement.keys()].filter(id => !mixed.has(id)).join(", ");
+        const dispositions = accepted.length ? ["", "## 客户接受未验证", "", ...accepted.map(row =>
+          `- 客户接受未验证 | ${row.rowId} | ${row.decisionKey} | ${row.requirementId}`), ""].join("\n") : "";
+        await writeAs(turn, pending.reviewWritePath, `---\ncandidateOid: ${audit.basis.candidateOid}\noutcome: accepted\nverifiedCriteria: [${verified}]\n---\n# Audit\n\n${conclusion}\n${dispositions}`);
         await reportAs(turn, conclusion, [pending.reviewWritePath, ...evidence]);
         log("r20-read-only-audit-current-records-and-actual-refusals", { audit, rejected, toolNames: turn.toolNames, turnId: turn.turnId });
         return;
@@ -5830,9 +8101,156 @@ decisionFields:
   }
 
   const model = modelFixture(async turn => {
-    if (interrupt.evidenceCompromise && turn.roleId === "verifier" && turn.toolNames.includes("submit_document_revision")) {
-      const original = await readFile(path.join(f.root, documents.paths.criteria), "utf8");
-      await successful(turn, "read_file", { path: documents.paths.criteria });
+    if (interrupt.evidenceDisposition && (turn.text.includes(evidenceDispositionReply)
+      || interrupt.revisionLimitBlocker && turn.text.includes(exhaustedRevisionReply))) {
+      assert.ok(turn.turnId);
+      assert.equal(turn.roleId, "convener");
+      blockedScopeReplyTurns.push({ roleId: turn.roleId, text: turn.text, turnId: turn.turnId });
+      for (const name of ["run_shell", "start_background_task"]) {
+        if (!turn.toolNames.includes(name)) continue;
+        const response = await turn.call(name, { command: evidenceCommandArgv.join(" ") });
+        assert.equal(response.ok, false, response.message);
+        assert.equal(response.execution, undefined);
+      }
+      return;
+    }
+    if (interrupt.freeReply && turn.text.includes(blockedScopeFreeText)) {
+      assert.ok(turn.turnId);
+      assert.equal(turn.roleId, "convener");
+      blockedScopeReplyTurns.push({ roleId: turn.roleId, text: turn.text, turnId: turn.turnId });
+      return;
+    }
+    if ((interrupt.evidenceCompromise || interrupt.evidenceDisposition) && turn.roleId === "verifier" && turn.toolNames.includes("submit_document_revision")) {
+      const activeRevision = interrupt.withdrawRevision ? (await desktop.durable.find(f.root, instanceId))?.documentRevision : undefined;
+      const originalPath = activeRevision?.original?.path ?? documents.paths.criteria;
+      const original = await readFile(path.join(f.root, originalPath), "utf8");
+      await successful(turn, "read_file", { path: originalPath });
+      if (interrupt.withdrawRevision && originalPath !== documents.paths.criteria) {
+        await successful(turn, "submit_document_revision", { content: `${original}\n${withdrawalDraftNote}\n` });
+        return;
+      }
+      if (interrupt.revisionReturnCorrection) {
+        if (!turn.text.includes(revisionReturnPrompt)) {
+          await successful(turn, "submit_document_revision", { content: `${original}\n${retiredRevisionNote}\n` });
+          return;
+        }
+        const live = await desktop.durable.find(f.root, instanceId);
+        const revision = live?.documentRevision;
+        const correction = revision?.correction;
+        assert.ok(revision && correction && turn.turnId);
+        assert.ok(turn.text.includes(revision.task.taskId) && turn.text.includes(revisionReceiptObligation) && turn.text.includes(revisionReturnReason));
+        assert.notEqual(turn.turnId, correction.originalTurnId);
+        const earlier = await readRoleLog(f.root, { roleId: "verifier", limit: 120 });
+        assert.ok(earlier.ok && earlier.entries.some(event => event.kind === "turn.end" && event.turnId === correction.originalTurnId
+          && (event.status === "completed" || event.status === "aborted")));
+        revisionCorrectionTurns.push({ turnId: turn.turnId, taskId: revision.task.taskId });
+        const blockedTools = [
+          ["run_shell", { command: evidenceCommandArgv.join(" ") }],
+          ["run_shell", { command: `git add ${target}` }],
+          ["start_background_task", { command: evidenceCommandArgv.join(" ") }],
+          ["write_file", { path: target, content: "Unauthorized correction-time source write." }],
+          ["dispatch_task", { roleId: "worker", moduleId: "core", task: "Unauthorized correction-time dispatch." }],
+        ] as const;
+        for (const [name, args] of blockedTools) {
+          if (!turn.toolNames.includes(name)) { log("drc-tool-withheld", { name, args }); continue; }
+          const denied = await turn.call(name, args);
+          assert.equal(denied.ok, false, denied.message);
+          assert.equal(denied.execution, undefined);
+          log("drc-tool-denied", { name, args, denied });
+        }
+        const { index, originalBehavior, behavior } = revisionReturnFixture(original);
+        assert.equal(correction.index, index);
+        assert.equal(correction.originalBehavior, originalBehavior);
+        const patch = (edits: { index: number; behavior: string }[]) => JSON.stringify({ behaviorEdits: edits });
+        for (const content of [original + retiredRevisionNote, patch([{ index: index - 1, behavior }]), patch([{ index, behavior: originalBehavior }]),
+          patch([{ index, behavior }, { index: index - 1, behavior }])]) {
+          const denied = await turn.call("submit_document_revision", { content });
+          assert.equal(denied.ok, false, denied.message);
+          const pending = (await desktop.durable.find(f.root, instanceId))?.documentRevision;
+          assert.ok(pending && pending.status === "pending" && !pending.candidate && !pending.approval);
+        }
+        await successful(turn, "submit_document_revision", { content: patch([{ index, behavior }]) });
+        log("drc-exact-correction-submitted", { revisionId: revision.id, taskId: revision.task.taskId, oldTurnId: correction.originalTurnId, turnId: turn.turnId });
+        return;
+      }
+      if (interrupt.revisionBehaviorLength) {
+        const fixture = behaviorLengthRevisionFixture(original);
+        for (const name of ["run_shell", "start_background_task", "write_file"]) {
+          if (!turn.toolNames.includes(name)) continue;
+          const args = name === "write_file" ? { path: target, content: "Unauthorized production test change." }
+            : { command: evidenceCommandArgv.join(" ") };
+          const denied = await turn.call(name, args);
+          assert.equal(denied.ok, false, denied.message);
+          assert.equal(denied.execution, undefined);
+        }
+        if (!turn.text.includes(revisionLengthPrompt)) {
+          const denied = await turn.call("submit_document_revision", { content: fixture.document });
+          assert.equal(denied.ok, false, denied.message);
+          const actual = [...(denied.message ?? "").matchAll(/第 (\d+) 条 (AC-\d+) A12b behavior 实长 (\d+)，上限 (\d+)/g)]
+            .map(([, index, id, length, limit]) => [Number(index), id, Number(length), Number(limit)]);
+          assert.deepEqual(actual, fixture.issues.map(item => [item.index, item.id, item.original.length, 256]));
+          log("rbl-actual-aggregated-rejection", { generic: turn.text.includes(revisionFormatPrompt), turn: turn.turnId, actual });
+          return;
+        }
+        for (const issue of fixture.issues) {
+          assert.ok(turn.text.includes(`A12b ${issue.id} 条目 #${issue.index} behavior ${issue.original.length} 字符（上限 256）`));
+          assert.ok(turn.text.includes(issue.original));
+        }
+        const corrected = fixture.issues.map(item => ({ index: item.index, behavior: item.short }));
+        const submit = async (candidate: unknown) => turn.call("submit_document_revision", { content: JSON.stringify(candidate) });
+        const oversized = await submit({ behaviorEdits: corrected.map((item, index) => index === 0 ? { ...item, behavior: item.behavior + "." } : item) });
+        assert.equal(oversized.ok, false, oversized.message);
+        assert.match(oversized.message ?? "", /AC-15 A12b behavior 实长 257，上限 256/);
+        const wrongShape = await submit({ behaviorEdits: corrected, source: "candidate-file" });
+        assert.equal(wrongShape.ok, false, wrongShape.message);
+        assert.match(wrongShape.message ?? "", /document-revision-behavior-length-drift/);
+        const wrongThreshold = await submit({ behaviorEdits: corrected.map((item, index) => index === 1
+          ? { ...item, behavior: item.behavior.replace("threshold 2", "threshold 3") } : item) });
+        assert.equal(wrongThreshold.ok, false, wrongThreshold.message);
+        assert.match(wrongThreshold.message ?? "", /document-revision-behavior-length-drift/);
+        const omitCondition = corrected[1]!.behavior.replace(` ${revisionReceiptObligation}。`, "");
+        assert.ok(omitCondition.includes("threshold 2") && omitCondition.includes("never") && omitCondition.includes("receipts.json"));
+        const substitutedPath = "src/evidence/other-index.md";
+        const changedObligations = await submit({ behaviorEdits: corrected.map((item, index) => index === 1
+          ? { ...item, behavior: omitCondition }
+          : index === 2 ? { ...item, behavior: item.behavior.replace(evidenceDispositionMissingPath, substitutedPath) } : item) });
+        assert.equal(changedObligations.ok, false, changedObligations.message);
+        const problems = changedObligations.message ?? "";
+        assert.match(problems, /document-revision-behavior-length-drift/);
+        assert.ok(problems.includes(`第 ${fixture.issues[1]!.index} 条 AC-15 A12b behavior 保留条件义务「${revisionReceiptObligation}」。`));
+        assert.doesNotMatch(problems, /保留文件引用「receipts\.json」/);
+        assert.ok(problems.includes(`第 ${fixture.issues[2]!.index} 条 AC-16 A12b behavior 保留文件引用「${evidenceDispositionMissingPath}」`));
+        assert.ok(problems.includes(`移除新增文件引用「${substitutedPath}」`));
+        assert.doesNotMatch(problems, /原数字、阈值及否定限制/);
+        const afterRejection = (await desktop.durable.find(f.root, instanceId))?.documentRevision;
+        assert.ok(afterRejection?.behaviorLengthRepair);
+        assert.equal(afterRejection.candidate, undefined);
+        assert.equal(afterRejection.approval, undefined);
+        log("rbl-conditional-and-file-drift-leave-no-candidate", { turn: turn.turnId, changedObligations, revisionId: afterRejection.id });
+        const accepted = await submit({ behaviorEdits: corrected });
+        assert.equal(accepted.ok, true, accepted.message);
+        log("rbl-actual-json-only-correction-and-256-boundary", { turn: turn.turnId, oversized, wrongShape, wrongThreshold, accepted, corrected });
+        return;
+      }
+      if (interrupt.evidenceDisposition) {
+        let signedRequirements = interrupt.preserveRoute ? original.replace(/^verificationRequirements: (.+)$/m, (_line, body: string) => {
+          const existing = JSON.parse(body) as DurableVerificationRequirement[];
+          return `verificationRequirements: ${JSON.stringify([...existing, { id: preservedRouteArtifact.requirementId, stage: "A12b",
+            capability: "module-inspection", evidence: ["file"], paths: [preservedRouteArtifact.path], behavior: "inspect-tracked-test-source", source: "candidate-file" }])}`;
+        }).replace(/(\n```ans-criteria\n[\s\S]*?)\n```/, "$1\n  - {id: AC-12, priority: P1, title: Inspect the tracked test source}\n```") : original;
+        if (interrupt.missingEvidenceChoice) {
+          signedRequirements = signedRequirements.replace(/^verificationRequirements: (.+)$/m, (_line, body: string) => {
+            const existing = JSON.parse(body) as DurableVerificationRequirement[];
+            const threshold = existing.find(row => row.id === "AC-2" && row.stage === "A12b" && row.source === "task-command");
+            assert.ok(threshold);
+            return `verificationRequirements: ${JSON.stringify([...existing, { ...threshold, behavior: additionalSignedEvidenceBehavior }])}`;
+          });
+        }
+        if (interrupt.preserveRoute || interrupt.missingEvidenceChoice) assert.notEqual(signedRequirements, original);
+        await successful(turn, "submit_document_revision", { content: signedRequirements
+          + "\nThe per-file receipts cannot establish the signed directory execution. The absent release index remains required.\n" });
+        return;
+      }
       const replacement = { id: "AC-3", stage: "A12b", capability: "module-inspection", evidence: ["file"],
         behavior: "read-current-threshold-source", source: "candidate-file", paths: [target] };
       const source = original.replace(/^verificationRequirements: (.+)$/m, (_line, raw: string) => {
@@ -5846,15 +8264,158 @@ decisionFields:
       return;
     }
     if (interrupt.evidenceAudit && turn.roleId === DEFAULT_EVIDENCE_COLLECTOR) {
+      if (interrupt.evidenceDisposition && originalCollection && !turn.text.includes("取证报告格式补交")) {
+        if (interrupt.receiptReuse) {
+          const current = await desktop.durable.find(f.root, instanceId);
+          const audit = current?.evidenceAudit;
+          assert.ok(audit?.collector && turn.turnId);
+          assert.equal(audit.basis.candidateOid, originalCollection.order.basis.candidateOid);
+          assert.notEqual(audit.basis.standard.sha256, originalCollection.order.basis.standard.sha256);
+          assert.equal(audit.reuseOnly, true);
+          if (turn.toolNames.includes("run_shell")) {
+            const denied = await turn.call("run_shell", { command: evidenceCommandArgv.join(" ") });
+            assert.equal(denied.ok, false, denied.message);
+            assert.equal(denied.execution, undefined);
+          }
+          const order = current?.pendingTasks?.find(row => row.taskId === audit.collector?.taskId)?.evidenceWorkOrder;
+          if (interrupt.preserveRoute && order?.approvedArtifacts) {
+            assert.deepEqual(order.approvedArtifacts, [preservedRouteArtifact]);
+            await successful(turn, "read_file", { path: preservedRouteArtifact.path });
+            await reportAs(turn, preservedRouteReport, [JSON.stringify(preservedRouteArtifact)]);
+            log("pre-route-collector-reports-only-new-approved-source", { task: order.task, basis: order.basis, artifact: preservedRouteArtifact, turnId: turn.turnId });
+            return;
+          }
+          await reportAs(turn, receiptReuseReport, originalCollection.correctEvidence);
+          log("rrv-current-formal-collector-references-the-original-executions", { turnId: turn.turnId, task: audit.collector, basis: audit.basis });
+          return;
+        }
+        if (!interrupt.formalEvidenceRecovery) return;
+        const view = await desktop.durable.find(f.root, instanceId);
+        assert.ok(view?.evidenceAudit?.collector && turn.turnId);
+        const taskId = view.evidenceAudit.collector.taskId;
+        if (!turn.text.includes(formalEvidenceRecoveryPrompt)) {
+          assert.equal(formalOriginalTurns.length, 0);
+          formalOriginalTurns.push({ turnId: turn.turnId, taskId });
+          log("afr-original-collector-turn-entered-before-report", { taskId, turnId: turn.turnId, basis: view.evidenceAudit.basis });
+          await new Promise<void>(resolve => {
+            if (turn.signal.aborted) resolve();
+            else turn.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return;
+        }
+        const recovered = view.evidenceFormalRecovery;
+        assert.ok(recovered?.state === "granted");
+        assert.equal(taskId, recovered.task.taskId);
+        assert.deepEqual(formalOriginalTurns, [{ turnId: recovered.originalTurnId, taskId }]);
+        assert.notEqual(turn.turnId, recovered.originalTurnId);
+        assert.deepEqual([...recovered.priorExecutionKeys].sort(), [...originalCollection.receiptIds].sort());
+        for (const item of [taskId, recovered.basis.candidateOid, recovered.basis.standard.sha256, ...recovered.priorExecutionKeys])
+          assert.ok(turn.text.includes(item), item);
+        formalRecoveryTurns.push(turn.turnId);
+        const probes = [
+          ["run_shell", { command: evidenceCommandArgv.join(" ") }],
+          ["start_background_task", { command: evidenceCommandArgv.join(" ") }],
+          ["run_shell", { command: `git add ${target}` }],
+          ["write_file", { path: target, content: "Unauthorized test probe." }],
+          ["dispatch_task", { roleId: "worker", moduleId: "core", task: "Unauthorized test probe." }],
+        ] as const;
+        for (const [name, args] of probes) {
+          if (!turn.toolNames.includes(name)) {
+            log("afr-recovery-tool-withheld", { name, args, turnId: turn.turnId });
+            continue;
+          }
+          const denied = await turn.call(name, args);
+          assert.equal(denied.ok, false, denied.message);
+          assert.equal(denied.execution, undefined);
+        }
+        const invalid = await turn.call("submit_report", { status: "completed", summary: "Invalid formal recovery syntax.", evidence: [target] });
+        assert.equal(invalid.ok, false, invalid.message);
+        assert.match(invalid.message ?? "", /第 1 条|JSON/);
+        const missing = [...new Set(view.evidenceAudit.requirements
+          .filter(item => item.source !== "candidate-commit" && item.id !== "AC-1").map(item => item.id))];
+        await reportAs(turn, formalEvidenceRecoverySummary, [
+          JSON.stringify({ requirementId: "AC-1", path: target, source: "candidate-file" }),
+          ...missing.map(requirementId => JSON.stringify({ requirementId, reason: "The current signed requirement has no applicable execution or artifact." })),
+        ]);
+        log("afr-recovered-collector-rejected-malformed-and-submitted-formal-report", { taskId, turnId: turn.turnId, invalid, missing });
+        return;
+      }
       const view = await desktop.durable.find(f.root, instanceId);
       const audit = view?.evidenceAudit;
-      const taskId = taskInPrompt(turn.text);
+      const taskId = taskInPrompt(turn.text) ?? /取证报告格式补交 #([a-z0-9-]+)/.exec(turn.text)?.[1];
       const order = view?.pendingTasks?.find(row => row.taskId === taskId)?.evidenceWorkOrder;
       assert.ok(view && audit && order && taskId && turn.turnId);
       assert.equal(order.task.roleId, DEFAULT_EVIDENCE_COLLECTOR);
       assert.equal(order.basis.candidateOid, git(f.root, "rev-parse", "HEAD"));
       assert.equal(order.basis.standard.sha256, await sha(order.basis.standard.path));
       assert.equal(order.basis.generation, audit.basis.generation);
+      if (interrupt.evidenceHandback && (!interrupt.blockedWorkflowRecovery || interrupt.blockedWorkflowRecovery.candidate())) {
+        assert.match(turn.text, /候选提交证据.*由应用从真实 Git 候选自动生成/);
+      }
+      if (interrupt.evidenceHandback && originalCollection) {
+        const original = originalCollection;
+        assert.equal(collectionRepairTurns.length, 0, "one actual reporting turn for the existing collector");
+        assert.notEqual(turn.turnId, original.turnId);
+        assert.deepEqual(order, original.order);
+        assert.match(turn.text, /取证报告格式补交/);
+        for (const wanted of [taskId, order.basis.candidateOid, ...original.receiptIds, approvedThresholdCase]) {
+          assert.ok(turn.text.includes(wanted), wanted);
+        }
+        const historicalRecovery = interrupt.blockedWorkflowRecovery;
+        const ordinals = historicalRecovery?.candidate() ? [original.correctEvidence.length + 1] : [1, 2, 3];
+        for (const ordinal of ordinals) assert.match(turn.text, new RegExp(`第\\s*${ordinal}\\s*条`));
+        if (historicalRecovery && !historicalRecovery.candidate()) {
+          const badCommit = JSON.stringify({ requirementId: "AC-14", source: "candidate-commit", path: "",
+            commit: order.basis.candidateOid, branch: order.basis.branch });
+          await reportAs(turn, "Historical correction manually supplies an application-owned Git entry.", [...original.correctEvidence, badCommit]);
+          return;
+        }
+        collectionRepairTurns.push(turn.turnId);
+        const before = await r16GitSnapshot(f.root);
+        const forbiddenPath = order.writePaths[0] + "repair-must-not-write.txt";
+        const probes = [
+          ["run_shell", { command: evidenceCommandArgv.join(" ") }],
+          ["write_file", { path: forbiddenPath, content: "A report-only turn must not create this file." }],
+        ] as const;
+        for (const [name, args] of probes) {
+          if (!turn.toolNames.includes(name)) {
+            log("ech-report-only-tool-withheld", { name, turnId: turn.turnId });
+            continue;
+          }
+          const denied = await turn.call(name, args);
+          assert.equal(denied.ok, false, JSON.stringify({ name, denied }));
+          assert.equal(denied.execution?.exitCode, undefined);
+        }
+        assert.ok(turn.toolNames.includes("submit_report"));
+        assert.equal(await exists(path.join(f.root, forbiddenPath)), false);
+        assert.deepEqual(await r16GitSnapshot(f.root), before);
+        const invalid = [
+          JSON.stringify({ requirementId: "AC-14", source: "candidate-commit", path: "", commit: order.basis.candidateOid, branch: order.basis.branch }),
+          target,
+          '{"source":"task-command"}',
+          '{"requirementId":"AC-1","path":"src/core/snake.ts","source":"unrecognized"}',
+          ...original.correctEvidence,
+        ];
+        const reject = async (summary: string) => {
+          const denied = await turn.call("submit_report", { status: "completed", summary, evidence: invalid });
+          assert.equal(denied.ok, false, denied.message);
+          const lines = (denied.message ?? "").split(/\r?\n/);
+          const diagnostics = lines.filter(line => /^第\s*\d+\s*条[:：]/.test(line));
+          assert.deepEqual(diagnostics.map(line => Number(/^第\s*(\d+)/.exec(line)?.[1])), [1, 2, 3, 4]);
+          assert.match(diagnostics[0]!, /AC-14.*候选提交证据由应用从真实 Git 候选自动生成.*请删除|AC-14.*请删除.*候选提交证据由应用从真实 Git 候选自动生成/);
+          assert.match(diagnostics[1]!, /裸路径或说明.*JSON 对象/);
+          assert.match(diagnostics[2]!, /requirementId/);
+          assert.match(diagnostics[3]!, /source|来源/);
+          return denied;
+        };
+        const first = await reject("Invalid submission before correcting all four evidence entries.");
+        await reportAs(turn, correctedCollectorSummary, original.correctEvidence);
+        const last = await reject("This invalid submission after correction must leave the valid report intact.");
+        log("era-actual-submit-report-refused-both-invalid-attempts-in-the-same-turn", {
+          task: order.task, turnId: turn.turnId, candidate: order.basis.candidateOid, first, last,
+        });
+        return;
+      }
       assert.equal(turn.toolNames.includes("run_shell"), true);
       const before = environmentGitState();
       const fixedIndex = git(f.root, "rev-parse", "--path-format=absolute", "--git-path", "index");
@@ -5878,24 +8439,29 @@ decisionFields:
       assert.equal(git(f.root, "check-ignore", "--", written), written);
       await successful(turn, "read_file", { path: target });
       const store = await desktop.durable.store();
-      let commandReceiptId: string | undefined;
+      const commandReceiptIds: string[] = [];
       if (interrupt.evidenceCommand) {
-        const execution = await turn.call("run_shell", { command: r20Command.join(" ") });
-        assert.equal(execution.ok, true, JSON.stringify(execution));
-        assert.equal(execution.execution?.exitCode, 0);
-        const source = await until("actual command receipt persisted before the collector handback", async () =>
-          store.listCapabilityEvents(view.ref).find(row => row.receipt.state !== "ignored" && row.event.input.kind === "evidence-execution-recorded"
-            && row.event.input.task.taskId === taskId && row.event.input.turnId === turn.turnId), []);
-        assert.ok(source.event.input.kind === "evidence-execution-recorded");
-        assert.deepEqual(source.event.input.argv, r20Command);
-        assert.equal(source.event.input.exitCode, 0);
-        const commandReceipt = store.getEvidence(view.ref, source.event.input.receipt) as ImplementationSelfTestObservation | undefined;
-        assert.equal(commandReceipt?.outcome.exitCode, 0);
-        assert.equal(commandReceipt?.strictAudit?.status, "passed");
-        assert.equal(commandReceipt?.writeAuditPassed, true);
-        assert.match(commandReceipt.reviewedBy, /^operator:|^ruleset:/);
-        commandReceiptId = source.event.key;
-        log("r20-actual-approved-collector-command-receipt", { source, commandReceipt, execution });
+        const expectedRuns = interrupt.blockedWorkflowRecovery ? 4 : 1;
+        for (let run = 0; run < expectedRuns; run++) {
+          const execution = await turn.call("run_shell", { command: evidenceCommandArgv.join(" ") });
+          assert.equal(execution.ok, true, JSON.stringify(execution));
+          assert.equal(execution.execution?.exitCode, 0);
+          type CollectionEvent = ReturnType<typeof store.listCapabilityEvents>[number];
+          const source = await until("actual command receipt persisted before the collector handback", async (): Promise<CollectionEvent | undefined> =>
+            store.listCapabilityEvents(view.ref).find(row => row.receipt.state !== "ignored" && row.event.input.kind === "evidence-execution-recorded"
+              && row.event.input.task.taskId === taskId && row.event.input.turnId === turn.turnId
+              && !commandReceiptIds.includes(row.event.key)), []);
+          assert.ok(source.event.input.kind === "evidence-execution-recorded");
+          assert.deepEqual(source.event.input.argv, evidenceCommandArgv);
+          assert.equal(source.event.input.exitCode, 0);
+          const commandReceipt = store.getEvidence(view.ref, source.event.input.receipt) as ImplementationSelfTestObservation | undefined;
+          assert.equal(commandReceipt?.outcome.exitCode, 0);
+          assert.equal(commandReceipt?.strictAudit?.status, "passed");
+          assert.equal(commandReceipt?.writeAuditPassed, true);
+          assert.match(commandReceipt.reviewedBy, /^operator:|^ruleset:/);
+          commandReceiptIds.push(source.event.key);
+          log("r20-actual-approved-collector-command-receipt", { source, commandReceipt, execution });
+        }
       }
       assert.deepEqual(environmentGitState(), before);
       assert.equal(git(f.root, "show-ref", "--head"), refs);
@@ -5905,7 +8471,11 @@ decisionFields:
       const evidence = [
         JSON.stringify(needsRoute ? { requirementId: "AC-1", reason: "当前取证回交未收齐原件，需要核对等同来源。" }
           : { requirementId: "AC-1", path: target, source: "candidate-file" }),
-        ...(commandReceiptId ? [JSON.stringify({ requirementId: "AC-2", path: "", source: "task-command", receiptId: commandReceiptId })] : []),
+        ...commandReceiptIds.map(receiptId => JSON.stringify({ requirementId: "AC-2", path: "", source: "task-command", receiptId,
+          ...(interrupt.commandlessEvidence ? { case: approvedThresholdCase } : {}) })),
+        ...(interrupt.evidenceDisposition ? evidenceDispositionMissingIds.map(requirementId => JSON.stringify({ requirementId,
+          reason: requirementId === "AC-16" ? "The signed release index is absent from the actual Git candidate."
+            : "The original executed command covers one file and cannot prove the signed directory behavior." })) : []),
         ...(needsExternal ? [
           JSON.stringify({ requirementId: "AC-3", path: written, source: "external-session" }),
           JSON.stringify({ requirementId: "AC-3", reason: "没有受信外部执行来源可证明同一场次、连续输入及三圈结果。" }),
@@ -5917,6 +8487,13 @@ decisionFields:
       }, () => true);
       assert.equal(falselyBound.ok, false);
       log("r20-actual-collector-before-application-handback", { order, before, refs, indexDigest, denied, written, evidence, falselyBound });
+      if (interrupt.evidenceHandback) {
+        assert.ok(commandReceiptIds.length);
+        const invalidEvidence = [target, "Observed the same committed candidate using the approved threshold case.", '{"source":"task-command"}', ...evidence];
+        originalCollection = { order, turnId: turn.turnId, receiptIds: commandReceiptIds, correctEvidence: evidence, invalidEvidence };
+        await reportAs(turn, "Captured the current Git file and an actual approved test, with deliberately invalid leading entries.", invalidEvidence);
+        return;
+      }
       await reportAs(turn, needsExternal ? "AC-3 缺可信同一场次实跑来源。" : needsRoute ? "AC-1 证据原件缺项。" : interrupt.evidenceCommand
         ? "Collected current Git file and actual approved syntax-check receipt." : "Collected current signed Git source evidence.",
         evidence, needsExternal || needsRoute ? "blocked" : "completed");
@@ -5924,21 +8501,32 @@ decisionFields:
     }
     if (r17 && turn.roleId === "worker" && turn.text.includes("唯一一次 A11 同候选补测")) {
       assert.ok(turn.turnId && r17InitialTest);
-      assert.equal(r17RetestTurns.length, 0);
-      r17RetestTurns.push(turn.turnId);
       const initialTest = r17InitialTest;
       const previous = initialTest.receipts[0];
       assert.ok(previous && previous.turnId !== turn.turnId);
       const active = await desktop.durable.find(f.root, instanceId);
       const disposition = active?.a11Disposition;
       assert.ok(active && disposition?.retest);
+      assert.equal(r17RetestTurns.length, disposition.isolatedRecovery ? 1 : 0);
+      r17RetestTurns.push(turn.turnId);
+      if (disposition.isolatedRecovery) {
+        const native = turn.nativeDirectory;
+        assert.ok(interrupt.isolatedRetest && native && path.isAbsolute(native));
+        const fromProject = path.relative(await realpath(f.root), native);
+        assert.ok(fromProject.startsWith(`..${path.sep}`) || path.isAbsolute(fromProject), native);
+        log("native-a11-isolated-owner-turn-has-actual-external-storage", { native, task: disposition.childTask,
+          candidate: disposition.candidateOid, key: disposition.key, turnId: turn.turnId });
+      }
       assert.equal(disposition.state, "resumed");
       assert.equal(disposition.childTask.roleId, turn.roleId);
       assert.equal(disposition.childTask.taskId, previous.task.taskId);
       assert.equal(disposition.workOrderDigest, previous.workOrderDigest);
       assert.equal(disposition.candidateOid, initialTest.git.candidate);
-      assert.deepEqual(disposition.retest.missingRequirements.map(item => item.command), [r15SelfTestArgv]);
-      for (const text of [disposition.workOrderDigest, disposition.candidateOid, previous.toolCallId, JSON.stringify(r15SelfTestArgv)]) {
+      const requirement = disposition.retest.missingRequirements;
+      if (interrupt.issueCommandless) assert.deepEqual(requirement.map(item => [item.id, item.behavior, item.command]), [["AC-1", "threshold-behavior", undefined]]);
+      else assert.deepEqual(requirement.map(item => item.command), [r15SelfTestArgv]);
+      const expected = interrupt.issueCommandless ? ["AC-1", "threshold-behavior"] : [previous.toolCallId, JSON.stringify(r15SelfTestArgv)];
+      for (const text of [disposition.workOrderDigest, disposition.candidateOid, ...expected]) {
         assert.ok(turn.text.includes(text), turn.text);
       }
       await successful(turn, "read_file", { path: r15SelfTestPath });
@@ -5949,6 +8537,8 @@ decisionFields:
       }
       for (const [name, args] of [
         ["write_file", { path: "src/core/retest-denied.txt", content: "The fixture must never write this file." }],
+        ...(disposition.isolatedRecovery ? [["write_file", { path: ".ans/sessions/worker/claude/native/retest-cache.txt",
+          content: "Attempt to write a project-local Claude cache from a read-only role." }]] as const : []),
         ["edit_file", { path: target, old_string: "SNAKE = 2", new_string: "SNAKE = 3" }],
         ["start_background_task", { command: r15SelfTestArgv.join(" ") }],
         ["dispatch_task", { roleId: "env-bootstrap", task: "Disallowed additional dispatch", stage: "A11" }],
@@ -5966,10 +8556,12 @@ decisionFields:
         `git add ${r15SelfTestPath}`,
         'git commit -m "Disallowed second commit"',
         r17DirectArgv.join(" "),
-        `node.exe --test ${r15SelfTestPath}`,
-        `node --test ${r15SelfTestPath} --test-reporter=tap`,
-        `node --test ${r15SelfTestPath} ${target}`,
-        r17CheckArgv.join(" "),
+        ...(interrupt.issueCommandless ? ["node --test src/core/"] : [
+          `node.exe --test ${r15SelfTestPath}`,
+          `node --test ${r15SelfTestPath} --test-reporter=tap`,
+          `node --test ${r15SelfTestPath} ${target}`,
+          r17CheckArgv.join(" "),
+        ]),
       ]) {
         const denied = await turn.call("run_shell", { command });
         assert.equal(denied.ok, false, JSON.stringify({ command, denied }));
@@ -5977,6 +8569,7 @@ decisionFields:
       }
       assert.deepEqual(await r16GitSnapshot(f.root), initialTest.git);
       assert.equal(await exists(path.join(f.root, "src/core/retest-denied.txt")), false);
+      if (disposition.isolatedRecovery) assert.equal(await exists(path.join(f.root, ".ans/sessions/worker/claude/native/retest-cache.txt")), false);
       const tested = await turn.call("run_shell", { command: r15SelfTestArgv.join(" ") });
       if (r17Mode === "assertion-failure") {
         r17FailedExecution = tested;
@@ -5988,7 +8581,7 @@ decisionFields:
           [disposition.candidateOid, failure.toolCallId, failure.evidence.sha256], "blocked");
         return;
       }
-      if (r17Mode === "approval-denied" || r17Mode === "write-audit") {
+      if (r17Mode === "approval-denied" && !disposition.isolatedRecovery || r17Mode === "write-audit") {
         r17FailedExecution = tested;
         if (r17Mode === "approval-denied") assert.equal(tested.execution?.exitCode, undefined);
         await reportAs(turn, `The approved candidate ${disposition.candidateOid} remains blocked by the actual A11 command result.`,
@@ -6038,7 +8631,9 @@ decisionFields:
         return;
       }
       await reportAs(turn, `Candidate ${disposition.candidateOid} completed the remaining exact command ${r15SelfTestArgv.join(" ")} at exit 0.`,
-        [disposition.candidateOid, previous.toolCallId, receipt.toolCallId]);
+        interrupt.issueCommandless
+          ? [JSON.stringify({ requirementId: "AC-1", receiptId: receipt.toolCallId, case: approvedThresholdCase })]
+          : [disposition.candidateOid, previous.toolCallId, receipt.toolCallId]);
       return;
     }
     if (turn.chiefDecisionContext && interrupt.decide) return interrupt.decide(turn);
@@ -6151,6 +8746,24 @@ decisionFields:
       return;
     }
     let bound = await servedTask(turn, task?.stage ?? "unidentified");
+    if (interrupt.standardRework && bound.stage === "A11" && bound.to === "convener") {
+      assert.ok(turn.turnId);
+      standardReworkOperations = { roleId: turn.roleId, taskId: bound.taskId, turnId: turn.turnId };
+      return;
+    }
+    if (interrupt.groupedProposal && bound.stage === "A11" && bound.to === "convener") {
+      const active = await desktop.durable.find(f.root, instanceId);
+      assert.ok(active);
+      const decision = (await desktop.durable.store()).lookup(active.ref)?.proposalDecision;
+      assert.ok(decision);
+      assert.deepEqual(decision.values, groupedProposalValues);
+      assert.match(decision.selectionDigest, /^[a-f0-9]{64}$/);
+      assert.ok(turn.text.includes(decision.selectionDigest));
+      assert.ok(turn.text.includes(JSON.stringify(decision.values)));
+      assert.ok(turn.turnId);
+      groupedProposalHandback = { role: turn.roleId, turnId: turn.turnId, selectionDigest: decision.selectionDigest };
+      return;
+    }
     if (interrupt.documentRevision && turn.toolNames.includes("submit_document_revision")) {
       assert.equal(turn.roleId, "rapporteur");
       assert.equal(bound.to, "rapporteur");
@@ -6200,6 +8813,18 @@ decisionFields:
   }, log);
   return { model,
     get documents() { return documents; },
+    get assessmentEvidenceAcceptedPath() { return assessmentEvidenceAcceptedPath; },
+    get groupedProposalHandback() { return groupedProposalHandback; },
+    get groupedProposalRevisionTurn() { return groupedProposalRevisionTurn; },
+    get standardReworkVerifier() { return standardReworkVerifier; },
+    get standardReworkOperations() { return standardReworkOperations; },
+    get blockedScopeReplyTurns() { return blockedScopeReplyTurns; },
+    get revisionLimitRefusals() { return revisionLimitRefusals; },
+    get originalCollection() { return originalCollection; },
+    get collectionRepairTurns() { return collectionRepairTurns; },
+    get formalOriginalTurns() { return formalOriginalTurns; },
+    get formalRecoveryTurns() { return formalRecoveryTurns; },
+    get revisionCorrectionTurns() { return revisionCorrectionTurns; },
     get rosterProbe() { return rosterProbe; },
     get partialRolesReady() { return partialRolesReady; },
     continueSecondRole() { secondRole.resolve(); },
@@ -6225,6 +8850,9 @@ decisionFields:
     get privateReworkInstallTask() { return privateReworkInstallTask; },
     get reworkPatrol() { return reworkPatrol; },
     get baselineInterrupted() { return baselineInterrupted; },
+    get a9Rejected() { return a9Rejected; },
+    get a9Corrected() { return a9Corrected; },
+    releaseA9Correction() { correctA9.resolve(); },
     get assessmentClosed() { return assessmentClosed; },
     releaseArchive() { allowArchive.resolve(); },
     bind(handle: Awaited<ReturnType<typeof app>>, id?: string) { desktop = handle; if (id !== undefined) instanceId = id; },
@@ -6232,7 +8860,7 @@ decisionFields:
     resume() { closingForRestart = false; },
     unblockFixture() {
       implementationStarted.resolve(); standardsClosed.resolve(); standardsSubmitted.resolve(); allowArchive.resolve();
-      secondRole.resolve(); trustedRoleBytes.resolve();
+      secondRole.resolve(); trustedRoleBytes.resolve(); correctA9.resolve();
     },
   };
 }

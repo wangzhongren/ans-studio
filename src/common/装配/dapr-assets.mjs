@@ -8,6 +8,7 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { Arch } from "electron-builder";
+import { buildDaprd } from "./dapr-native-build.mjs";
 
 const execute = promisify(execFile);
 const version = "1.19.1";
@@ -20,15 +21,12 @@ const license = {
 // Hashes published alongside the corresponding upstream release assets.
 const targets = {
   "win-x64": {
-    daprd: ["daprd_windows_amd64.zip", "f2dbc4bb4f3a2e35780c089609e732097bc0f8a92cb36e6e5602fb3668742467"],
     scheduler: ["scheduler_windows_amd64.zip", "4d819af9bdb7134b21ae76571c9c9b3908a4f8522cc1f84d95d1174dcd629213"],
   },
   "mac-x64": {
-    daprd: ["daprd_darwin_amd64.tar.gz", "65b25f9729770152b91a2aa2a4565ed6c05a9e923b471567eb1398f699ad000b"],
     scheduler: ["scheduler_darwin_amd64.tar.gz", "8f8e5012abfd6b27ea8f457b257e09b25b11050313dda8b1485012af2016f532"],
   },
   "mac-arm64": {
-    daprd: ["daprd_darwin_arm64.tar.gz", "bc23005f138ea3c4cab51dedb3b62566df96f975ed1263cdfe37a10a0260c00a"],
     scheduler: ["scheduler_darwin_arm64.tar.gz", "b0499c714d20b7a072c834aa59efa673d9cc14a234bab8056424b746fe291b11"],
   },
 };
@@ -79,18 +77,22 @@ async function prepare(projectDirectory, platform, arch) {
   await mkdir(output, { recursive: true });
   const scratch = await mkdtemp(join(staging, "prepare-"));
   try {
+    const suffix = platform === "win" ? ".exe" : "";
+    const daprd = "daprd" + suffix;
+    const scheduler = "scheduler" + suffix;
+    const [file, sha256] = targets[target].scheduler;
+    const schedulerAsset = { file, sha256, url: `${release}/${file}` };
+    const archive = await fetchAsset(schedulerAsset, cache, scratch);
+    await execute("tar", ["-xf", archive, "-C", scratch, scheduler], { windowsHide: true });
+    const build = await buildDaprd({ platform, arch, binary: join(scratch, daprd), scratch, cache, fetchAsset, execute });
     const runtime = {};
-    for (const [name, [file, sha256]] of Object.entries(targets[target])) {
-      const url = `${release}/${file}`;
-      const archive = await fetchAsset({ file, sha256, url }, cache, scratch);
-      const binary = platform === "win" ? name + ".exe" : name;
-      await execute("tar", ["-xf", archive, "-C", scratch, binary], { windowsHide: true });
+    for (const [name, binary, provenance] of [["daprd", daprd, { build }], ["scheduler", scheduler, { upstream: schedulerAsset }]]) {
       const extracted = join(scratch, binary);
       await chmod(extracted, 0o755);
       const binaryHash = await digest(extracted);
       runtime[name] = {
         file: binary, bytes: (await stat(extracted)).size, sha256: binaryHash,
-        upstream: { file, sha256, url },
+        ...provenance,
       };
       // Windows holds running executables open. An already identical staged asset can be reused.
       const destination = join(output, binary);

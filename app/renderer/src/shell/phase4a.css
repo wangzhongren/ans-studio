@@ -1753,6 +1753,17 @@
 .task-actions { display: flex; gap: 5px; flex-wrap: wrap; }
 .task-actions button { border: 1px solid var(--border); border-radius: var(--radius-micro); background: var(--surface); color: var(--text); font-size: 10px; padding: 2px 6px; cursor: pointer; }
 .task-actions button:hover { background: var(--selected); }
+.direct-delivery { display: flex; flex-direction: column; gap: 8px; }
+.direct-delivery-heading { margin: 0; font-size: 11.5px; color: var(--text); }
+.direct-delivery-body { margin: 0; font: inherit; font-size: 11.5px; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.direct-delivery-preview { max-height: 250px; overflow: auto; }
+.direct-delivery-approval { border-color: var(--warning-border); }
+.direct-delivery-options { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0; padding: 4px 0 0; border: 0; }
+.direct-delivery-options label { display: flex; gap: 6px; align-items: flex-start; font-size: 11.5px; }
+.direct-delivery-options .direct-delivery-detail { flex-direction: column; }
+.direct-delivery-detail textarea { width: 100%; resize: vertical; padding: 4px 6px; border: 1px solid var(--border-strong); border-radius: var(--radius-micro); background: var(--surface); color: var(--text); }
+.direct-delivery .task-actions button:disabled { opacity: .55; cursor: not-allowed; }
+.direct-delivery .is-attention .task-status { color: var(--warning); border-color: var(--warning-border); }
 .role-log-tools { gap: 6px; }
 .role-log-badge { font-size: 10px; border: 1px solid var(--border); border-radius: 999px; padding: 1px 6px; color: var(--text-3); }
 .role-log-badge.is-normal { color: var(--primary); border-color: var(--primary); }

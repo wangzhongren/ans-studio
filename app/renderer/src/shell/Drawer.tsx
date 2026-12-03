@@ -33,6 +33,7 @@ import { DocumentView } from "@/shell/DocumentView";
 import { QueueSubview } from "@/shell/QueueSubview";
 import { useLocaleState, useT } from "@/i18n";
 import "@/shell/phase4a.css";
+import "@/shell/workbench-panels.css";
 
 export function Drawer() {
   const t = useT();
@@ -202,7 +203,7 @@ export function Drawer() {
       <motion.aside
         id="right-drawer"
         ref={asideRef}
-        className={"drawer" + (open ? " open" : "")}
+        className={"drawer workbench-drawer" + (open ? " open" : "")}
         role="dialog"
         aria-modal={open ? "true" : undefined}
         aria-hidden={!open}

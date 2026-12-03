@@ -1,0 +1,410 @@
+.workbench-drawer {
+  font: 13px/1.55 var(--font-sans);
+}
+
+.workbench-drawer .drawer-head {
+  min-height: 64px;
+  height: auto;
+  padding: 12px clamp(14px, 2vw, 22px);
+  gap: 12px;
+}
+
+.workbench-drawer .drawer-title {
+  min-width: 0;
+  font-size: 19px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.workbench-drawer .drawer-close {
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.workbench-drawer #right-body.drawer-body {
+  padding: 20px clamp(14px, 2vw, 22px) 26px;
+}
+
+.workbench-drawer :is(.task-center, .decision-center, .work-overview) {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.workbench-drawer :is(.direct-delivery, .dc-section, .tc-section, .task-list, .dc-list) {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.workbench-drawer .tc-section:not(.direct-delivery) {
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
+
+.workbench-drawer :is(.tc-title, .direct-delivery .tc-title, .work-heading, .dc-heading) {
+  margin: 0;
+  color: var(--foreground);
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.workbench-drawer :is(.task-card, .dc-item, .work-section, .recent-report) {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  padding: 12px;
+}
+
+.workbench-drawer .task-card {
+  gap: 7px;
+}
+
+.workbench-drawer .task-card.is-active {
+  border-color: var(--working-border);
+}
+
+.workbench-drawer :is(.task-card.is-attention, .direct-delivery-approval) {
+  border-color: var(--warning-border);
+}
+
+.workbench-drawer .task-head {
+  justify-content: space-between;
+  gap: 4px 10px;
+}
+
+.workbench-drawer :is(.task-id, .task-target, .dc-source, .dc-result) {
+  max-width: 100%;
+  color: var(--text-2);
+  font-size: 11px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.workbench-drawer :is(.task-status, .dc-status) {
+  max-width: 100%;
+  color: var(--text-2);
+  border-color: var(--border-strong);
+  padding: 2px 7px;
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.workbench-drawer .is-active .task-status {
+  color: var(--working);
+  border-color: var(--working-border);
+  background: var(--working-bg);
+}
+
+.workbench-drawer :is(.is-done .task-status, .dc-status.is-judge, .dc-status.is-decided) {
+  color: var(--info);
+  border-color: var(--info-border);
+  background: var(--info-bg);
+}
+
+.workbench-drawer :is(.task-text, .dc-title, .direct-delivery-heading) {
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.workbench-drawer :is(.direct-delivery-body, .task-expected, .task-report, .recent-report-summary, .tc-empty) {
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.workbench-drawer .direct-delivery-disclosure > summary {
+  cursor: pointer;
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.workbench-drawer .direct-delivery-disclosure > summary::marker {
+  color: var(--text-2);
+}
+
+.workbench-drawer .direct-delivery-disclosure[open] > summary {
+  margin-bottom: 6px;
+}
+
+.workbench-drawer .direct-delivery-disclosure ul {
+  margin: 0;
+  padding-inline-start: 18px;
+  overflow-wrap: anywhere;
+}
+
+.workbench-drawer .direct-delivery-receipt {
+  border-color: var(--info-border);
+  background: var(--info-bg);
+}
+
+.workbench-drawer .direct-delivery-receipt .direct-delivery-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.workbench-drawer .direct-delivery-receipt .direct-delivery-heading svg {
+  flex: none;
+  color: var(--info);
+}
+
+.workbench-drawer .direct-delivery-receipt details {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.workbench-drawer .direct-delivery-candidate-label {
+  margin: 2px 0 -4px;
+  color: var(--text-2);
+  font-size: 11px;
+}
+
+.workbench-drawer :is(.direct-delivery-digest, .role-log-view, .pi-panel-path) {
+  font: 11px/1.6 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.workbench-drawer .direct-delivery-preview {
+  max-height: min(240px, 40dvh);
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--background);
+}
+
+.workbench-drawer .direct-delivery-options {
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.workbench-drawer .direct-delivery-option {
+  align-items: center;
+  gap: 9px;
+  min-height: 34px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  cursor: pointer;
+  color: var(--foreground);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.workbench-drawer .direct-delivery-option.is-selected {
+  border-color: var(--primary);
+  background: var(--selected);
+}
+
+.workbench-drawer .direct-delivery-option input {
+  flex: none;
+  accent-color: var(--primary);
+}
+
+.workbench-drawer .direct-delivery-detail textarea {
+  min-height: 62px;
+  padding: 8px 10px;
+  font: inherit;
+  background: var(--background);
+}
+
+.workbench-drawer :is(.tc-refresh, .task-actions button, .dc-open, .dc-filter, .role-log-select) {
+  min-height: 32px;
+  border-radius: var(--radius-control);
+  padding: 5px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.workbench-drawer .direct-delivery-approval .task-actions {
+  justify-content: flex-end;
+}
+
+.workbench-drawer .direct-delivery-approval .task-actions button:not(:disabled) {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-weight: 600;
+}
+
+.workbench-drawer :is(button, textarea, select, summary):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.workbench-drawer .role-log-view {
+  margin: 0;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--background);
+}
+
+.workbench-drawer .dc-search-wrap {
+  min-height: 34px;
+  border-radius: var(--radius-control);
+  padding-inline: 10px;
+}
+
+.workbench-drawer .dc-search-wrap:focus-within {
+  border-color: var(--ring);
+}
+
+.workbench-drawer .dc-item {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 12px;
+  align-items: start;
+}
+
+.workbench-drawer .dc-title { grid-area: 1 / 1; min-width: 0; }
+.workbench-drawer .dc-open { grid-area: 1 / 2; }
+.workbench-drawer .dc-source { grid-area: 2 / 1; }
+.workbench-drawer .dc-status { grid-area: 2 / 2; justify-self: end; }
+.workbench-drawer .dc-result { grid-column: 1 / -1; }
+
+.workbench-drawer :is(.work-empty-overview, .dc-empty) {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  padding: 14px;
+}
+
+.workbench-drawer .work-section {
+  margin-bottom: 10px;
+}
+
+.workbench-drawer .work-heading-dot {
+  display: none;
+}
+
+.workbench-settings .pi-engine-tabs {
+  height: auto;
+  min-height: 44px;
+  padding: 6px clamp(14px, 2vw, 22px);
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.workbench-settings .pi-scroll {
+  gap: 14px;
+}
+
+.workbench-settings .pi-field-label {
+  font-size: 13px;
+  color: var(--foreground);
+}
+
+.workbench-settings .pi-input {
+  min-height: 34px;
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+
+.workbench-settings .pi-advanced > summary {
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+}
+
+.workbench-settings .pi-save-bar {
+  gap: 10px;
+  border-color: var(--border);
+}
+
+.decision-dialog-overlay:has(.workbench-decision), .sc-overlay.workbench-confirm {
+  padding: clamp(10px, 3vw, 24px);
+  background: var(--backdrop-strong);
+}
+
+.decision-dialog.workbench-decision, .workbench-confirm .sc-card {
+  gap: 12px;
+  padding: clamp(14px, 3vw, 24px);
+  border-radius: var(--radius-card);
+  font: 13px/1.55 var(--font-sans);
+}
+
+.workbench-decision .dd-head, .workbench-confirm .sc-head {
+  padding-bottom: 11px;
+  border-bottom: 1px solid var(--border);
+}
+
+.workbench-decision .dd-close, .workbench-confirm .sc-close {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  place-items: center;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+}
+
+.workbench-decision .dd-title, .workbench-confirm .sc-title {
+  font-size: 18px;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.workbench-decision :is(.dd-preview, .dd-detail, .dd-option, .dd-acceptance-report),
+.workbench-confirm :is(.sc-command, .sc-details, .rc-evidence, .se-section) {
+  border-radius: var(--radius-control);
+}
+
+.workbench-decision :is(.dd-preview, .dd-detail, .dd-question, .dd-option-label, .dd-acceptance-body) {
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.workbench-decision .dd-question {
+  max-height: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.workbench-decision .dd-preview, .workbench-confirm .sc-command {
+  max-width: 100%;
+  background: var(--background);
+}
+
+.workbench-decision .dd-option {
+  min-height: 38px;
+  padding: 8px 10px;
+}
+
+.workbench-decision :is(.dd-source, .dd-risk, .dd-judge, .dd-hint),
+.workbench-confirm :is(.sc-summary, .sc-reason, .sc-hint) {
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.workbench-decision .dd-options fieldset.dd-options {
+  margin: 0;
+  padding: 8px 0 12px;
+}
+
+.workbench-decision .dd-actions, .workbench-confirm .sc-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.workbench-decision .dd-actions button, .workbench-confirm .sc-actions button {
+  min-height: 34px;
+  border-radius: var(--radius-control);
+}
+
+.workbench-confirm .sc-details > summary {
+  padding: 8px 10px;
+}
