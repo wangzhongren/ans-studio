@@ -411,13 +411,13 @@ test('release overlay returns v1.8.2 test-cleanup entries to fail-closed or excl
   assert.throws(() => selectOverlay(['app/desktop/interface.ts']), /Unreviewed production overlay/);
 });
 
-import { mkdtemp, mkdir, readFile, writeFile, rm, stat } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, readFile, realpath, rename, writeFile, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { directDeliverySources, inspectDirectDeliveryPackage } from '../../src/common/装配/direct-delivery-package.mjs';
+import { directDeliverySources, inspectDirectDeliveryPackage, probePackagedClaude } from '../../src/common/装配/direct-delivery-package.mjs';
 
 const releaseVersion = '2.3.0';
 const releaseSourceRef = `v${releaseVersion}`;
@@ -528,6 +528,50 @@ test('archive inspection rejects legacy binaries, workflow presets and foreign C
     await assert.rejects(inspectDirectDeliveryPackage(resources, archive), /Retired workflow presets/);
   } finally {
     await rm(archive, { recursive: true, force: true });
+  }
+});
+
+test('Claude archive probe tolerates a TEMP alias and rejects a package redirected outside the archive', async () => {
+  const temporary = await mkdtemp(path.join(tmpdir(), 'ans-claude-probe-'));
+  const dir = await realpath(temporary);
+  const archive = path.join(dir, 'archive');
+  const archiveAlias = path.join(dir, 'archive-alias');
+  const resources = path.join(archive, 'resources');
+  const scope = path.join(resources, 'app', 'node_modules', '@anthropic-ai');
+  const sdk = path.join(scope, 'claude-agent-sdk');
+  const nativeName = `claude-agent-sdk-${process.platform}-${process.arch}`;
+  const packageName = '@anthropic-ai/' + nativeName;
+  const native = path.join(scope, nativeName);
+  const binary = path.join(native, process.platform === 'win32' ? 'claude.exe' : 'claude');
+  const nativeManifest = { name: packageName, version: '1.2.3', os: [process.platform], cpu: [process.arch] };
+  const probe = async (entry: string) => probePackagedClaude({ resources: entry,
+    scratch: await mkdtemp(path.join(dir, 'scratch-')), env: { SystemRoot: process.env.SystemRoot ?? '' } });
+  try {
+    await mkdir(sdk, { recursive: true });
+    await mkdir(native);
+    await writeFile(path.join(sdk, 'package.json'), JSON.stringify({
+      claudeCodeVersion: process.version, optionalDependencies: { [packageName]: nativeManifest.version },
+    }));
+    await writeFile(path.join(native, 'package.json'), JSON.stringify(nativeManifest));
+    await copyFile(process.execPath, binary);
+
+    const directoryLink = process.platform === 'win32' ? 'junction' : 'dir';
+    await symlink(archive, archiveAlias, directoryLink);
+    const proof = { packageName, packageVersion: nativeManifest.version, cliVersion: process.version };
+    assert.deepEqual(await probe(path.join(archiveAlias, 'resources')), proof);
+    assert.deepEqual(await probe(path.join(temporary, 'archive', 'resources')), proof);
+
+    const manifest = path.join(native, 'package.json');
+    await writeFile(manifest, JSON.stringify({ ...nativeManifest, version: '2.0.0' }));
+    await assert.rejects(probe(resources), /metadata does not match/);
+    await writeFile(manifest, JSON.stringify(nativeManifest));
+
+    const foreign = path.join(dir, 'foreign-native');
+    await rename(native, foreign);
+    await symlink(foreign, native, directoryLink);
+    await assert.rejects(probe(resources), /must resolve inside this archive/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
