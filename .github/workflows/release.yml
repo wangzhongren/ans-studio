@@ -126,6 +126,11 @@ jobs:
       - name: Build renderer bundle
         working-directory: .release/source
         run: npm run build:renderer
+      - name: Verify built direct-delivery renderer
+        working-directory: .release/source
+        env:
+          ANS_DIRECT_RENDERER_SMOKE: '1'
+        run: node --test 'test/桌面UI/durable-workflow.test.ts'
       - name: Package native executable
         working-directory: .release/source
         env:

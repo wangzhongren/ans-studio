@@ -1,6 +1,5 @@
-import type { RuntimeKind } from '../common/shared/runtime-shared.ts';
 import type { DurableExecutionContract, DurableResult } from './durable-workflow.ts';
-import type { PromptImage, ImplementationSelfTestObservation } from './runtime.ts';
+import type { ImplementationSelfTestObservation, PromptImage, RuntimeKind } from './runtime.ts';
 
 export type DirectInput = { id: string; text: string; images?: readonly PromptImage[] };
 export type DirectSelfTest = ImplementationSelfTestObservation & { inputPath: string; inputSha256: string };

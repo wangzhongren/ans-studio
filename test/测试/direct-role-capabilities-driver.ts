@@ -10,9 +10,11 @@ import { createDemoRuntimeAdapter } from "../../src/provider/runtime/tools.ts";
 import { createEventQueue } from "../../src/common/runtime-core/event-queue.ts";
 import { readTaskState } from "../../src/common/编排/task-state.ts";
 import { createTrunkService } from "../../src/service/trunk/public/trunk-service.ts";
+import { listProject as readActualProject } from "../../src/service/role/resolve-role.ts";
 import type { RuntimeProviderFactory, RuntimeProviderOptions, SessionEvent, ToolResult } from "../../src/model/runtime.ts";
 
 export const SIX_ROLES = ["chief", "product", "rapporteur", "nominator", "convener", "verifier"] as const;
+export const CURRENT_ROLES = ["chief", "convener", "verifier"] as const;
 export type ScriptRole = typeof SIX_ROLES[number];
 export type TraceEntry = { step: number; at: number; actor: string; action: string; detail: unknown };
 export type WaitEdge = { waiter: string; resolver: string | null; event: string; external: boolean };
@@ -171,8 +173,9 @@ export async function observeProduction(root: string) {
   })), trunk: effective.ok ? { manifest: effective.value.manifest, snapshot: { snapshotId: effective.value.snapshot.snapshotId, digest: effective.value.snapshot.digest } } : { unavailable: effective } };
 }
 
-export async function emptyProjectDriver(scripts: SixRoleScripts, limits = { steps: 120, timeoutMs: 5000, repeatedFingerprint: 3 }) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "q-direct-empty-"));
+export async function emptyProjectDriver(scripts: SixRoleScripts,
+  limits = { steps: 120, timeoutMs: 5000, repeatedFingerprint: 3 }, profile: "current" | "historical-fixed" = "current") {
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "q-direct-empty-"));
   assert.deepEqual(await fs.readdir(root), [], "No prefilled config, D3, cards, workflow, pin or baseline");
   const budget = new ScriptBudget(limits);
   const inference = scriptedInference(scripts, budget);
@@ -185,6 +188,8 @@ export async function emptyProjectDriver(scripts: SixRoleScripts, limits = { ste
   });
   const events: unknown[] = [];
   const desktop = createDesktopInterface({ pickDirectory: async () => root, emitEvent: event => events.push(event),
+    // Retained fixed dispatch internals are exercised via an explicit historical project fixture.
+    ...(profile === "historical-fixed" ? { listProjectFn: (projectRoot: string) => readActualProject(projectRoot) } : {}),
     runtimeOptions: { writeRoot: root, providerFactories: inference.providerFactories, requestAttemptMax: 1, persistSession: false, turnLastResortMs: limits.timeoutMs },
     customerInput: channel.customerInput, decisionJudgeSwitch: delegation,
     envFilePath: path.join(root, "no-real-credentials.env"), piConfigEnv: {},
@@ -192,8 +197,10 @@ export async function emptyProjectDriver(scripts: SixRoleScripts, limits = { ste
   });
   const listing = await desktop.listProject({ projectRoot: root });
   assert.equal(listing.primaryRoleId, "chief", "Real empty-project enumeration selects chief");
+  const roles = profile === "historical-fixed" ? SIX_ROLES : CURRENT_ROLES;
+  assert.deepEqual(listing.roles.map(role => role.roleId), [...roles]);
   // Open real built-in sessions; their scripts run only when actual delivery or chief input arrives.
-  for (const roleId of SIX_ROLES) {
+  for (const roleId of roles) {
     const opened = await desktop.openSession({ projectRoot: root, roleId, runtime: "pi" });
     assert.equal(opened.ok, true, `REAL_SESSION_OPEN ${roleId}: ${JSON.stringify(opened)}`);
   }
@@ -220,7 +227,7 @@ export async function emptyProjectDriver(scripts: SixRoleScripts, limits = { ste
     observe: () => observeProduction(root),
     async dispose() {
       channel.rejectAllPending("Q driver teardown; not task cancellation or approval");
-      for (const roleId of SIX_ROLES) await desktop.stopSession({ roleId, projectRoot: root, runtime: "pi" });
+      for (const roleId of roles) await desktop.stopSession({ roleId, projectRoot: root, runtime: "pi" });
       desktop.disposeProjectDocuments();
       // Preserve isolated artifacts for diagnosis; no cleanup of customer files or product outputs.
     },

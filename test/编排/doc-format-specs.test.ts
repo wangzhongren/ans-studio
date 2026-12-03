@@ -32,6 +32,7 @@ import {
   contractSchemaText,
   loadLatestRoster,
   parseProjectModules,
+  parseProposalDecisionFields,
   parseProjectRoster,
   parseTeamPlan,
 } from "../../src/common/编排/workflow-preconditions.ts";
@@ -300,6 +301,15 @@ async function validateA2(text: string): Promise<Outcome> {
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+}
+
+const proposalDecisionIntent = () => setFrontmatterField(specOf("project-intent/v1").example!, "requiredDecisionFields", ["layout"]);
+const proposalDecisionExample = () => setFrontmatterField(specOf("project-proposal/v2").example!, "decisionFields", [
+  { id: "layout", label: "Layout", required: true, options: [{ value: "compact", label: "Compact" }], defaultValue: "compact" },
+]);
+
+function validateA2DecisionFields(text: string, intent = proposalDecisionIntent()): Outcome {
+  return parseProposalDecisionFields(text, intent, { questionGroups: true });
 }
 
 function adapterA3(): Adapter {
@@ -636,7 +646,16 @@ function adapterA21(): Adapter {
 
 const ADAPTERS: Record<string, Adapter> = {
   "project-intent/v1": { validate: validateA1, positive: () => validateA1(specOf("project-intent/v1").example!), run: (field, mode) => validateA1(mutateFrontmatterText(specOf("project-intent/v1").example!, field.name, mode, field.type)) },
-  "project-proposal/v2": { validate: validateA2, positive: () => validateA2(specOf("project-proposal/v2").example!), run: (field, mode) => validateA2(mutateFrontmatterText(specOf("project-proposal/v2").example!, field.name, mode, field.type)) },
+  "project-proposal/v2": {
+    validate: validateA2,
+    positive: () => validateA2(specOf("project-proposal/v2").example!),
+    async run(field, mode) {
+      if (field.name === "decisionFields") {
+        return validateA2DecisionFields(mutateFrontmatterText(proposalDecisionExample(), field.name, mode, field.type));
+      }
+      return validateA2(mutateFrontmatterText(specOf("project-proposal/v2").example!, field.name, mode, field.type));
+    },
+  },
   "project-modules/v2": adapterA3(),
   "project-roster/v3": adapterA4(),
   "project-topology/v2": adapterA5(),
@@ -664,6 +683,7 @@ const MATRIX_SCOPE_EXEMPTIONS: Record<string, string> = {
 /** 变异矩阵豁免（必须逐项给理由；不得静默跳过）。key = id::field::mode 或 id::field::* 。 */
 const MATRIX_EXEMPTIONS: Record<string, string> = {
   "project-intent/v1::schema::delete": "分层字段：意图确认门必填、run pin 缺失不拒——由分层断言专项覆盖",
+  "project-proposal/v2::decisionFields::delete": "仅当已确认意图或提案要求定案时必填；专项验证两种条件。",
   "project-proposal/v2::intent::delete": "条件字段：confirmedIntent 存在时必填——由专项断言（删除即拒绝）覆盖",
   "project-proposal/v2::正文::delete": "正文 intent 路径包含与 frontmatter intent 同源（见 A2 分层专项断言）",
   "project-proposal/v2::正文::null": "正文为文本块，无 null/类型表达",
@@ -1298,6 +1318,16 @@ test("TM-4 overclaim guard：每个 convention 字段的违反值仍被真实校
   assert.ok(specOf("quality-report/v1").fields.some((field) => field.enforcement === "convention"));
 });
 
+test("A6 定案字段随已确认意图校验，仅在有所需定案时必填", () => {
+  const proposal = proposalDecisionExample();
+  expectAccept(validateA2DecisionFields(proposal), "提案覆盖已确认的布局定案");
+  const withoutFields = mutateFrontmatterText(proposal, "decisionFields", "delete", "数组");
+  expectAccept(validateA2DecisionFields(withoutFields, specOf("project-intent/v1").example!), "没有定案要求时可省略");
+  expectReject(validateA2DecisionFields(withoutFields), "缺少确认的定案选项", "proposal-decision-fields-invalid");
+  const invalidDefault = mutateFrontmatterText(proposal, "decisionFields[].defaultValue", "type", "string");
+  expectReject(validateA2DecisionFields(invalidDefault), "默认值不在已声明选项中", "proposal-decision-fields-invalid");
+});
+
 // ———————————————————————————— TM-5 schema 字面量扫描 ————————————————————————————
 
 const SCHEMA_WHITELIST: ReadonlyArray<{ literal: string; reason: string }> = [
@@ -1312,6 +1342,8 @@ const SCHEMA_WHITELIST: ReadonlyArray<{ literal: string; reason: string }> = [
   { literal: "ans-basis/v1", reason: "fixed 路径账本 schema（model/runtime.ts；common/编排/workflow-service.ts 写入）；应用内部状态，非项目文档格式" },
   { literal: "ans-release/v1", reason: "fixed 路径账本 schema（model/runtime.ts；common/编排/workflow-service.ts 写入）；应用内部状态，非项目文档格式" },
   { literal: "ans-workflow/v1", reason: "fixed 路径账本 schema（model/runtime.ts；common/编排/workflow-service.ts 写入）；应用内部状态，非项目文档格式" },
+  { literal: "direct-node-check/v1", reason: "直接交付的运行期语法检查审批规则标识（pipeline/orchestration/run-role.ts）；非项目文档格式" },
+  { literal: "execution-contract/v1", reason: "治理角色及状态投射的内部 profile；实际执行契约载荷使用数字 schemaVersion" },
   { literal: "ans-task-git-shell/v1", reason: "任务级 Git shell 分类器 kind（pipeline/orchestration/run-role.ts）；运行期匹配标识，非文档格式" },
   { literal: "chief-workflow/v2", reason: "应用内置 Chief workflow 资源版本（run-role.ts fixed 资源校验）；资源元数据，非项目文档格式" },
   { literal: "legacy/v1", reason: "派发/工作流矩阵 schema 枚举（model/role.ts 与角色模块 context）；运行期矩阵标识，非项目文档格式" },

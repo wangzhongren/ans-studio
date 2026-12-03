@@ -126,7 +126,7 @@ export class FixedWorkflowStageDispatch {
       const format = prepared.value.executionContract?.formatRetry;
       const original = format && store.getEvidence(ref, format.draft);
       if (format && original === undefined) {
-        await this.noteWorkflowException(view, "chief", "execution-contract-draft-unavailable", "Planner 无法核对原格式退回草案，已暂停派送。", pending.taskId);
+        await this.noteWorkflowException(view, "chief", "execution-contract-draft-unavailable", mainT("main.durableWorkflow.plannerOriginalDraftUnavailable"), pending.taskId);
         return true;
       }
       const text = [
@@ -472,7 +472,7 @@ export class FixedWorkflowStageDispatch {
     }
     if (scope.decision.option === "wait" && scope.replyRequest && isRegistered()) {
       await this.noteWorkflowException(view, chief, `${scope.replyRequest.requestId}:reply-entry`,
-        `工作流仍在等待。可在当前项目幕僚输入框输入 ${BLOCKED_SCOPE_REPLY_COMMAND}，打开独立回复卡。`, scope.origin.task.taskId);
+        mainT("main.durableWorkflow.historicalWaitReplyHint", { command: BLOCKED_SCOPE_REPLY_COMMAND }), scope.origin.task.taskId);
     }
     if (scope.decision.option === "wait" && view.evidenceAudit?.missingEvidenceDecision && this.deps.customerInput) {
       await presentBlockedScopeCard({ durable, view, chief, customer: this.deps.customerInput, isRegistered,

@@ -252,14 +252,19 @@ test("E 批任务/日志接线：preload 白名单与 main.ts 通道逐字对上
   const mainSrc = readFileSync(new URL("../../app/main.ts", import.meta.url), "utf8");
   for (const [method, channel] of [
     ["listTasks", "tasks:list"],
-    ["restoreTasks", "tasks:restore"],
     ["readRoleActivityLog", "roles:activity-log"],
-    ["terminateRoleRun", "roles:terminate"],
-    ["redispatchTask", "tasks:redispatch"],
-    ["closeTask", "tasks:close"],
   ] as const) {
     assert.ok(preloadSrc.includes(`${method}:`), `preload 暴露 ${method}`);
     assert.ok(preloadSrc.includes(`"${channel}"`), `preload 使用通道 ${channel}`);
     assert.ok(mainSrc.includes(`registerHandler("${channel}"`), `main.ts 注册 ${channel}`);
+  }
+  for (const [method, channel] of [
+    ["restoreTasks", "tasks:restore"],
+    ["terminateRoleRun", "roles:terminate"],
+    ["redispatchTask", "tasks:redispatch"],
+    ["closeTask", "tasks:close"],
+  ] as const) {
+    assert.doesNotMatch(preloadSrc, new RegExp(method + ":"));
+    assert.ok(!preloadSrc.includes(channel) && !mainSrc.includes(channel), "旧任务写入口应退役：" + channel);
   }
 });

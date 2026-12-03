@@ -273,7 +273,7 @@ export function durableInstanceView(projection: DurableProjection): DesktopDurab
     stepName,
     attempt,
     waiting: waitingFor,
-    blockedReason: projection.retiredLegacyPathA ? ["旧路径 A 仅供历史核对。", blockedReason].filter(Boolean).join("\n")
+    blockedReason: projection.retiredLegacyPathA ? [mainT("main.durableWorkflow.retiredPathAArchiveOnly"), blockedReason].filter(Boolean).join("\n")
       : evidenceAuditBlockerSummary(projection) ?? workspacePreparationSummary(projection) ?? blockedReason,
     ...(projection.executionContract ? { executionContractState: projection.executionContract.state } : {}),
     ...(projection.retiredLegacyPathA ? { retiredLegacyPathA: true } : {}),
@@ -664,7 +664,7 @@ export class DesktopDurableWorkflow {
         return durableFailure("workflow-evidence-handback-readonly", roleText.pathA.evidenceHandbackWriteForbidden);
       }
       if (delivery.intent.key.startsWith(BLOCKED_SCOPE_REPLY_MODEL_PREFIX)) {
-        return durableFailure("workflow-blocked-reply-readonly", "当前回合只接收卡点回复，请按原正式入口申请所需授权。");
+        return durableFailure("workflow-blocked-reply-readonly", mainT("main.durableWorkflow.recoveryReplyOnly"));
       }
       const store = await this.store();
       const projection = await this.lookup(delivery.ref);
@@ -681,9 +681,9 @@ export class DesktopDurableWorkflow {
         && item.stepId === delivery.intent.stepId && item.attempt === delivery.intent.attempt && item.state === "pending");
       if (projection.executionContract && pending?.workItemId) {
         if (!worker || !scoped || scoped.workflowId !== projection.ref.instanceId || scoped.taskId !== task?.taskId || !await worker.isCurrent()) {
-          return durableFailure("execution-contract-worktree-stale", "当前工作角色缺少已验证的原隔离工作树，不修改文件或 Git。");
+          return durableFailure("execution-contract-worktree-stale", mainT("main.durableWorkflow.verifiedWorktreeRequired"));
         }
-      } else if (worker) return durableFailure("execution-contract-worktree-stale", "隔离工作工单已经退役。");
+      } else if (worker) return durableFailure("execution-contract-worktree-stale", mainT("main.durableWorkflow.retiredWorktreeOrder"));
       const preparation = current && (projection.action === "confirm-intent" && !task && session.roleId === "chief" ||
         projection.action === "team-baseline" && task?.stage === "A9" && session.roleId === "convener");
       const allowed = projection.schema === 2 && projection.pendingTasks !== undefined

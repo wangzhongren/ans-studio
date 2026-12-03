@@ -1,3 +1,4 @@
+import { mainT } from "./i18n.ts";
 import { link, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import type { DirectFileChange } from "../../src/model/direct-delivery.ts";
@@ -22,11 +23,11 @@ type Operation = { id: string; approval: string; changes: readonly DirectFileCha
 const sameInode = (a: FileBytes, b: FileBytes): boolean => a.info.dev === b.info.dev && a.info.ino === b.info.ino;
 
 function requireCurrent(input: PublishInput): void {
-  requireFileCondition(input.current(), "delivery-publish-approval-drift", "交付权限已变化，已记录的文件需从原批准继续核对。");
+  requireFileCondition(input.current(), "delivery-publish-approval-drift", mainT("main.directDelivery.publishApprovalChanged"));
 }
 
 function noDrift(condition: unknown, file: string): asserts condition {
-  requireFileCondition(condition, "delivery-publish-file-conflict", `原项目文件已有改动或路径冲突：${file}。请核对原项目后重新决定。`);
+  requireFileCondition(condition, "delivery-publish-file-conflict", mainT("main.directDelivery.publishConflict", { path: file }));
 }
 
 function namesFor(staging: string, change: DirectFileChange): { backup: string; pending: string } {
@@ -70,7 +71,7 @@ async function applyChange(input: PublishInput, staging: string, change: DirectF
   }
   if (change.after !== null) {
     const bytes = await input.readAfter(change.path);
-    requireFileCondition(fileDigest(bytes) === change.after, "delivery-publish-candidate-drift", `已验收的候选原件发生变化：${change.path}`);
+    requireFileCondition(fileDigest(bytes) === change.after, "delivery-publish-candidate-drift", mainT("main.directDelivery.publishCandidateChanged", { path: change.path }));
     const mode = (state.original ?? state.current)?.info.mode;
     await writePrivate(pending, bytes, mode === undefined ? 0o600 : mode & 0o777);
   }
@@ -115,20 +116,20 @@ export async function publishDirectFiles(input: PublishInput): Promise<Publicati
   const activeFile = path.join(journal, "active.json");
   const saved = await readJson<PublicationReceipt>(receiptFile);
   if (saved) {
-    requireFileCondition(stable(saved) === stable(receipt), "delivery-receipt-drift", "已交付回执与当前批准不一致。");
+    requireFileCondition(stable(saved) === stable(receipt), "delivery-receipt-drift", mainT("main.directDelivery.publishReceiptMismatch"));
     await clearActiveClaim(activeFile, operation);
     return saved;
   }
   const claim = await readJson<Operation>(activeFile);
-  requireFileCondition(!claim || stable(claim) === stable(operation), "delivery-publish-other-active", "项目有另一项尚未结清的文件交付，须先核对原交付。");
+  requireFileCondition(!claim || stable(claim) === stable(operation), "delivery-publish-other-active", mainT("main.directDelivery.publishOtherActive"));
   const prior = await readJson<Operation>(journalFile);
-  requireFileCondition(!prior || stable(prior) === stable(operation), "delivery-publish-intent-drift", "已登记的文件写入与批准不一致。");
+  requireFileCondition(!prior || stable(prior) === stable(operation), "delivery-publish-intent-drift", mainT("main.directDelivery.publishIntentMismatch"));
   const staging = (await checkedDirectory(journal, [id.slice(0, 24)], true))!;
   for (const change of input.changes) {
     await inspectChange(input.projectRoot, staging, change, !!claim && !!prior);
     if (change.after !== null) {
       requireFileCondition(fileDigest(await input.readAfter(change.path)) === change.after,
-        "delivery-publish-candidate-drift", `已验收的候选原件发生变化：${change.path}`);
+        "delivery-publish-candidate-drift", mainT("main.directDelivery.publishCandidateChanged", { path: change.path }));
     }
   }
   requireCurrent(input);

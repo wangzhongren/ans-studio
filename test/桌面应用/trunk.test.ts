@@ -429,48 +429,24 @@ test("Interface trunk：state 单一载荷、list、升级预览→同一 previe
 
 // ———————————————— 3. 接线源码钉（main.ts / preload.cjs） ————————————————
 
-test("接线源码钉：main.ts 注册冻结 IPC 集；无 submit/refactor:request/stable-write:request；preload 白名单", () => {
+test("桌面历史 Git 管理入口不暴露 IPC，直交付决定使用当前主窗口", () => {
   const main = read("app/main.ts");
-  for (const channel of [
-    "version-change:list",
-    "version-change:present",
-    "stable-write:list",
-    "refactor:list",
-    "doc-freeze:list",
-    "trunk:list",
-    "trunk:upgrade-request",
-    "trunk:upgrade-confirm",
-    "trunk:refreeze-request",
-    "trunk:abandon-upgrade",
-    "trunk:recover-request",
-    "trunk:state",
-  ]) {
-    assert.equal(main.includes(channel), true, `main.ts 应注册/推送 ${channel}`);
-  }
-  for (const forbidden of ["version-change:submit", "refactor:request", "stable-write:request"]) {
-    assert.equal(main.includes(`registerHandler("${forbidden}"`), false, `main.ts 不得注册 ${forbidden}`);
-    assert.equal(main.includes(`registerHandler('${forbidden}'`), false, `main.ts 不得注册 ${forbidden}`);
-  }
-  // 客户批准/拒绝只经既有 operator-response；trunk:upgrade-confirm 仅紧急/恢复二次确认。
-  assert.equal(main.includes('"session:operator-response"'), true);
   const preload = read("app/preload.cjs");
-  for (const method of [
-    "listVersionChanges",
-    "presentVersionChange",
-    "listStableWrites",
-    "listRefactorRequests",
-    "listDocFreezes",
-    "listTrunks",
-    "requestTrunkUpgrade",
-    "confirmTrunkUpgrade",
-    "requestTrunkRefreeze",
-    "abandonTrunkUpgrade",
-    "requestTrunkRecover",
-    "onTrunkState",
+  for (const channel of [
+    "version-change:list", "version-change:present", "version-change:submit", "stable-write:list", "stable-write:request",
+    "refactor:list", "refactor:request", "doc-freeze:list", "trunk:list", "trunk:upgrade-request", "trunk:upgrade-confirm",
+    "trunk:refreeze-request", "trunk:abandon-upgrade", "trunk:recover-request", "trunk:state",
   ]) {
-    assert.equal(preload.includes(`${method}:`), true, `preload 应暴露 ${method}`);
+    assert.ok(!main.includes(channel) && !preload.includes(channel), "旧通道应退役：" + channel);
   }
-  assert.equal(preload.includes('invoke("version-change:submit"'), false);
-  assert.equal(preload.includes('invoke("refactor:request"'), false);
-  assert.equal(preload.includes('invoke("stable-write:request"'), false);
+  for (const method of [
+    "listVersionChanges", "presentVersionChange", "listStableWrites", "listRefactorRequests", "listDocFreezes", "listTrunks",
+    "requestTrunkUpgrade", "confirmTrunkUpgrade", "requestTrunkRefreeze", "abandonTrunkUpgrade", "requestTrunkRecover", "onTrunkState",
+  ]) {
+    assert.ok(!preload.includes(method + ":"), "旧方法应退役：" + method);
+  }
+  assert.match(main, /"session:operator-response", \(event, input\) => isCurrentMainFrame\(event\)/);
+  assert.match(main, /"directDeliveryStart", "directDeliveryRead", "directDeliveryRetry", "directDeliveryDecide"/);
+  assert.match(main, /desktop\[channel\]\(input, \(\) => isCurrentMainFrame\(event\)\)/);
+  assert.match(preload, /directDeliveryDecide: input => ipcRenderer\.invoke\("ans:directDeliveryDecide", input\)/);
 });

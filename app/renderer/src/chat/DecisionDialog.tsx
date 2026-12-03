@@ -51,21 +51,6 @@ function optionLabel(option: DecisionOptionView): string {
   return `${option.label}${option.recommended ? " ★" : ""}`;
 }
 
-const REPLY_COPY = {
-  "zh-CN": { label: "直接回复", submit: "提交回复", clear: "清除选择", invalid: "请输入 1–4000 字的回复。可换行，请移除无效控制字符。" },
-  "en-US": { label: "Reply directly", submit: "Submit reply", clear: "Clear selection", invalid: "Enter a reply of 1–4000 characters. Line breaks are allowed. Remove any unsupported control characters." },
-};
-
-const CORRECTION_COPY = {
-  "zh-CN": { label: "纠正要求", invalid: "请填写条目序号、AC-数字编号、完整纠正条款（最多 256 字）和退回原因（最多 1024 字）。" },
-  "en-US": { label: "Correction", invalid: "Enter the row number, AC-number ID, complete correction clause (up to 256 characters) and return reason (up to 1024 characters)." },
-};
-
-const CONTRACT_REPLY_COPY = {
-  "zh-CN": { label: "修改意见（可选）", submit: "附意见退回", invalid: REPLY_COPY["zh-CN"].invalid, clear: REPLY_COPY["zh-CN"].clear },
-  "en-US": { label: "Revision feedback (optional)", submit: "Return with feedback", invalid: REPLY_COPY["en-US"].invalid, clear: REPLY_COPY["en-US"].clear },
-};
-
 function ChoiceOption({ option, name, checked, onChange, multiple = false, required = false, disabled = false }: {
   option: DecisionOptionView;
   name: string;
@@ -181,8 +166,16 @@ export function DecisionDialog() {
   const proposal = view.proposalQuestions;
   const freeReply = view.freeReply && proposal === undefined;
   const correctionReply = freeReply ? view.correctionReply : undefined;
-  const replyCopy = view.executionContract ? CONTRACT_REPLY_COPY[locale] : REPLY_COPY[locale];
-  const correctionCopy = CORRECTION_COPY[locale];
+  const replyCopy = {
+    label: t(view.executionContract ? "ui.decisionDialog.contractRevisionNote" : "ui.decisionDialog.directReply"),
+    submit: t(view.executionContract ? "ui.decisionDialog.contractRevisionSubmit" : "ui.decisionDialog.directReplySubmit"),
+    clear: t("ui.decisionDialog.clearSelection"),
+    invalid: t("ui.decisionDialog.directReplyInvalid"),
+  };
+  const correctionCopy = {
+    label: t("ui.decisionDialog.correction"),
+    invalid: t("ui.decisionDialog.correctionInvalid"),
+  };
   const replyText = replyDraft?.id === activeId ? replyDraft.text : "";
   const replyDecision = freeReply ? (correctionReply ? documentRevisionCorrectionPayload : blockedScopeReplyPayload)(replyText, selected) : null;
   const replyInvalid = replyText !== "" && replyDecision === null;

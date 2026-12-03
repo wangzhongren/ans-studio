@@ -662,9 +662,10 @@ test("D1-7 writeGuard 注入：接 (a) 装配路径硬拒裸 Git 写（不咨询
     }
     // 源码断言：run-role 的两条接 (a) 装配路径都注入 writeGuard；只读档不注入；受保护状态传 deny-non-readonly。
     const runRole = fs.readFileSync(path.join(process.cwd(), "src/pipeline/orchestration/run-role.ts"), "utf8");
-    const operatorStart = runRole.indexOf("assembleOperatorShellGate({");
+    const operatorStart = runRole.indexOf("shellGate = await assembleOperatorShellGate({ project: input.project");
     assert.ok(operatorStart > 0);
-    assert.match(runRole.slice(operatorStart, operatorStart + 900), /writeGuard: shellWriteGuard/, "审批档装配必须注入 writeGuard");
+    assert.match(runRole.slice(operatorStart, operatorStart + 1400), /writeGuard:.*host\?\.kind === "deny" \? host : shellWriteGuard\(req\)/s,
+      "审批档装配必须保留宿主拒绝和项目 writeGuard");
     const projectStart = runRole.indexOf("assembleProjectShellGate({");
     assert.ok(projectStart > 0);
     assert.match(runRole.slice(projectStart, projectStart + 1800), /writeGuard: shellWriteGuard/, "项目链装配必须注入 writeGuard");

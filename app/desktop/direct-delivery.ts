@@ -1,3 +1,4 @@
+import { mainT } from "./i18n.ts";
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
@@ -43,7 +44,7 @@ const roleIds = { planning: 'chief', assignment: 'convener', verification: 'veri
 const maxRevisions = 3;
 const maxWorkers = 4;
 const roleTimeoutMs = 10 * 60 * 1000;
-const message = (error: unknown) => error instanceof Error ? error.message.slice(0, 6000) : '应用未能结算本工单。';
+const message = (error: unknown) => error instanceof Error ? error.message.slice(0, 6000) : mainT("main.directDelivery.workOrderUnsettled");
 const failure = (code: string, detail: string) => ({ ok: false as const, code, message: detail });
 const success = <T>(value: T) => ({ ok: true as const, value });
 
@@ -53,9 +54,9 @@ function unwrap<T>(result: DurableResult<T>): T {
 }
 
 function workspace(root: string) {
-  if (!path.isAbsolute(root)) throw new Error('请选择项目目录。');
+  if (!path.isAbsolute(root)) throw new Error(mainT("main.directDelivery.selectProjectDirectory"));
   const selected = lstatSync(root);
-  if (!selected.isDirectory() || selected.isSymbolicLink()) throw new Error('项目必须指向真实目录。');
+  if (!selected.isDirectory() || selected.isSymbolicLink()) throw new Error(mainT("main.directDelivery.invalidProjectDirectory"));
   const canonical = realpathSync(root);
   const stat = lstatSync(canonical);
   return { root: canonical, identity: receiptDigest([canonical, stat.dev, stat.ino, stat.birthtimeMs]) };
@@ -64,7 +65,7 @@ function workspace(root: string) {
 function identityFor(root: string, ports?: DirectDeliveryProjectPorts) {
   const selected = workspace(root);
   if (ports && (ports.isCurrent?.() === false || workspace(ports.project.projectRoot).identity !== selected.identity))
-    throw new Error('项目已切换，请在原项目中继续。');
+    throw new Error(mainT("main.directDelivery.projectSwitched"));
   return selected;
 }
 
@@ -73,11 +74,11 @@ function jobPending(job: DirectJob): boolean {
 }
 
 function assignment(value: DirectDelivery, items: readonly string[], instructions?: string, testPaths?: string[]): void {
-  if (!items.length || !value.integrated) throw new Error('没有实际可派的工作项。');
+  if (!items.length || !value.integrated) throw new Error(mainT("main.directDelivery.noAssignableWork"));
   const evidenceOnly = testPaths !== undefined;
   const revisionInstructions = value.revisionId && value.jobs.findLast(job =>
     job.kind === 'baseline' && !job.changeId && job.revisionId === value.revisionId)?.instructions;
-  enqueue(value, 'assignment', '执行', evidenceOnly ? '组织原属主补证' : '组织获批工作项',
+  enqueue(value, 'assignment', '执行', evidenceOnly ? mainT("main.directDelivery.assignEvidenceRepair") : mainT("main.directDelivery.assignApprovedWork"),
     { itemIds: [...items], baseId: value.integrated.snapshot.id, evidenceOnly, testPaths,
       instructions: instructions || (!evidenceOnly && revisionInstructions) || undefined });
 }
@@ -115,12 +116,12 @@ function planningQuestion(value: DirectDelivery, job: DirectJob): DirectApproval
   const hasRecovery = job.recoveredPlan !== true;
   return {
     id: receiptDigest([value.id, job.id, 'plan-format', job.attempt, hasRecovery]), kind: 'issue', jobId: job.id,
-    summary: hasRecovery ? '执行契约格式仍有错误。可从原工单带着草案和字段清单再修订一轮。'
-      : '额外修订已用完，执行契约仍未通过格式校验。可以结束并保留记录，也可补充说明后重新规划。',
+    summary: hasRecovery ? mainT("main.directDelivery.contractFormatRetry")
+      : mainT("main.directDelivery.contractFormatExhausted"),
     details: job.detail,
     options: [
-      ...hasRecovery ? [{ id: 'repair-plan', label: '带原草案继续修订' }] : [],
-      { id: 'cancel', label: '结束并保留记录' },
+      ...hasRecovery ? [{ id: 'repair-plan', label: mainT("main.directDelivery.reviseOriginalDraft") }] : [],
+      { id: 'cancel', label: mainT("main.directDelivery.closeAndKeepRecord") },
     ],
     recommendedOption: hasRecovery ? 'repair-plan' : untouchedPlanning(value) ? 'cancel' : undefined,
   };
@@ -130,9 +131,9 @@ function question(value: DirectDelivery, job: DirectJob): DirectApproval {
   if (planningFormatExhausted(job)) return planningQuestion(value, job);
   const delivery = job.kind === 'delivery';
   return { id: receiptDigest([value.id, job.id, 'recovery', job.attempt, job.failures?.length]), kind: 'issue', jobId: job.id,
-    summary: delivery ? '文件写回需要核对，请处理报告中的冲突后从此工单继续。' : '这项工单需要处置。', details: job.detail,
-    options: [{ id: 'retry', label: delivery ? '核对后继续写回' : '从原工单重试' },
-      ...delivery ? [] : [{ id: 'revise', label: '返回规划调整契约', requiresDetail: true }, { id: 'cancel', label: '结束交付' }]],
+    summary: delivery ? mainT("main.directDelivery.writebackNeedsReview") : mainT("main.directDelivery.workOrderAttention"), details: job.detail,
+    options: [{ id: 'retry', label: delivery ? mainT("main.directDelivery.continueWriteback") : mainT("main.directDelivery.retryOriginalWorkOrder") },
+      ...delivery ? [] : [{ id: 'revise', label: mainT("main.directDelivery.returnToPlanning"), requiresDetail: true }, { id: 'cancel', label: mainT("main.directDelivery.endDelivery") }]],
     ...delivery ? {} : { recommendedOption: (job.failures?.length === 1 && (!job.sent || !!job.response)) ? 'retry' : undefined },
   };
 }
@@ -176,12 +177,12 @@ function verificationQuestion(value: DirectDelivery, job: DirectJob): DirectAppr
   const ids = rows.map(row => row.id);
   const canRepair = repairEvidence(value, ids).itemIds.length > 0;
   return { id: receiptDigest([value.id, job.id, value.verification]), kind: 'issue', jobId: job.id,
-    summary: defects ? '独立验收发现缺陷。' : '独立验收有证据缺项，请选择如何继续。',
+    summary: defects ? mainT("main.directDelivery.independentVerificationDefects") : mainT("main.directDelivery.independentVerificationMissingEvidence"),
     details: rows.map(row => `${row.id} · ${row.detail}`).join('\n'),
     options: [
-      ...canRepair ? [{ id: 'repair', label: defects ? '原属主返工' : '请原属主补证' }] : [],
-      ...defects ? [] : [{ id: 'accept-missing', label: '接受这些未验证项' }],
-      { id: 'revise', label: '返回规划调整契约', requiresDetail: true }, { id: 'cancel', label: '结束交付' },
+      ...canRepair ? [{ id: 'repair', label: defects ? mainT("main.directDelivery.originalOwnerRework") : mainT("main.directDelivery.originalOwnerEvidence") }] : [],
+      ...defects ? [] : [{ id: 'accept-missing', label: mainT("main.directDelivery.acceptUnverified") }],
+      { id: 'revise', label: mainT("main.directDelivery.returnToPlanning"), requiresDetail: true }, { id: 'cancel', label: mainT("main.directDelivery.endDelivery") },
     ], recommendedOption: canRepair && value.jobs.filter(row => row.kind === 'verification').length === 1 ? 'repair' : undefined,
   };
 }
@@ -190,12 +191,12 @@ function publicationCard(value: DirectDelivery, verificationId: string): void {
   const draft = value.publication!;
   const accepted = value.acceptedMissing;
   value.approval = { id: receiptDigest([value.id, verificationId, draft.digest]), kind: 'delivery', recommendedOption: 'approve',
-    jobId: verificationId, summary: '验收已结算。批准后应用将写回下列候选文件。',
-    details: [value.verification!.summary, ...value.verification!.rows.map(row => `${row.id} · ${row.status === 'pass' ? '已通过' : '未验证'} · ${row.detail}`),
-      ...accepted ? ['已明确接受未验证项 ' + accepted.ids.join('、')] : [],
-      '验收候选 ' + draft.snapshot.candidateId, '交付摘要 ' + draft.digest, ...draft.snapshot.changes.map(change => change.path)].join('\n'),
-    options: [{ id: 'approve', label: '批准写回并送达' }, { id: 'repair', label: '退回执行处理', requiresDetail: true },
-      { id: 'cancel', label: '结束交付' }],
+    jobId: verificationId, summary: mainT("main.directDelivery.verificationSettled"),
+    details: [value.verification!.summary, ...value.verification!.rows.map(row => `${row.id} · ${row.status === 'pass' ? mainT("main.directDelivery.verificationPassed") : mainT("main.directDelivery.verificationUnverified")} · ${row.detail}`),
+      ...accepted ? [mainT("main.directDelivery.acceptedUnverifiedPrefix") + accepted.ids.join('、')] : [],
+      mainT("main.directDelivery.verificationCandidatePrefix") + draft.snapshot.candidateId, mainT("main.directDelivery.deliveryDigestPrefix") + draft.digest, ...draft.snapshot.changes.map(change => change.path)].join('\n'),
+    options: [{ id: 'approve', label: mainT("main.directDelivery.approveWriteback") }, { id: 'repair', label: mainT("main.directDelivery.returnToExecution"), requiresDetail: true },
+      { id: 'cancel', label: mainT("main.directDelivery.endDelivery") }],
   };
 }
 
@@ -236,12 +237,12 @@ export class DesktopDirectDelivery {
     try {
       const { root, identity } = identityFor(input.projectRoot, ports);
       if (!isAddress(input.requestId) || !input.requirement.trim() || input.requirement.length > 32_000)
-        throw new Error('请填写有效项目需求（不超过 32000 字）。');
+        throw new Error(mainT("main.directDelivery.invalidRequirement"));
       const images = input.images;
       if (images && (images.length > 8 || images.reduce((total, image) => total + image.data.length, 0) > 32 * 1024 * 1024
         || images.some(image => image.type !== 'image' || !/^image\/(?:png|jpeg|webp|gif)$/.test(image.mimeType)
         || typeof image.data !== 'string' || image.data.length > 8 * 1024 * 1024 || !/^[\w+/]+={0,2}$/.test(image.data))))
-        throw new Error('需求附件格式无效或超过大小上限。');
+        throw new Error(mainT("main.directDelivery.invalidRequirementAttachments"));
       const value = this.#service.start(root, identity, input.runtime, { id: input.requestId, text: input.requirement,
         ...(images?.length ? { images: [...images] } : {}) });
       if (!value.closed) this.#kick(root, ports);
@@ -253,7 +254,7 @@ export class DesktopDirectDelivery {
     try {
       const { root, identity } = identityFor(projectRoot, ports);
       const value = this.#service.latest(root);
-      if (value && value.identity !== identity) return failure('delivery-project-changed', '原项目路径已指向另一个目录。');
+      if (value && value.identity !== identity) return failure('delivery-project-changed', mainT("main.directDelivery.originalProjectRedirected"));
       const running = this.#pumps.get(root);
       const reviewing = this.#reviewPumps.get(root);
       if (value && !value.closed && ports && (!running || running.ports.isCurrent?.() === false
@@ -270,7 +271,7 @@ export class DesktopDirectDelivery {
     try {
       const { root, identity } = identityFor(projectRoot, ports);
       const value = this.#service.current(root);
-      if (!value || value.identity !== identity || value.approval?.jobId !== jobId) throw new Error('原工单已变更。');
+      if (!value || value.identity !== identity || value.approval?.jobId !== jobId) throw new Error(mainT("main.directDelivery.originalWorkOrderChanged"));
       return this.decide(root, value.id, value.approval.id, 'retry', '', ports);
     } catch (error) { return failure('delivery-retry-rejected', message(error)); }
   }
@@ -280,9 +281,9 @@ export class DesktopDirectDelivery {
     try {
       const { root, identity } = identityFor(projectRoot, ports);
       const value = this.#service.latest(root);
-      if (!value || value.id !== deliveryId || value.identity !== identity) throw new Error('该请求与当前交付不一致。');
+      if (!value || value.id !== deliveryId || value.identity !== identity) throw new Error(mainT("main.directDelivery.deliveryRequestMismatch"));
       const note = detail?.trim() ?? '';
-      if (note.length > 6000) throw new Error('说明不能超过 6000 字。');
+      if (note.length > 6000) throw new Error(mainT("main.directDelivery.noteLengthLimit"));
       const decided = this.#decision(value, approvalId, option, note, 'customer');
       if (!decided.closed) this.#kick(root, ports);
       return success(this.#view(decided));
@@ -294,7 +295,7 @@ export class DesktopDirectDelivery {
       const job = current.jobs.find(row => row.id === approval.jobId);
       if (approval.kind === 'issue' && job && planningFormatExhausted(job) && (option === 'repair-plan' || option === 'reply')) {
         if (job.recoveredPlan) {
-          if (option !== 'reply') throw new Error('原工单的一次额外格式修订已经用完。');
+          if (option !== 'reply') throw new Error(mainT("main.directDelivery.formatRevisionAlreadyUsed"));
           reviseApprovedContract(current, detail);
           return;
         }
@@ -307,8 +308,8 @@ export class DesktopDirectDelivery {
         return;
       }
       if (job?.kind === 'delivery') {
-        if (option !== 'reply') throw new Error('写回已经开始，请返回原写回工单继续。');
-        job.detail = [job.detail, '客户说明：' + detail].filter(Boolean).join('\n');
+        if (option !== 'reply') throw new Error(mainT("main.directDelivery.writebackStarted"));
+        job.detail = [job.detail, mainT("main.directDelivery.customerNotePrefix") + detail].filter(Boolean).join('\n');
         (job.failures ??= []).push({ attempt: job.attempt, detail: job.detail, at: new Date().toISOString() });
         current.approval = question(current, job);
         return;
@@ -328,7 +329,7 @@ export class DesktopDirectDelivery {
       if (option === 'accept-missing' && current.verification && current.publication && job?.kind === 'verification'
         && current.verification.rows.every(row => row.status !== 'defect')) {
         const ids = current.verification.rows.filter(row => row.status === 'missing').map(row => row.id);
-        if (!ids.length) throw new Error('没有待处理的证据缺项。');
+        if (!ids.length) throw new Error(mainT("main.directDelivery.noMissingEvidence"));
         current.acceptedMissing = { candidate: current.verification.candidate, approvalId, ids };
         current.publication.reportDigest = receiptDigest([current.verification, current.acceptedMissing]);
         current.publication.digest = directFileDeliveryDigest(current.id, current.contract!.digest, current.publication.reportDigest, current.publication.snapshot);
@@ -341,14 +342,14 @@ export class DesktopDirectDelivery {
         const fallback = current.publication?.snapshot.changes.flatMap(change =>
           [...current.contract!.value.workItems].reverse().find(item => coversFile(change.path, item.paths))?.id ?? []) ?? [];
         const itemIds = ids.length ? ids : [...new Set(fallback)].slice(0, 1);
-        if (!itemIds.length) throw new Error('没有已批准的文件属主，请提交契约修订。');
+        if (!itemIds.length) throw new Error(mainT("main.directDelivery.noApprovedOwner"));
         assignment(current, testPaths ? itemIds : itemIds.slice(0, 1), detail || approval.details, testPaths);
         delete current.verification;
         delete current.publication;
         delete current.acceptedMissing;
         return;
       }
-      throw new Error('这些记录不足以执行该决定。');
+      throw new Error(mainT("main.directDelivery.decisionInsufficientRecords"));
     });
   }
 
@@ -401,7 +402,7 @@ export class DesktopDirectDelivery {
           delete job.turnId;
           continue;
         }
-        if (job.sent && !job.response) this.#attention(job, '上次请求可能已发给模型，应用没有收到可核对的回交。核对后可在原工单重试。');
+        if (job.sent && !job.response) this.#attention(job, mainT("main.directDelivery.handbackInterrupted"));
         else job.status = 'queued';
       }
     });
@@ -471,10 +472,10 @@ export class DesktopDirectDelivery {
   }
 
   #modify(context: JobContext, apply: (value: DirectDelivery, job: DirectJob) => void): DirectDelivery {
-    if (!this.#current(context)) throw new Error('项目或工单已切换。');
+    if (!this.#current(context)) throw new Error(mainT("main.directDelivery.workOrderChanged"));
     return this.#service.modify(context.value, current => {
       const job = current.jobs.find(row => row.id === context.job.id && row.lease === context.job.lease && row.status === 'active');
-      if (!job) throw new Error('工单已经变更。');
+      if (!job) throw new Error(mainT("main.directDelivery.workOrderNoLongerCurrent"));
       apply(current, job);
     });
   }
@@ -601,10 +602,10 @@ export class DesktopDirectDelivery {
     const text = await this.#role(context, roleIds.planning, prompt, { images });
     const draft = readPlan(text, (file, use) => directContractPathAllowed(value.projectRoot, file, use), shell);
     preservePlanRequirements(draft.contract, job.failedPlans ?? []);
-    this.#done(context, '执行契约已回交，等待开工决定。', (current, job) => {
+    this.#done(context, mainT("main.directDelivery.contractHandback"), (current, job) => {
       if (roster) current.approvedRoleRoster ??= roster;
       recordDeliveryActivity(current, 'planning-completed', job.id);
-      if (settlePlanningContract(current, draft, job.id)) job.detail = '执行契约已回交，沿用本项目获批角色和写域。';
+      if (settlePlanningContract(current, draft, job.id)) job.detail = mainT("main.directDelivery.contractReusesRoles");
     });
   }
 
@@ -612,19 +613,19 @@ export class DesktopDirectDelivery {
     const { value, job, ports } = context;
     const change = value.change;
     if (!change || change.id !== job.changeId || change.status !== 'reviewing')
-      throw new Error('待辨别的工单消息已经变化。');
+      throw new Error(mainT("main.directDelivery.pendingWorkMessageChanged"));
     const shell = !!ports.shellOperatorChannel;
     const response = await this.#role(context, roleIds.planning, changeReviewPrompt(value, change, shell),
       { images: [...(change.context ?? []), change.input].flatMap(input => input.images ?? []) });
     const review = readChangeReview(response, (file, use) => directContractPathAllowed(value.projectRoot, file, use), shell);
-    this.#done(context, '规划已回交本次执行中的消息。', (current, row) => settleChangeReview(current, row, review));
+    this.#done(context, mainT("main.directDelivery.workMessageReviewed"), (current, row) => settleChangeReview(current, row, review));
   }
 
   async #applyChange(context: JobContext): Promise<void> {
     const { value, job } = context;
     const change = value.change;
     if (!change?.proposal || change.id !== job.changeId || change.status !== 'applying')
-      throw new Error('已确认的工单变更已经变化。');
+      throw new Error(mainT("main.directDelivery.confirmedWorkChangeChanged"));
     const project = { projectRoot: value.projectRoot, deliveryId: value.id };
     const base = value.base ?? unwrap(await this.#files.prepareBaseline({ ...project, operationId: job.id + '-base' },
       () => this.#current(context)));
@@ -635,37 +636,37 @@ export class DesktopDirectDelivery {
       ...[...(change.context ?? []), change.input].map(input => input.text),
       change.proposal.summary,
     ].join('\n');
-    this.#done(context, '已从原工单恢复可核对的回交。', (current, row) => {
+    this.#done(context, mainT("main.directDelivery.recoveredHandback"), (current, row) => {
       completeChangeApply(current, row, { base, snapshot: carried.snapshot, sourceJobIds: carried.taskIds, itemIds: carried.itemIds });
-      enqueue(current, 'baseline', '执行', '核对修订后的角色权限和候选', { instructions });
+      enqueue(current, 'baseline', '执行', mainT("main.directDelivery.reviewRevisedRolesAndCandidate"), { instructions });
     });
   }
 
   async #baseline(context: JobContext): Promise<void> {
     const { value, job, signal } = context;
     const contract = value.contract;
-    if (!contract) throw new Error('没有已确认的执行契约。');
-    if (deriveExecutionContract(contract.value).contractSha256 !== contract.digest) throw new Error('执行契约摘要发生变化。');
+    if (!contract) throw new Error(mainT("main.directDelivery.approvedContractMissing"));
+    if (deriveExecutionContract(contract.value).contractSha256 !== contract.digest) throw new Error(mainT("main.directDelivery.contractDigestChanged"));
     const roster = approvedRosterFrom(value);
     if (!roster || contract.roleReuse && contract.roleReuse.rosterDigest !== roleRosterDigest(roster))
-      throw new Error('项目角色的批准来源无法核对。');
+      throw new Error(mainT("main.directDelivery.roleApprovalUnverifiable"));
     await persistApprovedProjectRoles(value.projectRoot, roster, () => this.#current(context), signal);
     const recovered = value.revisionId && value.base && value.integrated;
     const base = recovered ? value.base! : unwrap(await this.#files.prepareBaseline({ projectRoot: value.projectRoot,
       deliveryId: value.id, operationId: job.id }, () => this.#current(context)));
-    this.#done(context, '角色卡、边界和项目文件基线已核对。', current => {
+    this.#done(context, mainT("main.directDelivery.projectBaselineVerified"), current => {
       current.approvedRoleRoster ??= roster;
       current.base = base;
       if (!recovered) current.integrated = { snapshot: base, itemIds: [] };
       const items = readyItems(current);
       if (items.length) assignment(current, items.map(item => item.id), job.instructions);
-      else enqueue(current, 'verification', '验收', '独立核对修订候选和自测凭据', { baseId: current.integrated!.snapshot.id });
+      else enqueue(current, 'verification', '验收', mainT("main.directDelivery.verifyRevisedCandidate"), { baseId: current.integrated!.snapshot.id });
     });
   }
 
   #item(value: DirectDelivery, id: string | undefined): DurableExecutionContractWorkItem {
     const item = value.contract?.value.workItems.find(row => row.id === id);
-    if (!item) throw new Error('工单未在获批契约中登记。');
+    if (!item) throw new Error(mainT("main.directDelivery.workOrderNotInContract"));
     return item;
   }
 
@@ -673,17 +674,17 @@ export class DesktopDirectDelivery {
     const { value, job } = context;
     const ids = job.itemIds ?? [];
     if (!value.contract || !value.integrated || job.baseId !== value.integrated.snapshot.id || !ids.length)
-      throw new Error('执行工单对应的候选已变化。');
+      throw new Error(mainT("main.directDelivery.executionCandidateChanged"));
     const tasks = ids.map(id => this.#item(value, id));
     const prompt = [job.evidenceOnly ? '你是执行，只安排原属主补证，不重复修改业务文件。' : '你是执行。在冻结的执行契约内组织下列 Worker 工作项。',
       JSON.stringify(displayContract(value.contract.value)), JSON.stringify(tasks),
       '最后一条只发 {"assignments":[{"itemId":"获批的工作项 ID","instructions":"说明任务、相互约定及真正可取得的自测证据"}]}。每项一次。不改变属主、范围或依赖，应用会根据获批文件边界派发。',
     ].join('\n');
     const report = assignmentReport(await this.#role(context, roleIds.assignment, prompt), ids);
-    this.#done(context, '执行已回交派工安排。', current => {
+    this.#done(context, mainT("main.directDelivery.assignmentHandback"), current => {
       for (const id of report.priority) {
         const item = this.#item(current, id);
-        const worker = enqueue(current, 'worker', item.roleId, (job.evidenceOnly ? '补交自测 ' : '实施并自测 ') + item.id,
+        const worker = enqueue(current, 'worker', item.roleId, (job.evidenceOnly ? mainT("main.directDelivery.selfTestRepairPrefix") : mainT("main.directDelivery.implementationPrefix")) + item.id,
           { itemId: id, baseId: job.baseId, evidenceOnly: job.evidenceOnly, testPaths: job.testPaths,
             instructions: [job.instructions, report.instructions.get(id)].filter(Boolean).join('\n') });
         recordDeliveryActivity(current, 'worker-assigned', worker.id, worker.role);
@@ -696,20 +697,20 @@ export class DesktopDirectDelivery {
       const relative = path.relative(root, input.targetPath).split(path.sep).join('/');
       if (context.job.evidenceOnly || input.signal?.aborted || !path.isAbsolute(input.targetPath) || !isAddress(input.operationId)
         || !isDigest(input.contentSha256) || !portableFilePath(relative) || !coversFile(relative, paths)) {
-        return failure('delivery-write-out-of-scope', '本工单没有这项写入授权。');
+        return failure('delivery-write-out-of-scope', mainT("main.directDelivery.writeNotAuthorized"));
       }
       try {
         this.#modify(context, (_value, job) => {
           const writes = job.writes ??= [];
           if (writes.some(write => write.id === input.operationId) || writes.length >= 2000)
-            throw new Error('工单写入操作标识已使用，或超过写入上限。');
+            throw new Error(mainT("main.directDelivery.writeOperationRejected"));
           writes.push({ id: input.operationId, path: relative, digest: input.contentSha256 });
         });
       } catch (error) { return failure('delivery-write-claim-rejected', message(error)); }
       return success({ finish: async outcome => {
         this.#modify(context, (_value, job) => {
           const claim = job.writes?.find(write => write.id === input.operationId);
-          if (!claim || (claim.outcome && claim.outcome !== outcome)) throw new Error('写入回执已经变化。');
+          if (!claim || (claim.outcome && claim.outcome !== outcome)) throw new Error(mainT("main.directDelivery.writeReceiptChanged"));
           claim.outcome = outcome;
         });
       } });
@@ -721,9 +722,9 @@ export class DesktopDirectDelivery {
     const base = value.integrated?.snapshot;
     const item = this.#item(value, job.itemId);
     const role = value.contract?.value.roles.find(role => role.id === item.roleId);
-    if (!base || base.id !== job.baseId || !role || role.id !== job.role) throw new Error('Worker 工单与当前基线或文件属主不一致。');
+    if (!base || base.id !== job.baseId || !role || role.id !== job.role) throw new Error(mainT("main.directDelivery.workerBaselineOrOwnerMismatch"));
     const paths = job.evidenceOnly ? (job.testPaths ?? []).filter(file => coversFile(file, item.paths)) : item.paths;
-    if (!paths.length) throw new Error('当前工单没有缺失且可补核的自测输入。');
+    if (!paths.length) throw new Error(mainT("main.directDelivery.noSelfTestInputs"));
     const binding = unwrap(await this.#files.prepareWorker({ projectRoot: value.projectRoot, deliveryId: value.id, operationId: job.id,
       taskId: job.id, base, paths }, () => this.#current(context)));
     this.#modify(context, (_value, row) => { row.binding = binding; });
@@ -735,7 +736,7 @@ export class DesktopDirectDelivery {
       '当前工作项：' + JSON.stringify({ ...item, paths }), '验收要求：' + JSON.stringify(criteria),
       '自测命令只可对当前工单中的 JavaScript 源文件执行 node --check <文件>。按实际情况回交。最后一条只发 {"summary":"实际完成内容、检测及未完成项"}。无需 Git、提交 OID、构建脚本或其他 shell 命令。',
     ].join('\n'), { worker: { root: binding.workspaceRoot, paths: binding.paths, duty: role.duty, isCurrent: () => this.#current(context),
-      claimFileWrite: repairReport ? async () => failure('delivery-report-only', '本轮只纠正回交格式。') : this.#claimWrite(context, binding.workspaceRoot, binding.paths) },
+      claimFileWrite: repairReport ? async () => failure('delivery-report-only', mainT("main.directDelivery.reportCorrectionOnly")) : this.#claimWrite(context, binding.workspaceRoot, binding.paths) },
       onSelfTest: repairReport ? undefined : facts => { this.#modify(context, (_value, row) => {
         const tests = row.tests ??= [];
         if (row.turnId === facts.turnId && facts.roleId === job.role && coversFile(facts.inputPath, binding.paths)
@@ -744,7 +745,7 @@ export class DesktopDirectDelivery {
     });
     const summary = workerReport(text);
     const saved = this.#service.current(value.projectRoot)?.jobs.find(row => row.id === job.id && row.lease === job.lease);
-    if (!saved) throw new Error('原工单已变更。');
+    if (!saved) throw new Error(mainT("main.directDelivery.originalWorkOrderChanged"));
     const expectedWrites = job.evidenceOnly ? [] : (saved.writes ?? []).filter(write => write.outcome === 'succeeded');
     const receipt = unwrap(await this.#files.settleWorker({ binding, base, allowUnchanged: job.evidenceOnly, expectedWrites },
       () => this.#current(context)));
@@ -755,8 +756,8 @@ export class DesktopDirectDelivery {
       if (current.jobs.some(other => other.kind === 'worker' && sameRevision(other) && jobPending(other))) return;
       const workers = current.jobs.filter(other => other.kind === 'worker' && other.baseId === base.id && other.status === 'done'
         && sameRevision(other) && other.workerReceipt && !other.evidenceOnly);
-      if (row.evidenceOnly) enqueue(current, 'verification', '验收', '复核补交证据', { baseId: base.id });
-      else enqueue(current, 'integration', '执行', '核对并整合实际文件回交', { baseId: base.id, workerIds: workers.map(worker => worker.id) });
+      if (row.evidenceOnly) enqueue(current, 'verification', '验收', mainT("main.directDelivery.verifyAdditionalEvidence"), { baseId: base.id });
+      else enqueue(current, 'integration', '执行', mainT("main.directDelivery.integrateHandbacks"), { baseId: base.id, workerIds: workers.map(worker => worker.id) });
     });
   }
 
@@ -764,21 +765,21 @@ export class DesktopDirectDelivery {
     const { value, job } = context;
     const current = value.integrated;
     const workers = (job.workerIds ?? []).map(id => value.jobs.find(row => row.id === id && row.kind === 'worker' && row.workerReceipt));
-    if (!current || current.snapshot.id !== job.baseId || !workers.length || workers.some(row => !row)) throw new Error('候选整合缺少可核对的本轮工单。');
+    if (!current || current.snapshot.id !== job.baseId || !workers.length || workers.some(row => !row)) throw new Error(mainT("main.directDelivery.integrationWorkOrdersMissing"));
     const snapshot = unwrap(await this.#files.integrate({ projectRoot: value.projectRoot, deliveryId: value.id, operationId: job.id,
       base: current.snapshot, workers: workers.map(row => row!.workerReceipt!) }, () => this.#current(context)));
-    this.#done(context, '候选文件已锁定。', delivery => {
+    this.#done(context, mainT("main.directDelivery.candidateLocked"), delivery => {
       delivery.integrated = { snapshot, itemIds: [...new Set([...current.itemIds, ...workers.map(row => row!.itemId!)])] };
       const items = readyItems(delivery);
       if (items.length) assignment(delivery, items.map(item => item.id));
-      else enqueue(delivery, 'verification', '验收', '独立核对候选和自测凭据', { baseId: snapshot.id });
+      else enqueue(delivery, 'verification', '验收', mainT("main.directDelivery.verifyCandidate"), { baseId: snapshot.id });
     });
   }
 
   async #verify(context: JobContext): Promise<void> {
     const { value, job } = context;
     const candidate = value.integrated?.snapshot;
-    if (!value.base || !candidate || !value.contract || candidate.id !== job.baseId) throw new Error('独立验收的候选已变化。');
+    if (!value.base || !candidate || !value.contract || candidate.id !== job.baseId) throw new Error(mainT("main.directDelivery.verificationCandidateChanged"));
     const project = { projectRoot: value.projectRoot, deliveryId: value.id };
     const writePaths = value.contract.value.roles.flatMap(role => [...role.writePaths]);
     const preview = unwrap(await this.#files.preview({ ...project, baseline: value.base, candidate, writePaths }));
@@ -813,20 +814,20 @@ export class DesktopDirectDelivery {
       || publication.reportDigest !== receiptDigest([verification, acceptedMissing ?? null])
       || verification.rows.some(row => row.status === 'defect' || (row.status === 'missing'
         && (acceptedMissing?.candidate !== verification.candidate || !acceptedMissing.ids.includes(row.id))))) {
-      throw new Error('没有绑定当前候选、报告和证据处置的正式交付批准。');
+      throw new Error(mainT("main.directDelivery.formalDeliveryApprovalMissing"));
     }
     const receipt = unwrap(await this.#files.publish({ projectRoot: value.projectRoot, deliveryId: value.id,
       baseline: base, candidate: integrated.snapshot, writePaths: contract.value.roles.flatMap(role => [...role.writePaths]),
       snapshot: publication.snapshot, reportSha256: publication.reportDigest, contractSha256: contract.digest,
       approval: { id: signed.id, digest: publication.digest } }, () => this.#current(context)));
-    if (!this.#current(context)) throw new Error('写回回执已生成，请从原工单完成结算。');
+    if (!this.#current(context)) throw new Error(mainT("main.directDelivery.writebackReceiptGenerated"));
     this.#service.close(value, 'delivered', current => {
       const delivery = current.jobs.find(row => row.id === job.id && row.lease === job.lease && row.status === 'active');
-      if (!delivery || current.publication?.decisionId !== signed.id) throw new Error('交付批准或原工单已变化。');
+      if (!delivery || current.publication?.decisionId !== signed.id) throw new Error(mainT("main.directDelivery.deliveryApprovalChanged"));
       delivery.status = 'done';
       delete delivery.lease;
-      delivery.detail = '已核对真实项目文件和送达回执。';
-      current.receipt = { digest: receipt.id, summary: acceptedMissing ? '已送达，回执保留已接受的未验证项。' : '已送达，候选文件和验收证据已核对。', files: receipt.files };
+      delivery.detail = mainT("main.directDelivery.projectWritebackVerified");
+      current.receipt = { digest: receipt.id, summary: acceptedMissing ? mainT("main.directDelivery.deliveredWithUnverified") : mainT("main.directDelivery.deliveredVerified"), files: receipt.files };
     });
   }
 }

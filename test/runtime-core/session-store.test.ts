@@ -8,7 +8,7 @@ import { createRuntimeSessionStore, readRuntimeSessionHistory, readRuntimeDocume
   verifyClaudeNativeSessionIsolation } from "../../src/provider/runtime/session-store.ts";
 import type { RuntimeKind, RuntimeSessionRecord } from "../../src/model/runtime.ts";
 const record = (roleId: string, runtime: RuntimeKind, contextSource: RuntimeSessionRecord["contextSource"] = "fresh"): RuntimeSessionRecord => ({ version: 1, id: "ans-id", roleId, runtime, contextSource, nativeSessionId: "native-id", createdAt: "2026-10-14T00:00:00.000Z", updatedAt: "2026-10-14T00:00:00.000Z" });
-const temp = () => mkdtemp(path.join(os.tmpdir(), "ans-store-"));
+const temp = async () => mkdtemp(path.join(await realpath(os.tmpdir()), "ans-store-"));
 
 test("legacy Claude draft reader requires the exact closed delivery and paired tool rejection", async t => {
   const root = await temp();

@@ -15,7 +15,7 @@ import { storedFact } from '../../../src/service/durable-workflow/facts.ts';
 import { DurableWorkflowService } from '../../../src/service/durable-workflow/public.ts';
 import { auditReportCovers } from '../../../src/service/durable-workflow/path-a.ts';
 import { newEvidenceAuditScope, scopeGovernanceDigest } from '../../../src/service/durable-workflow/blocked-routing.ts';
-import { blockedReplyEffect, fixture, git, pinPathAV7, pinPathAV8 } from './fixture.ts';
+import { blockedReplyEffect, fixture, git, pinPathAV7, pinPathAV8, legacyPathAPresetRoot, pathAV11Source } from './fixture.ts';
 
 const current = () => true;
 function unwrap<T>(result: DurableResult<T>): T {
@@ -39,7 +39,7 @@ async function approve(
 
 test('A9 correction preserves the proved not-started operation and authorizes only one current baseline claim', async t => {
   const { project, dataDir, cleanup } = await fixture(t);
-  let service = new DurableWorkflowService(dataDir, process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const ref = await approve(service, project, 'path-a', 'preset', 'Ship the CLI.', 'Authorized baseline fixture.');
   const stepId = 'establish-team-baseline', attempt = 1, flowId = 'game', entry = 8;
@@ -74,7 +74,7 @@ test('A9 correction preserves the proved not-started operation and authorizes on
     evidence.save(value);
   } finally { evidence.close(); }
   service.close();
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   const corrected: DurableEffectIntent = { ...original, key: teamBaselineCorrectionKey(key, 'old-token', plan), expected: {
     ...expected, baselineEntry: String(entry), planSha256: plan.sha256, operationId: 'new-plan', originId: 'reopened-live-a9-turn',
     previousBaselineKey: key, previousBaselineToken: 'old-token' } };
@@ -115,7 +115,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
   'paired-handback-evidence-review-limit-customer'] as const) {
   test(`preset A12b keeps a verified ${scenario} report and gates follow-up on the chief notification`, async t => {
     const { project, dataDir, cleanup } = await fixture(t);
-    let service = new DurableWorkflowService(dataDir, process.cwd());
+    let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
     cleanup.push(() => service.close());
     const ref = await approve(service, project, 'path-a', 'preset', 'Build the game.', 'New game.');
     const branch = 'ans/task/' + ref.instanceId;
@@ -322,7 +322,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
       ledger.save(value);
     });
     ledger.close();
-    service = new DurableWorkflowService(dataDir, process.cwd());
+    service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
     const initial = service.lookup(ref)!;
     assert.equal(initial.assessmentDispositionEnabled, true);
     const audit = initial.evidenceAudit!;
@@ -392,7 +392,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
     assert.deepEqual(service.apply({ ...address, turn: 0 }), { entry: 14 });
     assert.equal(service.lookup(ref)?.blockedRouting, undefined);
     service.close();
-    service = new DurableWorkflowService(dataDir, process.cwd());
+    service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
     assert.deepEqual(service.lookup(ref)?.assessmentDisposition, disposition);
     const notified = unwrap(await service.acknowledgeAssessmentDisposition(ref, disposition.key, current));
     assert.deepEqual(unwrap(await service.acknowledgeAssessmentDisposition(ref, disposition.key, current)), notified);
@@ -499,7 +499,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
             handbackKey = unwrap(rejected).key;
             assert.deepEqual(unwrap(replay), unwrap(rejected));
             service.close();
-            service = new DurableWorkflowService(dataDir, process.cwd());
+            service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
             const restored = service.lookup(ref)?.evidenceCollectionHandback;
             assert.deepEqual(restored?.basis, order.basis);
             assert.deepEqual(restored?.parentTask, parent.task);
@@ -587,7 +587,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
               assert.equal(recovery.state, 'starting');
               assert.notEqual(recovery.executionId, ref.instanceId);
               service.close();
-              service = new DurableWorkflowService(dataDir, process.cwd());
+              service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
               const restarted = service.engineInputs().find(row => row.ref.instanceId === ref.instanceId);
               assert.equal(restarted?.executionId, recovery.executionId);
               const checkpoint = restarted?.recovery;
@@ -676,7 +676,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
                 assert.equal(unwrap(first).state, 'granted');
                 assert.equal(service.listCapabilityEvents(ref).filter(row => row.event.input.kind === 'evidence-formal-recovery-granted').length, 1);
                 service.close();
-                service = new DurableWorkflowService(dataDir, process.cwd());
+                service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
                 assert.equal(service.lookup(ref)?.evidenceFormalRecovery?.state, 'granted');
                 assert.equal(service.taskWriteScope(ref, collector.taskId, collector.roleId), undefined);
                 assert.equal(service.claimEffect(ref, { ...address, key: 'file:formal-recovery', kind: 'task-write', task: collector,
@@ -718,7 +718,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
             } else {
               unwrap(service.settleEffect(ref, { ...result, outcome: 'succeeded', result: { turnId: usedTurn } }));
               service.close();
-              service = new DurableWorkflowService(dataDir, process.cwd());
+              service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
               assert.equal(unwrap(service.claimEffect(ref, send)).execute, false);
               const wrongTurn = collectionReport('wrong-collector-turn', 'other-turn', [JSON.stringify(artifact)]);
               assert.equal((await writeReport(wrongTurn, handbackKey)).ok, false);
@@ -736,7 +736,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
           }
           if (repairingHandback) {
             service.close();
-            service = new DurableWorkflowService(dataDir, process.cwd());
+            service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
             assert.equal(service.lookup(ref)?.evidenceCollectionHandback?.reportKey, 'report:' + collectorReport.reportId);
             unwrap(await writeReport(collectorReport, handbackKey));
           }
@@ -745,7 +745,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
           const saved = unwrap(await service.recordEvidenceCollection(ref, collection, current));
           assert.deepEqual(unwrap(await service.recordEvidenceCollection(ref, collection, current)), saved);
           service.close();
-          service = new DurableWorkflowService(dataDir, process.cwd());
+          service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
           const after = service.lookup(ref)?.evidenceAudit;
           if (dispositionOnly) {
             assert.ok(after);
@@ -882,7 +882,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
                 assert.equal(service.lookup(ref)?.blockedRouting?.binding.requestId, display.binding.requestId);
                 if (!refreshed) assert.equal((await service.recordEvidenceBlocker(ref, refresh, current)).ok, false, 'a late same-turn refresh cannot retire the pending exhaustion fact');
                 service.close();
-                service = new DurableWorkflowService(dataDir, process.cwd());
+                service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
                 const execution = service.engineInputs().find(row => row.ref.instanceId === ref.instanceId)!;
                 const activity = { ...address, ref, entry: execution.recovery!.target.entry, turn: 101,
                   executionId: execution.executionId, recoveryKey: execution.recovery?.key };
@@ -928,7 +928,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
                   assert.ok(activeAudit().missing.length);
                   assert.equal(activeAudit().missingEvidenceClose, undefined);
                   service.close();
-                  service = new DurableWorkflowService(dataDir, process.cwd());
+                  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
                   assert.equal(unwrap(await service.acceptMissingEvidence(ref, input, current)).state, 'consumed');
                   const updated = activeAudit().missingEvidenceDecision!;
                   assert.notEqual(updated.requestId, card.requestId);
@@ -1183,7 +1183,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
                 assert.equal((await service.decideDocumentRevision(ref, { ...input, decision: 'approve' }, current)).ok, false);
                 assert.equal((await submit(amended + '\nUnauthorised change', fixedTurn)).ok, false);
                 service.close();
-                service = new DurableWorkflowService(dataDir, process.cwd());
+                service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
                 const execution = service.engineInputs().find(row => row.ref.instanceId === ref.instanceId)!;
                 const activity = { ref, ...address, entry: revision.origin.entry, turn: 101,
                   executionId: execution.executionId, recoveryKey: execution.recovery?.key };
@@ -1236,7 +1236,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
                 assert.equal((await service.decideDocumentRevision(ref, { ...request, decision: 'approve', authority: 'customer' }, current)).ok, false);
                 assert.equal((await submit(amended, fixedTurn)).ok, false);
                 service.close();
-                service = new DurableWorkflowService(dataDir, process.cwd());
+                service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
                 assert.deepEqual(service.lookup(ref)?.documentRevision?.correction, correction);
                 assert.equal((await service.verifyDocumentRevisionCorrection(ref, revision.id, correction.key)).ok, true);
                 const delivery = { ...retry, key: DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX + correction.key,
@@ -1336,7 +1336,7 @@ for (const scenario of ['accepted', 'missing-summary', 'wrong-command', 'unclass
 for (const routeOnly of [false, true]) test(routeOnly ? 'A11 carries only the exact consumed route predecessor into the successor registration'
   : 'A11 separates the exact approved file repair from reusable and unauthorized candidate paths', async t => {
   const { project, dataDir, cleanup } = await fixture(t);
-  let service = new DurableWorkflowService(dataDir, process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const ref = await approve(service, project, 'path-a', 'preset', 'Deliver the signed files.', 'Use the current proposal.');
   const stepId = 'implement', attempt = 1, entry = 12, flowId = 'game';
@@ -1423,7 +1423,7 @@ for (const routeOnly of [false, true]) test(routeOnly ? 'A11 carries only the ex
       ledger.save(value);
     });
   } finally { ledger.close(); }
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   const turn = (binding: DurableTaskBinding, stageAttempt: number, turnId: string) => {
     const send = unwrap(service.claimEffect(ref, { stepId, attempt: stageAttempt, kind: 'model-send', key: 'model:' + binding.taskId, task: binding,
       expected: { roleId: binding.roleId, runtime: 'claude' } }));
@@ -1473,7 +1473,7 @@ for (const routeOnly of [false, true]) test(routeOnly ? 'A11 carries only the ex
       history.saveFact(ref.instanceId, prior);
     } finally { history.close(); }
     service.close();
-    service = new DurableWorkflowService(dataDir, process.cwd());
+    service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
     const routeTurn = 'direct-approved-route-turn';
     const key = 'model:evidence-route:' + chosen.requestId;
     const routeModel = unwrap(service.claimEffect(ref, { ...address, task: parent, kind: 'model-send', key, expected: { roleId: parent.roleId, runtime: 'claude' } }));
@@ -1568,11 +1568,11 @@ test('an approved imported graph creates one planning task and branches on its a
   const project = join(directory, 'planning');
   const definitions = join(project, 'docs', 'workflows');
   await mkdir(definitions, { recursive: true });
-  const preset = await readFile(new URL('../../../docs/workflows/path-a.yaml', import.meta.url), 'utf8');
+  const preset = await pathAV11Source();
   await writeFile(join(definitions, 'new-project.yaml'), preset.replace('id: path-a', 'id: new-project')
     .replaceAll('prepare-planning', 'receive-planning').replaceAll('onFailure: blocked', 'onFailure: parked')
     .replace('  delivered:', '  parked: { terminal: blocked }\n  delivered:'));
-  let service = new DurableWorkflowService(dataDir, process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const ref = await approve(service, project, 'new-project', 'project', '开发 3D 赛车游戏', '新项目。');
   assert.equal(service.lookup(ref)?.workflowOwnedDispatch, true);
@@ -1587,7 +1587,7 @@ test('an approved imported graph creates one planning task and branches on its a
     ledger.save(value);
   });
   ledger.close();
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   const address = { stepId: 'receive-planning', attempt: 1 };
   assert.equal(service.claimEffect(ref, { ...address, kind: 'model-send', key: 'model:chief-intake:receive-planning:1',
     expected: { roleId: 'chief' } }).ok, false);
@@ -1837,7 +1837,7 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
   git(project, 'add', '.');
   git(project, '-c', 'user.name=ANS test', '-c', 'user.email=ans-test@example.invalid', 'commit', '-m', 'Approved basis');
   const oid = git(project, 'rev-parse', 'HEAD');
-  let service = new DurableWorkflowService(dataDir, process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const ref = await approve(service, project, 'path-a', 'project', 'Build a racing game.', 'New project.');
   const branch = 'ans/task/' + ref.instanceId;
@@ -1873,7 +1873,7 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
     ledger.save(value);
   });
   ledger.close();
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   const view = unwrap(await service.prepareWorkflowDispatch(ref));
   const parent = view.pendingTasks!.find(task => task.capability === 'operations-implementation')!;
   assert.deepEqual(view.implementationItems, writeSets.map(item => ({ id: item.roleId, ...item })));
@@ -2034,7 +2034,7 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
         await write(criteria.path, 'A new observation of the same signed standard drift');
         unwrap(await service.observeA11Disposition(ref, parked.key, observation, current, {}));
         service.close();
-        service = new DurableWorkflowService(dataDir, process.cwd());
+        service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
         const parkedScope = service.lookup(ref)!.blockedRouting!;
         const binding = parkedScope.replyRequest!;
         assert.deepEqual(parkedScope.decision, wait);
@@ -2100,7 +2100,7 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
           event: { ...address, key, source: { roleId: 'host', originId: ref.instanceId, parentTaskId: ref.instanceId },
             input: { kind: 'blocked-scope-decided', decision: oldWait } } }, { key, state: 'consumed' }));
         legacy.close();
-        service = new DurableWorkflowService(dataDir, process.cwd());
+        service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
         assert.equal(service.lookup(ref)?.blockedRouting?.decision, undefined);
         assert.notEqual(service.lookup(ref)?.blockedRouting?.binding.requestId, oldWait.requestId);
         assert.equal((await service.decideBlockedScopeChange(ref, oldWait, current)).ok, false);
@@ -2140,7 +2140,7 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
         assert.equal(service.lookup(ref)?.pendingTasks?.find(task => task.taskId === child.taskId)?.report, undefined);
         assert.ok(service.listFacts(ref).some(row => row.fact.key === key));
         service.close();
-        service = new DurableWorkflowService(dataDir, process.cwd());
+        service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
         assert.equal(service.lookup(ref)?.a11Disposition?.key, resumed.key);
         assert.deepEqual(unwrap(await service.decideBlockedScopeChange(ref, decision, current, preflight)), unwrap(decided[0]!));
         retestTurn = 'worker-isolated-retest';
@@ -2153,7 +2153,7 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
         const isolated = unwrap(await service.claimA11IsolatedRetestDelivery(ref, intent, current, preflight));
         assert.equal(isolated.execute, true);
         service.close();
-        service = new DurableWorkflowService(dataDir, process.cwd());
+        service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
         assert.equal(unwrap(await service.claimA11IsolatedRetestDelivery(ref, intent, current, preflight)).execute, false);
         const settle = (turnId: string) => service.settleEffect(ref, { key: intent.key, token: isolated.token,
           outcome: 'succeeded', evidence: 'Assigned original task in a freshly observed model turn', result: { turnId } });
@@ -2262,7 +2262,7 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
         assert.equal(freshScope.reply, undefined);
         assert.equal(freshScope.replyRequest, undefined);
         service.close();
-        service = new DurableWorkflowService(dataDir, process.cwd());
+        service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
         assert.deepEqual(service.lookup(ref)?.blockedRouting, freshScope);
         const history = service.listCapabilityEvents(ref).map(row => row.event.input.kind);
         assert.ok(history.lastIndexOf('blocked-scope-decided') < history.lastIndexOf('a11-disposition-resumed'));
@@ -2314,7 +2314,7 @@ for (const scenario of ['legacy', 'recovery', 'manual', 'stop', 'retest', 'retes
         result: { key: staged.key, token: 'historical-stage', outcome: 'succeeded', evidence: 'Historical R15 Git stage fixture',
           result: { beforeIndex, afterIndex, afterBranch: branch, afterHead: childOid, exitCode: '0' } } }));
       reopened.close();
-      service = new DurableWorkflowService(dataDir, process.cwd());
+      service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
       if (scenario === 'stop') {
         git(project, 'switch', '--detach', childOid);
         await service.prepareA11BlockedReduction({ ...address, ref, turn: 1, entry: 12 });

@@ -1,3 +1,4 @@
+import { mainT } from "./i18n.ts";
 import { lstat } from "node:fs/promises";
 import { userInfo } from "node:os";
 import path from "node:path";
@@ -19,15 +20,15 @@ function workerLocation(address: Address, localAppData: string) {
   const location = path.join(localAppData, ...segments);
   const root = path.join(location, "w");
   requireFileCondition(root.length <= maxWindowsCwd, "delivery-worker-cwd-too-long",
-    `当前用户的应用数据目录无法提供安全长度的 Worker 目录（${root.length} 字符，上限 ${maxWindowsCwd}）。`);
+    mainT("main.directDelivery.workerPathLength", { length: root.length, limit: maxWindowsCwd }));
   requireFileCondition(!includesPath(address.projectRoot, location) && !includesPath(location, address.projectRoot)
     && !includesPath(address.profileRoot, location) && !includesPath(location, address.profileRoot),
-  "delivery-worker-root-overlap", "Windows Worker 副本必须与客户项目和应用资料目录分开。");
+  "delivery-worker-root-overlap", mainT("main.directDelivery.windowsWorkerRootOverlap"));
   return { owner, segments, location, root, staging: path.join(location, "s") };
 }
 
 async function currentUserLocalDirectory(directory: string | undefined): Promise<string> {
-  const unavailable = "当前 Windows 用户的 LocalAppData 不可用，无法创建安全的短 Worker 目录。";
+  const unavailable = mainT("main.directDelivery.windowsWorkerRootUnavailable");
   requireFileCondition(directory && /^[A-Za-z]:\\$/.test(path.parse(directory).root), "delivery-worker-local-root-unavailable", unavailable);
   try {
     const userRoot = await checkedRoot(userInfo().homedir);
@@ -54,13 +55,13 @@ export async function readWorkerWorkspace(address: Address, dir: string, boundRo
   const placement = await readJson<Placement>(path.join(dir, placementName));
   if (!placement) {
     const legacy = legacyWorkspace(dir);
-    requireFileCondition(same(legacy.root, boundRoot), "delivery-worker-binding-drift", "实际 Worker 工作目录与原工单不一致。");
+    requireFileCondition(same(legacy.root, boundRoot), "delivery-worker-binding-drift", mainT("main.directDelivery.workerWorkspaceMismatch"));
     return legacy;
   }
-  requireFileCondition(process.platform === "win32" && placement.version === 1, "delivery-worker-binding-drift", "原 Worker 工作目录记录无效。");
+  requireFileCondition(process.platform === "win32" && placement.version === 1, "delivery-worker-binding-drift", mainT("main.directDelivery.workerWorkspaceRecordInvalid"));
   const location = workerLocation(address, placement.localAppData);
   requireFileCondition(placement.owner === location.owner && same(location.root, boundRoot),
-    "delivery-worker-binding-drift", "实际 Worker 工作目录与原工单不一致。");
+    "delivery-worker-binding-drift", mainT("main.directDelivery.workerWorkspaceMismatch"));
   return { root: location.root, staging: location.staging };
 }
 
@@ -71,10 +72,10 @@ export async function verifyWorkerWorkspace(address: Address, dir: string, bound
     const localAppData = await currentUserLocalDirectory(placement.localAppData);
     const location = workerLocation(address, localAppData);
     const canonical = await checkedDirectory(localAppData, [...location.segments, "w"]);
-    requireFileCondition(canonical && same(canonical, boundRoot), "delivery-worker-binding-drift", "找不到原 Worker 的短工作目录。");
+    requireFileCondition(canonical && same(canonical, boundRoot), "delivery-worker-binding-drift", mainT("main.directDelivery.workerWorkspaceMissing"));
     const identity = await fileIdentity(canonical);
     requireFileCondition(identity.device === placement.device && identity.inode === placement.inode,
-      "delivery-worker-binding-drift", "原 Worker 的工作目录已被移动或替换。");
+      "delivery-worker-binding-drift", mainT("main.directDelivery.workerWorkspaceMoved"));
   } else await checkedRoot(workspace.root);
   return workspace;
 }
@@ -99,8 +100,8 @@ export async function prepareWorkerWorkspace(address: Address, dir: string, conf
     await checkedDirectory(localAppData, [...location.segments, "w"], true);
     await checkedDirectory(localAppData, [...location.segments, "s"], true);
   } catch (error) {
-    const reason = error instanceof FileDeliveryError ? error.message : (error as NodeJS.ErrnoException).code ?? "无法访问";
-    throw new FileDeliveryError("delivery-worker-local-root-unavailable", `无法在当前用户的 LocalAppData 创建安全的短 Worker 目录（${reason}）。`);
+    const reason = error instanceof FileDeliveryError ? error.message : (error as NodeJS.ErrnoException).code ?? mainT("main.directDelivery.workerWorkspaceAccessDenied");
+    throw new FileDeliveryError("delivery-worker-local-root-unavailable", mainT("main.directDelivery.workerWorkspaceCreateFailed", { reason }));
   }
   await writeJson(placementFile, { version: 1, localAppData, owner: location.owner, ...await fileIdentity(location.root) } satisfies Placement);
   return { root: location.root, staging: location.staging };

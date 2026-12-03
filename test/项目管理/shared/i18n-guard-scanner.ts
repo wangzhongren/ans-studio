@@ -6,8 +6,8 @@
 //      1) 按状态机去除 `//` 与 `/* ... */` 注释（字符串/模板字面量内的 `//`、`/*` 不误删；
 //         模板 `${...}` 表达式内的注释也会去除）；
 //      2) 在去注释后的文本中查找 Han 字符（`\p{Script=Han}`）。
-//  · 出现命中且不在 allowlist 中时，仅使用 Vite 的 TS/TSX AST 确认实际静态模块字面量。
-//    屏蔽能解析到仓库内源码的相对路径中的 Han，再按同一判据扫描。
+//  · 出现命中且不在 allowlist 中时，使用 Vite 的 TS/TSX AST 确认静态模块字面量和已审查的协议文字。
+//    只屏蔽真实仓库源码路径，或数量和摘要与清单逐字相符的协议字面量。
 //  · 因此扫描范围是目标集合（字符串/模板/JSX 文本）的**保守超集**：非注释的标识符、
 //    正则字面量中的中文也会被报告。当前仓库没有中文标识符；若未来出现，应改写或把文件
 //    列入 allowlist 并说明理由。
@@ -16,9 +16,11 @@
 //    这两类在扫描目标中均未出现；新增时由人工复核。
 //  · 守卫只读源码，不修改任何文件；allowlist 之外的其余中文命中即失败。
 
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseSync } from "vite";
+import { PROTOCOL_LITERALS } from "./i18n-guard-protocol.ts";
 
 /** 扫描目标：路径 + 是否单文件（目录则递归）。 */
 export interface GuardTarget {
@@ -290,6 +292,68 @@ function maskStaticSourceModuleSpecifiers(repoRoot: string, file: string, source
   return pieces.join("");
 }
 
+
+type LiteralSpan = { start: number; end: number; source: string };
+
+function hasHan(value: string): boolean {
+  return /\p{Script=Han}/u.test(value);
+}
+
+function getLiteralSpans(tree: unknown, source: string): LiteralSpan[] {
+  const spans: LiteralSpan[] = [];
+  function visit(node: unknown): void {
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if (!node || typeof node !== "object") return;
+    const fields = node as Record<string, unknown>;
+    const { type, start, end } = fields;
+    if ((type === "Literal" || type === "TemplateLiteral" || type === "JSXText" || type === "RegExpLiteral") &&
+        typeof start === "number" && typeof end === "number") {
+      const text = source.slice(start, end);
+      if (hasHan(text)) {
+        spans.push({ start, end, source: text.replaceAll("\r\n", "\n") });
+        return;
+      }
+    }
+    for (const field of Object.values(fields)) visit(field);
+  }
+  visit(tree);
+  return spans.sort((left, right) => left.start - right.start);
+}
+
+function literalIdentity(spans: readonly LiteralSpan[]): { count: number; sha256: string } {
+  return {
+    count: spans.length,
+    sha256: createHash("sha256").update(JSON.stringify(spans.map((span) => span.source))).digest("hex"),
+  };
+}
+
+export function protocolLiteralIdentity(repoRoot: string, file: string, source: string): { count: number; sha256: string } {
+  const masked = maskStaticSourceModuleSpecifiers(repoRoot, file, source);
+  const { errors, program } = parseSync(file, masked);
+  return literalIdentity(errors.length > 0 ? [] : getLiteralSpans(program, masked));
+}
+
+function maskKnownProtocolLiterals(path: string, source: string): string {
+  const expected = PROTOCOL_LITERALS[path];
+  if (!expected) return source;
+  const { errors, program } = parseSync(path, source);
+  if (errors.length > 0) return source;
+  const spans = getLiteralSpans(program, source);
+  const actual = literalIdentity(spans);
+  if (actual.count !== expected.count || actual.sha256 !== expected.sha256) return source;
+  const pieces: string[] = [];
+  let offset = 0;
+  for (const { start, end } of spans) {
+    pieces.push(source.slice(offset, start), source.slice(start, end).replace(HAN_RUN, (han) => " ".repeat(han.length)));
+    offset = end;
+  }
+  pieces.push(source.slice(offset));
+  return pieces.join("");
+}
+
 /** 读取文件并判定（守卫测试的逐文件入口）。 */
 export function evaluateGuardFile(
   repoRoot: string,
@@ -301,6 +365,6 @@ export function evaluateGuardFile(
   const result = evaluateGuard(path, source, allowlist);
   if (result.allowed) return { path, ...result };
 
-  const masked = maskStaticSourceModuleSpecifiers(repoRoot, file, source);
+  const masked = maskKnownProtocolLiterals(path, maskStaticSourceModuleSpecifiers(repoRoot, file, source));
   return { path, ...(masked === source ? result : evaluateGuard(path, masked, allowlist)) };
 }

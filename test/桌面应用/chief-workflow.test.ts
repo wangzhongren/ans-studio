@@ -187,8 +187,13 @@ interface Caps {
   requestVersionDecision?: RequestVersionDecisionFn;
 }
 
-/** B6.1（2026-11-11）：聊天入口对空项目默认 fixed。验证 legacy 能力/工具面的旧用例用显式
- *  `legacy/v1` 夹具保持原断言（断言不改；只把「旧项目」写明，避免被新默认改变注入面）。 */
+// These transport cases exercise retained pre-direct runtime internals. The ordinary desktop
+// profile is covered separately and must never reopen the retired built-in roles.
+function createHistoricalDesktopFixture(dependencies: Parameters<typeof createDesktopInterface>[0]) {
+  return createDesktopInterface({ ...dependencies, listProjectFn: (root) => readActualProject(root) });
+}
+
+/** Keep the historical chat fixture on its explicit legacy workflow mode. */
 async function markLegacyChatFixture(root: string): Promise<void> {
   await fs.mkdir(path.join(root, ".ans"), { recursive: true });
   await fs.writeFile(path.join(root, ".ans", "project.json"), JSON.stringify({ workflowSchema: "legacy/v1", governanceModel: "trio" }));
@@ -751,7 +756,7 @@ test("W3 默认Core→默认CodexChat本地HTTP：真实git_query与同实例sur
     const before = await metadataHashes();
     await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
     const address = server.address(); assert.ok(address && typeof address !== "string");
-    desktop = createDesktopInterface({ pickDirectory: async () => null, emitEvent() {},
+    desktop = createHistoricalDesktopFixture({ pickDirectory: async () => null, emitEvent() {},
       runtimeOptions: { baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKeyEnvVar: "ANS_W3_LOCAL_HTTP_KEY",
         modelId: "w3-local-http-only", requestAttemptMax: 1, requestFirstByteTimeoutMs: 2000, turnLastResortMs: 5000 },
       envFilePath: path.join(root, ".env"), piConfigEnv: {}, runtimeStatePath: path.join(root, ".runtime-selection.json") });
@@ -924,7 +929,7 @@ test("W5 专字段真实workSourceRef：空目录native来源、父轮结束/焦
       try {
         await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
         const address = server.address(); assert.ok(address && typeof address !== "string");
-        desktop = createDesktopInterface({ pickDirectory: async () => {
+        desktop = createHistoricalDesktopFixture({ pickDirectory: async () => {
           assert.equal(inspectGitHostCoordinator({ projectRoot: root }).activeAction, undefined, "No host lease is held while waiting on the native dialog");
           return ++picks === 1 ? root : nextPickedRoot ?? null;
         }, emitEvent() {},
@@ -1084,7 +1089,7 @@ test("W10 fresh scope分流：unmanaged原四路径/轮次护栏；required私�
       // 不预置文档/审批/pin——空目录断言先执行、继续有效）。
       await fs.mkdir(path.join(root, ".ans"), { recursive: true });
       await fs.writeFile(path.join(root, ".ans/project.json"), JSON.stringify({ workflowSchema: "legacy/v1", governanceModel: "trio" }));
-      preparationDesktop = createDesktopInterface({ pickDirectory: async () => root, emitEvent() {},
+      preparationDesktop = createHistoricalDesktopFixture({ pickDirectory: async () => root, emitEvent() {},
         runtimeOptions: { baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKeyEnvVar: "ANS_W9_LOCAL_HTTP_KEY", modelId: "w10-source-local",
           requestAttemptMax: 1, requestFirstByteTimeoutMs: 2000, turnLastResortMs: 5000 }, envFilePath: path.join(root, ".env"), piConfigEnv: {} });
       assert.equal(await preparationDesktop.pickProject(), root); await preparationDesktop.listProject({ projectRoot: root });
@@ -1246,7 +1251,7 @@ test(target === "worker" ? "W14 convener按本次真实任务冻结；缺完整�
     await fs.writeFile(path.join(root, "角色卡/worker/boundary.yaml"), "role: worker\nentries:\n  - kind: directory\n    path: src/worker/\n    purpose: owned fixture\n");
     await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
     const address = server.address(); assert.ok(address && typeof address !== "string");
-    desktop = createDesktopInterface({ pickDirectory: async () => root, emitEvent(event) { deliveryEvents.push(event); },
+    desktop = createHistoricalDesktopFixture({ pickDirectory: async () => root, emitEvent(event) { deliveryEvents.push(event); },
       runtimeOptions: { baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKeyEnvVar: "ANS_W14_LOCAL_HTTP_KEY", modelId: "w14-local-only",
         requestAttemptMax: 1, requestFirstByteTimeoutMs: 1500, turnLastResortMs: 4000 },
       envFilePath: path.join(root, ".env"), piConfigEnv: {}, runtimeStatePath: path.join(root, ".runtime-selection.json") });
@@ -1646,7 +1651,7 @@ test(`W20 默认Core/Chat产品真实报告落账并到chief ${contended ? "真�
   });
   try {
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve)); const address = server.address(); assert.ok(address && typeof address !== "string");
-    desktop = createDesktopInterface({ pickDirectory: async () => root, emitEvent: event => events.push(event),
+    desktop = createHistoricalDesktopFixture({ pickDirectory: async () => root, emitEvent: event => events.push(event),
       runtimeOptions: { baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKeyEnvVar: "ANS_W20_LOCAL_KEY", modelId: "owned-local-only", requestAttemptMax: 1, requestFirstByteTimeoutMs: 1500, turnLastResortMs: 4000 },
       envFilePath: path.join(root, ".env"), piConfigEnv: {}, runtimeStatePath: path.join(root, ".runtime-selection.json") });
     assert.equal(await desktop.pickProject(), root); await desktop.listProject({ projectRoot: root }); assert.ok((await desktop.openSession({ projectRoot: root, roleId: "chief", runtime: "codex" })).ok);
@@ -1826,7 +1831,7 @@ test(roleMissingPlan ? "W35 缺team仍可真实Chief报告派人事准备但D3�
     // 本次 W29/W30 的 git_candidate init 会被 `git-core-in-flight-unproven` 快失败（R8 x64 8 名同根）；
     // 进入本阶段前等待真实注册表静止（有界；超时抛出带 entry 诊断的错误，不绕过产品守卫）。
     await waitForCoreRegistryQuiescent(`W21 variant ${String(scenario)} pre-open`, { throwOnTimeout: true });
-    const makeDesktop = () => createDesktopInterface({ pickDirectory: async () => nativePickAllowed ? root : null, emitEvent: event => events.push(event), customerInput: channel.customerInput,
+    const makeDesktop = () => createHistoricalDesktopFixture({ pickDirectory: async () => nativePickAllowed ? root : null, emitEvent: event => events.push(event), customerInput: channel.customerInput,
       runtimeOptions: { baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKeyEnvVar: "ANS_W21_LOCAL_KEY", modelId: "owned-local-only", requestAttemptMax: 1, requestFirstByteTimeoutMs: 1500, turnLastResortMs: W21_TURN_LAST_RESORT_MS },
       envFilePath: path.join(root, ".env"), piConfigEnv: {}, runtimeStatePath: path.join(root, ".runtime-selection.json") });
     desktop = makeDesktop();
@@ -2208,7 +2213,7 @@ test("W36 真实Chief可无M0-plan-D3派五builtin准备；人事写动作仍拒
   const wait = async (predicate: () => Promise<boolean> | boolean, reason: string) => { const end = Date.now() + 6000; while (!await predicate() && Date.now() < end) await tick(10); assert.ok(await predicate(), reason + JSON.stringify(trace) + JSON.stringify(toolShapeAnomalies)); };
   try {
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve)); const address = server.address(); assert.ok(address && typeof address !== "string");
-    desktop = createDesktopInterface({ pickDirectory: async () => root, customerInput: channel.customerInput, emitEvent: event => events.push(event),
+    desktop = createHistoricalDesktopFixture({ pickDirectory: async () => root, customerInput: channel.customerInput, emitEvent: event => events.push(event),
       runtimeOptions: { baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKeyEnvVar: "ANS_W36_LOCAL_KEY", modelId: "owned-local-only", requestAttemptMax: 1, requestFirstByteTimeoutMs: 1500, turnLastResortMs: 5000 },
       envFilePath: path.join(root, ".env"), piConfigEnv: {}, runtimeStatePath: path.join(root, ".runtime-selection.json") });
     assert.equal(await desktop.pickProject(), root); await desktop.listProject({ projectRoot: root });
@@ -2507,7 +2512,7 @@ test(`W48 默认Core精确controller停止：缺/错task零停止，当前任务
   const wait = async (predicate: () => Promise<boolean> | boolean, reason: string) => { const until = Date.now() + 3500; while (!await predicate() && Date.now() < until) await tick(10); assert.ok(await predicate(), reason); };
   try {
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve)); const address = server.address(); assert.ok(address && typeof address !== "string");
-    desktop = createDesktopInterface({ pickDirectory: async () => root, emitEvent() {}, envFilePath: path.join(root, ".env"), piConfigEnv: {}, runtimeStatePath: path.join(root, ".runtime-selection.json"),
+    desktop = createHistoricalDesktopFixture({ pickDirectory: async () => root, emitEvent() {}, envFilePath: path.join(root, ".env"), piConfigEnv: {}, runtimeStatePath: path.join(root, ".runtime-selection.json"),
       runtimeOptions: { baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKeyEnvVar: "ANS_W48_LOCAL_KEY", modelId: "owned-loopback-only", requestAttemptMax: 1, requestFirstByteTimeoutMs: 2500, turnLastResortMs: 6500 } });
     assert.equal(await desktop.pickProject(), root); await desktop.listProject({ projectRoot: root });
     const target = { projectRoot: root, roleId: "chief", runtime: "codex" as const }; assert.ok((await desktop.openSession(target)).ok);

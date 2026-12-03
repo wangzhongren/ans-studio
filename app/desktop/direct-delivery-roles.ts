@@ -1,3 +1,4 @@
+import { mainT } from "./i18n.ts";
 import type { ProjectConfig } from "../../src/model/role.ts";
 import type { OperatorChannelFn, PromptImage, PromptTurnStartedMetadata, RoleSession, RuntimeKind } from "../../src/model/runtime.ts";
 import { openDirectDeliveryGovernanceSession, openDirectDeliveryWorkerSession, type DirectDeliveryWorkerScope, type DirectSyntaxCheck,
@@ -37,16 +38,16 @@ export class DirectRoleRunError extends Error {
 /** One role turn with an in-memory conversation and a delivery receipt owned by the caller. */
 export async function runDirectRole(input: DirectRoleInput): Promise<string> {
   const { project, runtime, roleId, prompt, images, runtimeOptions, onStart, worker, onSelfTest, shellOperatorChannel, shellArming, signal } = input;
-  if (!worker && !roleIds.some(id => id === roleId)) throw new DirectRoleRunError("role-not-available", false, "当前交付角色不可用。");
+  if (!worker && !roleIds.some(id => id === roleId)) throw new DirectRoleRunError("role-not-available", false, mainT("main.directDelivery.roleUnavailable"));
 
   let turnId: string | undefined;
   let handle: RoleSession | undefined;
   const abort = () => { void Promise.resolve(handle?.abort?.()).catch(() => undefined); };
   try {
-    if (signal?.aborted) throw new DirectRoleRunError("role-turn-aborted", false, "本轮工单已取消。");
+    if (signal?.aborted) throw new DirectRoleRunError("role-turn-aborted", false, mainT("main.directDelivery.roleTurnAborted"));
     handle = worker ? await openDirectDeliveryWorkerSession({ roleId, project, runtime, scope: worker, onSelfTest, shellOperatorChannel, shellArming }, runtimeOptions)
       : await openDirectDeliveryGovernanceSession({ project, runtime, roleId }, runtimeOptions);
-    if (signal?.aborted) throw new DirectRoleRunError("role-turn-aborted", false, "本轮工单已取消。");
+    if (signal?.aborted) throw new DirectRoleRunError("role-turn-aborted", false, mainT("main.directDelivery.roleTurnAborted"));
     signal?.addEventListener("abort", abort, { once: true });
     const events = handle.events();
     const report = (async () => {
@@ -61,9 +62,9 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
           throw new DirectRoleRunError(code, true, event.summary);
         }
         if (text.trim() && Buffer.byteLength(text, "utf8") <= maxReportBytes) return text.trim();
-        throw new DirectRoleRunError("invalid-role-report", true, "本轮未收到可用回交正文，或正文超过长度上限。");
+        throw new DirectRoleRunError("invalid-role-report", true, mainT("main.directDelivery.roleReportInvalid"));
       }
-      throw new DirectRoleRunError("role-turn-unsettled", turnId !== undefined, "会话结束前未收到本轮结算。");
+      throw new DirectRoleRunError("role-turn-unsettled", turnId !== undefined, mainT("main.directDelivery.roleTurnUnsettled"));
     })();
     const sent = handle.prompt(prompt, {
       ...(images?.length ? { images: [...images] } : {}),
@@ -74,7 +75,7 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
   } catch (error) {
     if (error instanceof DirectRoleRunError) throw error;
     throw new DirectRoleRunError("role-runtime-error", turnId !== undefined,
-      turnId ? "本轮模型请求异常，尚未收到可核对回执。" : "无法启动所选模型，请检查运行时设置。");
+      turnId ? mainT("main.directDelivery.roleModelInterrupted") : mainT("main.directDelivery.roleModelUnavailable"));
   } finally {
     signal?.removeEventListener("abort", abort);
     await handle?.dispose();

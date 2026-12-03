@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -26,11 +27,12 @@ async function until<T>(predicate: () => T | undefined): Promise<T> {
   assert.fail("Timed out waiting for the application card.");
 }
 
-test("startup proposals bind the acknowledged original customer input and require the application card", async t => {
-  const temporary = path.resolve(os.tmpdir());
+test("Path B proposals bind acknowledged customer input and Path A cannot use the old proposal channel", async t => {
+  const temporary = await fs.realpath(os.tmpdir());
   const directory = await fs.mkdtemp(path.join(temporary, "ans-workflow-chief-start-"));
   const projectRoot = path.join(directory, "project");
   await fs.mkdir(projectRoot);
+  execFileSync("git", ["init", "--quiet", "--initial-branch=main", projectRoot]);
   const durable = new DesktopDurableWorkflow({ userDataRoot: path.join(directory, "data"),
     resourceRoot: directory, presetRoot: path.join(import.meta.dirname, "../..") });
   const presented: OperatorRequestPayload[] = [];
@@ -51,10 +53,11 @@ test("startup proposals bind the acknowledged original customer input and requir
   });
   start.select(projectRoot);
   assert.deepEqual(await start.list(projectRoot), []);
-  const choice = unwrap(await durable.validateDefinition(projectRoot, "path-a", { source: "preset" }));
-  assert.ok(choice.digest);
-  const issue = { definitionId: choice.id, source: "preset" as const, expectedDigest: choice.digest, reason: "Full new-product governance" };
-  const original = "The customer wants an entirely new example.\nThey need explicit governance.";
+  const pathA = unwrap(await durable.validateDefinition(projectRoot, "path-a", { source: "preset" }));
+  const choice = unwrap(await durable.validateDefinition(projectRoot, "path-b", { source: "preset" }));
+  assert.ok(choice.digest && pathA.digest);
+  const issue = { definitionId: choice.id, source: "preset" as const, expectedDigest: choice.digest, reason: "Change an existing repository" };
+  const original = "The customer wants to change an example in the existing repository.\nThey need explicit governance.";
   assert.equal(start.issueInput(projectRoot, original), undefined);
   const grant = start.issueInput(projectRoot, original, () => true);
   const second = start.issueInput(projectRoot, original, () => true);
@@ -79,6 +82,11 @@ test("startup proposals bind the acknowledged original customer input and requir
   origin.kind = "system";
   assert.equal((await propose(issue)).ok, false);
   origin.kind = "message";
+  const retired = await propose({ ...issue, definitionId: pathA.id, expectedDigest: pathA.digest });
+  assert.equal(retired.ok, false);
+  if (!retired.ok) assert.equal(retired.code, "workflow-start-purpose-retired");
+  assert.deepEqual(await start.list(projectRoot), []);
+  assert.equal(presented.length, 0);
   const first = unwrap(await propose(issue));
   assert.equal(unwrap(await propose(issue)).activationId, first.activationId);
   assert.equal((await propose({ ...issue, reason: "Conflicting recommendation" })).ok, false);
@@ -111,13 +119,14 @@ test("startup proposals bind the acknowledged original customer input and requir
 });
 
 test("a registered project reopens its pending activation on the recorded engine without opening a production session", async t => {
-  const temporary = path.resolve(os.tmpdir());
+  const temporary = await fs.realpath(os.tmpdir());
   const directory = await fs.mkdtemp(path.join(temporary, "ans-reopen-activation-"));
   const projectRoot = path.join(directory, "project");
   await fs.mkdir(projectRoot);
+  execFileSync("git", ["init", "--quiet", "--initial-branch=main", projectRoot]);
   const options = { userDataRoot: path.join(directory, "data"), resourceRoot: directory, presetRoot: path.join(import.meta.dirname, "../..") };
   const before = new DesktopDurableWorkflow(options);
-  const definition = unwrap(await before.validateDefinition(projectRoot, "path-a", { source: "preset" }));
+  const definition = unwrap(await before.validateDefinition(projectRoot, "path-b", { source: "preset" }));
   assert.ok(definition.digest);
   const proposal = unwrap(await (await before.store()).proposeWorkflowStart({ projectRoot, definitionId: definition.id, source: "preset",
     expectedDigest: definition.digest, reason: "The original proposal", requirement: { inputId: "verified-input", turnId: "verified-turn",

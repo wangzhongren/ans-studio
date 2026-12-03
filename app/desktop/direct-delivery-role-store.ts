@@ -1,3 +1,4 @@
+import { mainT } from "./i18n.ts";
 import path from 'node:path';
 import { atomicWrite } from '../../src/common/shared/atomic-write.ts';
 import type { DirectRoleRoster } from '../../src/model/direct-delivery.ts';
@@ -9,7 +10,7 @@ export async function persistApprovedProjectRoles(projectRoot: string, roster: D
   signal: AbortSignal): Promise<void> {
   const version = roleRosterDigest(roster);
   const ensureCurrent = () => {
-    if (!isCurrent()) throw new Error('项目或工单已切换。');
+    if (!isCurrent()) throw new Error(mainT("main.directDelivery.workOrderChanged"));
   };
   for (const role of roster.roles) {
     ensureCurrent();

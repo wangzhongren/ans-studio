@@ -1,5 +1,5 @@
-// Q: replace inference only, through the default Core -> default CodexChat HTTP transport.
-// No providerFactories/chatFetch/engineFactory/native provenance or workflow state injection.
+// Q: run the historical Git workflow with the real legacy role resolver and the default Core/CodexChat HTTP transport.
+// Replace inference at loopback HTTP. Do not inject a provider, native provenance, or accepted workflow state.
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { appendFileSync, writeFileSync } from "node:fs";
@@ -11,6 +11,7 @@ import { createDesktopInterface, createDecisionDelegationSwitch, desktopProjectE
 import { createCustomerInputChannel, type OperatorDecisionPayload, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
 import { configureDiagnostics, getDiagnosticsStatus, flushDiagnostics, disposeDiagnostics } from "../../src/common/shared/diagnostics.ts";
 import { readTaskState, type TaskRecord } from "../../src/common/编排/task-state.ts";
+import { listProject as resolveHistoricalProject } from "../../src/service/role/resolve-role.ts";
 import { createRuntimeAdapter, inspectRuntimeCoreRegistry } from "../../src/service/runtime/session.ts";
 import { isDispatchTaskResumeController, type RoleSession, type SessionEvent } from "../../src/model/runtime.ts";
 import type { ResolvedRole } from "../../src/model/role.ts";
@@ -674,7 +675,10 @@ export async function createRealHttpDriver(scripts: HttpScripts, options: {
   }
   let desktop: ReturnType<typeof createDesktopInterface>;
   try {
-    desktop = createDesktopInterface({ pickDirectory: async () => root, emitRoleState: info => {
+    desktop = createDesktopInterface({
+    // This harness exercises the historical Git workflow and its real ledgers, rather than the current three-role app entry.
+    listProjectFn: projectRoot => resolveHistoricalProject(projectRoot),
+    pickDirectory: async () => root, emitRoleState: info => {
     options.emitUiRoleState?.(info);
     writeTail("actual-role-state", tailScalars(info, ["projectRoot", "roleId", "runtime", "phase", "status", "busy", "activeTurnId", "clientMessageId", "taskId"]));
   }, emitEvent: event => {

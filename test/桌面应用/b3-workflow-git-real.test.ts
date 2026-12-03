@@ -41,7 +41,7 @@ import type { GitOid } from "../../src/model/trunk.ts";
 const WORKFLOW = "wf-b3git00000000000000000001";
 
 test("execution contract verifies two private Git indexes and integrates one candidate", async () => {
-  const directory = await tempRoot("ans-execution-git-");
+  const directory = await fs.realpath(await tempRoot("ans-execution-git-"));
   const projectRoot = path.join(directory, "project");
   try {
     await fs.mkdir(projectRoot);
@@ -139,7 +139,7 @@ test("execution contract verifies two private Git indexes and integrates one can
 });
 
 test("execution helper rejects path moves, out-of-scope commits and unproved worktrees", async () => {
-  const directory = await tempRoot("ans-execution-guard-");
+  const directory = await fs.realpath(await tempRoot("ans-execution-guard-"));
   const projectRoot = path.join(directory, "project");
   try {
     await fs.mkdir(projectRoot);

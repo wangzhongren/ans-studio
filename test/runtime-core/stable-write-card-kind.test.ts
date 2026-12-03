@@ -114,13 +114,13 @@ test("判断分组不变：GROUP 精确键集不变；stable-write 永不判断/
 });
 
 test("白名单单一来源：GOVERNANCE_CARD_KINDS = GROUP 键集 ∪ app-owned 非判断卡种，无重复无遗漏", () => {
-  const appOwned = ["stable-write", "merge-main", "workflow-start", "document-revision", "workflow-blocked-scope"] as const;
+  const appOwned = ["stable-write", "merge-main", "workflow-start", "document-revision", "workflow-blocked-scope", "execution-contract"] as const;
   assert.deepEqual([...GOVERNANCE_APP_OWNED_CARD_KINDS], appOwned);
   assert.equal(Object.isFrozen(GOVERNANCE_APP_OWNED_CARD_KINDS), true);
   assert.equal(Object.isFrozen(GOVERNANCE_CARD_KINDS), true);
   assert.equal(Object.isFrozen(GOVERNANCE_CARD_GROUP), true);
   assert.deepEqual([...GOVERNANCE_CARD_KINDS].sort(), [...OLD_GROUP_KEYS, ...appOwned].sort());
-  assert.equal(GOVERNANCE_CARD_KINDS.length, 12, "GROUP 7 键 + app-owned 5 键");
+  assert.equal(GOVERNANCE_CARD_KINDS.length, OLD_GROUP_KEYS.length + appOwned.length);
   assert.equal(new Set(GOVERNANCE_CARD_KINDS).size, GOVERNANCE_CARD_KINDS.length, "白名单不得重复");
   assert.equal(GOVERNANCE_CARD_KINDS.includes("stable-write"), true);
   assert.equal(GOVERNANCE_CARD_KINDS.includes("merge-main"), true);

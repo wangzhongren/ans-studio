@@ -7,7 +7,7 @@ import { readWorkflowLedger } from "../../src/common/编排/workflow-service.ts"
 import { deriveWorkflowView } from "../../src/common/编排/workflow-state.ts";
 import { readTaskState } from "../../src/common/编排/task-state.ts";
 import type { TaskStateEvent } from "../../src/model/runtime.ts";
-import { SIX_ROLES, ScriptBudget, emptyProjectDriver, inspectWaits, scriptedInference, type ScriptTurn, type SixRoleScripts } from "./direct-role-capabilities-driver.ts";
+import { CURRENT_ROLES, ScriptBudget, emptyProjectDriver, inspectWaits, scriptedInference, type ScriptTurn, type SixRoleScripts } from "./direct-role-capabilities-driver.ts";
 
 const emptyScripts = (): SixRoleScripts => ({ chief: [], product: [], rapporteur: [], nominator: [], convener: [], verifier: [] });
 
@@ -26,13 +26,18 @@ test("Q driver: legal external waits stay distinct from orphan/circular waits; r
   now = 11; assert.throws(() => timed.step("chief", "late"), /SCRIPT_BUDGET_EXHAUSTED/);
 });
 
-test("Q six-identity driver opens real sessions from an empty project; unknown scripts never fall back to SDK", { timeout: 15000 }, async () => {
+test("Q current profile opens three real sessions and refuses retired roles without falling back to SDK", { timeout: 15000 }, async () => {
   const scripts = emptyScripts();
-  scripts.chief = [async turn => { assert.equal(turn.roleId, "chief"); assert.ok(turn.toolNames.includes("dispatch_task"));
+  scripts.chief = [async turn => { assert.equal(turn.roleId, "chief"); assert.ok(!turn.toolNames.includes("git_candidate"));
     const read = await turn.call("list_dir", { path: "." }); assert.equal(read.ok, true, read.message); }];
   const driver = await emptyProjectDriver(scripts);
   try {
-    assert.deepEqual([...driver.inference.seen].sort(), [...SIX_ROLES].sort(), "All identities are real resolved roles, not six copies of one fake role");
+    for (const roleId of ["product", "rapporteur", "nominator"] as const) {
+      const result = await driver.desktop.openSession({ projectRoot: driver.root, roleId, runtime: "pi" });
+      assert.equal(result.ok, false);
+      assert.match(result.error ?? "", /已退役/);
+    }
+    assert.deepEqual([...driver.inference.seen].sort(), [...CURRENT_ROLES].sort(), "Retired roles must never reach inference");
     await assert.rejects(fs.access(path.join(driver.root, ".ans/project.json")), "No accepted configuration prefill");
     await assert.rejects(fs.access(path.join(driver.root, "角色卡")), "No role documents prefill");
     await assert.rejects(fs.access(path.join(driver.root, "docs/workflow.md")), "No workflow prefill");
@@ -44,7 +49,7 @@ test("Q six-identity driver opens real sessions from an empty project; unknown s
   } finally { await driver.dispose(); }
 });
 
-test("Q normal-new fixed chain: chief A1 stage-request -> convener/product A2 intent -> A3 customer confirm; no trunk/doc-freeze", { timeout: 60000 }, async () => {
+test("Q historical fixed fixture preserves A1 to A3 report and customer confirmation bindings", { timeout: 60000 }, async () => {
   // 2026-11-16（B7 前置收尾批）：旧 legacy 早链（先写 docs/intents、legacy intent-confirm、产品后补意图、
   // 期望 legacy doc-freeze）已被 2026-11-10「两条固定工作流路径」取代。按当前有意语义重写为真实
   // fixed A1→A2→A3 链：A1 幕僚 stage-request→运营派产品；A2 产品写真实意图 doc、运营收口完成；
@@ -154,7 +159,7 @@ test("Q normal-new fixed chain: chief A1 stage-request -> convener/product A2 in
   };
   scripts.product = [productHandle, productHandle, productHandle];
 
-  const driver = await emptyProjectDriver(scripts, { steps: 200, timeoutMs: 20000, repeatedFingerprint: 3 });
+  const driver = await emptyProjectDriver(scripts, { steps: 200, timeoutMs: 20000, repeatedFingerprint: 3 }, "historical-fixed");
   rootRef = driver.root;
   let start: Promise<unknown> | undefined;
   try {
