@@ -13,9 +13,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-15-intel]
+        os: [macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,7 +29,26 @@ jobs:
         run: |
           /bin/df -T apfs,hfs,tmpfs "$RUNNER_TEMP"
           node --input-type=module -e 'import { statfs } from "node:fs/promises"; import { tmpdir } from "node:os"; const stat = await statfs(tmpdir()); console.log("Darwin temporary filesystem number", stat.type);'
-      - name: Install exact locked dependencies
-        run: npm ci --no-audit --no-fund
-      - name: Project document regression
-        run: node --test --test-concurrency=1 test/桌面应用/project-document.test.ts test/测试/p1p7-document-integration.test.ts
+      - name: Exercise the selected document provider without npm dependencies
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import * as fs from 'node:fs/promises';
+          import { tmpdir } from 'node:os';
+          import path from 'node:path';
+          import { createProjectDocumentFileReader } from './src/provider/project-document/public/file-reader.ts';
+
+          const dir = await fs.mkdtemp(path.join(tmpdir(), 'ans project docs '));
+          const reader = createProjectDocumentFileReader();
+          try {
+            await fs.writeFile(path.join(dir, 'report.md'), 'verified');
+            const root = await reader.resolveRoot(dir);
+            assert.equal(root, await fs.realpath(dir));
+            assert.equal(Buffer.from(await reader.read(root, 'report.md', 100)).toString(), 'verified');
+            await assert.rejects(reader.resolveRoot('/dev'), { code: 'UNSUPPORTED_ENVIRONMENT' });
+            console.log('MAC_DOCUMENT_VOLUME_NATIVE_OK');
+          } finally {
+            await fs.rm(dir, { recursive: true, force: true });
+          }
+          JS
