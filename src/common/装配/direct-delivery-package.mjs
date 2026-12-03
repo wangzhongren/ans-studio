@@ -49,20 +49,32 @@ export async function inspectDirectDeliveryPackage(resources, archiveRoot = reso
 }
 
 export async function probePackagedClaude({ resources, scratch, env }) {
-  const scope = path.join(resources, 'app', 'node_modules', '@anthropic-ai');
-  const sdkPackageFile = path.join(scope, claudeSdkName, 'package.json');
-  const expectedNativeManifest = path.join(scope, claudeNativePackage, 'package.json');
   const packageName = '@anthropic-ai/' + claudeNativePackage;
-  const resolvedManifest = createRequire(sdkPackageFile).resolve(packageName + '/package.json');
-  if (path.relative(await realpath(expectedNativeManifest), resolvedManifest) !== '') {
+  if (!(await lstat(resources)).isDirectory()) {
     throw new Error(`Claude native package must resolve inside this archive: ${packageName}`);
   }
-  const [sdk, native] = await Promise.all([sdkPackageFile, resolvedManifest].map(async file => JSON.parse(await readFile(file, 'utf8'))));
+  // Normalize the trusted extraction path before checking the exact package locations.
+  // In Windows CI the same archive can be spelled through either a short or long TEMP path.
+  const scope = path.join(await realpath(resources), 'app', 'node_modules', '@anthropic-ai');
+  const sdkPackageFile = path.join(scope, claudeSdkName, 'package.json');
+  const expectedNativeManifest = path.join(scope, claudeNativePackage, 'package.json');
+  const [actualSdk, actualNative] = await Promise.all([realpath(sdkPackageFile), realpath(expectedNativeManifest)]);
+  if (path.relative(sdkPackageFile, actualSdk) !== '' || path.relative(expectedNativeManifest, actualNative) !== '') {
+    throw new Error(`Claude native package must resolve inside this archive: ${packageName}`);
+  }
+  const resolvedManifest = await realpath(createRequire(sdkPackageFile).resolve(packageName + '/package.json'));
+  if (path.relative(expectedNativeManifest, resolvedManifest) !== '') {
+    throw new Error(`Claude native package must resolve inside this archive: ${packageName}`);
+  }
+  const [sdk, native] = await Promise.all([sdkPackageFile, expectedNativeManifest].map(async file => JSON.parse(await readFile(file, 'utf8'))));
   if (native.name !== packageName || native.version !== sdk.optionalDependencies?.[packageName] ||
     !native.os?.includes(process.platform) || !native.cpu?.includes(process.arch)) {
     throw new Error(`Claude native package metadata does not match this SDK and platform: ${packageName}`);
   }
-  const binary = path.join(path.dirname(resolvedManifest), process.platform === 'win32' ? 'claude.exe' : 'claude');
+  const binary = path.join(path.dirname(expectedNativeManifest), process.platform === 'win32' ? 'claude.exe' : 'claude');
+  if (!(await lstat(binary)).isFile() || path.relative(binary, await realpath(binary)) !== '') {
+    throw new Error(`Claude native executable must be a regular file inside this archive: ${packageName}`);
+  }
   const emptyPath = path.join(scratch, 'claude-empty-path');
   await mkdir(emptyPath);
   const cliVersion = execFileSync(binary, ['--version'], { cwd: scratch, env: { ...env, PATH: emptyPath },

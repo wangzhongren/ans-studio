@@ -1,4 +1,4 @@
-import { readdir, readFile, stat, writeFile, mkdtemp, mkdir } from 'node:fs/promises';
+import { readdir, readFile, stat, writeFile, mkdtemp, mkdir, realpath } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -47,7 +47,7 @@ const files = await readdir(output);
 const archives = files.filter(name => name.endsWith('.zip'));
 if (archives.length !== 1) throw new Error(`Expected one ZIP; received ${archives.length}`);
 const archive = path.join(output, archives[0]);
-const temp = await mkdtemp(path.join(os.tmpdir(), 'ans-packaged-smoke-'));
+const temp = await realpath(await mkdtemp(path.join(os.tmpdir(), 'ans-packaged-smoke-')));
 const extracted = path.join(temp, 'extracted');
 await mkdir(extracted);
 if (process.platform === 'darwin') execFileSync('ditto', ['-x', '-k', archive, extracted]);
@@ -57,6 +57,10 @@ const rootNames = await readdir(extracted);
 const appBundle = rootNames.find(name => name.endsWith('.app'));
 const resources = process.platform === 'darwin' ? path.join(extracted, appBundle ?? '', 'Contents', 'Resources') : path.join(extracted, 'resources');
 const executable = process.platform === 'darwin' ? path.join(extracted, appBundle ?? '', 'Contents', 'MacOS', 'ANS Studio') : path.join(extracted, 'ANS Studio.exe');
+const [actualResources, actualExecutable] = await Promise.all([realpath(resources), realpath(executable)]);
+if (path.relative(resources, actualResources) !== '' || path.relative(executable, actualExecutable) !== '') {
+  throw new Error('Packaged resources and executable must stay inside the extracted archive');
+}
 await stat(executable);
 const application = path.join(resources, 'app');
 if (exactRelease) {
