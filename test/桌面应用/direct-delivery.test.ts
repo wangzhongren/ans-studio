@@ -55,12 +55,283 @@ async function fixture(t: TestContext) {
   });
   const ports: DirectDeliveryProjectPorts = { project: { projectRoot, skillRoot: projectRoot, roles: {} },
     shellOperatorChannel: async () => ({ outcome: 'allow', operatorId: 'test fixture' }) };
-  return { projectRoot, root, ports, open(runRole: (input: DirectRoleInput) => Promise<string>) {
-    const host = new DesktopDirectDelivery({ root, runRole, files: createDirectFilePort(root, { windowsLocalAppData: temporary }) });
+  return { projectRoot, root, ports, open(runRole: (input: DirectRoleInput) => Promise<string>,
+    wrapFiles?: (files: ReturnType<typeof createDirectFilePort>) => ReturnType<typeof createDirectFilePort>) {
+    const files = createDirectFilePort(root, { windowsLocalAppData: temporary });
+    const host = new DesktopDirectDelivery({ root, runRole, files: wrapFiles?.(files) ?? files });
     hosts.add(host);
     return host;
   } };
 }
+
+async function waitUntilReleased(gate: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+  if (signal?.aborted) throw new Error('Fixture turn aborted.');
+  const interrupted = Promise.withResolvers<void>();
+  const abort = () => interrupted.reject(new Error('Fixture turn aborted.'));
+  signal?.addEventListener('abort', abort, { once: true });
+  try { await Promise.race([gate, interrupted.promise]); }
+  finally { signal?.removeEventListener('abort', abort); }
+}
+
+for (const confirmRevision of [true, false]) {
+  test(`active work admits questions and a scoped revision, preserves independent evidence, and runs only the affected item (${confirmRevision ? 'approved criteria' : 'same contract'})`, async t => {
+    const fx = await fixture(t);
+    const alpha = Promise.withResolvers<void>();
+    const beta = Promise.withResolvers<void>();
+    const previous = roleFixture();
+    const turns = { 'worker-alpha': 0, 'worker-beta': 0 };
+    const original = { ...plan, acceptance: [...plan.acceptance,
+      { ...plan.acceptance[1]!, id: 'AC-3', behavior: 'The formatting module passes syntax checking.', workItemId: 'item-beta' }] };
+    const revisedBehavior = 'The arithmetic module doubles the sum and both JavaScript modules expose their expected functions.';
+    const revised = confirmRevision ? { ...original, acceptance: original.acceptance.map(row => row.id === 'AC-1'
+      ? { ...row, behavior: revisedBehavior } : row) } : original;
+    const host = fx.open(async input => {
+      if (input.roleId === 'verifier') {
+        if (confirmRevision) {
+          const proofs = JSON.parse(input.prompt.split('\n').find(line => line.startsWith('应用核对的逐项证据和缺项：'))!
+            .slice('应用核对的逐项证据和缺项：'.length)) as { criterionId: string; proofs: { detail: string }[] }[];
+          const combined = proofs.find(row => row.criterionId === 'AC-1');
+          assert.match(input.prompt, /The arithmetic module doubles the sum/);
+          assert.deepEqual(combined?.proofs.map(proof => proof.detail.split(' · ')[0]), ['alpha.js', 'beta.js']);
+        }
+        return previous.run(input);
+      }
+      const turnId = randomUUID();
+      input.onStart?.({ turnId, roleId: input.roleId, runtime: input.runtime });
+      if (input.roleId === 'chief') {
+        if (!input.prompt.includes('你负责判断正在执行的同一工单')) return JSON.stringify(original);
+        const requests = JSON.parse(input.prompt.split('\n').at(-1)!) as string[];
+        const latest = requests.at(-1);
+        if (latest === '项目进行到哪一步了？') return JSON.stringify({ kind: 'answer', text: '两个工作项在执行。' });
+        if (latest === '加倍也许更合适？') return JSON.stringify({ kind: 'clarify', text: '要把算术模块的计算结果加倍吗？' });
+        assert.deepEqual(requests, ['加倍也许更合适？', '确认把算术模块的计算结果加倍，格式化模块照旧。']);
+        return JSON.stringify({ kind: 'change', summary: '算术模块翻倍，保留格式化。', contract: revised, affectedItemIds: ['item-alpha'] });
+      }
+      if (input.roleId === 'convener') {
+        const selected = JSON.parse(input.prompt.split('\n').find(line => line.startsWith('[{"id":'))!) as { id: string }[];
+        return JSON.stringify({ assignments: selected.map(item => ({ itemId: item.id, instructions: 'Use the approved path.' })) });
+      }
+      assert.ok(input.worker);
+      assert.ok(input.roleId === 'worker-alpha' || input.roleId === 'worker-beta');
+      const roleId = input.roleId;
+      const count = ++turns[roleId];
+      if (count === 1) await waitUntilReleased((roleId === 'worker-alpha' ? alpha : beta).promise, input.signal);
+      const relative = roleId === 'worker-alpha' ? 'alpha.js' : 'beta.js';
+      assert.deepEqual(input.worker.paths, [relative]);
+      if (roleId === 'worker-alpha' && count > 1) assert.match(input.prompt, /确认把算术模块的计算结果加倍/);
+      const content = roleId === 'worker-beta' ? 'function format(n) { return String(n); }\n'
+        : count === 1 ? 'function sum(a, b) { return a + b; }\n' : 'function sum(a, b) { return (a + b) * 2; }\n';
+      const targetPath = path.join(input.worker.root, relative);
+      const hash = createHash('sha256').update(content).digest('hex');
+      const write = await input.worker.claimFileWrite({ targetPath, operation: 'write', operationId: randomUUID(),
+        contentSha256: hash, signal: input.signal });
+      assert.ok(write.ok);
+      await writeFile(targetPath, content);
+      await write.value.finish('succeeded', 'fixture observed');
+      execFileSync(process.execPath, ['--check', targetPath], { windowsHide: true });
+      await input.onSelfTest?.({ turnId, roleId, toolCallId: randomUUID(), cwd: input.worker.root,
+        argv: ['node', '--check', relative], reviewedBy: 'customer', outcome: { exitCode: 0 }, writeAuditPassed: true,
+        process: { started: true }, inputPath: relative, inputSha256: hash });
+      return '{"summary":"Worker completed the scoped item."}';
+    });
+    const project = { projectRoot: fx.projectRoot, runtime: 'claude' as const };
+    const ports: DirectDeliveryProjectPorts = { ...fx.ports, async decide({ approval, allowedOptions, recommendedOption, scope, isApprovalCurrent }) {
+      if (approval.kind === 'delivery') {
+        assert.equal(isApprovalCurrent?.(), true);
+        assert.ok(scope?.approvedCurrentScope);
+        assert.deepEqual(scope.appliedCustomerRevision?.customerMessages,
+          ['加倍也许更合适？', '确认把算术模块的计算结果加倍，格式化模块照旧。']);
+        assert.equal(scope.pendingCustomerChange, undefined);
+        return;
+      }
+      if (!confirmRevision || approval.kind !== 'change') return;
+      assert.equal(recommendedOption, 'approve-change');
+      assert.deepEqual(allowedOptions.map(option => option.id), ['approve-change']);
+      assert.ok(scope?.pendingCustomerChange);
+      assert.equal(scope.appliedCustomerRevision, undefined);
+      return { id: 'approve-change', detail: 'The customer explicitly requested this scoped arithmetic criterion.' };
+    } };
+    const send = (requestId: string, requirement: string) => host.start({ ...project, requestId, requirement }, ports);
+    const order = value(await send('revision-inflight-original', 'original request'));
+    const opening = await observe(host, fx.projectRoot, current => current.approval?.kind === 'contract');
+    value(await host.decide(fx.projectRoot, order.id, opening.approval!.id, 'approve', '', ports));
+    const originalWorkers = await observe(host, fx.projectRoot, current => current.activeWorkers.length === 2);
+    const betaId = originalWorkers.activeWorkers.find(worker => worker.role === 'worker-beta')!.id;
+
+    const question = value(await send('revision-inflight-question', '项目进行到哪一步了？'));
+    assert.equal(question.id, order.id);
+    assert.equal(question.change?.publicationHeld, true);
+    await observe(host, fx.projectRoot, current => current.changeMessages?.some(row => row.kind === 'answer' && row.text === '两个工作项在执行。') === true);
+    value(await send('revision-inflight-question', '项目进行到哪一步了？'));
+    assert.equal((await send('revision-inflight-question', '其它内容')).ok, false);
+    value(await send('revision-inflight-ambiguous', '加倍也许更合适？'));
+    const clarified = await observe(host, fx.projectRoot, current => current.change?.status === 'clarifying');
+    assert.equal(clarified.change?.publicationHeld, false);
+    assert.equal(clarified.changeMessages?.filter(row => row.kind === 'clarification').length, 1);
+    assert.equal(clarified.changeMessages?.filter(row => row.kind === 'answer').length, 1);
+    assert.equal(clarified.activeWorkers.length, 2);
+
+    value(await send('revision-inflight-reply', '确认把算术模块的计算结果加倍，格式化模块照旧。'));
+    const pending = await observe(host, fx.projectRoot, current =>
+      current.change?.status === (confirmRevision ? 'awaiting-approval' : 'applying'));
+    assert.equal(pending.change?.publicationHeld, true);
+    assert.deepEqual(pending.change?.affectedItemIds, ['item-alpha']);
+    assert.equal(pending.approval?.kind, confirmRevision ? 'change' : undefined);
+    beta.resolve();
+    await observe(host, fx.projectRoot, current => current.jobs.some(job => job.id === betaId && job.status === 'done'));
+    alpha.resolve();
+    const delivery = await observe(host, fx.projectRoot, current => current.approval?.kind === 'delivery');
+    assert.equal(delivery.id, order.id);
+    assert.deepEqual(turns, { 'worker-alpha': 2, 'worker-beta': 1 });
+    assert.equal(delivery.verification?.rows.find(row => row.id === 'AC-3')?.status, 'pass');
+    await assert.rejects(readFile(path.join(fx.projectRoot, 'alpha.js')), { code: 'ENOENT' });
+    value(await host.decide(fx.projectRoot, order.id, delivery.approval!.id, 'approve', '', ports));
+    const final = await observe(host, fx.projectRoot, current => !!current.receipt);
+    assert.equal(final.id, order.id);
+    const replayedMessage = value(await send('revision-inflight-reply', '确认把算术模块的计算结果加倍，格式化模块照旧。'));
+    assert.equal(replayedMessage.id, final.id);
+    assert.deepEqual(replayedMessage.receipt, final.receipt);
+    assert.equal(await readFile(path.join(fx.projectRoot, 'alpha.js'), 'utf8'), 'function sum(a, b) { return (a + b) * 2; }\n');
+    assert.equal(await readFile(path.join(fx.projectRoot, 'beta.js'), 'utf8'), 'function format(n) { return String(n); }\n');
+
+    const ledger = createDirectDeliveryLedger(fx.root);
+    try {
+      const stored = ledger.latest<DirectDelivery>(fx.projectRoot)!;
+      assert.deepEqual(stored.retainedWorkerJobIds, [betaId]);
+      assert.deepEqual(stored.changeHistory?.at(-1)?.retainedItemIds, ['item-beta']);
+      assert.equal(stored.decisions.filter(row => row.option === 'approve-change').length, confirmRevision ? 1 : 0);
+      if (confirmRevision) assert.equal(stored.decisions.find(row => row.option === 'approve-change')?.actor, 'delegated');
+      assert.equal(stored.superseded?.at(-1)?.contract.digest === stored.contract?.digest, !confirmRevision);
+      const retained = stored.jobs.find(job => job.id === betaId)!;
+      assert.equal(retained.revisionId, undefined);
+      assert.equal(retained.tests?.length, 1);
+      assert.notEqual(stored.revisionId, undefined);
+    } finally { ledger.close(); }
+  });
+}
+
+test('registered mid-run change fences an already offered writeback, and keep-current restores that exact approval', async t => {
+  const fx = await fixture(t);
+  const previous = roleFixture();
+  const responding = Promise.withResolvers<void>();
+  const allowPublication = Promise.withResolvers<void>();
+  const enteredPublication = Promise.withResolvers<void>();
+  const host = fx.open(async input => {
+    if (!input.prompt.includes('你负责判断正在执行的同一工单')) return previous.run(input);
+    input.onStart?.({ turnId: randomUUID(), roleId: input.roleId, runtime: input.runtime });
+    await waitUntilReleased(responding.promise, input.signal);
+    return JSON.stringify({ kind: 'change', summary: '更改一个已经获批的验收要求。', affectedItemIds: ['item-alpha'],
+      contract: { ...plan, acceptance: plan.acceptance.map(row => row.id === 'AC-2'
+        ? { ...row, behavior: 'Require the changed arithmetic behavior and successful syntax checking.' } : row) } });
+  }, files => ({ ...files, async publish(input, current) {
+    enteredPublication.resolve();
+    await allowPublication.promise;
+    return files.publish(input, current);
+  } }));
+  const project = { projectRoot: fx.projectRoot, runtime: 'claude' as const };
+  try {
+    const order = value(await host.start({ ...project, requestId: 'revision-fence-original', requirement: 'original request' }, fx.ports));
+    const opening = await observe(host, fx.projectRoot, current => current.approval?.kind === 'contract');
+    value(await host.decide(fx.projectRoot, order.id, opening.approval!.id, 'approve', '', fx.ports));
+    const old = await observe(host, fx.projectRoot, current => current.approval?.kind === 'delivery');
+    const approvalId = old.approval!.id;
+
+    const queued = value(await host.start({ ...project, requestId: 'revision-fence-new', requirement: '改验收' }, fx.ports));
+    assert.equal(queued.change?.publicationHeld, true);
+    assert.equal((await host.decide(fx.projectRoot, order.id, approvalId, 'approve', '', fx.ports)).ok, false);
+    await assert.rejects(readFile(path.join(fx.projectRoot, 'alpha.js')), { code: 'ENOENT' });
+    responding.resolve();
+    const proposed = await observe(host, fx.projectRoot, current => current.change?.status === 'awaiting-approval');
+    const kept = value(await host.decide(fx.projectRoot, order.id, proposed.approval!.id, 'keep-current', '', fx.ports));
+    assert.equal(kept.approval?.id, approvalId);
+
+    value(await host.decide(fx.projectRoot, order.id, approvalId, 'approve', '', fx.ports));
+    const claimed = await observe(host, fx.projectRoot, current => current.jobs.some(job => job.kind === 'delivery' && job.status === 'active'));
+    assert.equal(claimed.rolesActivity?.execution, true);
+    await enteredPublication.promise;
+    const tooLate = await host.start({ ...project, requestId: 'revision-fence-too-late', requirement: '刚开始写回再加一条' }, fx.ports);
+    assert.equal(tooLate.ok, false);
+    if (!tooLate.ok) assert.match(tooLate.message, /已开始写回/);
+    allowPublication.resolve();
+    const finished = await observe(host, fx.projectRoot, current => !!current.receipt);
+    assert.equal(finished.id, order.id);
+    assert.equal(finished.changeMessages?.some(row => row.kind === 'notice' && row.text.includes('继续原工单')), true);
+    assert.equal(finished.changeMessages?.some(input => input.id === 'revision-fence-too-late'), false);
+  } finally { allowPublication.resolve(); }
+});
+
+test('an interrupted read-only clarification resumes after reopen without a duplicate input or losing the old approval', async t => {
+  const fx = await fixture(t);
+  const previous = roleFixture();
+  const originalTurn = Promise.withResolvers<void>();
+  const started = fx.open(async input => {
+    if (!input.prompt.includes('你负责判断正在执行的同一工单')) return previous.run(input);
+    input.onStart?.({ turnId: randomUUID(), roleId: input.roleId, runtime: input.runtime });
+    await waitUntilReleased(originalTurn.promise, input.signal);
+    throw new Error('This interrupted read-only turn must not settle.');
+  });
+  const project = { projectRoot: fx.projectRoot, runtime: 'claude' as const };
+  const order = value(await started.start({ ...project, requestId: 'revision-restart-original', requirement: 'original request' }, fx.ports));
+  const opening = await observe(started, fx.projectRoot, current => current.approval?.kind === 'contract');
+  value(await started.decide(fx.projectRoot, order.id, opening.approval!.id, 'approve', '', fx.ports));
+  const offered = await observe(started, fx.projectRoot, current => current.approval?.kind === 'delivery');
+  const approvalId = offered.approval!.id;
+  const note = { ...project, requestId: 'revision-restart-input', requirement: '已经验收了吗？' };
+  value(await started.start(note, fx.ports));
+  await observe(started, fx.projectRoot, current => current.change?.status === 'reviewing' && current.rolesActivity?.planning === true);
+  await started.close();
+
+  let reviews = 0;
+  const reopened = fx.open(async input => {
+    assert.match(input.prompt, /已经验收了吗/);
+    reviews++;
+    return JSON.stringify({ kind: 'answer', text: '独立验收已完成，项目文件等待正式写回。' });
+  });
+  value(await reopened.resume(fx.ports));
+  value(await reopened.start(note, fx.ports));
+  const restored = await observe(reopened, fx.projectRoot, current => current.approval?.id === approvalId);
+  assert.equal(restored.id, order.id);
+  assert.equal(reviews, 1);
+  assert.equal(restored.changeMessages?.filter(input => input.kind === 'input' && input.id === note.requestId).length, 1);
+  assert.equal(restored.changeMessages?.filter(row => row.kind === 'answer').length, 1);
+  value(await reopened.decide(fx.projectRoot, order.id, approvalId, 'approve', '', fx.ports));
+  assert.equal((await observe(reopened, fx.projectRoot, current => !!current.receipt)).id, order.id);
+});
+
+test('a real question interrupts an in-flight delegated writeback approval and lets the same card resume after answering', async t => {
+  const fx = await fixture(t);
+  const review = Promise.withResolvers<void>();
+  const decision = Promise.withResolvers<void>();
+  const previous = roleFixture();
+  const deliveryCards: string[] = [];
+  const host = fx.open(async input => {
+    if (!input.prompt.includes('你负责判断正在执行的同一工单')) return previous.run(input);
+    input.onStart?.({ turnId: randomUUID(), roleId: input.roleId, runtime: input.runtime });
+    await waitUntilReleased(review.promise, input.signal);
+    return JSON.stringify({ kind: 'answer', text: '验收已完成，正在等待交付。' });
+  });
+  const ports: DirectDeliveryProjectPorts = { ...fx.ports, async decide({ approval, signal }) {
+    if (approval.kind === 'delivery') {
+      deliveryCards.push(approval.id);
+      if (deliveryCards.length === 1) await waitUntilReleased(decision.promise, signal);
+    }
+    return { id: 'approve', detail: 'Fixture verified the current signed scope.' };
+  } };
+  const project = { projectRoot: fx.projectRoot, runtime: 'claude' as const };
+  const order = value(await host.start({ ...project, requestId: 'revision-delegate-original', requirement: 'original request' }, ports));
+  await observe(host, fx.projectRoot, current => current.approval?.kind === 'delivery' && deliveryCards.length === 1);
+  value(await host.start({ ...project, requestId: 'revision-delegate-question', requirement: '进展如何？' }, ports));
+  await observe(host, fx.projectRoot, current => current.change?.status === 'reviewing' && current.rolesActivity?.planning === true);
+  decision.resolve();
+  await setTimeout(25);
+  await assert.rejects(readFile(path.join(fx.projectRoot, 'alpha.js')), { code: 'ENOENT' });
+  assert.equal(deliveryCards.length, 1);
+  review.resolve();
+  const delivered = await observe(host, fx.projectRoot, current => !!current.receipt);
+  assert.equal(delivered.id, order.id);
+  assert.deepEqual(deliveryCards, [deliveryCards[0], deliveryCards[0]]);
+  assert.equal(delivered.changeMessages?.filter(row => row.kind === 'answer').length, 1);
+});
 
 function roleFixture({ failFirstPlanning = false, badHash = false, oldCandidate = false, partialEvidence = false,
   beforeReply }: { failFirstPlanning?: boolean; badHash?: boolean; oldCandidate?: boolean; partialEvidence?: boolean;

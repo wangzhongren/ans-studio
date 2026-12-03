@@ -15,6 +15,8 @@ type Operation = Project & { operationId: string };
 type Current = () => boolean;
 type Context = Project & { profileRoot: string; blobs: string; snapshots: string; workers: string; publications: string };
 type WorkerSettlement = { receipt: DirectFileWorkerReceipt; files: readonly FileEntry[] };
+type ReplayItem = { id: string; dependsOn: readonly string[]; paths: readonly string[]; receipts: readonly DirectFileWorkerReceipt[] };
+type RebasedCandidate = { snapshot: DirectFileSnapshot; itemIds: readonly string[]; taskIds: readonly string[] };
 type ExpectedWrite = { path: string; digest: string };
 type Preview = Project & { baseline: DirectFileSnapshot; candidate: DirectFileSnapshot; writePaths: readonly string[] };
 type Publication = Preview & { snapshot: DirectFileDeliverySnapshot; contractSha256: string; reportSha256: string; approval: { id: string; digest: string } };
@@ -106,10 +108,59 @@ async function workerDir(ctx: Context, operationId: string): Promise<string> {
 }
 
 async function readWorkerBinding(ctx: Context, dir: string, binding: DirectFileBinding): Promise<void> {
+  await readRecordedBinding(dir, binding);
+  await readWorkerWorkspace({ ...binding, profileRoot: ctx.profileRoot }, dir, binding.workspaceRoot);
+}
+
+async function readRecordedBinding(dir: string, binding: DirectFileBinding): Promise<void> {
   const saved = await readJson<DirectFileBinding>(path.join(dir, "binding.json"));
   requireFileCondition(saved && stable(saved) === stable(binding),
     "delivery-worker-binding-drift", "实际 Worker 工作目录或授权与原工单不一致。");
-  await readWorkerWorkspace({ ...binding, profileRoot: ctx.profileRoot }, dir, binding.workspaceRoot);
+}
+
+async function readSettlement(dir: string, receipt: DirectFileWorkerReceipt): Promise<WorkerSettlement> {
+  const saved = await readJson<WorkerSettlement>(path.join(dir, "settled.json"));
+  const payload = { binding: receipt.binding, changes: receipt.changes };
+  requireFileCondition(saved && stable(saved.receipt) === stable(receipt)
+    && fileDigest(stable({ payload, files: saved.files })) === receipt.id,
+  "delivery-integration-receipt-drift", "Worker 原始回交无法核对。");
+  checkInventory(saved.files);
+  return saved;
+}
+
+function inventory(files: ReadonlyMap<string, FileEntry>): FileEntry[] {
+  return [...files.values()].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+}
+
+/** Each item is admitted in full, with its actual changed files still at the recorded before hash. */
+async function replayItem(ctx: Context, item: ReplayItem, files: ReadonlyMap<string, FileEntry>,
+  previousTasks: ReadonlySet<string>, current: Current): Promise<{ files: Map<string, FileEntry>; taskIds: string[] }> {
+  const candidate = new Map(files);
+  const taskIds = new Set<string>();
+  for (const receipt of item.receipts) {
+    active(current);
+    const { binding } = receipt;
+    requireFileCondition(same(binding.projectRoot, ctx.projectRoot) && binding.deliveryId === ctx.deliveryId
+      && !previousTasks.has(binding.taskId) && !taskIds.has(binding.taskId) && receipt.changes.length > 0,
+    "delivery-rebase-address-drift", "归档回交须来自本项目同一交付的原工作项。");
+    taskIds.add(binding.taskId);
+    const dir = await workerDir(ctx, binding.operationId);
+    await readRecordedBinding(dir, binding);
+    const saved = await readSettlement(dir, receipt);
+    const after = new Map(saved.files.map(file => [file.path, file]));
+    for (const change of receipt.changes) {
+      const entry = after.get(change.path);
+      requireFileCondition(coversFile(change.path, binding.paths) && coversFile(change.path, item.paths)
+        && (candidate.get(change.path)?.sha256 ?? null) === change.before && (entry?.sha256 ?? null) === change.after,
+      "delivery-rebase-scope-drift", `归档回交的写域或原件有变更：${change.path}`);
+      if (entry) {
+        await readBlob(ctx, entry);
+        candidate.set(change.path, entry);
+      } else candidate.delete(change.path);
+    }
+  }
+  checkInventory(inventory(candidate));
+  return { files: candidate, taskIds: [...taskIds] };
 }
 
 async function makePreview(ctx: Context, input: Preview): Promise<DirectFileDeliverySnapshot> {
@@ -249,10 +300,7 @@ export function createDirectFilePort(workRoot: string, options: { windowsLocalAp
           taskIds.add(binding.taskId);
           const dir = await workerDir(ctx, binding.operationId);
           await readWorkerBinding(ctx, dir, binding);
-          const saved = await readJson<WorkerSettlement>(path.join(dir, "settled.json"));
-          requireFileCondition(saved && stable(saved.receipt) === stable(receipt)
-            && fileDigest(stable({ payload: { binding, changes: receipt.changes }, files: saved.files })) === receipt.id,
-          "delivery-integration-receipt-drift", "Worker 原始回交无法核对。");
+          const saved = await readSettlement(dir, receipt);
           const after = new Map(saved.files.map(file => [file.path, file]));
           for (const change of receipt.changes) {
             const key = change.path.toLowerCase();
@@ -268,8 +316,35 @@ export function createDirectFilePort(workRoot: string, options: { windowsLocalAp
           }
         }
         active(current);
-        const entries = [...files.values()].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-        return persistSnapshot(ctx, input.operationId, entries);
+        return persistSnapshot(ctx, input.operationId, inventory(files));
+      });
+    }),
+
+    rebase: (input: Operation & { base: DirectFileSnapshot; items: readonly ReplayItem[] },
+      current: Current): Promise<DurableResult<RebasedCandidate>> => attempt(async () => {
+      active(current);
+      const ctx = await context(input);
+      const base = await loadSnapshot(ctx, input.base);
+      return exclusive(operationFile(ctx.snapshots, input.operationId), async () => {
+        let files = new Map(base.files.map(file => [file.path, file]));
+        const itemIds = new Set<string>();
+        const taskIds = new Set<string>();
+        for (const item of input.items) {
+          if (!item.receipts.length || itemIds.has(item.id) || item.dependsOn.some(id => !itemIds.has(id))) continue;
+          active(current);
+          try {
+            const carried = await replayItem(ctx, item, files, taskIds, current);
+            files = carried.files;
+            itemIds.add(item.id);
+            for (const id of carried.taskIds) taskIds.add(id);
+          } catch {
+            // A changed, absent or inconsistent archived receipt leaves the item and its dependants to rerun.
+            active(current);
+          }
+        }
+        active(current);
+        const snapshot = itemIds.size ? await persistSnapshot(ctx, input.operationId, inventory(files)) : base;
+        return { snapshot, itemIds: [...itemIds], taskIds: [...taskIds] };
       });
     }),
 

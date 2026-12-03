@@ -93,13 +93,14 @@ if (!process.versions.electron) {
     }
   });
 
-  test("built renderer sends planning chat to direct delivery and settles its approvals", {
-    skip: process.env.ANS_DIRECT_RENDERER_SMOKE !== "1",
-  }, async () => {
+  for (const scenario of [
+    { mode: "direct", title: "built renderer sends planning chat to direct delivery and settles its approvals" },
+    { mode: "direct-change", title: "built renderer keeps midrun clarification and change approval in the existing Planning chat" },
+  ]) test(scenario.title, { skip: process.env.ANS_DIRECT_RENDERER_SMOKE !== "1" }, async () => {
     const electron = (await import("electron")).default as unknown as string;
     const profile = await mkdtemp(join(tmpdir(), "ans-direct-ui-"));
     try {
-      const output = await promisify(execFile)(electron, [here, profile, "direct"], {
+      const output = await promisify(execFile)(electron, [here, profile, scenario.mode], {
         cwd: repo,
         timeout: 55_000,
         windowsHide: true,
@@ -133,12 +134,13 @@ if (!process.versions.electron) {
       await rm(profile, { recursive: true, force: true });
     }
   });
-} else if (process.argv[3] === "direct") {
+} else if (process.argv[3] === "direct" || process.argv[3] === "direct-change") {
   const { app, BrowserWindow, ipcMain } = await import("electron");
   app.setPath("userData", process.argv[2]!);
   const ok = <T>(value: T) => ({ ok: true, value });
+  const midrun = process.argv[3] === "direct-change";
   let view: DirectDeliveryView | null = null;
-  let fixtureDeliveryId = "delivery-ui";
+  let fixtureDeliveryId = midrun ? "delivery-change-ui" : "delivery-ui";
   let pickedRoot = root;
   let heldStatusRead: { began: () => void; result: Promise<DirectDeliveryView | null> } | undefined;
   let statusReadFailed = false;
@@ -152,6 +154,12 @@ if (!process.versions.electron) {
   const planJob = { id: "plan-task", kind: "planning", role: "规划", title: "整理需求和验收标准", status: "queued" } as const;
   const contractApproval = { id: "contract-ui", jobId: planJob.id, kind: "contract", summary: "Approve the current contract", details: "Worker may write src/report.ts",
     options: [{ id: "approve", label: "Approve" }, { id: "revise", label: "Revise", requiresDetail: true }] } as const;
+  if (midrun) {
+    inputs.push({ id: "original-approved-input", text: original });
+    view = { id: fixtureDeliveryId, requirement: original, runtime: "claude", inputs, changeMessages: [],
+      jobs: [{ ...planJob, status: "done" }, { id: "original-report-worker", kind: "worker", role: "report-owner",
+        title: "实现原 CSV 工单", status: "active" }], activeWorkers: [{ id: "original-report-worker", role: "report-owner" }] };
+  }
   ipcMain.handle("app:pick-project", () => pickedRoot);
   ipcMain.handle("app:list-project", (_, { projectRoot }) => ({
     projectRoot, primaryRoleId: "chief", hasRoles: true, governanceModel: "trio",
@@ -184,11 +192,19 @@ if (!process.versions.electron) {
       hold.began();
       return ok(await hold.result);
     }
-    return ok(starts.length === 1 ? null : view);
+    return ok(!midrun && starts.length === 1 ? null : view);
   });
   ipcMain.handle("ans:directDeliveryStart", (_, request) => {
     assert.equal(request.projectRoot, root);
     starts.push(request);
+    if (midrun) {
+      assert.ok(view);
+      if (!view.changeMessages?.some((message) => message.id === request.requestId)) {
+        view.changeMessages = [...(view.changeMessages ?? []), { id: request.requestId, kind: "input", text: request.requirement }];
+        view.change = { id: request.requestId, status: "reviewing", publicationHeld: true };
+      }
+      return ok(view);
+    }
     if (!inputs.some((input) => input.id === request.requestId)) inputs.push({ id: request.requestId, text: request.requirement });
     view ??= { id: fixtureDeliveryId, requirement: request.requirement, inputs, runtime: request.runtime, jobs: [planJob] };
     if (starts.length === 1) throw new Error("Response interrupted after recording");
@@ -199,6 +215,18 @@ if (!process.versions.electron) {
     decisions.push(request);
     assert.ok(view?.approval);
     assert.equal(request.approvalId, view.approval.id);
+    if (midrun) {
+      assert.equal(view.approval.kind, "change");
+      assert.ok(view.change);
+      assert.ok(["keep-current", "approve-change"].includes(request.option));
+      const approved = request.option === "approve-change";
+      view.changeMessages = [...(view.changeMessages ?? []), { id: request.approvalId + ":decision", kind: "notice", text: approved
+        ? "变更已批准，将继续使用原工单。" : "未接受变更，原方案继续执行。" }];
+      if (approved) view.change = { ...view.change, status: "applying" };
+      else delete view.change;
+      delete view.approval;
+      return ok(view);
+    }
     if (request.approvalId === "contract-ui") {
       view.approval = { id: "format-repair-ui", jobId: planJob.id, kind: "issue", summary: "The contract format needs repair",
         options: [{ id: "repair-plan", label: "Repair the same contract" }, { id: "cancel", label: "End delivery" }] };
@@ -243,7 +271,7 @@ if (!process.versions.electron) {
     };
     const waitFor = async (expression: string) => {
       for (let attempt = 0; attempt < 150; attempt += 1) {
-        if (await js(expression)) return;
+        if (await js<boolean>(`Boolean(${expression})`)) return;
         await delay(35);
       }
       const state = await js(`Object.fromEntries(['#chat-role', '#chat .chat-empty h2', '#chat .sys-loading',
@@ -286,6 +314,110 @@ if (!process.versions.electron) {
       && !document.querySelector('#inp-message')?.disabled && typeof window.desktop.directDeliveryStart === 'function'`);
     for (const [roleId, label] of [["chief", "规划"], ["convener", "执行"], ["verifier", "验收"]]) {
       await waitFor(`document.querySelector('[data-role-id="${roleId}"]')?.textContent.includes(${JSON.stringify(label)})`);
+    }
+    if (midrun) {
+      const snapshot = view;
+      assert.ok(snapshot);
+      const changeHistory = "document.querySelector('#chat .planning-delivery-changes')";
+      const changeState = "document.querySelector('#chat [data-change-status]')";
+      const drawer = "document.querySelector('#right-drawer')";
+      const sendFollowUp = async (text: string) => {
+        await send(text);
+        await waitFor(`${changeState}?.dataset.changeStatus === 'reviewing' && ${changeHistory}.textContent.includes(${JSON.stringify(text)})`);
+        assert.equal(starts.at(-1)?.requirement, text);
+        assert.equal(snapshot.inputs?.length, 1, "A midrun message does not create a second original request");
+        return starts.at(-1)!.requestId;
+      };
+      const propose = (approvalId: string, inputId: string) => {
+        const summary = "只更新 CSV 汇总，保留已经批准的导出范围。";
+        snapshot.change = { id: inputId, status: "awaiting-approval", summary, publicationHeld: true,
+          affectedItemIds: ["report-summary"], retainedItemIds: ["export-csv"] };
+        snapshot.changeMessages = [...(snapshot.changeMessages ?? []), { id: approvalId + ":proposal", kind: "proposal", approvalId, inputId, text: summary }];
+        snapshot.activity = [...(snapshot.activity ?? []), { id: approvalId, kind: "issue" }];
+        snapshot.approval = { id: approvalId, kind: "change", summary, options: [
+          { id: "approve-change", label: "批准变更" }, { id: "keep-current", label: "继续原方案" },
+        ] };
+      };
+      const decideChange = async (option: "approve-change" | "keep-current") => {
+        await click("#chat [data-change-status] button");
+        await waitFor(`${drawer}?.dataset.open === 'true' && ${drawer}.querySelector('.direct-delivery-approval')`);
+        assert.equal(await js(`${drawer}.querySelectorAll('.direct-delivery-approval').length`), 1);
+        if (option === "keep-current") {
+          statusReadFailed = true;
+          await waitFor(`${drawer}.querySelector('.direct-delivery-approval fieldset')?.disabled`);
+          statusReadFailed = false;
+          await waitFor(`${drawer}.querySelector('.direct-delivery-approval fieldset')?.disabled === false`);
+        }
+        await click(`.direct-delivery-approval input[value="${option}"]`);
+        await click('.direct-delivery-approval button[type="submit"]');
+        await waitFor(`!${drawer}.querySelector('.direct-delivery-approval')`);
+        await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
+        await waitFor(`${drawer}.dataset.open === 'false'`);
+      };
+      await waitForActivity("request-received", "Request received.");
+      const questionId = await sendFollowUp("导出时会修改原 CSV 文件吗？");
+      const textAnswer = "原文件保留。<mark>说明以普通文本展示。</mark>";
+      snapshot.changeMessages = [...(snapshot.changeMessages ?? []), { id: "answer", kind: "answer", inputId: questionId, text: textAnswer }];
+      delete snapshot.change;
+      await waitFor(`${changeHistory}?.querySelector('[data-kind="answer"]')?.textContent === ${JSON.stringify(textAnswer)} && !${changeState}`);
+      assert.equal(await js(`${changeHistory}.querySelector('mark, button')`), null, "A direct answer creates no approval and renders as plain text");
+
+      const unclear = await sendFollowUp("报表显示能调整一下吗？");
+      snapshot.change = { id: unclear, status: "clarifying", publicationHeld: false };
+      snapshot.changeMessages = [...(snapshot.changeMessages ?? []), { id: "clarification", kind: "clarification", inputId: unclear, text: "调整月份顺序，还是调整金额格式？" }];
+      await waitFor(`${changeState}?.dataset.changeStatus === 'clarifying' && document.querySelector('#inp-message')?.placeholder.includes('Reply to Planning')`);
+      assert.equal(await js(`${changeHistory}.querySelectorAll('[data-kind="clarification"]').length`), 1);
+      assert.equal(await js(`${changeHistory}.querySelector('[data-publication-held], input, textarea, button')`), null);
+
+      const clarified = await sendFollowUp("把月份按倒序排列，金额格式不变。");
+      propose("change-declined", clarified);
+      await waitFor(`${changeState}?.dataset.changeStatus === 'awaiting-approval' && ${changeState}.textContent.includes('delivery-change-ui')
+        && ${changeState}.textContent.includes('report-summary') && ${changeState}.textContent.includes('export-csv')`);
+      assert.equal(await js(`${activity}.querySelector('[data-event-id="change-declined"]')`), null);
+      assert.equal(await js(`${changeHistory}.querySelectorAll('button').length`), 1);
+      assert.equal(await js(`${changeHistory}.querySelector('form')`), null);
+      await click('[data-role-id="convener"]');
+      await waitFor("document.querySelector('#chat [data-role-workspace=execution] [data-publication-held]') && document.querySelector('#chat [data-work-order=original-report-worker]')");
+      await click('[data-role-id="chief"]');
+      statusReadFailed = true;
+      await waitFor(`!${changeState} && ${changeHistory}?.textContent.includes('调整月份顺序')`);
+      statusReadFailed = false;
+      await waitFor(`${changeState}?.querySelector('button')`);
+      if (visualDir) {
+        window.setContentSize(1160, 720);
+        window.webContents.send("preferences:locale-changed", { locale: "zh-CN" });
+        await waitFor(`${changeState}?.textContent.includes('变更方案待确认')`);
+        await capture("midrun-change-planning-zh");
+      }
+      await decideChange("keep-current");
+      await waitFor(`${changeHistory}.textContent.includes('未接受变更，原方案继续执行。') && !${changeState}`);
+      assert.equal(await js(`${activity}.querySelector('[data-event-id="change-declined"]')`), null, "Historic change should not appear again as a generic pending issue");
+
+      const nextChange = await sendFollowUp("允许把汇总列移到最后一列。");
+      propose("change-approved", nextChange);
+      await waitFor(`${changeState}?.dataset.changeStatus === 'awaiting-approval'`);
+      await decideChange("approve-change");
+      await waitFor(`${changeState}?.dataset.changeStatus === 'applying' && ${changeHistory}.textContent.includes('变更已批准，将继续使用原工单。')`);
+      delete snapshot.change;
+      snapshot.changeMessages = [...(snapshot.changeMessages ?? []), { id: "continued", kind: "notice", text: "已从原工单继续。" }];
+      await waitFor(`${changeHistory}.textContent.includes('已从原工单继续。') && !${changeState}`);
+      assert.deepEqual(decisions, [
+        { projectRoot: root, deliveryId: snapshot.id, approvalId: "change-declined", option: "keep-current" },
+        { projectRoot: root, deliveryId: snapshot.id, approvalId: "change-approved", option: "approve-change" },
+      ]);
+      assert.equal(await js("window.receiptAnimations.length"), 0);
+      pickedRoot = otherRoot;
+      await click("#btn-import");
+      await waitFor(`document.querySelector('#project-path')?.textContent === ${JSON.stringify(otherRoot)} && !${changeHistory}`);
+      pickedRoot = root;
+      await click("#btn-import");
+      await waitFor(`${changeHistory}?.textContent.includes('已从原工单继续。')`);
+      assert.equal(await js(`${changeHistory}.querySelectorAll('[data-kind="clarification"]').length`), 1);
+      assert.equal(await js("window.receiptAnimations.length"), 0);
+      assert.equal(legacyCalls, 0);
+      window.destroy();
+      console.log("Direct delivery renderer scenarios passed");
+      return;
     }
     assert.equal(await js("document.querySelector('#version-change, #trunk-upgrade')"), null);
     await waitFor(`document.querySelector('#chat .chat-empty h2')?.textContent === 'What would you like to do in this project?'

@@ -477,6 +477,7 @@ import { WorkflowChiefStart, type DesktopWorkflowStartProposal } from "./workflo
 import { A11_STOP_COMMAND, BLOCKED_SCOPE_REPLY_COMMAND, EVIDENCE_FORMAL_RECOVERY_COMMAND, EVIDENCE_REVERIFICATION_COMMAND, openWorkflowBlockedScopeReply, openWorkflowStopConfirmation, requestDesktopEvidenceFormalRecovery, reverifyDesktopEvidenceCollection, submitDesktopA11BlockedReply } from "./durable-blocked-routing.ts";
 import { MERGE_MAIN_OPTION_IDS } from "./customer-input.ts";
 import type { DesktopDirectDelivery, DirectDeliveryProjectPorts } from "./direct-delivery.ts";
+import { parseDelegatedDecision } from "./direct-delivery-change.ts";
 import { runDirectRole } from "./direct-delivery-roles.ts";
 import type { DirectDeliveryResult } from "../../src/model/direct-delivery.ts";
 
@@ -2517,24 +2518,36 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     if (!selection) return;
     const { registered, project } = selection;
     const isCurrent = () => isFrameCurrent() && directSelection(registered.projectRoot)?.registered.selectionId === registered.selectionId;
-    const decide: NonNullable<DirectDeliveryProjectPorts["decide"]> = async ({ delivery, approval, allowedOptions, recommendedOption, signal }) => {
+    const decide: NonNullable<DirectDeliveryProjectPorts["decide"]> = async ({
+      delivery, approval, allowedOptions, recommendedOption, signal, scope, isApprovalCurrent,
+    }) => {
       const mode = decisionJudgeSwitch.get();
       if (!mode.enabled || !isCurrent() || signal.aborted || !allowedOptions.length) return;
+      const stillAuthorized = () => {
+        const now = decisionJudgeSwitch.get();
+        return isCurrent() && !signal.aborted && now.enabled && now.revision === mode.revision && isApprovalCurrent?.() !== false;
+      };
       try {
         const { id, kind, summary, details } = approval;
-        const raw = await runDirectRole({ project, roleId: "chief", runtime: delivery.runtime, runtimeOptions: deps.runtimeOptions, signal,
-          prompt: ["你是获授权的规划角色。就本次开工、处置或交付决定评估当前材料。",
-            "依据契约、证据和客户原文，从应用许可的 options 中选择一个处置。推荐项供参考。格式修正须保留原需求及范围。",
-            "只返回 JSON {\"id\":\"选项 ID\",\"detail\":\"简明判断理由\"}。材料不足或不宜代决策时，返回 {} 由客户决定。",
-            JSON.stringify({ requirement: delivery.requirement, approval: { id, kind, summary, details, options: allowedOptions },
-              recommendedOption })].join("\n"),
-        });
-        const now = decisionJudgeSwitch.get();
-        if (!isCurrent() || signal.aborted || !now.enabled || now.revision !== mode.revision) return;
-        const result = durableRequest(JSON.parse(raw.replace(/^```(?:json)?\s*|\s*```$/gi, "")));
-        const option = allowedOptions.find(value => value.id === result.id);
-        const detail = typeof result.detail === "string" && result.detail.trim().length <= 6000 ? result.detail.trim() : "";
-        if (option && detail) return { id: option.id, detail };
+        const prompt = [
+          "你是获授权的规划角色。就本次开工、处置或交付决定评估当前材料。",
+          "依据当前已批准契约和证据判断。已采用的客户修订与当前契约共同定义交付依据。原始需求供追溯，待审修订仅作为本张决定卡的提案。",
+          "从应用许可的 options 中选择一个处置。推荐项供参考。格式修正须保留原需求及范围。",
+          "只返回 JSON {\"id\":\"选项 ID\",\"detail\":\"简明判断理由\"}。材料不足或不宜代决策时，返回 {} 由客户决定。",
+          JSON.stringify({ originalRequirement: delivery.requirement, ...scope, approval: { id, kind, summary, details, options: allowedOptions },
+            recommendedOption }),
+        ].join("\n");
+        const limit = scope?.appliedCustomerRevision || kind === "change" ? 2 : 1;
+        for (let attempt = 0; attempt < limit; attempt++) {
+          if (!stillAuthorized()) return;
+          const raw = await runDirectRole({ project, roleId: "chief", runtime: delivery.runtime, runtimeOptions: deps.runtimeOptions, signal,
+            prompt: attempt === 0 ? prompt : prompt + "\n上一轮回复的 JSON 形状无效。对同一张决定卡重新回复，只返回规定的一个 JSON 对象。" });
+          if (!stillAuthorized()) return;
+          const result = parseDelegatedDecision(raw, allowedOptions);
+          if (result.kind === "choice") return { id: result.id, detail: result.detail };
+          if (result.kind === "manual") return;
+        }
+        throw new Error("代决策回执格式仍无效。");
       } catch (error) {
         createDiagnosticLogger({ component: "desktop.direct-delivery", projectRoot: project.projectRoot }).error("delivery.delegation.failed", error);
       }

@@ -100,8 +100,9 @@ function releaseAttachments(list: Attachment[]): void {
 
 let attachSeq = 0;
 
-export function Composer({ onDeliveryAccepted }: {
+export function Composer({ onDeliveryAccepted, awaitingClarification }: {
   onDeliveryAccepted: (value: DirectDeliveryView, requestId: string, text: string) => void;
+  awaitingClarification: boolean;
 }) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
@@ -143,6 +144,7 @@ export function Composer({ onDeliveryAccepted }: {
   const busy = !!selectedRoleId && roleBusy[selectedRoleId] === true;
   const bridge = getDesktopBridge();
   const customerEntry = selectedRoleId === "chief";
+  const replyingToPlanning = customerEntry && awaitingClarification;
   const canSend = customerEntry && !!projectRoot && !!bridge?.directDeliveryStart;
   const directivePanelTitle = directiveCapabilityAvailable
     ? t("ui.directive.panel.title")
@@ -592,11 +594,11 @@ export function Composer({ onDeliveryAccepted }: {
           rows={1}
           defaultValue=""
           placeholder={
-            !customerEntry ? t("ui.composer.customerEntryChiefOnly") : role
+            !customerEntry ? t("ui.composer.customerEntryChiefOnly") : replyingToPlanning ? t("ui.directDelivery.change.reply") : role
               ? t("ui.composer.placeholderToRole", { role: selectedRoleName })
               : t("ui.composer.placeholderSelectRole")
           }
-          aria-label={t("ui.composer.ariaMessage")}
+          aria-label={t(replyingToPlanning ? "ui.directDelivery.change.reply" : "ui.composer.ariaMessage")}
           spellCheck={false}
           className="min-h-7 max-h-40 resize-none rounded-none border-0 bg-transparent p-0 text-sm leading-[22px] shadow-none focus-visible:border-0 focus-visible:outline-none dark:bg-transparent"
           onInput={grow}

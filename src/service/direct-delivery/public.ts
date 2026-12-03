@@ -1,12 +1,14 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { DIRECT_EXECUTION_JOB_KINDS, type DirectApproval, type DirectDelivery, type DirectDeliveryActivity, type DirectDeliveryView,
   type DirectInput, type DirectJob, type DirectRoleRoster } from '../../model/direct-delivery.ts';
 import type { DurableExecutionContractWorkItem } from '../../model/durable-workflow.ts';
 import type { RuntimeKind } from '../../common/shared/runtime-shared.ts';
 import { createDirectDeliveryLedger, type DirectDeliveryLedger } from '../../provider/direct-delivery/public.ts';
 import { alignTaskRoles, applyRosterChanges, approvedRosterFrom, reusesApprovedRoles, rosterChangeDetails } from './role-roster.ts';
+import { enqueue, receiptDigest } from './job-state.ts';
+import { admitChangeInput, changeView, decideChange, directChangeFenced } from './midrun-change.ts';
 
-export const receiptDigest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+export { enqueue, receiptDigest } from './job-state.ts';
 
 export const roleRosterDigest = (roster: DirectRoleRoster): string => receiptDigest(roster.roles);
 
@@ -102,11 +104,14 @@ export function deliveryView(value: DirectDelivery, liveRoleLeases?: ReadonlySet
     && !!job.turnId && !job.response && isLive(job));
   const executionActive = !value.closed && !value.approval && value.jobs.some(job => DIRECT_EXECUTION_JOB_KINDS.includes(job.kind) && isLive(job));
   const verification = verifiedCandidate(value);
+  const change = changeView(value);
   return {
     id: value.id,
     requirement: value.inputs[0]!.text,
     runtime: value.runtime,
     inputs: value.inputs.map(({ id, text }) => ({ id, text })),
+    ...(value.changeMessages?.length ? { changeMessages: value.changeMessages } : {}),
+    ...(change ? { change } : {}),
     jobs: value.jobs.map(job => {
       const { id, kind, role, title, status, detail } = job;
       return { id, kind, role, title, status, detail, ...jobOutcome(value, job),
@@ -122,13 +127,6 @@ export function deliveryView(value: DirectDelivery, liveRoleLeases?: ReadonlySet
     summary: result,
     canStart: !!value.closed,
   };
-}
-
-export function enqueue(value: DirectDelivery, kind: DirectJob['kind'], role: string, title: string,
-  options: Partial<Pick<DirectJob, 'itemId' | 'itemIds' | 'instructions' | 'baseId' | 'workerIds' | 'evidenceOnly' | 'testPaths'>> = {}): DirectJob {
-  const job: DirectJob = { id: randomUUID(), kind, role, title, status: 'queued', attempt: 0, contractDigest: value.contract?.digest, ...options };
-  value.jobs.push(job);
-  return job;
 }
 
 function contractApproval(value: DirectDelivery, draft: NonNullable<DirectDelivery['draft']>, jobId: string): DirectApproval {
@@ -192,6 +190,12 @@ export function reviseApprovedContract(value: DirectDelivery, detail: string): v
     (value.superseded ??= []).push({ contract: value.contract, verification: value.verification,
       candidateId: value.integrated?.snapshot.id });
   }
+  if (value.change?.status === 'clarifying') {
+    (value.changeHistory ??= []).push({ ...value.change, outcome: 'kept' });
+    delete value.change;
+  }
+  if (value.contract) value.revisionId = randomUUID();
+  delete value.retainedWorkerJobIds;
   const previous = value.contract?.value ?? value.draft?.contract;
   delete value.contract;
   delete value.draft;
@@ -251,6 +255,15 @@ export class DirectDeliveryService {
     }
     if (previous) throw new Error('原项目路径已指向另一个目录。');
     const current = this.current(projectRoot);
+    const existingChange = (current?.changeInputs?.some(row => row.id === input.id) ? current : undefined)
+      ?? this.#ledger.latestValue<DirectDelivery, DirectDelivery>(projectRoot,
+        value => value.changeInputs?.some(row => row.id === input.id) ? value : undefined);
+    if (existingChange) {
+      const original = existingChange.changeInputs!.find(row => row.id === input.id);
+      if (existingChange.identity !== identity || existingChange.runtime !== runtime || receiptDigest(original) !== receiptDigest(input))
+        throw new Error('请求标识已用于不同的项目或输入。');
+      return existingChange;
+    }
     if (current) {
       if (current.identity !== identity) throw new Error('原项目路径已指向另一个目录。');
       const previousInput = current.inputs.find(row => row.id === input.id);
@@ -259,14 +272,20 @@ export class DirectDeliveryService {
         return current;
       }
       if (current.runtime !== runtime) throw new Error('请切回本交付使用的运行时再补充。');
-      if (current.contract) throw new Error('本项目已有获批工单。当前执行状态和后续处置可在任务中心查看。');
       return this.modify(current, value => {
-        if (value.inputs.some(row => row.id === input.id)) return;
-        if (value.contract) throw new Error('契约已批准，继续变更须提交修订。');
-        if (value.inputs.length >= 16) throw new Error('该交付的补充输入已达上限。');
-        const combined = [...value.inputs, input].flatMap(input => input.images ?? []);
+        const duplicate = [...value.inputs, ...(value.changeInputs ?? [])].find(row => row.id === input.id);
+        if (duplicate) {
+          if (receiptDigest(duplicate) !== receiptDigest(input)) throw new Error('请求标识已用于不同的输入。');
+          return;
+        }
+        const combined = [...value.inputs, ...(value.changeInputs ?? []), input].flatMap(input => input.images ?? []);
         if (combined.length > 8 || combined.reduce((sum, image) => sum + image.data.length, 0) > 32 * 1024 * 1024)
           throw new Error('该交付的附图已超过总量上限。');
+        if (value.contract) {
+          admitChangeInput(value, input);
+          return;
+        }
+        if (value.inputs.length >= 16) throw new Error('该交付的补充输入已达上限。');
         value.inputs.push(input);
         delete value.draft;
         delete value.approval;
@@ -290,10 +309,14 @@ export class DirectDeliveryService {
   modify(value: DirectDelivery, apply: (current: DirectDelivery) => void): DirectDelivery {
     return this.#ledger.update<DirectDelivery>(value.projectRoot, current => {
       if (current.id !== value.id) throw new Error('当前交付已经变更。');
-      const previousApproval = current.approval?.id;
+      const previousApproval = current.approval;
       current.activity ??= knownLegacyActivity(current);
       apply(current);
-      if (current.approval && current.approval.id !== previousApproval) approvalActivity(current.activity, current.approval);
+      if (directChangeFenced(current) && current.approval && current.approval.kind !== 'change') {
+        current.change!.suspendedApproval = current.approval;
+        current.approval = previousApproval?.kind === 'change' ? previousApproval : undefined;
+      }
+      if (current.approval && current.approval.id !== previousApproval?.id) approvalActivity(current.activity, current.approval);
       return current;
     }, value.requestId);
   }
@@ -330,7 +353,8 @@ export class DirectDeliveryService {
       const approval = current.approval;
       const choice = approval?.options.find(row => row.id === option);
       const textReply = actor === 'customer' && option === 'reply' && !!detail;
-      if (!approval || approval.id !== approvalId || (!choice && !textReply) || (choice?.requiresDetail && !detail))
+      if (!approval || approval.id !== approvalId || (!choice && !textReply) || (choice?.requiresDetail && !detail)
+        || directChangeFenced(current) && approval.kind !== 'change')
         throw new Error('该决定已经变更，或未填写需要的说明。');
       const decision = { id: approvalId, option, label: choice?.label ?? '补充说明', ...(detail ? { detail } : {}), at: new Date().toISOString(), actor };
       current.decisions.push(decision);
@@ -341,6 +365,10 @@ export class DirectDeliveryService {
     if (option === 'cancel') return this.close(value, 'canceled', record);
     return this.modify(value, current => {
       const approval = record(current);
+      if (approval.kind === 'change') {
+        decideChange(current, approval, option);
+        return;
+      }
       if (option === 'retry') {
         const job = current.jobs.find(row => row.id === approval.jobId && row.status === 'attention');
         if (!job) throw new Error('原工单已处理。');

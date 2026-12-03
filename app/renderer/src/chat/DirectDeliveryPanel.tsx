@@ -157,7 +157,11 @@ export function DirectDeliveryPanel({ projectRoot }: { projectRoot: string }) {
             <p className="direct-delivery-body">{delivery.requirement}</p>
           </details>
           {delivery.summary && !delivery.receipt ? <p className="direct-delivery-body" role="status">{delivery.summary}</p> : null}
-          {approval ? <ApprovalCard key={approval.id} approval={approval} enabled={!!bridge?.directDeliveryDecide && !busy} submit={decide} /> : null}
+          {delivery.change?.publicationHeld ? <p className="direct-delivery-body" data-publication-held>
+            {t("ui.directDelivery.change.publicationHeld")}
+          </p> : null}
+          {approval ? <ApprovalCard key={approval.id} approval={approval}
+            enabled={!!bridge?.directDeliveryDecide && !busy && (approval.kind !== "change" || !readError)} submit={decide} /> : null}
           {delivery.receipt ? (
             <section className="task-card direct-delivery-receipt" aria-label={t("ui.directDelivery.receipt")}>
               <h4 className="direct-delivery-heading"><CircleCheck size={16} strokeWidth={1.7} aria-hidden="true" />{t("ui.directDelivery.receipt")}</h4>

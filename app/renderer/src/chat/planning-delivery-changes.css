@@ -1,0 +1,53 @@
+.planning-delivery-changes {
+  display: grid;
+  flex: 0 0 auto;
+  gap: 8px;
+  width: min(100%, var(--content-max));
+  min-width: 0;
+  margin-inline: auto;
+}
+
+.planning-change-messages {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.planning-change-messages:empty { display: none; }
+.planning-change-message { min-width: 0; }
+.planning-change-text { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+
+.planning-change-response {
+  display: flex;
+  align-items: start;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.planning-change-response > svg { flex: none; margin-top: 2px; color: var(--info); }
+.planning-change-response > div { min-width: 0; }
+.planning-change-response[data-kind="clarification"] > svg { color: var(--warning); }
+.planning-change-response strong { color: var(--foreground); }
+.planning-change-response strong + p { margin-top: 3px; }
+
+.planning-change-current {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.planning-change-hold { margin: 0; color: var(--warning); }
+.planning-change-impact { display: grid; gap: 4px 8px; grid-template-columns: max-content minmax(0, 1fr); min-width: 0; margin: 0; }
+.planning-change-impact dt { color: var(--text-3); }
+.planning-change-impact dd { display: flex; flex-wrap: wrap; gap: 3px 6px; min-width: 0; margin: 0; }
+.planning-change-impact code { min-width: 0; overflow-wrap: anywhere; }

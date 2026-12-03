@@ -47,6 +47,7 @@ export default function App() {
   const setDrawerOpen = useUiStore((s) => s.setDrawerOpen);
   const setSidebarCollapsed = useUiStore((s) => s.setSidebarCollapsed);
   const selectedRoleId = useUiStore((s) => s.selectedRoleId);
+  const runtime = useUiStore((s) => s.runtime);
   const projectRoot = useChatStore((s) => s.projectRoot);
   const { delivery, stale, enteringReceiptId, recordReceipt } = useDirectDelivery(projectRoot);
   const currentDelivery = stale ? undefined : delivery;
@@ -183,7 +184,8 @@ export default function App() {
                 </div>
 
                 <ChatStream delivery={delivery} deliveryStale={stale} enteringReceiptId={enteringReceiptId} />
-                <Composer onDeliveryAccepted={recordReceipt} />
+                <Composer onDeliveryAccepted={recordReceipt}
+                  awaitingClarification={currentDelivery?.runtime === runtime && currentDelivery.change?.status === "clarifying"} />
               </main>
             </ResizablePanel>
           </ResizablePanelGroup>

@@ -75,6 +75,26 @@ test("isolated file copies preserve dependencies, seal Worker evidence and resum
     await writeFile(path.join(c.workspaceRoot, "c.mjs"), "import {a} from './a.mjs';\nimport {b} from './b.mjs';\nexport const c=a+b;\n");
     const receiptC = unwrap(await port.settleWorker({ binding: c, base: interim }, current));
     const candidate = unwrap(await port.integrate({ ...project, operationId: "wave-2", base: interim, workers: [receiptC] }, current));
+    const firstItem = { id: "item-a", dependsOn: [], paths: first.paths, receipts: [receiptA!] };
+    const secondItem = { id: "item-b", dependsOn: [], paths: second.paths, receipts: [receiptB!] };
+    const dependentItem = { id: "item-c", dependsOn: [firstItem.id, secondItem.id], paths: ["c.mjs"], receipts: [receiptC] };
+    const replay = unwrap(await port.rebase({ ...project, operationId: "replay", base,
+      items: [firstItem, secondItem, dependentItem] }, current));
+    assert.deepEqual(replay.itemIds, ["item-a", "item-b", "item-c"]);
+    assert.deepEqual(replay.taskIds, ["task-a", "task-b", "task-c"]);
+    assert.deepEqual(replay.snapshot.files, candidate.files);
+    assert.notEqual(replay.snapshot.id, candidate.id);
+    const afterRestart = unwrap(await fixturePort(workRoot).rebase({ ...project, operationId: "replay", base,
+      items: [firstItem, secondItem, dependentItem] }, current));
+    assert.deepEqual(afterRestart, replay);
+    const partial = unwrap(await port.rebase({ ...project, operationId: "partial-replay", base,
+      items: [{ ...firstItem, receipts: [{ ...receiptA!, id: "spoofed" }] }, secondItem, dependentItem] }, current));
+    assert.deepEqual(partial.itemIds, ["item-b"]);
+    assert.deepEqual(partial.taskIds, ["task-b"]);
+    assert.deepEqual(partial.snapshot.files.map(file => file.path), ["b.mjs", "obsolete.mjs"]);
+    const drift = unwrap(await port.rebase({ ...project, operationId: "before-drift", base: interim,
+      items: [firstItem] }, current));
+    assert.deepEqual(drift, { snapshot: interim, itemIds: [], taskIds: [] });
     const readback = unwrap(await port.readCandidate({ ...project, snapshot: candidate, paths: ["a.mjs", "c.mjs"] }));
     assert.equal(readback[0]!.text, "export const a=1;\n");
     assert.match(readback[1]!.text ?? "", /c=a\+b/);

@@ -374,6 +374,7 @@ test("desktop direct delegation runs Planning with only the host-authorized repa
   let entered: (() => void) | undefined;
   let finish: Promise<void> | undefined;
   let aborted = 0;
+  const queuedAnswers: string[] = [];
   const prompts: string[] = [];
   const desktop = createDesktopInterface({ directDelivery: host, pickDirectory: async () => projectRoot, emitEvent: () => {},
     preferencesPath: preferencesFilePath(fixture.dir), runtimeOptions: { providerFactories: { claude: options => {
@@ -385,7 +386,7 @@ test("desktop direct delegation runs Planning with only the host-authorized repa
           prompts.push(text);
           entered?.();
           await finish;
-          events.push({ kind: "message", summary: answer });
+          events.push({ kind: "message", summary: queuedAnswers.shift() ?? answer });
           events.push({ kind: "settled", summary: "completed", detail: { outcome: "completed" } });
         }, events: () => events.stream, async abort() { aborted += 1; events.close(); }, async dispose() { events.close(); } };
       } };
@@ -419,6 +420,43 @@ test("desktop direct delegation runs Planning with only the host-authorized repa
     const signal = AbortSignal.abort();
     assert.equal(await decide({ ...request, signal }), undefined);
     assert.equal(prompts.length, 3);
+
+    const revised: typeof request = {
+      ...request,
+      delivery: { ...request.delivery, requirement: "最初要求橙色" },
+      approval: { id: "approved-revision-delivery", kind: "delivery", summary: "修订版已通过验收", options: [{ id: "approve", label: "批准写回" }] },
+      allowedOptions: [{ id: "approve", label: "批准写回" }], recommendedOption: "approve",
+      scope: {
+        approvedCurrentScope: { contractDigest: "d".repeat(64), objectives: ["交付蓝绿色界面"], outOfScope: [],
+          roles: [{ id: "ui-owner", writePaths: ["index.html"] }], acceptance: [{ id: "AC-1", behavior: "页面主色为蓝绿色" }] },
+        appliedCustomerRevision: { id: "change-fixture", customerMessages: ["明确改为蓝绿色"], summary: "改用蓝绿", approvalId: "signed-change" },
+      },
+    };
+    queuedAnswers.push('已核对后给出结论。\n{"id":"approve","detail":"当前修订已通过。"}',
+      '```json\n{"id":"approve","detail":"按已批准的蓝绿色修订交付。"}\n```');
+    const beforeCorrection = prompts.length;
+    assert.deepEqual(await decide(revised), { id: "approve", detail: "按已批准的蓝绿色修订交付。" });
+    assert.equal(prompts.length, beforeCorrection + 2);
+    assert.match(prompts[beforeCorrection]!, /"originalRequirement":"最初要求橙色"/);
+    assert.match(prompts[beforeCorrection]!, /"approvedCurrentScope":\{[^\n]*交付蓝绿色界面/);
+    assert.match(prompts[beforeCorrection]!, /"appliedCustomerRevision":\{[^\n]*明确改为蓝绿色/);
+    assert.match(prompts[beforeCorrection + 1]!, /同一张决定卡.*只返回规定的一个 JSON 对象/);
+
+    queuedAnswers.push("{}");
+    const beforeRefusal = prompts.length;
+    assert.equal(await decide(revised), undefined);
+    assert.equal(prompts.length, beforeRefusal + 1);
+    queuedAnswers.push("格式错误", "仍未返回 JSON");
+    const beforeExhausted = prompts.length;
+    assert.equal(await decide(revised), undefined);
+    assert.equal(prompts.length, beforeExhausted + 2);
+
+    let pendingApproval = true;
+    entered = () => { pendingApproval = false; };
+    queuedAnswers.push("旧的非结构化回交");
+    const beforeOldApproval = prompts.length;
+    assert.equal(await decide({ ...revised, isApprovalCurrent: () => pendingApproval }), undefined);
+    assert.equal(prompts.length, beforeOldApproval + 1);
 
     const reachedAbort = Promise.withResolvers<void>();
     const holdUntilAborted = Promise.withResolvers<void>();
