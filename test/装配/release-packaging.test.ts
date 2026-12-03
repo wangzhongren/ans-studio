@@ -545,7 +545,7 @@ test('Claude archive probe tolerates a TEMP alias and rejects a package redirect
   const binary = path.join(native, process.platform === 'win32' ? 'claude.exe' : 'claude');
   const nativeManifest = { name: packageName, version: '1.2.3', os: [process.platform], cpu: [process.arch] };
   const probe = async (entry: string) => probePackagedClaude({ resources: entry,
-    scratch: await mkdtemp(path.join(dir, 'scratch-')), env: { SystemRoot: process.env.SystemRoot } });
+    scratch: await mkdtemp(path.join(dir, 'scratch-')), env: { SystemRoot: process.env.SystemRoot ?? '' } });
   try {
     await mkdir(sdk, { recursive: true });
     await mkdir(native);
