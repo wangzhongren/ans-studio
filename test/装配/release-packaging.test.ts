@@ -419,7 +419,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { directDeliverySources, inspectDirectDeliveryPackage } from '../../src/common/装配/direct-delivery-package.mjs';
 
-const releaseVersion = '2.2.0';
+const releaseVersion = '2.3.0';
 const releaseSourceRef = `v${releaseVersion}`;
 const sha256 = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
@@ -451,18 +451,21 @@ async function exactReleaseRepo(dir: string) {
     tree: releaseGit(root, 'rev-parse', 'HEAD^{tree}'), lock };
 }
 
-test('v2.2.0 preparation requires matching SHA, root versions and existing tag', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'ans-v22-release-freeze-'));
+test('exact release preparation requires matching SHA, root versions and existing tag', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ans-exact-release-freeze-'));
   try {
     const { root, wrongVersion, commit, tree } = await exactReleaseRepo(dir);
     const target = path.join(root, '.release/source');
     const prepare = fileURLToPath(new URL('../../src/common/装配/release-prepare.mjs', import.meta.url));
-    const run = (source = commit, workflow = commit) => spawnSync(process.execPath, [prepare], {
+    const run = (source = commit, workflow = commit, sourceRef = releaseSourceRef) => spawnSync(process.execPath, [prepare], {
       cwd: root, encoding: 'utf8',
-      env: { ...process.env, SOURCE_REF: releaseSourceRef, RELEASE_SOURCE_SHA: source, GITHUB_SHA: workflow },
+      env: { ...process.env, SOURCE_REF: sourceRef, RELEASE_SOURCE_SHA: source, GITHUB_SHA: workflow },
     });
     assert.match(run(wrongVersion).stderr, /workflow SHA and checkout HEAD must match/);
     assert.match(run(commit, wrongVersion).stderr, /workflow SHA and checkout HEAD must match/);
+    assert.match(run(commit, commit, 'refs/tags/v2.3.0').stderr, /Unsupported release source/);
+    assert.match(run(commit, commit, 'v2.03.0').stderr, /Unsupported release source/);
+    assert.match(run(commit, commit, 'v2.3.1').stderr, /lockfile root versions must match v2\.3\.1/);
     releaseGit(root, 'checkout', '--quiet', '--detach', wrongVersion);
     assert.match(run(wrongVersion, wrongVersion).stderr, /lockfile root versions/);
     releaseGit(root, 'checkout', '--quiet', '--detach', commit);
@@ -528,8 +531,8 @@ test('archive inspection rejects legacy binaries, workflow presets and foreign C
   }
 });
 
-test('v2.2.0 collection rechecks the exact checkout, package version and packaged direct delivery', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'ans-v22-release-collect-'));
+test('exact release collection rechecks the checkout, package version and packaged direct delivery', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'ans-exact-release-collect-'));
   try {
     const { root, commit, tree, lock } = await exactReleaseRepo(dir);
     const assets = path.join(dir, 'assets');

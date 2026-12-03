@@ -5,6 +5,7 @@ import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { directDeliverySources, probeDirectDeliveryPackage, probePackagedClaude } from './direct-delivery-package.mjs';
+import { exactReleaseVersion } from './release-policy.mjs';
 const output = path.resolve(process.argv[2] ?? 'release-output');
 const expectedArch = process.argv[3] ?? process.arch;
 if (process.arch !== expectedArch) throw new Error(`Native smoke requires ${expectedArch}; actual ${process.arch}`);
@@ -39,8 +40,8 @@ function extractWindowsZip(zip, destination) {
   throw new Error(`Windows ZIP extraction failed: ${errors.join(' | ')}`);
 }
 const provenance = JSON.parse(await readFile('release-provenance.json', 'utf8'));
-const exactRelease = provenance.sourceRef === 'v2.2.0';
-const expectedVersion = provenance.sourceRef.slice(1);
+const expectedVersion = exactReleaseVersion(provenance.sourceRef);
+const exactRelease = expectedVersion !== undefined;
 const suffix = `${process.platform}-${process.arch}`;
 const files = await readdir(output);
 const archives = files.filter(name => name.endsWith('.zip'));
