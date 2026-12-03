@@ -72,10 +72,10 @@ function realWriteGuard(project: ProjectConfig) {
 test("源码断言（AC-30/R5）：接 (a) 的项目链与审批档装配都携带 writeGuard；只读档不接 (a)、不要求注入", () => {
   const source = readFileSync(new URL("../../src/pipeline/orchestration/run-role.ts", import.meta.url), "utf8");
 
-  const operatorStart = source.indexOf("assembleOperatorShellGate({");
+  const operatorStart = source.indexOf("shellGate = await assembleOperatorShellGate({ project: input.project");
   assert.ok(operatorStart > 0);
   const operatorBlock = source.slice(operatorStart, operatorStart + 800);
-  assert.match(operatorBlock, /writeGuard: shellWriteGuard/, "审批档必须注入 writeGuard");
+  assert.match(operatorBlock, /writeGuard: \(req\) => \{\s*const host = hostWriteGuard\?\.\(req\);\s*return host\?\.kind === "deny" \? host : shellWriteGuard\(req\);/, "审批档必须保留宿主拒绝并接入通用写门禁");
 
   const projectStart = source.indexOf("assembleProjectShellGate({");
   assert.ok(projectStart > 0);

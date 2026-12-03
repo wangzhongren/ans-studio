@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { TestContext } from 'node:test';
 import type { DurableBlockedScopeReply, DurableEffectIntent } from '../../../src/model/durable-workflow.ts';
 import { digest } from '../../../src/provider/durable-workflow/public.ts';
@@ -14,8 +15,15 @@ export function blockedReplyEffect(reply: DurableBlockedScopeReply): DurableEffe
   };
 }
 
+// The pre-three-role Path A preset tests the retained workflow service without enabling it in the application.
+export const legacyPathAPresetRoot = fileURLToPath(new URL('./fixtures/legacy-presets/', import.meta.url));
+
+export function pathAV11Source(): Promise<string> {
+  return readFile(join(legacyPathAPresetRoot, 'docs', 'workflows', 'path-a.yaml'), 'utf8');
+}
+
 export async function pathAV8Source(): Promise<string> {
-  const source = await readFile(new URL('../../../docs/workflows/path-a.yaml', import.meta.url), 'utf8');
+  const source = await pathAV11Source();
   return source.replace(/^version: 11$/m, 'version: 8').replace(/^evidenceAudit:\r?\n  version: 1\r?\n  collectorRoleId: acceptance-evidence-collector\r?\n/m, '');
 }
 

@@ -80,14 +80,14 @@ export class WorkflowChiefStart {
     const { projectRoot, definitionId, source, expectedDigest, requestId, text, runtime } = input;
     const grant = this.issueSelectedInput(projectRoot, text, () => this.dependencies.directSelection?.(projectRoot), isMainFrameCurrent,
       "execution-contract-input:" + durableHash(JSON.stringify([projectRoot, requestId])));
-    if (!grant) return durableFailure("workflow-start-input-unverified", "在当前项目主窗口填写原始需求后启动。");
+    if (!grant) return durableFailure("workflow-start-input-unverified", mainT("main.durableWorkflow.enterOriginalRequirement"));
     const current = () => this.isInputCurrent(projectRoot, grant) && !this.dependencies.hasActiveTurn(projectRoot)
       && !this.dependencies.hasPendingCard?.(projectRoot);
     if (!current() || await this.dependencies.hasActiveRun(projectRoot) || !current()) {
-      return durableFailure("workflow-start-context-unavailable", "启动前请完成本项目仍在处理的回合、决定或运行。");
+      return durableFailure("workflow-start-context-unavailable", mainT("main.durableWorkflow.settleProjectBeforeStart"));
     }
     const store = await this.dependencies.durable.store();
-    if (!current()) return durableFailure("workflow-start-input-unverified", "当前项目或启动窗口已变化。");
+    if (!current()) return durableFailure("workflow-start-input-unverified", mainT("main.durableWorkflow.startProjectChanged"));
     const result = await store.startExecutionContractWorkflow({ projectRoot, definitionId, source, expectedDigest, requestId,
       requirement: { inputId: grant.inputId, text: grant.text, digest: grant.digest, runtime } }, current);
     if (!result.ok) return result;

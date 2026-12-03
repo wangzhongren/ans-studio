@@ -1,3 +1,4 @@
+import { mainT } from "./i18n.ts";
 import type { DirectApproval, DirectDelivery, DirectJob } from '../../src/model/direct-delivery.ts';
 import { displayContract } from '../../src/pipeline/orchestration/direct-delivery.ts';
 
@@ -53,7 +54,7 @@ export function parseDelegatedDecision(text: string, allowed: DirectApproval['op
 
 export function changeReviewPrompt(value: DirectDelivery, change: NonNullable<DirectDelivery['change']>, shellAvailable: boolean): string {
   const previous = value.contract?.value;
-  if (!previous) throw new Error('执行中的消息缺少原批准契约。');
+  if (!previous) throw new Error(mainT("main.directDelivery.changeContractMissing"));
   return [
     '你负责判断正在执行的同一工单收到的新客户消息。只读；不要执行、修改文件、派发、或批准。最后只发一个 JSON 对象。',
     '问进度、询问功能或假设讨论属于提问。返回 {"kind":"answer","text":"简短回答"}，仅使用真实工单状态与原契约；不能确认的信息要说明。不要因为一般提问而修改任务。',
@@ -74,7 +75,7 @@ export function replayCandidates(value: DirectDelivery, sourceIds: readonly stri
   const done = new Set<string>();
   while (pending.length) {
     const index = pending.findIndex(item => item.dependsOn.every(id => done.has(id)));
-    if (index < 0) throw new Error('修订工作项依赖无法排序。');
+    if (index < 0) throw new Error(mainT("main.directDelivery.changeDependencyOrder"));
     const [next] = pending.splice(index, 1);
     ordered.push(next!);
     done.add(next!.id);

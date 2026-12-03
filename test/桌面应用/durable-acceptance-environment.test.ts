@@ -415,7 +415,7 @@ for (const privateInstall of [false, true]) test(`the bound desktop restore pins
     async settleEffect() { return { ok: true, value: true }; },
   };
   const durable = { lookup: async () => view, store: async () => store, delivery: () => ({
-    ref, roleId: bound.roleId, runtime: "claude", intent: { stepId, attempt: 1, task: bound },
+    ref, roleId: bound.roleId, runtime: "claude", intent: { key: "model:" + bound.taskId, stepId, attempt: 1, task: bound },
   }) } as unknown as DesktopDurableWorkflow;
   const signal = new AbortController().signal;
   const entry = { projectRoot: root, roleId: bound.roleId, runtime: "claude", assignedTaskId: bound.taskId, busy: true,

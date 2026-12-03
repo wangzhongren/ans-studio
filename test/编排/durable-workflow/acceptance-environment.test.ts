@@ -10,7 +10,7 @@ import { DurableLedger, digest } from '../../../src/provider/durable-workflow/pu
 import { preflightScriptVerified } from '../../../src/service/durable-workflow/acceptance-environment.ts';
 import { storedFact } from '../../../src/service/durable-workflow/facts.ts';
 import { DurableWorkflowService, parseDefinition } from '../../../src/service/durable-workflow/public.ts';
-import { fixture, git, pathAV7Source, pinPathAV7 } from './fixture.ts';
+import { fixture, git, pathAV7Source, pinPathAV7, legacyPathAPresetRoot } from './fixture.ts';
 
 const preset = pathAV7Source;
 const current = () => true;
@@ -57,13 +57,13 @@ test('a live v6 instance reopens on its prior digest when the project file updat
   const file = join(definitions, 'path-a.yaml');
   const prior = unwrap(parseDefinition(previousPreset(latest)));
   await writeFile(file, previousPreset(latest));
-  let service = new DurableWorkflowService(dataDir, process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const { ref } = unwrap(await service.start({ projectRoot: project, definitionId: 'path-a', source: 'project', requestId: 'frozen-v6',
     expectedDigest: prior.digest, metadata: { summary: 'Fixture active acceptance project.' } }));
   service.close();
   await writeFile(file, latest);
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   assert.equal(unwrap(await service.validateDefinition(project, 'path-a', { source: 'project' })).version, 7);
   const reopened = service.lookup(ref)!;
   assert.equal(reopened.ref.definitionVersion, 6);
@@ -99,7 +99,7 @@ async function setup(t: TestContext, preflightFixture = false) {
   git(project, 'add', '.');
   git(project, '-c', 'user.name=ANS test', '-c', 'user.email=ans-test@example.invalid', 'commit', '-m', 'Approved candidate');
   const candidateOid = git(project, 'rev-parse', 'HEAD');
-  let service = new DurableWorkflowService(dataDir, process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const definition = unwrap(await service.validateDefinition(project, 'path-a', { source: 'project' }));
   const text = 'Implement the racing game.';
@@ -143,7 +143,7 @@ async function setup(t: TestContext, preflightFixture = false) {
   record('activate-roles', 'activated:' + roleId, { kind: 'role-activated', roleId, documents, proposalRequestId: 'approved-proposal' });
   ledger.save(value);
   ledger.close();
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   let entry = 13;
   function advance() {
     const view = service.lookup(ref)!;
@@ -153,7 +153,7 @@ async function setup(t: TestContext, preflightFixture = false) {
   }
   function restart() {
     service.close();
-    service = new DurableWorkflowService(dataDir, process.cwd());
+    service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   }
   function model(task: DurablePendingTask, turnId: string, key = 'model:' + task.taskId) {
     const intent: DurableEffectIntent = { stepId: task.stepId, attempt: task.attempt, kind: 'model-send', key, task: task.task,

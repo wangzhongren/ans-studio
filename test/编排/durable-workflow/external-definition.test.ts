@@ -9,7 +9,7 @@ import type { StoredInstance } from '../../../src/provider/durable-workflow/publ
 import { takeEffect } from '../../../src/service/durable-workflow/effects.ts';
 import { storedFact } from '../../../src/service/durable-workflow/facts.ts';
 import { DurableWorkflowService, parseDefinition } from '../../../src/service/durable-workflow/public.ts';
-import { fixture, git, legacyPathA } from './fixture.ts';
+import { fixture, git, legacyPathA, legacyPathAPresetRoot, pathAV11Source } from './fixture.ts';
 
 function unwrap<T>(result: DurableResult<T>): T {
   if (!result.ok) assert.fail(result.code + ': ' + result.message);
@@ -98,8 +98,8 @@ test('directory ownership survives reopen before Git and the original selected Y
   const { directory, dataDir, cleanup } = await fixture(t);
   const blank = join(directory, 'blank');
   await mkdir(blank);
-  let service = new DurableWorkflowService(dataDir, process.cwd());
-  const competitor = new DurableWorkflowService(join(directory, 'other-data'), process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
+  const competitor = new DurableWorkflowService(join(directory, 'other-data'), legacyPathAPresetRoot);
   cleanup.push(() => service.close(), () => competitor.close());
   const copied = unwrap(await service.copyPreset(blank, 'path-a'));
   const selected = { projectRoot: blank, definitionId: 'path-a', requestId: 'provision',
@@ -120,7 +120,7 @@ test('directory ownership survives reopen before Git and the original selected Y
   assert.equal((await service.validateDefinition(blank, 'path-a', { source: 'project' })).ok, false);
   assert.equal((await service.validateDefinition(blank, 'path-a', { source: 'preset' })).ok, true);
   service.close();
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   assert.deepEqual(unwrap(await service.start(selected)).ref, started.ref);
   assert.equal((await service.owner(blank))?.instanceId, started.ref.instanceId);
   assert.equal((await competitor.owner(blank))?.ownedByThisDataDir, false);
@@ -134,11 +134,11 @@ test('the same YAML capability validates the preset and a renamed import and rej
   const blank = join(directory, 'blank');
   const external = join(directory, 'alternate.yaml');
   await mkdir(blank);
-  const yaml = await readFile(join(process.cwd(), 'docs', 'workflows', 'path-a.yaml'), 'utf8');
+  const yaml = await pathAV11Source();
   const renamed = yaml.replace('id: path-a', 'id: alternate').replaceAll('prepare-product:', 'gather:')
     .replace('start: prepare-product', 'start: gather');
   await writeFile(external, renamed);
-  const service = new DurableWorkflowService(dataDir, process.cwd());
+  const service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   assert.equal(unwrap(await service.importDefinition(blank, external)).definition.id, 'alternate');
   assert.equal(parseDefinition(renamed.replace('role: product', 'role: convener')).ok, false);
@@ -153,7 +153,7 @@ test('the same YAML capability validates the preset and a renamed import and rej
 
 test('a direct intake waits for the exact product report and reconciles that same task after reopen', async t => {
   const { directory, dataDir, cleanup } = await fixture(t);
-  let service = new DurableWorkflowService(dataDir, process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const otherRoot = join(directory, 'different-instance');
   await mkdir(otherRoot);
@@ -213,7 +213,7 @@ test('a direct intake waits for the exact product report and reconciles that sam
     assert.deepEqual(service.apply({ ...tick, turn: 2 }), { entry: 0 });
     assert.equal(unwrap(await service.submitCapability(ref, event)).state, 'pending');
     service.close();
-    service = new DurableWorkflowService(dataDir, process.cwd());
+    service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
     assert.equal(service.lookup(ref)?.pendingTasks?.[0]?.taskId, product.taskId);
     unwrap(service.settleEffect(ref, { key, token: claim.token, outcome: 'succeeded', evidence: 'original accepted turn',
       result: { turnId: source.originId } }));
@@ -233,7 +233,7 @@ test('a frozen v1 intake can recover once from the blocked report of its actual 
   const afterImport = join(blank, 'docs', 'workflows');
   await mkdir(afterImport, { recursive: true });
   await writeFile(join(afterImport, 'path-a.yaml'), legacyPathA);
-  const service = new DurableWorkflowService(dataDir, process.cwd());
+  const service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const view = unwrap(await service.start({ projectRoot: blank, definitionId: 'path-a', requestId: 'legacy-race',
     source: 'project', metadata: { summary: 'Build a 3D racing game.', runtime: 'claude' } }));
@@ -285,7 +285,7 @@ test('a frozen v1 intake can recover once from the blocked report of its actual 
 
 test('A2 dispatches without an A1 document and only A3 requires the current draft and exact write receipt', async t => {
   const { directory, dataDir, cleanup } = await fixture(t);
-  const service = new DurableWorkflowService(dataDir, process.cwd());
+  const service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   for (const withDraft of [false, true]) {
     const blank = join(directory, withDraft ? 'verified-draft' : 'absent-draft');
@@ -326,7 +326,7 @@ test('A2 dispatches without an A1 document and only A3 requires the current draf
 
 test('A2 clarification, verified send failure and known runtime failure follow their configured safe terminal edges', async t => {
   const { directory, dataDir, cleanup } = await fixture(t);
-  const service = new DurableWorkflowService(dataDir, process.cwd());
+  const service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   for (const status of ['blocked', 'send-failed', 'aborted'] as const) {
     const { ref, a2, task } = await reachDirectA2(service, join(directory, status), status);

@@ -9,7 +9,7 @@ import { DurableLedger, digest, stableJson } from '../../../src/provider/durable
 import { documentRevisionOwner } from '../../../src/service/durable-workflow/document-revision.ts';
 import { storedFact } from '../../../src/service/durable-workflow/facts.ts';
 import { DurableWorkflowService, parseDefinition } from '../../../src/service/durable-workflow/public.ts';
-import { fixture, git, pathAV7Source, pinPathAV7, pinPathAV8 } from './fixture.ts';
+import { fixture, git, pathAV7Source, pinPathAV7, pinPathAV8, legacyPathAPresetRoot, pathAV11Source } from './fixture.ts';
 
 const present = () => true;
 function unwrap<T>(result: DurableResult<T>): T {
@@ -30,7 +30,7 @@ const newCriteria = oldCriteria.replace('Steer the racing car', 'Steer throughou
 
 async function seeded(t: TestContext, optedIn: boolean | 'audit' = false) {
   const { project, definitions, dataDir, cleanup } = await fixture(t);
-  const auditPreset = optedIn === 'audit' ? await readFile(new URL('../../../docs/workflows/path-a.yaml', import.meta.url), 'utf8') : undefined;
+  const auditPreset = optedIn === 'audit' ? await pathAV11Source() : undefined;
   if (auditPreset) await writeFile(join(definitions, 'path-a.yaml'), auditPreset);
   else if (optedIn) await pinPathAV8(definitions);
   else await pinPathAV7(definitions);
@@ -63,7 +63,7 @@ async function seeded(t: TestContext, optedIn: boolean | 'audit' = false) {
   const plan = await write(paths.plan, planContent);
   const criteria = await write(paths.criteria, oldCriteria);
   const roleDocuments = await Promise.all(['role-card.md', 'boundary.md', 'boundary.yaml'].map(file => write(`角色卡/${roleId}/` + file, '# Role evidence\n')));
-  let service = new DurableWorkflowService(dataDir, process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const source = 'project';
   const selected = unwrap(await service.validateDefinition(project, 'path-a', { source }));
@@ -106,7 +106,7 @@ async function seeded(t: TestContext, optedIn: boolean | 'audit' = false) {
     ledger.save(value);
   });
   ledger.close();
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   const claim = (task: DurableTaskBinding, key: string, turn: string) => {
     const effect = unwrap(service.claimEffect(ref, { ...addr, key, kind: 'model-send', task, expected: { roleId: task.roleId } }));
     if (effect.execute) unwrap(service.settleEffect(ref, { key, token: effect.token, outcome: 'succeeded', evidence: 'Observed test turn.', result: { turnId: turn } }));
@@ -117,7 +117,7 @@ async function seeded(t: TestContext, optedIn: boolean | 'audit' = false) {
     source: { roleId: 'convener', originId: 'ops-turn', parentTaskId: parent.taskId } };
   const restart = () => {
     service.close();
-    service = new DurableWorkflowService(dataDir, process.cwd());
+    service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
     return service;
   };
   return { project, dataDir, ref, parent, addr, service, restart, claim, request, planContent, evidenceCollectorRoleId };

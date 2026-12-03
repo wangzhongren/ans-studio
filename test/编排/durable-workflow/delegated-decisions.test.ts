@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
@@ -11,7 +11,7 @@ import type { DurableCapabilityEvent, DurableDecisionProvenance, DurableGraphCar
 import { DurableLedger, digest } from '../../../src/provider/durable-workflow/public.ts';
 import { storedFact } from '../../../src/service/durable-workflow/facts.ts';
 import { DurableWorkflowService } from '../../../src/service/durable-workflow/public.ts';
-import { fixture } from './fixture.ts';
+import { fixture, legacyPathAPresetRoot, pathAV11Source } from './fixture.ts';
 
 const current = () => true;
 const stale = () => false;
@@ -55,7 +55,7 @@ test('A3 and A6 share exact case-sensitive declarations and keep conditional req
 
 test('a settled delegated A3 authorizes exactly one writeback and gates the next node across restart', async t => {
   const { project, dataDir, cleanup } = await fixture(t);
-  let service = new DurableWorkflowService(dataDir, process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const selected = unwrap(await service.validateDefinition(project, 'path-a', { source: 'preset' }));
   const text = 'Develop a small 3D racer.';
@@ -76,7 +76,7 @@ test('a settled delegated A3 authorizes exactly one writeback and gates the next
     ledger.save(value);
   });
   ledger.close();
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   const intentId = 'game-intent';
   const product = { path: 'docs/product/game-intent-v1.md', kind: 'intent', version: 1 };
   const entry = { path: 'docs/intents/game-intent.md', kind: 'intent-entry' };
@@ -136,7 +136,7 @@ test('a settled delegated A3 authorizes exactly one writeback and gates the next
   }
 
   service.close();
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   assert.equal(service.lookup(ref)?.stepId, address.stepId);
   assert.equal((await service.completeIntentDecision(ref, binding, stale)).ok, false);
   const settled = await Promise.all([service.completeIntentDecision(ref, binding, current), service.completeIntentDecision(ref, binding, current)]);
@@ -152,7 +152,7 @@ test('a settled delegated A3 authorizes exactly one writeback and gates the next
 
 test('A3 presents only the existing revision outlets when the actual current draft has incompatible declarations', async t => {
   const { project, dataDir, cleanup } = await fixture(t);
-  let service = new DurableWorkflowService(dataDir, process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const selected = unwrap(await service.validateDefinition(project, 'path-a', { source: 'preset' }));
   const summary = 'Freeze options for this documentation site.';
@@ -169,7 +169,7 @@ test('A3 presents only the existing revision outlets when the actual current dra
   Object.assign(value.graph!, { flowId: 'tool', proofs: { 'product-ready': 'product', 'intent-written': 'intent' } });
   ledger.save(value);
   ledger.close();
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   const intentHeader = '---\nschema: project-intent/v1\nflowId: tool\nintentId: tool-intent\n';
   const older = intentHeader + 'version: 1\n---\nAn older valid project intent.\n';
   const invalid = intentHeader + 'version: 2\nrequiredDecisionFields: [outputFormat]\n'
@@ -198,7 +198,7 @@ test('A3 presents only the existing revision outlets when the actual current dra
   const restricted = prepare(['revise', 'reject'], problem);
   unwrap(await service.submitCapability(ref, restricted.event, current));
   service.close();
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   const { requestId, digest: cardDigest, generation } = restricted.card;
   const answer = (decision: 'approve' | 'revise') => service.submitCapability(ref, { ...address, key: 'card-decided:' + requestId,
     source: { roleId: 'customer', originId: requestId }, input: { kind: 'card-decided', requestId, digest: cardDigest, generation,
@@ -219,16 +219,16 @@ const layoutProposal = '---\nschema: project-proposal/v2\ndecisionFields:\n  - i
 
 async function proposalAtA6(t: TestContext, intentText: string, proposalText: string, profile: 'preset-v11' | 'preset-v10' | 'project-v11' = 'preset-v11') {
   const { project, directory, definitions, dataDir, cleanup } = await fixture(t);
-  let presetRoot = process.cwd();
+  let presetRoot = legacyPathAPresetRoot;
   const source = profile === 'project-v11' ? 'project' : 'preset';
   if (profile === 'preset-v10') {
     presetRoot = join(directory, 'frozen-preset');
     const frozenYaml = join(presetRoot, 'docs', 'workflows', 'path-a.yaml');
-    const yaml = await readFile(join(process.cwd(), 'docs', 'workflows', 'path-a.yaml'), 'utf8');
+    const yaml = await pathAV11Source();
     await mkdir(dirname(frozenYaml), { recursive: true });
     await writeFile(frozenYaml, yaml.replace(/^version: 11$/m, 'version: 10'));
   } else if (source === 'project') {
-    const yaml = await readFile(join(process.cwd(), 'docs', 'workflows', 'path-a.yaml'), 'utf8');
+    const yaml = await pathAV11Source();
     await writeFile(join(definitions, 'path-a.yaml'), yaml);
   }
   let service = new DurableWorkflowService(dataDir, presetRoot);

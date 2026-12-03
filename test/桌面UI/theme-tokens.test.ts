@@ -38,7 +38,10 @@ test("renderer 令牌审计：所有 var(--x) 都有定义（运行时注入变�
 });
 
 test("主题令牌值：surface 为抬升面、radius-card 复用主题圆角", () => {
-  assert.match(css, /--surface:\s*#1e2328;/);
+  assert.match(css, /--surface:\s*var\(--card\);/);
+  const card = /--card:\s*(#[\da-f]{6});/i.exec(css)?.[1];
+  const page = /--background:\s*(#[\da-f]{6});/i.exec(css)?.[1];
+  assert.ok(card && page && card !== page, "抬升面与页面背景必须使用不同颜色");
   assert.match(css, /--radius-card:\s*var\(--radius\);/);
 });
 

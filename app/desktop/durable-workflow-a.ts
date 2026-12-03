@@ -594,7 +594,7 @@ export async function requestOperationsChild(
   if (store.listEffects(view.ref, "model-send").some(row => row.state === "succeeded" && workflowTaskEffectMatches(row, parent)
     && (row.intent.key.startsWith("model:a11-wake:") && row.intent.key.includes(evidenceReverifiedWakeSuffix)
       || reverifiedProgress && row.intent.key === "model:" + reverifiedProgress.key)
-    && row.result?.result?.turnId === turnId)) return reject("本回合只负责复核收口，请使用原正式结案与回交。");
+    && row.result?.result?.turnId === turnId)) return reject(mainT("main.durableWorkflow.evidenceReviewCloseOnly"));
   if (request.moduleId === "acceptance-evidence" && view.evidenceAuditEnabled) {
     return requestEvidenceCollectionFromTurn(store, view, actorRoleId, request, targetRoleId, source, isCurrent);
   }
@@ -672,7 +672,7 @@ async function applyExecutionContractIntegration(store: Awaited<ReturnType<Deskt
   const recorded = await store.settleExecutionContractIntegration(view.ref, { request, reservation, proof: applied.value }, isCurrent);
   if (recorded.ok && recorded.value.state === "pending" && isCurrent()) await store.reconcile();
   return recorded.ok && recorded.value.state === "ignored"
-    ? graphFailure("execution-contract-integration-stale", recorded.value.reason ?? "当期候选的整合回执未被处理。") : recorded;
+    ? graphFailure("execution-contract-integration-stale", recorded.value.reason ?? mainT("main.durableWorkflow.currentIntegrationNotHandled")) : recorded;
 }
 
 export async function integrateClosedContractWork(store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>, view: DurableProjection,
@@ -704,7 +704,7 @@ export async function integrateClosedContractWork(store: Awaited<ReturnType<Desk
     && isOperationsParentEffect(effect, parent) && effect.intent.expected?.roleId === parent.roleId
     && effect.intent.expected.runtime === runtime && effect.result?.result?.turnId === turnId);
   const source = accepted.findLast(event => acknowledged(event.source.originId));
-  if (!source) return graphFailure("execution-contract-integration-source-unverified", "已关单的实施任务缺少实际调度官回合的送达证明，暂不整合。");
+  if (!source) return graphFailure("execution-contract-integration-source-unverified", mainT("main.durableWorkflow.integrationDispatchEvidenceMissing"));
   const current = () => {
     if (!isSelected()) return false;
     const live = store.lookup(ref);
@@ -729,11 +729,11 @@ async function requestExecutionContractWorker(store: Awaited<ReturnType<DesktopD
   const item = view.implementationItems?.find(item => item.id === request.moduleId && item.roleId === roleId);
   const paths = request.modulePaths;
   if (!item || !paths || paths.length !== item.paths.length || new Set(paths).size !== paths.length
-    || !item.paths.every(file => paths.includes(file))) return reject("execution-contract-worker-invalid", "请指定已签工作项、原属主及其完整字面写域。");
+    || !item.paths.every(file => paths.includes(file))) return reject("execution-contract-worker-invalid", mainT("main.durableWorkflow.workerSignedScopeRequired"));
   const input = { parentTask: parent.task, originId, workItemId: item.id, roleId, paths, text, rework: request.reworkOf === "A11" };
   const project = view.projectRoot;
   const perform = (executionWorktreeDispatches.get(project) ?? Promise.resolve()).then(async () => {
-    if (!isCurrent()) return reject("execution-contract-worker-stale", "原调度回合已经变化。");
+    if (!isCurrent()) return reject("execution-contract-worker-stale", mainT("main.durableWorkflow.coordinatorTurnChanged"));
     const dependency = view.executionContract?.review?.generated.workItems.find(row => row.id === item.id);
     if (dependency?.dependsOn.length) {
       const integrated = await integrateExecutionContractWork(store, view, parent.task, originId, isCurrent);
@@ -749,8 +749,8 @@ async function requestExecutionContractWorker(store: Awaited<ReturnType<DesktopD
     }
     const confirmed = await store.confirmExecutionContractWorker(view.ref, { request: input, reservation, binding: prepared.value }, isCurrent);
     if (!confirmed.ok) return reject(confirmed.code, confirmed.message);
-    if (confirmed.value.state === "ignored") return reject("execution-contract-worker-stale", confirmed.value.reason ?? "已退役工单不会派发。");
-    return { ok: true, message: `已为工作项 ${item.id} 的原属主保留隔离工单 ${reservation.task.taskId}。` };
+    if (confirmed.value.state === "ignored") return reject("execution-contract-worker-stale", confirmed.value.reason ?? mainT("main.durableWorkflow.retiredOrderCannotDispatch"));
+    return { ok: true, message: mainT("main.durableWorkflow.reserveIsolatedWorker", { itemId: item.id, taskId: reservation.task.taskId }) };
   });
   const tail = perform.then(() => undefined, () => undefined);
   executionWorktreeDispatches.set(project, tail);
@@ -1249,7 +1249,7 @@ export function graphRolePorts(input: {
   const get = graphTurn(input.durable, input.session);
   const submitExecutionContract: SubmitExecutionContractFn = async ({ contract }, signal) => {
     const live = await get();
-    const stale = () => graphFailure("execution-contract-source-unverified", "执行契约必须由当前受派的 Planner 回合提交。");
+    const stale = () => graphFailure("execution-contract-source-unverified", mainT("main.durableWorkflow.contractPlannerTurnRequired"));
     if (!live || signal?.aborted || !input.isRegistered()) return stale();
     const { view, source, delivery, entry } = live;
     const planner = executionContractPlannerTask(view, entry.roleId, entry.assignedTaskId);
@@ -1280,7 +1280,7 @@ export function graphRolePorts(input: {
       const current = () => !!live && input.isRegistered() && live.current();
       if (!live?.view.executionContract || !parent || !current() || parent.taskId !== live.entry.assignedTaskId || parent.taskId !== live.source.parentTaskId
         || parent.roleId !== live.entry.roleId || metadata?.turnId !== live.source.originId)
-        return "正式实施汇总必须由当前受派并获确认的调度官回合提交。";
+        return mainT("main.durableWorkflow.implementationSummaryTurnRequired");
       const store = await input.durable.store();
       const integrated = await integrateExecutionContractWork(store, live.view, parent.task, live.source.originId, current);
       if (!integrated.ok) return integrated.message;
@@ -1292,7 +1292,7 @@ export function graphRolePorts(input: {
           ? event.input.proof.commits.map(commit => `${commit.taskId}:${commit.commitOid}`) : []));
       if (!current() || !work?.length || !work.every(item => tasks?.some(task => task.workItemId === item.id && task.state === "accepted"
         && task.commitOid && integratedTasks.has(`${task.taskId}:${task.commitOid}`))))
-        return "仍有工作项或同基点整合回执需要正式收口，请核对实际工单和候选后再汇总。";
+        return mainT("main.durableWorkflow.implementationClosureRequired");
     },
     async workflowDomain<T>(operation: DurableDomainOperation, run: () => Promise<T>): Promise<T> {
       const live = await get();
@@ -1384,12 +1384,12 @@ export async function completeGraphBaseline(
   const { view, source, delivery } = live;
   const { ref, projectRoot, flowId } = view;
   const task = delivery.intent.task;
-  const forbidden = () => graphFailure("workflow-baseline-forbidden", "基线准备需要当前真实受派的 A9 运营回合。");
+  const forbidden = () => graphFailure("workflow-baseline-forbidden", mainT("main.durableWorkflow.baselineOperationsTurnRequired"));
   if (view.action !== "team-baseline" || projectRoot !== request.projectRoot || !flowId || flowId !== request.flowId || request.workflowId !== ref.instanceId
     || !task || task.stage !== "A9" || task.stageAttempt !== view.attempt || task.roleId !== "convener" || source.roleId !== task.roleId
     || source.parentTaskId !== task.taskId || !sourceIsCurrent() || !request.plan) return forbidden();
   if (request.runId !== undefined || request.baseDigest !== undefined) {
-    return graphFailure("baseline-legacy-field-forbidden", "固定 A9 不接受 runId 或 baseDigest。");
+    return graphFailure("baseline-legacy-field-forbidden", mainT("main.durableWorkflow.baselineUnsupportedFields"));
   }
   const store = await durable.store();
   const current = () => {
@@ -1402,7 +1402,7 @@ export async function completeGraphBaseline(
   };
   const initialKey = graphBaselineKey(view);
   const release = acquireProjectGitCriticalSection(projectRoot, initialKey);
-  if (!release) return graphFailure("workflow-baseline-busy", "本项目的基线作用正在处理，请等待原操作核对。");
+  if (!release) return graphFailure("workflow-baseline-busy", mainT("main.durableWorkflow.baselineOperationBusy"));
   try {
     if (!current()) return forbidden();
     const effects = graphBaselineEffects(store, view);
@@ -1415,7 +1415,7 @@ export async function completeGraphBaseline(
         || expected.operationId !== request.operationId || expected.planPath !== plan.value.path || expected.planSha256 !== plan.value.sha256
         || request.plan.sha256 !== undefined && request.plan.sha256 !== plan.value.sha256
         || request.plan.version !== undefined && String(request.plan.version) !== expected.planVersion) {
-        return graphFailure("workflow-baseline-conflict", "已有基线作用待核对，只能核对原操作和原团队计划。");
+        return graphFailure("workflow-baseline-conflict", mainT("main.durableWorkflow.baselineOperationConflict"));
       }
       return current() ? await executeGraphBaseline(durable, view, prior.intent, prior.token) : forbidden();
     }
@@ -1434,7 +1434,7 @@ export async function completeGraphBaseline(
     const previous = effects.at(-1);
     if (previous && (!graphBaselineNeverStarted(previous, view, task, original.value)
       || previous.intent.expected?.planPath !== plan.path || previous.intent.expected.planVersion !== String(plan.version))) {
-      return graphFailure("workflow-baseline-correction-conflict", "只可更正同一版团队计划；原基线须有实际未开始回执，且真实仓库与起始状态一致。");
+      return graphFailure("workflow-baseline-correction-conflict", mainT("main.durableWorkflow.baselineCorrectionConflict"));
     }
     if (!current()) return forbidden();
     const key = previous ? teamBaselineCorrectionKey(previous.intent.key, previous.token, plan) : initialKey;
@@ -1471,7 +1471,7 @@ function graphBaselineNeverStarted(effect: DurableEffectRecord, view: DurablePro
 }
 
 function baselineReconciliationRequired() {
-  return graphFailure("workflow-baseline-reconciliation-required", "原基线的实际 Git 状态或回执需要核对。请保留工作区与原操作。");
+  return graphFailure("workflow-baseline-reconciliation-required", mainT("main.durableWorkflow.baselineReconciliationRequired"));
 }
 
 async function recordGraphBaseline(
@@ -1563,7 +1563,7 @@ async function executeGraphBaseline(
           if (!fresh.current() || !unchangedGit || currentBasis.badLines || currentBasis.errors.length
             || currentBasis.events.some(event => "workflowId" in event && event.workflowId === ref.instanceId)
             || materials.some((actual, index) => !actual.ok || actual.value.sha256 !== fresh.documents[index]?.sha256)) {
-            return graphFailure("workflow-baseline-plan-drift", "当前运营回合、提交计划、获批依据或 Git 起始状态已变化，未开始基线写入。");
+            return graphFailure("workflow-baseline-plan-drift", mainT("main.durableWorkflow.baselinePlanDrift"));
           }
         }
         gitStarted = true;
@@ -1632,18 +1632,18 @@ export async function syncExecutionContractBaseline(durable: DesktopDurableWorkf
       const port = await createDurableGraphBaselineGitPort({ projectRoot, workflowId: ref.instanceId, token, origin,
         definitionFile: view.definitionSource === "project" ? view.definitionFile : undefined });
       if (!port.ok) return reject(port);
-      if (!await fresh()) return reject(graphFailure("execution-contract-baseline-stale", "基线作用开始前项目、签发或角色文件已变化。"));
+      if (!await fresh()) return reject(graphFailure("execution-contract-baseline-stale", mainT("main.durableWorkflow.baselineBeforeWriteDrift")));
       gitStarted = true;
       const repository = await port.value.ensureRepository({ projectRoot, allowInit: origin.repositoryBefore === "absent" });
       if (!repository.ok) return reject(repository);
-      if (!await fresh()) return reject(graphFailure("execution-contract-baseline-stale", "准备基线期间项目、签发或角色文件已变化。"));
+      if (!await fresh()) return reject(graphFailure("execution-contract-baseline-stale", mainT("main.durableWorkflow.baselinePreparingDrift")));
       const ignores = await port.value.ensureGitignore({ projectRoot });
       if (!ignores.ok) return reject(ignores);
       const worktree = await port.value.inspectWorktree({ projectRoot });
       if (!worktree.ok) return reject(worktree);
       if (worktree.trackedChanges || worktree.untracked.length) return reject(graphFailure("baseline-repository-dirty",
-        `工作区有 ${worktree.trackedChanges} 项跟踪改动、${worktree.untracked.length} 项未跟踪文件，请核对原工作区。`));
-      if (!await fresh()) return reject(graphFailure("execution-contract-baseline-stale", "创建任务分支前项目、签发或角色文件已变化。"));
+        mainT("main.durableWorkflow.baselineUncommittedChanges", { tracked: worktree.trackedChanges, untracked: worktree.untracked.length })));
+      if (!await fresh()) return reject(graphFailure("execution-contract-baseline-stale", mainT("main.durableWorkflow.baselineBeforeBranchDrift")));
       const branch = await port.value.prepareTaskBranch({ projectRoot, workflowId: ref.instanceId, base: "main", allowReuse: false });
       if (!branch.ok) return reject(branch);
       actual = await verify();
@@ -1878,14 +1878,14 @@ export async function presentExecutionContractReview(durable: DesktopDurableWork
   const { contract, generated } = review;
   const request: CustomerInputRequest = {
     kind: "choice", application: true, cardKind: EXECUTION_CONTRACT_CARD_KIND, sourceRoleId: "application", flowId: view.flowId,
-    title: "签署执行契约", question: "是否批准本版执行契约与所列工作范围？",
-    options: EXECUTION_CONTRACT_OPTIONS.map((id, index) => ({ id, label: ["批准契约", "退回修改", "拒绝契约"][index]! })),
+    title: mainT("main.durableWorkflow.signExecutionContract"), question: mainT("main.durableWorkflow.approveExecutionContractQuestion"),
+    options: EXECUTION_CONTRACT_OPTIONS.map((id, index) => ({ id, label: [mainT("main.durableWorkflow.approveExecutionContract"), mainT("main.durableWorkflow.reviseExecutionContract"), mainT("main.durableWorkflow.rejectExecutionContract")][index]! })),
     preview: [
-      `项目 ${projectRoot}`, `原始需求 ${state.requirement.inputId} · SHA-256 ${state.requirement.digest}`, state.requirement.text,
-      `执行契约第 ${review.generation} 版 · SHA-256 ${review.contractSha256}`, JSON.stringify(contract, null, 2),
-      "批准后将派生的角色文件与摘要", JSON.stringify(generated.roles.map(role => ({ roleId: role.roleId,
+      mainT("main.durableWorkflow.executionContractProject", { project: projectRoot }), mainT("main.durableWorkflow.executionContractOriginalInput", { inputId: state.requirement.inputId, digest: state.requirement.digest }), state.requirement.text,
+      mainT("main.durableWorkflow.executionContractSignedVersion", { generation: review.generation, digest: review.contractSha256 }), JSON.stringify(contract, null, 2),
+      mainT("main.durableWorkflow.executionContractRoleFiles"), JSON.stringify(generated.roles.map(role => ({ roleId: role.roleId,
         documents: role.documents.map(({ path, sha256 }) => ({ path, sha256 })) })), null, 2),
-      "实际可用的取证能力", JSON.stringify(state.capabilities?.status ?? [], null, 2),
+      mainT("main.durableWorkflow.executionContractEvidenceCapabilities"), JSON.stringify(state.capabilities?.status ?? [], null, 2),
     ].join("\n\n"),
   };
   const isRuntime = isRuntimeKind(state.requirement.runtime);
@@ -1896,7 +1896,7 @@ export async function presentExecutionContractReview(durable: DesktopDurableWork
     durableDecision: { cardKind: EXECUTION_CONTRACT_CARD_KIND, generation: review.generation, ...(window.executeDecision ? { host: {
       execute: window.executeDecision,
       prepare: async () => {
-        if (!current()) throw new Error("当前契约或签署依据已换代。");
+        if (!current()) throw new Error(mainT("main.durableWorkflow.executionContractReviewStale"));
         return { baseDigest: review.digest, isCurrent: async () => current(), context: request.preview!,
           evidenceRefs: [{ ...review.artifact, snapshotId: review.digest }] };
       },
@@ -1907,15 +1907,15 @@ export async function presentExecutionContractReview(durable: DesktopDurableWork
       const decision = selected === EXECUTION_CONTRACT_OPTIONS[0] ? "approve" : selected === EXECUTION_CONTRACT_OPTIONS[1] ? "revise"
         : selected === EXECUTION_CONTRACT_OPTIONS[2] ? "reject" : undefined;
       const feedback = answer.kind === "choice" ? answer.replyText : undefined;
-      if (!sourceCurrent() || !decision || feedback !== undefined && (decision !== "revise" || delegated)) return staleCard("请从当前项目主窗口处理本版执行契约。");
+      if (!sourceCurrent() || !decision || feedback !== undefined && (decision !== "revise" || delegated)) return staleCard(mainT("main.durableWorkflow.executionContractReviewCurrentProject"));
       if (accepted && !delegated && accepted.decision === decision && accepted.feedback === feedback) return { ok: true, decisionId: accepted.key };
       const allowed = () => current() && sourceCurrent();
-      if (!allowed()) return staleCard("当前契约或签署依据已换代。");
+      if (!allowed()) return staleCard(mainT("main.durableWorkflow.executionContractReviewStale"));
       const provenance = durableDecisionProvenance(review.generation, delegated);
       const saved = await store.decideExecutionContract(ref, { requestId: review.requestId, digest: review.digest, generation: review.generation,
         decision, authority: provenance.source, provenance, ...(feedback === undefined ? {} : { feedback }) }, allowed);
       if (!saved.ok) return { ok: false, stale: !allowed(), message: saved.message };
-      if (saved.value.state === "ignored") return staleCard(saved.value.reason ?? "当前执行契约决定未被受理。");
+      if (saved.value.state === "ignored") return staleCard(saved.value.reason ?? mainT("main.durableWorkflow.executionContractDecisionNotAccepted"));
       accepted = { decision, feedback, key: saved.value.key };
       durable.activate();
       return { ok: true, decisionId: accepted.key };

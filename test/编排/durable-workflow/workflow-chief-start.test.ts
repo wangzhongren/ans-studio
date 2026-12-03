@@ -6,7 +6,7 @@ import test from 'node:test';
 import type { DurableResult, DurableStartProposal, DurableStartProposalInput } from '../../../src/model/durable-workflow.ts';
 import { digest } from '../../../src/provider/durable-workflow/public.ts';
 import { DurableWorkflowService } from '../../../src/service/durable-workflow/public.ts';
-import { fixture } from './fixture.ts';
+import { fixture, legacyPathAPresetRoot } from './fixture.ts';
 
 const current = () => true;
 
@@ -31,12 +31,29 @@ function decision(projectRoot: string, { activationId, requestId }: DurableStart
   return { projectRoot, activationId, requestId, action };
 }
 
+test('the current preset refuses a legacy approval card for new Path A intake', async t => {
+  const { directory, dataDir, cleanup } = await fixture(t);
+  const projectRoot = join(directory, 'current-intake');
+  await mkdir(projectRoot);
+  const service = new DurableWorkflowService(dataDir, process.cwd());
+  cleanup.push(() => service.close());
+  assert.equal(service.modernPathAPreset, true);
+
+  const input = await proposalInput(service, projectRoot);
+  failure(await service.proposeWorkflowStart(input, current), 'workflow-start-purpose-retired');
+  failure(await service.start({ projectRoot, definitionId: 'path-a', source: 'preset', requestId: 'legacy-entry' }),
+    'execution-contract-start-invalid');
+  assert.deepEqual(await service.listWorkflowStartProposals(projectRoot), []);
+  assert.equal(await service.owner(projectRoot), undefined);
+  assert.deepEqual(service.activeProjections(), []);
+});
+
 test('proposal replay fixes the original input, keeps the workspace free, and binds only the saved choice', async t => {
   const { directory, dataDir, cleanup } = await fixture(t);
   const projectRoot = join(directory, 'no-git');
   const other = join(directory, 'other-project');
   await Promise.all([mkdir(projectRoot), mkdir(other)]);
-  const service = new DurableWorkflowService(dataDir, process.cwd());
+  const service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const input = await proposalInput(service, projectRoot);
   failure(await service.proposeWorkflowStart(input), 'workflow-start-source-stale');
@@ -72,7 +89,7 @@ test('a pending card fails closed on byte edits, deletion and a same-byte effect
   const { directory, dataDir, cleanup } = await fixture(t);
   const projectRoot = join(directory, 'selection-tests');
   await mkdir(projectRoot);
-  const service = new DurableWorkflowService(dataDir, process.cwd());
+  const service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const preset = await proposalInput(service, projectRoot, 'source-test');
   const first = unwrap(await service.proposeWorkflowStart(preset, current));
@@ -100,7 +117,7 @@ test('workflow activation persists the bound delegated approval and only resumes
   const { directory, dataDir, cleanup } = await fixture(t);
   const projectRoot = join(directory, 'delegated');
   await mkdir(projectRoot);
-  let service = new DurableWorkflowService(dataDir, process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const request = unwrap(await service.proposeWorkflowStart(await proposalInput(service, projectRoot), current));
   assert.match(request.definition.file ?? '', /path-a\.yaml$/);
@@ -120,7 +137,7 @@ test('workflow activation persists the bound delegated approval and only resumes
   assert.deepEqual(approved.decision?.provenance, provenance);
   failure(await service.decideWorkflowStart({ ...answer, provenance: { source: 'customer' } }, current), 'workflow-start-decision-conflict');
   service.close();
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   assert.deepEqual(unwrap(await service.decideWorkflowStart(answer, current)), approved);
   const results = await Promise.all([service.startApprovedWorkflow(projectRoot, request.activationId, current),
     service.startApprovedWorkflow(projectRoot, request.activationId, current)]);
@@ -135,7 +152,7 @@ test('approved original snapshots start once after YAML is edited, deleted or re
     const { directory, dataDir, cleanup } = await fixture(sub);
     const projectRoot = join(directory, 'approved');
     await mkdir(projectRoot);
-    let service = new DurableWorkflowService(dataDir, process.cwd());
+    let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
     cleanup.push(() => service.close());
     const copy = unwrap(await service.copyPreset(projectRoot, 'path-a'));
     const proposal = unwrap(await service.proposeWorkflowStart(await proposalInput(service, projectRoot, 'approved-1', 'project'), current));
@@ -146,7 +163,7 @@ test('approved original snapshots start once after YAML is edited, deleted or re
     const file = join(projectRoot, copy.file);
     if (edit === 'rewrite') await writeFile(file, (await readFile(file, 'utf8')).replace('name: 路径 A', 'name: Edited'));
     else await rm(file);
-    service = new DurableWorkflowService(dataDir, edit === 'delete' ? undefined : process.cwd());
+    service = new DurableWorkflowService(dataDir, edit === 'delete' ? undefined : legacyPathAPresetRoot);
     assert.deepEqual(await service.listWorkflowStartProposals(projectRoot), [approved]);
     failure(await service.startApprovedWorkflow(projectRoot, proposal.activationId, () => false), 'workflow-start-source-stale');
     const calls = await Promise.all([service.startApprovedWorkflow(projectRoot, proposal.activationId, current),
@@ -168,7 +185,7 @@ test('approval and its job commit together and an already-created instance recov
   const { directory, dataDir, cleanup } = await fixture(t);
   const projectRoot = join(directory, 'sqlite-fault');
   await mkdir(projectRoot);
-  let service = new DurableWorkflowService(dataDir, process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   const sqlite = new DatabaseSync(join(dataDir, 'ans-workflow.sqlite'));
   cleanup.push(() => service.close(), () => sqlite.close());
   const p = unwrap(await service.proposeWorkflowStart(await proposalInput(service, projectRoot), current));
@@ -196,8 +213,8 @@ test('approve and revoke settle once and a competing data directory still owns i
   const { directory, dataDir, cleanup } = await fixture(t);
   const projectRoot = join(directory, 'competing-owner');
   await mkdir(projectRoot);
-  const service = new DurableWorkflowService(dataDir, process.cwd());
-  const competing = new DurableWorkflowService(join(directory, 'competing-data'), process.cwd());
+  const service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
+  const competing = new DurableWorkflowService(join(directory, 'competing-data'), legacyPathAPresetRoot);
   cleanup.push(() => service.close(), () => competing.close());
   const input = await proposalInput(service, projectRoot, 'race');
   const pending = unwrap(await service.proposeWorkflowStart(input, current));

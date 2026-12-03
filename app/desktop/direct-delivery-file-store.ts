@@ -1,3 +1,4 @@
+import { mainT } from "./i18n.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, lstatSync, realpathSync, type Stats } from "node:fs";
 import { link, lstat, mkdir, open, readdir, realpath, unlink, writeFile } from "node:fs/promises";
@@ -85,19 +86,19 @@ async function statIfPresent(file: string): Promise<Stats | undefined> {
 
 export async function checkedRoot(root: string): Promise<string> {
   const canonical = await realpath(root);
-  requireFileCondition(path.isAbsolute(root) && same(canonical, root) && (await lstat(root)).isDirectory(), "delivery-directory-unsafe", "工作目录存在链接或重定向。");
+  requireFileCondition(path.isAbsolute(root) && same(canonical, root) && (await lstat(root)).isDirectory(), "delivery-directory-unsafe", mainT("main.directDelivery.linkedWorkspace"));
   return canonical;
 }
 
 export async function checkedDirectory(root: string, segments: readonly string[], create = false): Promise<string | undefined> {
   let dir = await checkedRoot(root);
   for (const segment of segments) {
-    requireFileCondition(portableName(segment), "delivery-directory-unsafe", "工作目录名称无效。");
+    requireFileCondition(portableName(segment), "delivery-directory-unsafe", mainT("main.directDelivery.invalidWorkspaceName"));
     dir = path.join(dir, segment);
     if (create) await mkdir(dir, { mode: 0o700 }).catch(error => { if (!exclusiveConflict(error)) throw error; });
     const actual = await statIfPresent(dir);
     if (!actual) return undefined;
-    requireFileCondition(actual.isDirectory() && same(await realpath(dir), dir), "delivery-directory-unsafe", "工作目录存在链接或重定向。");
+    requireFileCondition(actual.isDirectory() && same(await realpath(dir), dir), "delivery-directory-unsafe", mainT("main.directDelivery.linkedWorkspace"));
   }
   return dir;
 }
@@ -110,10 +111,10 @@ export async function readRegular(file: string, allowHardlinks = false): Promise
   const original = await statIfPresent(file);
   if (!original) return undefined;
   requireFileCondition(original.isFile() && (allowHardlinks || original.nlink === 1) && original.size <= maxFileSize
-    && same(await realpath(file), file), "delivery-file-unsafe", "文件存在链接、重定向或超过大小上限。");
+    && same(await realpath(file), file), "delivery-file-unsafe", mainT("main.directDelivery.unsafeFile"));
   const fd = await open(file, process.platform === "win32" ? "r" : constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    requireFileCondition(unchanged(original, await fd.stat()), "delivery-file-changed", "文件在读取期间变化。");
+    requireFileCondition(unchanged(original, await fd.stat()), "delivery-file-changed", mainT("main.directDelivery.fileChangedWhileReading"));
     const bytes = Buffer.alloc(original.size + 1);
     let length = 0;
     while (length < bytes.length) {
@@ -122,7 +123,7 @@ export async function readRegular(file: string, allowHardlinks = false): Promise
       length += result.bytesRead;
     }
     requireFileCondition(length === original.size && unchanged(original, await fd.stat()) && unchanged(original, await lstat(file)),
-      "delivery-file-changed", "文件在读取期间变化。");
+      "delivery-file-changed", mainT("main.directDelivery.fileChangedWhileReading"));
     const bounded = bytes.subarray(0, length);
     return { bytes: bounded, info: original, hash: fileDigest(bounded) };
   } finally {
@@ -135,7 +136,7 @@ export async function writePrivate(file: string, bytes: Buffer, mode = 0o600, st
   const prefix = ".pending-" + fileDigest(file).slice(0, 24) + "-";
   const actual = await readRegular(file, true);
   if (actual) {
-    requireFileCondition(actual.bytes.equals(bytes), "delivery-record-drift", "已登记的工单内容发生变化。");
+    requireFileCondition(actual.bytes.equals(bytes), "delivery-record-drift", mainT("main.directDelivery.recordChanged"));
     if (actual.info.nlink > 1) {
       for (const name of await readdir(staging)) {
         if (!name.startsWith(prefix)) continue;
@@ -152,7 +153,7 @@ export async function writePrivate(file: string, bytes: Buffer, mode = 0o600, st
   await writeFile(temporary, bytes, { flag: "wx", mode, flush: true });
   try {
     await link(temporary, file).catch(error => { if (!exclusiveConflict(error)) throw error; });
-    requireFileCondition((await readRegular(file, true))?.bytes.equals(bytes), "delivery-record-drift", "工作原件与预期内容不一致。");
+    requireFileCondition((await readRegular(file, true))?.bytes.equals(bytes), "delivery-record-drift", mainT("main.directDelivery.fileContentsMismatch"));
   } finally {
     await unlink(temporary).catch(error => { if (!missing(error)) throw error; });
   }
@@ -168,7 +169,7 @@ export function writeJson(file: string, data: unknown): Promise<void> {
 }
 
 export async function checkedFile(root: string, relative: string, createParents = false): Promise<string | undefined> {
-  requireFileCondition(portableFilePath(relative) && !relative.endsWith("/"), "delivery-path-restricted", `路径不在项目文件范围内：${relative}`);
+  requireFileCondition(portableFilePath(relative) && !relative.endsWith("/"), "delivery-path-restricted", mainT("main.directDelivery.restrictedFilePath", { path: relative }));
   const segments = relative.split("/");
   const basename = segments.pop()!;
   const dir = await checkedDirectory(root, segments, createParents);
@@ -183,18 +184,18 @@ export function checkInventory(files: readonly FileEntry[]): void {
     const key = item.path.toLowerCase();
     const valid = portableFilePath(item.path) && !item.path.endsWith("/") && isDigest(item.sha256) && Number.isSafeInteger(item.size)
       && item.size >= 0 && item.size <= maxFileSize && !byPath.has(key) && !directories.has(key);
-    requireFileCondition(valid, "delivery-candidate-path-conflict", "文件清单有无效路径、冲突或不受支持的大小。");
+    requireFileCondition(valid, "delivery-candidate-path-conflict", mainT("main.directDelivery.invalidFileInventory"));
     byPath.set(key, item.path);
     const parts = item.path.split("/");
     for (let index = 1; index < parts.length; index++) {
       const dir = parts.slice(0, index).join("/");
       const dirKey = dir.toLowerCase();
       const prior = directories.get(dirKey);
-      requireFileCondition(!byPath.has(dirKey) && (!prior || prior === dir), "delivery-candidate-path-conflict", "文件目录有名称或类型冲突。");
+      requireFileCondition(!byPath.has(dirKey) && (!prior || prior === dir), "delivery-candidate-path-conflict", mainT("main.directDelivery.directoryConflict"));
       directories.set(dirKey, dir);
     }
     total += item.size;
-    requireFileCondition(total <= maxProjectSize && byPath.size <= maxFiles, "delivery-workspace-too-large", "项目超出本地文件清单容量。");
+    requireFileCondition(total <= maxProjectSize && byPath.size <= maxFiles, "delivery-workspace-too-large", mainT("main.directDelivery.projectInventoryLimit"));
   }
 }
 
@@ -206,11 +207,11 @@ export async function scanFiles(root: string, capture: (item: FileEntry, bytes: 
   let total = 0;
   for (const directory of pending) {
     const abs = await checkedDirectory(real, directory ? directory.split("/") : []);
-    requireFileCondition(abs, "delivery-directory-changed", "项目目录在扫描期间变化。");
+    requireFileCondition(abs, "delivery-directory-changed", mainT("main.directDelivery.workspaceChangedWhileScanning"));
     for (const name of await readdir(abs)) {
       const relative = directory ? directory + "/" + name : name;
       if (excludedFilePath(relative)) continue;
-      requireFileCondition(++scanned <= maxFiles * 2 && portableFilePath(relative), "delivery-workspace-too-large", "项目包含不受支持的路径或超过文件清单容量。");
+      requireFileCondition(++scanned <= maxFiles * 2 && portableFilePath(relative), "delivery-workspace-too-large", mainT("main.directDelivery.projectInventoryUnsupported"));
       const entry = path.join(abs, name);
       const info = await lstat(entry);
       if (info.isDirectory()) {
@@ -218,9 +219,9 @@ export async function scanFiles(root: string, capture: (item: FileEntry, bytes: 
         continue;
       }
       const payload = await readRegular(entry);
-      requireFileCondition(payload, "delivery-file-changed", "文件在扫描期间变化。");
+      requireFileCondition(payload, "delivery-file-changed", mainT("main.directDelivery.fileChangedWhileScanning"));
       total += payload.bytes.length;
-      requireFileCondition(total <= maxProjectSize && files.length < maxFiles, "delivery-workspace-too-large", "项目超出本地文件清单容量。");
+      requireFileCondition(total <= maxProjectSize && files.length < maxFiles, "delivery-workspace-too-large", mainT("main.directDelivery.projectInventoryLimit"));
       const item = { path: relative, sha256: payload.hash, size: payload.bytes.length };
       await capture(item, payload.bytes);
       files.push(item);

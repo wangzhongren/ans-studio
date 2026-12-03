@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { lstat, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { DURABLE_EVIDENCE_AUDIT_CAPABILITIES, DURABLE_VERIFICATION_CAPABILITIES } from '../../../src/model/durable-workflow.ts';
@@ -12,7 +12,7 @@ import { DurableLedger, digest } from '../../../src/provider/durable-workflow/pu
 import { claimsHistoricalNodeTestScope, collectHistoricalNodeTestScope, commandCaseSourcesOverlap, historicalBundledNodeMajor, historicalNodeTestScope,
   implementationWorkOrder, implementationWorkOrderMatches, observedCommandCase, readVerificationPlan } from '../../../src/service/durable-workflow/blocked-routing.ts';
 import { DurableWorkflowService, parseDefinition, verifyImplementationRetestInputs } from '../../../src/service/durable-workflow/public.ts';
-import { blockedReplyEffect, fixture, git, pathAV8Source, pinPathAV8 } from './fixture.ts';
+import { blockedReplyEffect, fixture, git, pathAV8Source, pinPathAV8, legacyPathAPresetRoot, pathAV11Source } from './fixture.ts';
 
 const current = () => true;
 const standard = '---\nverificationRequirements:\n  - {id: AC-1, stage: A12b, capability: workspace-browser, evidence: [browser-input, browser-screenshot]}\n---\n'
@@ -86,7 +86,7 @@ test('v8 opt-in preserves every signed requirement and separates evidence from d
 });
 
 test('v11 admits the exact non-production evidence scope and refuses legacy or foreign ownership', async () => {
-  const yaml = await readFile(new URL('../../../docs/workflows/path-a.yaml', import.meta.url), 'utf8');
+  const yaml = await pathAV11Source();
   const definition = unwrap(parseDefinition(yaml));
   assert.equal(definition.version, 11);
   assert.equal(definition.schema, 2);
@@ -276,7 +276,7 @@ test('A11 owner preflight proves the directory as well as its exact dry probe', 
 for (const reportStatus of ['completed', 'blocked'] as const) test(`known unavailable A12a parks a ${reportStatus} author report until actual capability proof`, async t => {
   const { project, definitions, dataDir, cleanup } = await fixture(t);
   await pinPathAV8(definitions);
-  let service = new DurableWorkflowService(dataDir, process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const definition = unwrap(await service.validateDefinition(project, 'path-a', { source: 'project' }));
   const text = 'Choose and verify the current actual page.';
@@ -300,7 +300,7 @@ for (const reportStatus of ['completed', 'blocked'] as const) test(`known unavai
     capability: 'independent-standard', dispatch: { actor: 'application', text }, reviewWritePath: doc.path, verificationCapabilities: capabilities('unavailable') });
   ledger.save(value);
   ledger.close();
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   const model = unwrap(service.claimEffect(ref, { ...address, key: 'model:' + task.taskId, kind: 'model-send', task,
     expected: { roleId: task.roleId, runtime: 'claude' } }));
   unwrap(service.settleEffect(ref, { key: model.key, token: model.token, outcome: 'succeeded', evidence: 'Observed actual role turn.', result: { turnId: 'standard-turn' } }));
@@ -360,7 +360,7 @@ for (const reportStatus of ['completed', 'blocked'] as const) test(`known unavai
       source: { roleId: 'host', originId: ref.instanceId, parentTaskId: ref.instanceId },
       input: { kind: 'blocked-scope-replied', reply: forged } }, current)).ok, false);
     service.close();
-    service = new DurableWorkflowService(dataDir, process.cwd());
+    service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
     const recorded = service.lookup(ref)!.blockedRouting!.reply!;
     assert.deepEqual(recorded, saved.reply);
     const effect = blockedReplyEffect(recorded);
@@ -381,7 +381,7 @@ for (const reportStatus of ['completed', 'blocked'] as const) test(`known unavai
   const decided = unwrap(await service.decideBlockedScopeChange(ref, waitChoice, current));
   assert.deepEqual(service.apply({ ref, ...address, entry: 11, turn: 0 }), { entry: 11 });
   service.close();
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   assert.deepEqual(unwrap(await service.decideBlockedScopeChange(ref, waitChoice, current)), decided);
   assert.equal((await service.resumeBlockedScopeChange(ref, scope.binding.requestId, async () => ({ ok: true, value: capabilities('candidate-pending') }), current)).ok, false);
   unwrap(await service.resumeBlockedScopeChange(ref, scope.binding.requestId, async () => ({ ok: true, value: capabilities('available') }), current));

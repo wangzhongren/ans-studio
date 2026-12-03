@@ -12,18 +12,22 @@
 // 守卫只读源码；不修改任何文件。
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { DesktopDirectDelivery } from "../../../app/desktop/direct-delivery.ts";
+import { createMainI18n } from "../../../app/desktop/i18n.ts";
+import { PROTOCOL_LITERALS } from "./i18n-guard-protocol.ts";
 import { I18N_GUARD_ALLOWLIST } from "./i18n-guard-allowlist.ts";
 import {
   collectGuardFiles,
   evaluateGuard,
   evaluateGuardFile,
   findHan,
+  protocolLiteralIdentity,
   stripComments,
   toRepoPath,
 } from "./i18n-guard-scanner.ts";
@@ -180,4 +184,50 @@ test("去注释扫描：模板表达式内的注释被去除，模板原文保�
   assert.equal(stripped.includes("表达式注释"), false);
   assert.equal(stripped.includes("前"), true);
   assert.equal(stripped.includes("后"), true);
+});
+
+test("协议文字只放行已核对的原字面量，新中文仍会被拦截", () => {
+  for (const [path, { count, sha256, reason }] of Object.entries(PROTOCOL_LITERALS)) {
+    const file = join(ROOT, path);
+    assert.ok(reason.trim(), path);
+    assert.deepEqual(protocolLiteralIdentity(ROOT, file, readFileSync(file, "utf8")), { count, sha256 }, path);
+  }
+
+  const dir = mkdtempSync(join(os.tmpdir(), "ans-i18n-protocol-"));
+  try {
+    const path = "app/renderer/src/chat/decision-dialog.ts";
+    const source = readFileSync(join(ROOT, path), "utf8");
+    mkdirSync(join(dir, "app/renderer/src/chat"), { recursive: true });
+    const file = join(dir, path);
+    writeFileSync(file, source);
+    assert.equal(evaluateGuardFile(dir, file, new Set()).allowed, true);
+    writeFileSync(file, source + '\nconst unreviewedNotice = "未经审查的提示";\n');
+    const result = evaluateGuardFile(dir, file, new Set());
+    assert.equal(result.allowed, false);
+    assert.ok(result.hits.some((hit) => hit.text === "未经审查的提示"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("当前交付拒绝按桌面语言显示并保留相同错误码", async () => {
+  const root = realpathSync(mkdtempSync(join(os.tmpdir(), "ans-i18n-delivery-")));
+  const i18n = createMainI18n("en-US");
+  const host = new DesktopDirectDelivery({ root });
+  try {
+    assert.deepEqual(await host.read("relative-path"), {
+      ok: false,
+      code: "delivery-read-rejected",
+      message: "Select a project directory.",
+    });
+    i18n.setLocale("zh-CN");
+    assert.deepEqual(await host.read("relative-path"), {
+      ok: false,
+      code: "delivery-read-rejected",
+      message: "请选择项目目录。",
+    });
+  } finally {
+    await host.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

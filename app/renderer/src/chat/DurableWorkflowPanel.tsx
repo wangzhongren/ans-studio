@@ -57,10 +57,12 @@ const actionKeys: Readonly<Record<string, MessageKey>> = {
   "wait-for-review": "ui.durableWorkflow.action.readonlyReview",
 };
 
-const contractMilestones = {
-  "zh-CN": ["执行契约", "开工准备", "实施与返工", "独立验收与交付"],
-  "en-US": ["Execution contract", "Team preparation", "Implementation and rework", "Independent review and delivery"],
-} as const;
+const contractMilestoneKeys = [
+  "ui.durableWorkflow.milestone.contract",
+  "ui.durableWorkflow.milestone.team",
+  "ui.durableWorkflow.milestone.implementation",
+  "ui.durableWorkflow.milestone.verification",
+] as const satisfies readonly MessageKey[];
 
 const contractActions: Readonly<Record<string, 0 | 1 | 2 | 3>> = {
   "author-execution-contract": 0,
@@ -164,15 +166,11 @@ function AcceptedMissingEvidence({ rows }: {
   rows: NonNullable<DurableDeliveryView["delivery"]["acceptedMissingEvidence"]>;
 }) {
   const headingId = useId();
-  const locale = useLocaleState((state) => state.locale);
-  const copy = locale === "zh-CN" ? {
-    heading: "客户接受未验证",
-    decision: "客户决定",
-    existingEvidence: "已有证据",
-  } : {
-    heading: "Customer accepted as unverified",
-    decision: "Customer decision",
-    existingEvidence: "Existing evidence",
+  const t = useT();
+  const copy = {
+    heading: t("ui.durableWorkflow.acceptedMissingEvidence"),
+    decision: t("ui.durableWorkflow.acceptedMissingDecision"),
+    existingEvidence: t("ui.durableWorkflow.acceptedMissingExistingEvidence"),
   };
 
   return (
@@ -347,23 +345,15 @@ function BlockedWorkflowRecovery({
   bridge: DurableWorkflowBridge;
   onRefresh: () => void;
 }) {
-  const locale = useLocaleState((state) => state.locale);
-  const copy = locale === "zh-CN" ? {
-    open: "恢复取证报告",
-    confirm: "确认恢复",
-    cancel: "取消",
-    ask: "从原工单续交取证报告，沿用已有测试回执。",
-    starting: "正在启动恢复",
-    running: "已继续原取证工单",
-    failed: "恢复失败",
-  } : {
-    open: "Resume evidence report",
-    confirm: "Confirm recovery",
-    cancel: "Cancel",
-    ask: "Resume the original evidence report task using the existing test receipts.",
-    starting: "Starting recovery",
-    running: "Original evidence task resumed",
-    failed: "Recovery failed",
+  const t = useT();
+  const copy = {
+    open: t("ui.durableWorkflow.formalRecovery.open"),
+    confirm: t("ui.durableWorkflow.formalRecovery.confirm"),
+    cancel: t("shared.common.cancel"),
+    ask: t("ui.durableWorkflow.formalRecovery.ask"),
+    starting: t("ui.durableWorkflow.formalRecovery.starting"),
+    running: t("ui.durableWorkflow.formalRecovery.running"),
+    failed: t("ui.durableWorkflow.formalRecovery.failed"),
   };
   const section = useRef<HTMLElement>(null);
   const inFlight = useRef(false);
@@ -458,10 +448,10 @@ function InstanceStatus({ instance, projectRoot, bridge, drawerOpen, projectionC
     <>
       {instance.executionContractState ? (
         <ol className="m-0 list-decimal space-y-1 pl-6" aria-label={t("ui.durableWorkflow.phase")} data-contract-milestones>
-          {contractMilestones[locale].map((label, index) => (
-            <li key={label} aria-current={index === contractMilestone ? "step" : undefined}
+          {contractMilestoneKeys.map((key, index) => (
+            <li key={key} aria-current={index === contractMilestone ? "step" : undefined}
               className={index === contractMilestone ? "ps-primary font-semibold" : "ps-secondary"}>
-              {label}
+              {t(key)}
             </li>
           ))}
         </ol>

@@ -245,7 +245,7 @@ test("arm 决策（I-1 + 补丁）：DESKTOP_SHELL_GATE_ARMED === true——(c) 
     "session.ts：审批档 = 全部内置治理角色（role.builtIn === true）&& (c) 实件 && (a) 通道（缺件不 arm，fail-closed）"
   );
   assert.ok(
-    /\.\.\.\(shellOperatorOnly \? \{ shellOperatorOnly \} : \{\}\)/.test(sessSrc),
+    /\.\.\.\(shellOperatorOnly \? \{ shellOperatorOnly: durable && \(req\.roleId === "convener" \|\| revisionTask\) \? \{[\s\S]*?writeGuard:[\s\S]*?\} : shellOperatorOnly \} : \{\}\)/.test(sessSrc),
     "session.ts：`shellOperatorOnly` 经 openRoleSession 透传"
   );
   // 2026-10-19：内置治理角色（尤其 Convener）不再走只读档——桌面既不构造也不注入 `shellReadonly`

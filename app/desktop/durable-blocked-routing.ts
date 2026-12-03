@@ -28,7 +28,7 @@ export const EVIDENCE_REVERIFICATION_COMMAND = "/复核原取证回执";
 
 export async function reverifyDesktopEvidenceCollection(durable: DesktopDurableWorkflow, projectRoot: string,
   isCurrent: () => boolean): Promise<DurableResult<true>> {
-  const unavailable = () => durableFailure("evidence-collection-reverification-unavailable", "当前项目没有唯一可复核的 A11 原取证回交。");
+  const unavailable = () => durableFailure("evidence-collection-reverification-unavailable", mainT("main.durableWorkflow.evidenceReverificationUnavailable"));
   if (!isCurrent()) return unavailable();
   const store = await durable.store();
   const available = (await store.listProjections(projectRoot)).filter(view => view.projectRoot === projectRoot
@@ -41,7 +41,7 @@ export async function reverifyDesktopEvidenceCollection(durable: DesktopDurableW
   if (revision && revision.status !== "resumed" && revision.status !== "withdrawn")
     return durableFailure("evidence-collection-reverification-revision-pending", revision.status === "withdrawing"
       ? roleText.documentRevision.withdrawalPending
-      : "当前正式修订仍待处理（" + (revision.candidate?.path ?? revision.path) + "）。请沿原审批处理，随后按已签发标准复核。");
+      : mainT("main.durableWorkflow.pendingFormalRevision", { path: revision.candidate?.path ?? revision.path }));
   const initial = view.evidenceCollectionReverification;
   if (!initial) return unavailable();
   const binding = view.blockedRouting?.binding;
@@ -624,7 +624,7 @@ export async function openWorkflowBlockedScopeReply(
     if (await presentBlockedScopeCard({ durable, view, chief: "chief", customer, isRegistered: isCurrent,
       executeDecision: executeDecision(view.metadata.runtime), explicit: true })) return { ok: true, value: true };
   }
-  return { ok: false, code: "workflow-blocked-reply-unavailable", message: "当前项目没有唯一可打开的阻塞回复或处置卡。" };
+  return { ok: false, code: "workflow-blocked-reply-unavailable", message: mainT("main.durableWorkflow.blockedReplyUnavailable") };
 }
 
 function pendingA11EvidenceReply(view: DurableProjection | undefined, projectRoot: string) {
@@ -647,10 +647,10 @@ function pendingA11EvidenceReply(view: DurableProjection | undefined, projectRoo
 export async function submitDesktopA11BlockedReply(durable: DesktopDurableWorkflow, projectRoot: string,
   text: string, hasAttachments: boolean, isCurrent: () => boolean): Promise<DurableResult<true> | undefined> {
   if (!await durable.owns(projectRoot)) return;
-  const unavailable = () => durableFailure("workflow-owner-conflict", "当前工作流没有唯一可接收回复的 A11 卡点。请查看当前处置，或在幕僚输入框输入 " + BLOCKED_SCOPE_REPLY_COMMAND + "。");
-  if (!isCurrent()) return durableFailure("workflow-blocked-reply-untrusted", "请在当前选定项目的主窗口幕僚输入框回复。");
+  const unavailable = () => durableFailure("workflow-owner-conflict", mainT("main.durableWorkflow.blockedReplyCommandHint", { command: BLOCKED_SCOPE_REPLY_COMMAND }));
+  if (!isCurrent()) return durableFailure("workflow-blocked-reply-untrusted", mainT("main.durableWorkflow.blockedReplyNotCurrent"));
   if (hasAttachments || !text.trim() || text.length > 4000 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text))
-    return durableFailure("workflow-blocked-scope-reply-invalid", "请单独提交非空正文，最多 4,000 字符，且不要附带图片或其他附件。");
+    return durableFailure("workflow-blocked-scope-reply-invalid", mainT("main.durableWorkflow.blockedReplyInvalid"));
   const store = await durable.store();
   const matching = (await store.listProjections(projectRoot)).flatMap(view => {
     const scope = pendingA11EvidenceReply(view, projectRoot);
@@ -782,7 +782,7 @@ function evidenceScopePreview(view: DurableProjection, scope: NonNullable<Durabl
       requirements: audit.missing.map(item => `${item.requirementId}（${item.reason}）`).join("、"),
     }),
     ...(reverified ? [
-      "现有复核引用 " + reverified.length + " 条历史证据，各条保留其来源和实际执行。",
+      mainT("main.durableWorkflow.reverifiedHistoryCount", { count: reverified.length }),
       ...reverified.map(record => [record.requirementId, record.behavior ?? record.case, record.sourceId,
         record.sourceTask && record.sourceTask.roleId + " #" + record.sourceTask.taskId,
         record.commandReceipt && JSON.stringify(record.commandReceipt.argv) + "，退出 " + record.commandReceipt.exitCode,
@@ -851,12 +851,12 @@ async function presentMissingEvidenceChecklist(input: BlockedScopeCardInput, ori
   const offeredRows = new Set(offer.rows.map(row => row.rowId));
   const request: CustomerInputRequest = {
     kind: "choice", multiple: true, application: true, sourceRoleId: "application", cardKind: BLOCKED_SCOPE_CARD_KIND, flowId: view.flowId,
-    title: "逐项确认可接受的缺证", question: "仅勾选本人愿意接受的未验证项。未选项继续按原签发标准处理。",
-    preview: ["当前签发标准 " + offer.basis.standard.path + " · SHA-256 " + offer.basis.standard.sha256,
-      "候选 " + offer.basis.candidateOid + "（" + offer.basis.branch + "） · 证据代次 " + offer.basis.generation].join("\n"),
+    title: mainT("main.durableWorkflow.acceptedMissingEvidenceTitle"), question: mainT("main.durableWorkflow.acceptedMissingEvidenceQuestion"),
+    preview: [mainT("main.durableWorkflow.issuedStandardPrefix") + offer.basis.standard.path + " · SHA-256 " + offer.basis.standard.sha256,
+      mainT("main.durableWorkflow.candidatePrefix") + offer.basis.candidateOid + "（" + offer.basis.branch + mainT("main.durableWorkflow.evidenceGenerationSuffix") + offer.basis.generation].join("\n"),
     options: offer.rows.map(row => ({ id: row.rowId, label: [row.requirementId, row.behavior].filter(Boolean).join(" · "),
-      description: ["证据来源 " + row.source, row.paths.length ? "签发路径 " + row.paths.join("、") : "",
-        "缺证 " + row.reason, "已有证据 " + (row.existingEvidenceIds.join("、") || "无"), "影响 " + row.impact].filter(Boolean).join("\n") })),
+      description: [mainT("main.durableWorkflow.evidenceSourcePrefix") + row.source, row.paths.length ? mainT("main.durableWorkflow.issuedPathsPrefix") + row.paths.join("、") : "",
+        mainT("main.durableWorkflow.missingEvidencePrefix") + row.reason, mainT("main.durableWorkflow.existingEvidencePrefix") + (row.existingEvidenceIds.join("、") || mainT("main.durableWorkflow.noExistingEvidence")), mainT("main.durableWorkflow.missingImpactPrefix") + row.impact].filter(Boolean).join("\n") })),
   };
   let accepted: { rowIds: string[]; decisionId: string } | undefined;
   registered.set(projectRoot, card);
@@ -870,7 +870,7 @@ async function presentMissingEvidenceChecklist(input: BlockedScopeCardInput, ori
       requestId: offer.requestId + ":" + randomUUID(), sessionSignal: controller.signal, governanceModel: "trio",
       durableDecision: { cardKind: BLOCKED_SCOPE_CARD_KIND, generation: offer.generation, customerOnly: true },
       persistWorkflowDecision: async (answer, delegated, isMainFrameCurrent) => {
-        const stale = () => ({ ok: false as const, stale: !active(), message: "当前项目的缺证清单已变化，请重新打开处置卡。" });
+        const stale = () => ({ ok: false as const, stale: !active(), message: mainT("main.durableWorkflow.acceptedMissingEvidenceStale") });
         const authorized = () => !delegated && isRegistered() && isMainFrameCurrent?.() === true;
         if (!authorized() || answer.kind !== "choice" || answer.replyText !== undefined || !answer.selected.length
           || new Set(answer.selected).size !== answer.selected.length || answer.selected.some(rowId => !offeredRows.has(rowId))) return stale();
@@ -1015,18 +1015,18 @@ export async function presentBlockedScopeCard(input: BlockedScopeCardInput, orig
     const titleKey = confirmation ? "main.durableWorkflow.blocker.confirmStopTitle" : disposition
       ? disposition.retest ? "main.durableWorkflow.blocker.a11MissingSelfTestReceiptTitle" : "main.durableWorkflow.blocker.a11GitBlockTitle"
       : "main.durableWorkflow.blocker.acceptanceBlockTitle";
-    const title = (t: MainTranslate) => wait ? "回复当前阻塞" : revisionLimit ? "A11 证据处置 · 修订额度已用尽"
+    const title = (t: MainTranslate) => wait ? t("main.durableWorkflow.blockedReplyTitle") : revisionLimit ? t("main.durableWorkflow.blockedRevisionBudgetUsed")
       : exhausted && !confirmation ? roleText.blocker.a11IsolatedDispositionTitle : t(titleKey);
     const preview = (t: MainTranslate) => {
       const basis = t("main.durableWorkflow.blocker.decisionBasis", {
         step: view.stepName, attempt: view.attempt, path: scope.document.path, sha256: scope.document.sha256,
       }) + (scope.candidateOid ? t("main.durableWorkflow.blocker.candidateCommit", { candidate: scope.candidateOid }) : "")
         + (assessment ? `\n${roleText.dispatch.assessmentDispositionReportLabel} ${assessment.reportDocument.path} (${assessment.reportDocument.sha256})\n` : "");
-      const replyHint = !replyBinding ? "" : revisionLimit ? "\n也可在当前项目的幕僚输入框直接回复，给当前责任方留言。"
-        : evidenceReviewOnly ? "\n也可选择直接回复，给当前责任方留言。"
-        : `\n等待期间可在当前项目幕僚输入框输入 ${BLOCKED_SCOPE_REPLY_COMMAND}。`;
+      const replyHint = !replyBinding ? "" : revisionLimit ? t("main.durableWorkflow.blockedReplyStaffHint")
+        : evidenceReviewOnly ? t("main.durableWorkflow.blockedReplyDirectHint")
+        : t("main.durableWorkflow.blockedReplyWaitingHint", { command: BLOCKED_SCOPE_REPLY_COMMAND });
       if (disposition) return basis + [
-        ...(wait ? ["\n原处置：保留原标准并等待。\n"] : []),
+        ...(wait ? [t("main.durableWorkflow.blockedReplyWaitingSummary")] : []),
         t("main.durableWorkflow.blocker.a11BlockedWorkItem", {
           workItem: item?.workItemId ?? disposition.childTask.taskId, roleId: disposition.childTask.roleId, branch: disposition.branch,
         }),
@@ -1046,26 +1046,26 @@ export async function presentBlockedScopeCard(input: BlockedScopeCardInput, orig
           rework: rework ? t("main.durableWorkflow.blocker.candidatePreparationRework", {
             workItem: rework.workItemId, roleId: rework.ownerTask.roleId, paths: rework.paths.join("、"),
           }) : "",
-        }) + (wait ? "\n原处置：保留原标准并等待。" : "") + replyHint;
+        }) + (wait ? t("main.durableWorkflow.blockedReplyWaitingFooter") : "") + replyHint;
       }
       if (evidence) return basis + evidenceScopePreview(view, scope, t) + replyHint
         + (evidence.acceptedMissingEvidence?.length ? "\n" + customerAcceptedMissingEvidenceText(evidence.acceptedMissingEvidence) : "")
-        + (view.evidenceCollectionReverification?.state === "eligible" ? "\n可在当前项目幕僚输入框单独输入 " + EVIDENCE_REVERIFICATION_COMMAND + "。" : "");
+        + (view.evidenceCollectionReverification?.state === "eligible" ? t("main.durableWorkflow.blockedReverificationCommand", { command: EVIDENCE_REVERIFICATION_COMMAND }) : "");
       return basis + t(scope.options.some(option => option.id === "revise")
         ? "main.durableWorkflow.blocker.requestRevisionNextAction" : "main.durableWorkflow.blocker.originalRevisionEntryUnavailable") + replyHint;
     };
-    const replyOption = { id: BLOCKED_SCOPE_REPLY_OPTION, label: "直接回复",
-      description: "只发送一段给当前责任方的话，将回复原文写入 reason。" };
+    const replyOption = { id: BLOCKED_SCOPE_REPLY_OPTION, label: mainT("main.durableWorkflow.blockedDirectReply"),
+      description: mainT("main.durableWorkflow.blockedDirectReplyHelp") };
     const request: CustomerInputRequest = { kind: "choice", cardKind: BLOCKED_SCOPE_CARD_KIND, application: true, sourceRoleId: "application",
       flowId: view.flowId, title: title(mainT),
       question: revisionLimit ? scope.reason : reverified && evidence ? evidence.missing.length
-        ? "原取证回执已按当前签发标准复核，仍有 " + evidence.missing.length + " 项待处理。"
-        : "原取证回执已按当前签发标准复核，请沿原取证流程核对收口。"
+        ? mainT("main.durableWorkflow.reverificationRemainingPrefix") + evidence.missing.length + mainT("main.durableWorkflow.reverificationRemainingSuffix")
+        : mainT("main.durableWorkflow.reverificationReady")
         : preparation ? workspacePreparationSummary(view) ?? scope.reason : mainT("main.durableWorkflow.blocker.decisionRequired", { reason: scope.reason }),
       preview: preview(mainT),
       options: [...visibleOptions.map(option => ({ id: option.id, label: option.label, description: option.impact })),
-        ...(offer ? [{ id: ACCEPT_MISSING_EVIDENCE_OPTION, label: "由本人选择可接受的缺证", description: "打开逐项确认清单。" }] : []),
-        ...(groupedActions ? [{ id: OTHER_EVIDENCE_ACTIONS_OPTION, label: "查看原处置选项" }] : []),
+        ...(offer ? [{ id: ACCEPT_MISSING_EVIDENCE_OPTION, label: mainT("main.durableWorkflow.chooseAcceptableMissingEvidence"), description: mainT("main.durableWorkflow.openEvidenceChecklist") }] : []),
+        ...(groupedActions ? [{ id: OTHER_EVIDENCE_ACTIONS_OPTION, label: mainT("main.durableWorkflow.originalDispositionOptions") }] : []),
         ...(replyBinding ? [replyOption] : [])] };
     const runtime = isRuntimeKind(view.metadata.runtime) ? view.metadata.runtime : undefined;
     void Promise.resolve(customer(request, { roleId: chief, runtime, projectRoot, requestId: presentationId, sessionSignal: controller.signal,
@@ -1095,7 +1095,7 @@ export async function presentBlockedScopeCard(input: BlockedScopeCardInput, orig
             ? await presentMissingEvidenceChecklist(input, card, canOpen)
             : selected === OTHER_EVIDENCE_ACTIONS_OPTION && groupedActions ? await presentBlockedScopeCard(input, card) : false);
           return opened ? { ok: true, decisionId: presentationId }
-            : { ok: false, stale: !current(), message: "请在当前项目的主窗口打开现行处置选项。" };
+            : { ok: false, stale: !current(), message: mainT("main.durableWorkflow.openCurrentDisposition") };
         }
         const replyText = replyBinding && answer.kind === "choice" && answer.selected.length === 1
           && answer.selected[0] === BLOCKED_SCOPE_REPLY_OPTION ? answer.replyText : undefined;

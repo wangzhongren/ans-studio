@@ -107,7 +107,7 @@ test("an old queued audit cannot execute when its recorded generation changes", 
     verifyEvidenceAudit: async () => ({ ok: originalReadable }) } as unknown as Parameters<typeof desktopAssessmentAdmission>[0];
   const admission = await desktopAssessmentAdmission(store, view, pending.task);
   assert.equal(admission?.expected.evidenceAuditGeneration, "3");
-  const durable = { store: async () => store, delivery: () => ({ ref: view.ref, intent: { task: pending.task, expected: admission?.expected } }) } as unknown as DesktopDurableWorkflow;
+  const durable = { store: async () => store, delivery: () => ({ ref: view.ref, intent: { key: "model:" + pending.task.taskId, task: pending.task, expected: admission?.expected } }) } as unknown as DesktopDurableWorkflow;
   assert.equal(await desktopQueuedAcceptanceIsCurrent(durable, view.projectRoot, "dispatch"), true);
   originalReadable = false;
   assert.equal(await desktopQueuedAcceptanceIsCurrent(durable, view.projectRoot, "dispatch"), false);

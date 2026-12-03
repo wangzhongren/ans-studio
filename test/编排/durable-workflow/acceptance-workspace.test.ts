@@ -7,7 +7,7 @@ import type {
 } from '../../../src/model/durable-workflow.ts';
 import { DurableLedger, digest } from '../../../src/provider/durable-workflow/public.ts';
 import { DurableWorkflowService } from '../../../src/service/durable-workflow/public.ts';
-import { fixture, git, pinPathAV7, pinPathAV8 } from './fixture.ts';
+import { fixture, git, pinPathAV7, pinPathAV8, legacyPathAPresetRoot } from './fixture.ts';
 
 function unwrap<T>(result: DurableResult<T>): T {
   if (!result.ok) assert.fail(result.code + ': ' + result.message);
@@ -40,7 +40,7 @@ async function setup(t: TestContext, staticRequirements?: DurableAcceptanceWorks
   git(project, '-c', 'user.name=ANS test', '-c', 'user.email=ans-test@example.invalid', 'commit', '-m', 'Candidate and standard');
   const candidateOid = git(project, 'rev-parse', 'HEAD');
   const criteria = { path: criteriaPath, sha256: digest(criteriaText) };
-  let service = new DurableWorkflowService(dataDir, process.cwd());
+  let service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   cleanup.push(() => service.close());
   const source = 'project';
   const definition = unwrap(await service.validateDefinition(project, 'path-a', { source }));
@@ -76,7 +76,7 @@ async function setup(t: TestContext, staticRequirements?: DurableAcceptanceWorks
   });
   ledger.save(value);
   ledger.close();
-  service = new DurableWorkflowService(dataDir, process.cwd());
+  service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
 
   const step = { stepId: 'assess', attempt: 1 };
   const address = { ...step, flowId: 'race' };
@@ -137,7 +137,7 @@ async function setup(t: TestContext, staticRequirements?: DurableAcceptanceWorks
   }
   const restart = () => {
     service.close();
-    service = new DurableWorkflowService(dataDir, process.cwd());
+    service = new DurableWorkflowService(dataDir, legacyPathAPresetRoot);
   };
   return { project, ref, get service() { return service; }, task, binding, initial, address, effect, run, entry, candidateFiles,
     prepare, settle, admitModel, submitReport, restart };
