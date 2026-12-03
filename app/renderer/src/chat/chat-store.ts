@@ -763,6 +763,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   appendLocalUser: (roleId, text, clientMessageId) => {
     if (!roleId || !text.trim()) return;
+    if (clientMessageId && (localMessageIds.has(clientMessageId) || ackedClientIds.has(clientMessageId))) return;
     if (clientMessageId) localMessageIds.add(clientMessageId);
     const model = modelFor(roleId);
     appendDescriptor(model, { kind: "user", data: { text } }, roleId);
@@ -1095,6 +1096,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       meta.hadSession = true;
       meta.live = true;
       meta.contextText = contextText;
+      meta.contextSourceUnreported = !resumed && !contextSource;
       meta.contextWarning = contextWarning || undefined;
       const nextPane = { ...get().paneMeta };
       nextPane[roleId] = { ...nextPane[roleId], contextText };
@@ -1796,8 +1798,10 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     const contextSource = asString(record.contextSource);
     const contextWarning = asString(record.contextWarning);
     if (contextSource === "recovered") {
+      meta.contextSourceUnreported = false;
       meta.contextText = translate(currentLocale(), "ui.chatStore.context.recovered");
     } else if (contextSource === "fresh") {
+      meta.contextSourceUnreported = false;
       const base = contextWarning
         ? translate(currentLocale(), "ui.chatStore.context.recoveryFailed")
         : translate(currentLocale(), "ui.chatStore.context.newSession");

@@ -9,6 +9,7 @@
 
 import { DEFAULT_LOCALE, translate, type Locale } from "../i18n/index.ts";
 import type { OperatorDecisionPayload } from "../lib/platform.ts";
+import { isExecutionContractCard } from "./decision-card.ts";
 
 export interface DecisionOptionView {
   id: string;
@@ -131,6 +132,7 @@ export interface DecisionView {
   /** undefined：旧卡；null：题组数据无效，不可作答。 */
   proposalQuestions: ProposalQuestionsView | null | undefined;
   freeReply: boolean;
+  executionContract: boolean;
   correctionReply?: DecisionOptionView;
   /** C1 对象数组防御读取结果（缺失/非法 ⇒ 空数组 = 旧卡行为）。 */
   acknowledgments: DecisionAcknowledgementView[];
@@ -164,6 +166,7 @@ const ACCEPTANCE_REPORT_MAX_BYTES = 16384;
 
 const DECISION_KINDS = new Set([
   "proposal",
+  "execution-contract",
   "appointment",
   "acceptance",
   "intent-confirm",
@@ -307,6 +310,9 @@ export function isDestructiveDecision(payload: unknown): boolean {
 
 export function decisionView(payload: unknown, locale: Locale = DEFAULT_LOCALE): DecisionView {
   const request = decisionRequestOf(payload);
+  const cardKind = decisionCardKind(payload);
+  const executionContract = isExecutionContractCard(request);
+  const invalidContract = cardKind === "execution-contract" && !executionContract;
   const kindRaw = text(request.kind);
   const kind = kindRaw === "choice" ? "choice" : "confirm";
   const parsedOptions: DecisionOptionView[] = Array.isArray(request.options)
@@ -320,7 +326,7 @@ export function decisionView(payload: unknown, locale: Locale = DEFAULT_LOCALE):
             id,
             label,
             ...(text(option.description) !== "" ? { description: text(option.description) } : {}),
-            recommended: option.recommended === true,
+            recommended: !executionContract && option.recommended === true,
           };
         })
         .filter((item): item is DecisionOptionView => item !== null)
@@ -335,11 +341,11 @@ export function decisionView(payload: unknown, locale: Locale = DEFAULT_LOCALE):
     && replyOptions.length === 1 && ["approve-document-revision", "reject-document-revision"]
       .every(id => parsedOptions.some(option => option.id === id))
     ? replyOptions[0] : undefined;
-  const freeReply = !!correctionReply || (blockedScope && replyOptions.length === 1);
-  const options = blockedScope || documentRevision ? parsedOptions.filter(option => option.id !== REPLY_TEXT_OPTION) : parsedOptions;
+  const freeReply = executionContract || !!correctionReply || (blockedScope && replyOptions.length === 1);
+  const options = invalidContract ? []
+    : blockedScope || documentRevision ? parsedOptions.filter(option => option.id !== REPLY_TEXT_OPTION) : parsedOptions;
   const recommended = options.filter((option) => option.recommended);
   const title = text(request.title) || translate(locale, "ui.decisionDialog.titleFallback");
-  const cardKind = decisionCardKind(payload);
   const acceptance = cardKind === "acceptance";
   const proposalQuestions = readProposalQuestions(request, options);
   return {
@@ -358,6 +364,7 @@ export function decisionView(payload: unknown, locale: Locale = DEFAULT_LOCALE):
     options,
     proposalQuestions,
     freeReply,
+    executionContract,
     ...(correctionReply ? { correctionReply } : {}),
     multiple: request.multiple === true,
     recommendedId: recommended.length === 1 ? recommended[0]!.id : null,
@@ -365,7 +372,7 @@ export function decisionView(payload: unknown, locale: Locale = DEFAULT_LOCALE):
     priority: decisionPriority(payload),
     highRisk: decisionPriority(payload) === 0,
     destructive: isDestructiveDecision(payload),
-    answerable: proposalQuestions !== null && (kind === "confirm" || options.length > 0 || freeReply),
+    answerable: !invalidContract && proposalQuestions !== null && (kind === "confirm" || options.length > 0 || freeReply),
   };
 }
 

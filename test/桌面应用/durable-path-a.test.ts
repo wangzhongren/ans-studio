@@ -5,15 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { stringify } from "yaml";
-import { A11_ISOLATED_RETEST_OPTION, BLOCKED_SCOPE_REPLY_OPTION, createCustomerInputChannel, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS, DOCUMENT_REVISION_WITHDRAW_OPTION,
+import { A11_ISOLATED_RETEST_OPTION, ACCEPT_MISSING_EVIDENCE_OPTION, BLOCKED_SCOPE_REPLY_OPTION, createCustomerInputChannel, customerAcceptedMissingEvidenceText, DOCUMENT_REVISION_CARD_KIND, DOCUMENT_REVISION_OPTIONS, DOCUMENT_REVISION_WITHDRAW_OPTION, EXECUTION_CONTRACT_CARD_KIND, EXECUTION_CONTRACT_OPTIONS, OTHER_EVIDENCE_ACTIONS_OPTION,
   type DesktopCustomerInputFn, type DurableCustomerAnswer, type OperatorRequestPayload } from "../../app/desktop/customer-input.ts";
 import { closeDocumentRevisionCard, isDocumentRevisionTurn, presentDocumentRevisionCard } from "../../app/desktop/durable-document-revision.ts";
-import { desktopEvidenceHandbackReportValidator, diagnoseCollectionEvidence, readCollectionEvidence } from "../../app/desktop/durable-acceptance-workspace.ts";
+import { desktopEvidenceHandbackReportValidator, diagnoseCollectionEvidence, evidenceAuditInstructions, readCollectionEvidence } from "../../app/desktop/durable-acceptance-workspace.ts";
 import { closeBlockedScopeCard, desktopEvidenceCollectionCommandGuard, desktopEvidenceFormalReportValidator, desktopImplementationRetestGuard, desktopVerificationPreflight, observeImplementationSelfTest, openWorkflowBlockedScopeReply, preflightDesktopA11RetestDelivery, presentBlockedScopeCard, requestDesktopEvidenceFormalRecovery, reverifyDesktopEvidenceCollection,
   verificationAssessmentPrompt, verificationStandardPrompt } from "../../app/desktop/durable-blocked-routing.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, DesktopDurableWorkflow, durableHash, durableTaskId, recordWorkflowNotice } from "../../app/desktop/durable-workflow.ts";
-import { closeDesktopGraphCard, evidenceCollectionHandbackDelivery, evidenceCollectionPrompt, evidenceRevisionDispositionKey, evidenceRouteDelivery, nextOperationsDelivery, pendingDeliveryBlocksQueue, prepareDesktopGraphCard, requestOperationsChild,
-  recoveryDispositionShellDenial, resumeDesktopGraphCard, workflowReviewProof } from "../../app/desktop/durable-workflow-a.ts";
+import { closeDesktopGraphCard, evidenceCollectionHandbackDelivery, evidenceCollectionPrompt, evidenceRevisionDispositionKey, evidenceRouteDelivery, graphImplementationTip, integrateClosedContractWork, nextOperationsDelivery, pendingDeliveryBlocksQueue, prepareDesktopGraphCard, presentExecutionContractReview, requestOperationsChild,
+  recoveryDispositionShellDenial, resumeDesktopGraphCard, syncExecutionContractBaseline, workflowReviewProof } from "../../app/desktop/durable-workflow-a.ts";
 import type { SessionManagerDeps } from "../../app/desktop/session/contracts/deps.ts";
 import type { ActualDispatchSource, LiveSession } from "../../app/desktop/session/contracts/session-types.ts";
 import { FixedWorkflowRoute, type FixedWorkflowPorts, type FixedWorkflowRefs } from "../../app/desktop/session/fixed-workflow/route.ts";
@@ -29,7 +29,7 @@ import { appendWorkflowEvent } from "../../src/common/编排/workflow-service.ts
 import { verifyImplementationRetestInputs } from "../../src/pipeline/orchestration/durable-workflow.ts";
 import type { TaskHandback } from "../../src/common/编排/handback.ts";
 import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, documentRevisionCorrectionModelKey, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableCapabilityEvent, type DurableEffectRecord,
-  type DurableAssessmentDisposition, type DurableA11IsolatedRetestPreflight, type DurableBlockedScopeDecisionInput, type DurableBlockedScopeReplyInput, type DurableEvidenceRef, type DurableEvidenceWorkOrder, type DurablePendingTask, type DurableProjection, type DurableStandardRework,
+  type DurableAcceptMissingEvidenceInput, type DurableAssessmentDisposition, type DurableA11IsolatedRetestPreflight, type DurableBlockedScopeDecisionInput, type DurableBlockedScopeReplyInput, type DurableEvidenceRef, type DurableEvidenceWorkOrder, type DurableMissingEvidenceDecisionCard, type DurablePendingTask, type DurableProjection, type DurableStandardRework,
   type DurableResult, type DurableTaskBinding } from "../../src/model/durable-workflow.ts";
 import type { CustomerInputRequest, RuntimeReportSnapshotV1, ShellReviewRequest, WorkflowEvent } from "../../src/model/runtime.ts";
 
@@ -342,6 +342,191 @@ test("workflow cards acknowledge only explicit offered choices after actual dura
   assert.equal((await current.channel.respondDurable(response({ kind: "choice", selected: ["worker"] })))?.ok, true);
   assert.deepEqual(receipts, [{ kind: "choice", selected: ["worker"], acknowledged: undefined }]);
   assert.equal((await current.answer)?.outcome, "answered");
+});
+
+test("execution-contract host baseline proves the physical branch and reconciles only its original attempt", async t => {
+  const temporary = path.resolve(os.tmpdir());
+  const projectRoot = await fs.mkdtemp(path.join(temporary, "ans-contract-baseline-"));
+  t.after(() => {
+    assert.equal(path.dirname(projectRoot), temporary);
+    return fs.rm(projectRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  const ref = { projectId: "fixture", instanceId: "dw-contract-baseline", definitionId: "path-a", definitionVersion: 12,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT } as const;
+  const view: DurableProjection = { ref, projectRoot, engine: "healthy", status: "waiting", schema: 2, definitionName: "Contract",
+    stepId: "baseline", stepName: "Baseline", action: "establish-execution-contract-baseline", attempt: 1,
+    metadata: { runtime: "pi" }, pendingFacts: 0 };
+  const permit = { key: "git:execution-contract-baseline:fixture", branch: "ans/task/" + ref.instanceId, stepId: view.stepId,
+    attempt: 1, entry: 6, approvalDigest: "c".repeat(64), contractSha256: "d".repeat(64), documents: [] };
+  let effect: DurableEffectRecord | undefined;
+  let signed = false;
+  let acknowledgements = 0;
+  const durable = { store: async () => ({
+    executionContractBaselinePermit: async (_: typeof ref, current: () => boolean) => signed && current()
+      ? { ok: true, value: permit } : { ok: false, code: "unapproved", message: "Not signed" },
+    listEffects: () => effect ? [effect] : [],
+    claimExecutionContractBaseline: async (_: typeof ref, input: typeof permit & { repositoryBefore: string; mainBefore: string }, current: () => boolean) => {
+      assert.ok(current());
+      assert.deepEqual([input.repositoryBefore, input.mainBefore], ["absent", ""]);
+      const execute = !effect;
+      effect ??= { intent: { key: permit.key, kind: "baseline", stepId: view.stepId, attempt: 1,
+        expected: { repositoryBefore: input.repositoryBefore, mainBefore: input.mainBefore } }, token: "baseline-original-token", state: "claimed" };
+      return { ok: true, value: { key: permit.key, token: effect.token, state: effect.state, execute } };
+    },
+    settleExecutionContractBaseline: async (_: typeof ref, receipt: NonNullable<DurableEffectRecord["result"]>, current: () => boolean) => {
+      assert.ok(current());
+      assert.equal(receipt.token, effect!.token);
+      assert.equal(receipt.outcome, "succeeded");
+      assert.deepEqual(receipt.result, { branch: permit.branch, oid: git(projectRoot, "rev-parse", "refs/heads/main") });
+      acknowledgements++;
+      effect = { ...effect!, state: "succeeded", result: receipt };
+      return { ok: true, value: view };
+    },
+  }) } as unknown as DesktopDurableWorkflow;
+  assert.equal((await syncExecutionContractBaseline(durable, view, () => true)).ok, false);
+  await assert.rejects(fs.lstat(path.join(projectRoot, ".git")), { code: "ENOENT" });
+  signed = true;
+  unwrap(await syncExecutionContractBaseline(durable, view, () => true));
+  const main = git(projectRoot, "rev-parse", "refs/heads/main");
+  assert.equal(git(projectRoot, "symbolic-ref", "--short", "HEAD"), permit.branch);
+  assert.equal(git(projectRoot, "rev-parse", "HEAD"), main);
+  effect = { ...effect!, state: "unknown", result: undefined };
+  unwrap(await syncExecutionContractBaseline(durable, view, () => true));
+  assert.equal(acknowledgements, 2);
+  assert.equal(git(projectRoot, "rev-list", "--count", "refs/heads/main"), "1");
+});
+
+test("execution-contract card freezes the approved object and returns exact customer feedback", async () => {
+  const ref = { projectId: "fixture", instanceId: "dw-contract", definitionId: "path-a", definitionVersion: 12,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT } as const;
+  const contract = { schemaVersion: 1 as const, objectives: ["添加模块"], outOfScope: [], roles: [], workItems: [], acceptance: [] };
+  const generated = { roles: [], roster: [], writeSets: [], workItems: [], acceptance: [], contractSha256: durableHash(JSON.stringify(contract)) };
+  const review = { requestId: "contract-review", generation: 1, digest: "b".repeat(64), contract, contractSha256: generated.contractSha256,
+    generated, artifact: { path: "artifact/contract.json", sha256: generated.contractSha256 } };
+  const requirement = { inputId: "native-customer", text: "  请添加模块。\n保留原文。", digest: "c".repeat(64), runtime: "demo" };
+  const view: DurableProjection = { ref, engine: "healthy", status: "waiting", schema: 2, definitionName: "Contract",
+    projectRoot: "/fixture", stepId: "sign", stepName: "Sign", action: "confirm-execution-contract", attempt: 1,
+    metadata: { runtime: "demo" }, flowId: "fixture", pendingFacts: 0,
+    executionContract: { profile: "execution-contract/v1", state: "awaiting-approval", requirement, review } };
+  let live = view, activations = 0;
+  const saved: unknown[] = [];
+  const durable = { store: async () => ({ lookup: () => live,
+    decideExecutionContract: async (target: typeof ref, decision: unknown, current: () => boolean) => {
+      assert.deepEqual(target, ref); assert.equal(current(), true);
+      saved.push(decision);
+      return { ok: true, value: { key: "exact-approval-effect", state: "pending" } };
+    } }), activate: () => { activations++; } } as unknown as DesktopDurableWorkflow;
+  const presented: OperatorRequestPayload[] = [];
+  const channel = () => createCustomerInputChannel({ operatorId: "actual-customer", presenter: card => { presented.push(card); } });
+  const attach = async (input: ReturnType<typeof channel>) => {
+    assert.equal(await presentExecutionContractReview(durable, view, { customer: input.customerInput, isRegistered: () => true }), true);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  try {
+    const first = channel();
+    await attach(first);
+    await attach(first);
+    assert.equal(presented.length, 1);
+    const card = presented[0]!;
+    assert.equal(card.request.cardKind, EXECUTION_CONTRACT_CARD_KIND);
+    assert.ok(card.request.preview?.includes(requirement.text));
+    const selected = { id: card.id, decision: { kind: "choice", selected: [EXECUTION_CONTRACT_OPTIONS[0]] } };
+    assert.equal((await first.respondDurable(selected, () => false))?.ok, false);
+    live = { ...view, executionContract: { ...view.executionContract!, review: { ...review, digest: "d".repeat(64) } } };
+    assert.equal((await first.respondDurable(selected, () => true))?.expired, true);
+    assert.equal(saved.length, 0);
+    closeDesktopGraphCard(durable, view.projectRoot);
+    live = view;
+    const second = channel();
+    await attach(second);
+    const feedback = "  保留需求范围，补一个回执。\n";
+    assert.equal((await second.respondDurable({ id: card.id, decision: { kind: "reply", text: feedback } }, () => true))?.ok, true);
+    assert.deepEqual(saved, [{ requestId: review.requestId, digest: review.digest, generation: review.generation, decision: "revise",
+      authority: "customer", provenance: { source: "customer" }, feedback }]);
+    assert.equal(activations, 1);
+  } finally { closeDesktopGraphCard(durable, view.projectRoot); }
+});
+
+test("execution-contract queues separate workers, integrates on the consumed close and exposes the exact candidate", async () => {
+  const ref = { projectId: "fixture", instanceId: "dw-modern", definitionId: "path-a", definitionVersion: 12,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT } as const;
+  const baseOid = "b".repeat(40), candidateOid = "c".repeat(40), contractSha256 = "d".repeat(64);
+  const projectRoot = path.join(os.tmpdir(), "contract-primary");
+  const parentTask: DurableTaskBinding = { taskId: "ops", roleId: "convener", stage: "A11", stageAttempt: 1,
+    executionAttempt: 1, parentTaskId: ref.instanceId };
+  const parent: DurablePendingTask = { stepId: "work", attempt: 1, flowId: "flow", capability: "operations-implementation",
+    taskId: parentTask.taskId, roleId: parentTask.roleId, state: "pending", task: parentTask,
+    dispatch: { actor: "application", flowId: "flow", text: "Coordinate" } };
+  const child = (owner: string): DurablePendingTask => {
+    const taskId = `work-${owner}`;
+    const files = [`src/${owner}.ts`];
+    return { ...parent, taskId, roleId: owner, task: { ...parentTask, taskId, roleId: owner, parentTaskId: parentTask.taskId },
+      workItemId: owner, modulePaths: files, baseOid, contractWorktree: { projectRoot, workflowId: ref.instanceId, parentTaskId: parentTask.taskId,
+        taskId, workItemId: owner, contractSha256, baseOid, paths: files, worktreeRoot: path.join(os.tmpdir(), taskId),
+        branch: `ans/contract-worker/${owner}`, commonDir: path.join(projectRoot, ".git"), indexPath: path.join(projectRoot, ".git", "worktrees", owner, "index") } };
+  };
+  const alpha = child("alpha"), beta = child("beta"), baseline = { branch: "ans/task/" + ref.instanceId, oid: baseOid };
+  const contract = { schemaVersion: 1 as const, objectives: [], outOfScope: [], roles: [], workItems: [], acceptance: [] };
+  const view: DurableProjection = { ref, projectRoot, schema: 2, definitionName: "Contract", stepId: "work", stepName: "Work",
+    action: "operations-implementation", status: "waiting", engine: "healthy", attempt: 1, pendingFacts: 0, flowId: "flow",
+    metadata: { runtime: "pi" }, baseline, pendingTasks: [parent, alpha, beta],
+    executionContract: { profile: "execution-contract/v1", state: "ready", requirement: { inputId: "input", text: "goal", digest: durableHash("goal"), runtime: "pi" },
+      review: { requestId: "signed", generation: 1, digest: contractSha256, contractSha256, contract,
+        artifact: { path: "contract.json", sha256: contractSha256 }, generated: { ...contract, roster: [], writeSets: [], contractSha256 } } },
+  };
+  const events: { receipt: { state: string }; event: DurableCapabilityEvent }[] = [];
+  const effects: DurableEffectRecord[] = [];
+  const modelEffects: DurableEffectRecord[] = [];
+  const reserved: { parentTask: DurableTaskBinding; originId: string }[] = [];
+  let live = view;
+  const store = { taskGitScope: () => undefined, listCapabilityEvents: () => events, lookup: () => live,
+    listEffects: (_: unknown, kind: string) => kind === "execution-contract-integration" ? effects : modelEffects,
+    reserveExecutionContractIntegration: async (_: unknown, location: (typeof reserved)[number], current: () => boolean) => {
+      assert.equal(current(), true); reserved.push(location);
+      return { ok: true, value: undefined };
+    },
+  } as unknown as Awaited<ReturnType<DesktopDurableWorkflow["store"]>>;
+  assert.equal(nextOperationsDelivery(store, view, false), undefined);
+  assert.equal(nextOperationsDelivery(store, view, true, alpha.taskId)?.task, alpha);
+  assert.equal(nextOperationsDelivery(store, view, true, beta.taskId)?.task, beta);
+  assert.equal(nextOperationsDelivery(store, view, true, parent.taskId), undefined);
+
+  const acceptedWorkers = [alpha, beta].map((worker, index) => ({ ...worker, state: "accepted" as const, outcome: "accepted" as const,
+    commitOid: (index === 0 ? "e" : "f").repeat(40), report: { key: `report:${worker.taskId}`, evidence: { path: `evidence/${worker.taskId}`, sha256: contractSha256 } } }));
+  live = { ...view, pendingTasks: [parent, ...acceptedWorkers] };
+  for (const worker of acceptedWorkers) events.push({ receipt: { state: worker.taskId === alpha.taskId ? "consumed" : "pending" },
+    event: { stepId: view.stepId, attempt: 1, flowId: "flow", key: "close:" + worker.taskId,
+      source: { parentTaskId: parentTask.taskId, roleId: "convener", originId: "close-turn:" + worker.taskId },
+      input: { kind: "task-closed", task: worker.task, reportKey: worker.report.key, outcome: "accepted", tipOid: worker.commitOid } } });
+  assert.equal(unwrap(await integrateClosedContractWork(store, live, () => true)), "wait");
+  events[1]!.receipt.state = "consumed";
+  assert.equal((await integrateClosedContractWork(store, live, () => true)).ok, false, "No native attempt without the acknowledged original turn");
+  assert.deepEqual(reserved, []);
+  const modelKey = `model:a11-wake:${beta.taskId}:report:${beta.taskId}`;
+  modelEffects.push({ intent: { kind: "model-send", key: modelKey, stepId: view.stepId, attempt: 1, task: parentTask,
+    expected: { roleId: "convener", runtime: "pi" } }, token: "ack", state: "succeeded",
+    result: { key: modelKey, token: "ack", outcome: "succeeded", evidence: "Runtime ACK", result: { turnId: "close-turn:" + beta.taskId } } });
+  assert.equal(unwrap(await integrateClosedContractWork(store, live, () => false)), "continue");
+  assert.equal(unwrap(await integrateClosedContractWork(store, live, () => true)), "wait");
+  assert.deepEqual(reserved, [{ parentTask, originId: "close-turn:" + beta.taskId }]);
+
+  const accepted: DurableProjection = { ...view, implementation: { key: "accepted", stepId: "work", attempt: 1,
+    kind: "implementation-accepted", source: "convener", task: alpha.task, reportKey: "report:alpha",
+    operatorReport: { path: "ops.json", sha256: contractSha256 } } };
+  const operationKey = "candidate-integration";
+  const integration = { receipt: { state: "pending" }, event: { key: "integration-applied", stepId: view.stepId, attempt: 1, flowId: "flow",
+    source: { parentTaskId: parentTask.taskId, roleId: "convener", originId: "close-turn:" + beta.taskId },
+    input: { kind: "execution-contract-integrated" as const, parentTask, operationKey, contractSha256,
+      proof: { candidateOid, baseOid, branch: baseline.branch, commits: [], changedPaths: [] } } } };
+  events.push(integration);
+  effects.push({ intent: { key: operationKey, kind: "execution-contract-integration", stepId: view.stepId, attempt: 1 }, state: "succeeded", token: "integration",
+    result: { key: operationKey, token: "integration", outcome: "succeeded", evidence: "Integrated", result: { candidateOid } } });
+  assert.equal(graphImplementationTip(store, accepted), undefined);
+  integration.receipt.state = "consumed";
+  effects[0]!.state = "unknown";
+  assert.equal(graphImplementationTip(store, accepted), undefined);
+  effects[0]!.state = "succeeded";
+  assert.equal(graphImplementationTip(store, accepted), candidateOid);
 });
 
 test("revision approval binds exact durable candidate and the current main frame across reopening", async () => {
@@ -2297,6 +2482,175 @@ test("an already selected wait needs an explicit current-project reply card and 
   assert.equal(writes, 1);
   assert.equal(scope.decision, decision);
   assert.equal((await explicit()).ok, false);
+});
+
+test("the revision-limit card keeps formal actions available after a reply and reserves stop for the customer", async () => {
+  const projectRoot = path.join(os.tmpdir(), "ans-revision-limit-card");
+  const ref = { projectId: "project", instanceId: "revision-limit", definitionId: "path-a", definitionDigest: "a".repeat(64), definitionVersion: 11,
+    executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const task: DurableTaskBinding = { taskId: "original-operations", roleId: "convener", parentTaskId: ref.instanceId,
+    stage: "A11", stageAttempt: 2, executionAttempt: 1 };
+  const binding = { requestId: "new-card", digest: "b".repeat(64), generation: 7 };
+  const document = { path: "docs/quality/criteria.md", sha256: "c".repeat(64) };
+  const scope: NonNullable<DurableProjection["blockedRouting"]> = { kind: "scope-change", binding, replyRequest: binding, document,
+    candidateOid: "d".repeat(40), governanceDigest: "e".repeat(64), evidenceAuditKey: "current-audit",
+    revisionLimitExhausted: { key: "consumed-limit", previousRequestId: "old-card", limit: 16 },
+    origin: { stepId: "implement", entry: 14, attempt: 2, task }, reason: "已达 16 次修订上限，AC-15 仍缺证。", options: [
+      { id: "route", label: "换用现有证据", impact: "只核原证据" }, { id: "stop", label: "停止", impact: "由本人确认" },
+    ] };
+  let live: DurableProjection = { ref, schema: 2, projectRoot, status: "waiting", engine: "healthy", stepId: "implement", stepName: "A11",
+    action: "operations-implementation", attempt: 2, pendingFacts: 0, metadata: { runtime: "demo" }, definitionName: "Path A", flowId: "game",
+    blockedRouting: scope };
+  const persisted: DurableBlockedScopeDecisionInput[] = [];
+  const store = { lookup: () => live, decideBlockedScopeChange: async (_ref: typeof ref, input: DurableBlockedScopeDecisionInput, current: () => boolean) => {
+    assert.equal(current(), true);
+    persisted.push(input);
+    return { ok: true };
+  } };
+  const durable = { store: async () => store, activate: () => {} } as unknown as DesktopDurableWorkflow;
+  const cards: OperatorRequestPayload[] = [];
+  const channel = createCustomerInputChannel({ operatorId: "local-customer", presenter: card => { cards.push(card); } });
+  let captured: Parameters<DesktopCustomerInputFn>[1] | undefined;
+  let delegatedOptions: string[] = [];
+  const show = () => presentBlockedScopeCard({ durable, view: live, chief: "chief", isRegistered: () => true,
+    executeDecision: async context => { delegatedOptions = context.request.options.map(option => option.id); },
+    customer(request, context) { captured = context; return channel.customerInput(request, context); } });
+  try {
+    assert.equal(await show(), true);
+    const request = cards[0]!.request;
+    assert.ok(request.kind === "choice");
+    assert.match(request.question ?? "", /16 次修订上限.*AC-15/);
+    assert.deepEqual(request.options.map(option => option.id), ["route", "stop", BLOCKED_SCOPE_REPLY_OPTION]);
+    const host = captured?.durableDecision?.host;
+    const persist = captured?.persistWorkflowDecision;
+    assert.ok(host && persist);
+    await host.execute({ request: { options: request.options } } as unknown as Parameters<typeof host.execute>[0], "",
+      async () => assert.fail("This only checks delegated options"), new AbortController().signal);
+    assert.deepEqual(delegatedOptions, ["route", BLOCKED_SCOPE_REPLY_OPTION]);
+    assert.deepEqual(JSON.parse((await host.prepare(request)).context).options.map((option: { id: string }) => option.id), delegatedOptions);
+    const stop = { kind: "choice", selected: ["stop"] } as const;
+    assert.equal((await persist({ ...stop, selected: [...stop.selected] }, { isCurrent: () => true } as Parameters<typeof persist>[1], () => true)).ok, false);
+    const text = "请说明 AC-15 原回执。";
+    live = { ...live, blockedRouting: { ...scope, replyRequest: undefined, reply: { ...binding, kind: "reply", text, provenance: { source: "customer" },
+      ref, flowId: "game", card: binding, origin: scope.origin, document, candidateOid: scope.candidateOid!, governanceDigest: scope.governanceDigest,
+      target: task, effectKey: BLOCKED_SCOPE_REPLY_MODEL_PREFIX + "new-reply", deliveryText: text, recoveryDispositionKey: "consumed-limit" } } };
+    assert.equal(await show(), true);
+    const after = cards[1]!;
+    assert.ok(after.request.kind === "choice");
+    assert.deepEqual(after.request.options.map(option => option.id), ["route", "stop"]);
+    assert.equal((await channel.respondDurable({ id: after.id, decision: stop }, () => false))?.ok, false);
+    assert.equal((await channel.respondDurable({ id: after.id, decision: stop }, () => true))?.ok, true);
+    assert.deepEqual(persisted, [{ ...binding, option: "stop", afterReply: binding.requestId, provenance: { source: "customer" } }]);
+  } finally {
+    closeBlockedScopeCard(durable, projectRoot);
+  }
+});
+
+test("the customer opens an independent unselected checklist for exact missing evidence rows", async () => {
+  const projectRoot = path.join(os.tmpdir(), "ans-customer-missing-evidence");
+  const ref = { projectId: "project", instanceId: "missing-evidence", definitionId: "path-a", definitionDigest: "a".repeat(64), definitionVersion: 11,
+    executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const task: DurableTaskBinding = { taskId: "original-operations", roleId: "convener", parentTaskId: ref.instanceId,
+    stage: "A11", stageAttempt: 2, executionAttempt: 1 };
+  const binding = { requestId: "original-blocker", digest: "b".repeat(64), generation: 7 };
+  const standard = { path: "docs/quality/signed-v3.md", sha256: "c".repeat(64) };
+  const basis = { candidateOid: "d".repeat(40), branch: "ans/candidate", generation: 7, approvalDigest: "e".repeat(64), standard };
+  const rows = Array.from({ length: 6 }, (_, index) => ({ rowId: String(index).repeat(64), requirementId: "AC-15", behavior: "行为 " + index,
+    source: "candidate-file" as const, paths: ["docs/evidence/example.json"], reason: "缺证 " + index, impact: "影响 " + index,
+    existingEvidenceIds: ["existing-evidence-" + index] }));
+  const offer: DurableMissingEvidenceDecisionCard = { basis, scopeBinding: binding, rows, requestId: "checklist", digest: "f".repeat(64), generation: 7 };
+  const scope: NonNullable<DurableProjection["blockedRouting"]> = { kind: "scope-change", binding, replyRequest: binding, document: standard,
+    candidateOid: basis.candidateOid, governanceDigest: basis.approvalDigest, evidenceAuditKey: "current-audit",
+    origin: { stepId: "implement", entry: 14, attempt: 2, task }, reason: "AC-15 缺认证据",
+    options: (["route", "rework", "compromise", "stop"] as const).map(id => ({ id, label: id, impact: id })) };
+  const original: DurableProjection = { ref, schema: 2, projectRoot, status: "waiting", engine: "healthy", stepId: "implement", stepName: "A11",
+    action: "operations-implementation", attempt: 2, pendingFacts: 0, metadata: { runtime: "demo" }, definitionName: "Path A", flowId: "game",
+    blockedRouting: scope, evidenceAudit: { state: "blocked", basis, requirements: [], records: [], writePaths: [], missing: [rows[0]!], missingEvidenceDecision: offer },
+    pendingTasks: [{ task, taskId: task.taskId, roleId: task.roleId, state: "pending", stepId: "implement", attempt: 2, flowId: "game",
+      capability: "operations-implementation", dispatch: { actor: "application", flowId: "game", text: "原运营" } }] };
+  let live = original;
+  let registered = true;
+  let signedDigest = standard.sha256;
+  let activations = 0;
+  const decisionKey = "customer-missing-evidence-accepted:actual";
+  const accepted: DurableAcceptMissingEvidenceInput[] = [];
+  const store = { lookup: () => live, readEvidence: async () => ({ ok: true, value: { ...standard, sha256: signedDigest } }),
+    decideBlockedScopeChange: async () => assert.fail("Opening a checklist must not use the old scope-decision fact"),
+    acceptMissingEvidence: async (actual: typeof ref, decision: DurableAcceptMissingEvidenceInput, isCurrent: () => boolean) => {
+      assert.deepEqual(actual, ref);
+      assert.equal(isCurrent(), true);
+      accepted.push(decision);
+      const chosen = rows.filter(row => decision.rowIds.includes(row.rowId));
+      live = { ...original, evidenceAudit: { ...original.evidenceAudit!, acceptedMissingEvidence: chosen.map(row => ({ ...row, decisionKey })),
+        missingEvidenceDecision: { ...offer, digest: "7".repeat(64), requestId: "new-checklist", rows: rows.filter(row => !decision.rowIds.includes(row.rowId)) } } };
+      return { ok: true, value: { key: decisionKey, state: "pending" } };
+    } };
+  const durable = { store: async () => store, activate: () => { activations++; } } as unknown as DesktopDurableWorkflow;
+  const cards: OperatorRequestPayload[] = [];
+  const channel = createCustomerInputChannel({ operatorId: "local-customer", presenter: card => { cards.push(card); } });
+  let captured: Parameters<DesktopCustomerInputFn>[1] | undefined;
+  const show = (explicit?: true) => presentBlockedScopeCard({ durable, view: live, chief: "chief", isRegistered: () => registered, explicit,
+    customer(request, context) { captured = context; return channel.customerInput(request, context); } });
+  const choose = (card: OperatorRequestPayload, selected: string[], current = true) =>
+    channel.respondDurable({ id: card.id, decision: { kind: "choice", selected } }, () => current);
+  const lastCard = async () => { await new Promise(resolve => setImmediate(resolve)); return cards.at(-1)!; };
+  try {
+    assert.equal(await show(), true);
+    let base = await lastCard();
+    assert.deepEqual(base.request.kind === "choice" && base.request.options.map(option => option.id),
+      [ACCEPT_MISSING_EVIDENCE_OPTION, OTHER_EVIDENCE_ACTIONS_OPTION, BLOCKED_SCOPE_REPLY_OPTION]);
+    const persistBase = captured?.persistWorkflowDecision;
+    assert.ok(persistBase);
+    assert.equal((await persistBase({ kind: "choice", selected: [ACCEPT_MISSING_EVIDENCE_OPTION] },
+      { isCurrent: () => true } as Parameters<typeof persistBase>[1], () => true)).ok, false);
+    assert.equal((await choose(base, [ACCEPT_MISSING_EVIDENCE_OPTION], false))?.ok, false);
+    signedDigest = "0".repeat(64);
+    assert.equal((await choose(base, [ACCEPT_MISSING_EVIDENCE_OPTION]))?.ok, false);
+    signedDigest = standard.sha256;
+    assert.equal((await choose(base, [OTHER_EVIDENCE_ACTIONS_OPTION]))?.ok, true);
+    const originalActions = await lastCard();
+    assert.deepEqual(originalActions.request.kind === "choice" && originalActions.request.options.map(option => option.id), [...scope.options.map(row => row.id), BLOCKED_SCOPE_REPLY_OPTION]);
+    assert.equal(await show(true), true);
+    base = await lastCard();
+    assert.equal((await choose(base, [ACCEPT_MISSING_EVIDENCE_OPTION]))?.ok, true);
+    let checklist = await lastCard();
+    assert.ok(checklist.request.kind === "choice" && checklist.request.multiple);
+    assert.equal(captured?.durableDecision?.customerOnly, true);
+    assert.equal(captured?.durableDecision?.host, undefined);
+    assert.deepEqual(checklist.request.options.map(option => option.id), rows.map(row => row.rowId));
+    assert.ok(checklist.request.options.every(option => option.recommended === undefined));
+    assert.match(checklist.request.options[1]!.description ?? "", /缺证 1.*已有证据 existing-evidence-1.*影响 1/s);
+    assert.match(checklist.request.preview ?? "", /signed-v3\.md.*SHA-256.*证据代次 7/s);
+    for (const invalid of [[], [rows[0]!.rowId, rows[0]!.rowId], [rows[0]!.rowId, "9".repeat(64)], ["AC-15"]])
+      assert.equal((await choose(checklist, invalid))?.ok, false);
+    assert.equal((await channel.respondDurable({ id: checklist.id, decision: { kind: "choice", selected: [rows[0]!.rowId], provenance: "delegated-chief" } }, () => true))?.ok, false);
+    assert.equal((await channel.respondDurable({ id: checklist.id, decision: { kind: "choice", cancelled: true } }, () => true))?.ok, true);
+    await lastCard();
+    assert.equal(accepted.length, 0);
+    assert.equal(await show(), true);
+    base = await lastCard();
+    assert.equal((await choose(base, [ACCEPT_MISSING_EVIDENCE_OPTION]))?.ok, true);
+    const currentChecklist = await lastCard();
+    assert.notEqual(currentChecklist.id, checklist.id);
+    checklist = currentChecklist;
+    registered = false;
+    assert.equal((await choose(checklist, [rows[1]!.rowId]))?.ok, false);
+    registered = true;
+    const chosen = [rows[1]!.rowId];
+    assert.equal((await choose(checklist, chosen))?.ok, true);
+    assert.equal((await choose(checklist, chosen))?.ok, true);
+    assert.equal((await choose(checklist, [rows[2]!.rowId]))?.ok, false);
+    assert.deepEqual(accepted, [{ requestId: offer.requestId, generation: offer.generation, digest: offer.digest, scopeBinding: binding,
+      rowIds: chosen, provenance: { source: "customer" } }]);
+    assert.ok(activations >= 2);
+    const acceptedRows = live.evidenceAudit!.acceptedMissingEvidence!;
+    const marker = `- 客户接受未验证 | ${chosen[0]} | ${decisionKey} | AC-15`;
+    assert.match(customerAcceptedMissingEvidenceText(acceptedRows), /行为 1.*影响 1/s);
+    const auditPrompt = evidenceAuditInstructions({ ...live, evidenceAudit: { ...live.evidenceAudit!, state: "ready" } });
+    assert.ok(auditPrompt.includes(marker));
+    assert.ok(auditPrompt.includes(JSON.stringify({ requirementId: "AC-15", rowId: chosen[0], decisionKey, disposition: "customer-accepted-unverified" })));
+    assert.ok(!auditPrompt.includes(rows[2]!.rowId));
+  } finally { closeBlockedScopeCard(durable, projectRoot); }
 });
 
 test("an informational blocker reply cannot claim the assigned task's write or Git authority", async () => {

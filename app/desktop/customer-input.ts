@@ -485,9 +485,26 @@ export function toMergeMainCardDecision(outcome: CustomerInputOutcome | null | u
 export const DOCUMENT_REVISION_CARD_KIND = "document-revision";
 export const DOCUMENT_REVISION_OPTIONS = ["approve-document-revision", "reject-document-revision"] as const;
 export const DOCUMENT_REVISION_WITHDRAW_OPTION = "withdraw-document-revision";
+export const EXECUTION_CONTRACT_CARD_KIND = "execution-contract";
+export const EXECUTION_CONTRACT_OPTIONS = ["approve-execution-contract", "revise-execution-contract", "reject-execution-contract"] as const;
 export const BLOCKED_SCOPE_CARD_KIND = "workflow-blocked-scope";
 export const BLOCKED_SCOPE_REPLY_OPTION = "reply-text";
+export const ACCEPT_MISSING_EVIDENCE_OPTION = "accept-missing-evidence";
+export const OTHER_EVIDENCE_ACTIONS_OPTION = "other-evidence-actions";
 export const A11_ISOLATED_RETEST_OPTION = "isolated-retest";
+
+export function customerAcceptedMissingEvidenceText(rows: readonly import("../../src/model/durable-workflow.ts").DurableAcceptedMissingEvidenceRow[]): string {
+  return rows.map(row => [`- 客户接受未验证 | ${row.rowId} | ${row.decisionKey} | ${row.requirementId}`,
+    `  ${[row.behavior, row.source, ...row.paths].filter(Boolean).join(" · ")}`,
+    `  缺证 ${row.reason}。影响 ${row.impact}。`].join("\n")).join("\n");
+}
+
+function isMissingEvidenceChecklist(request: CustomerInputRequest): boolean {
+  return request.kind === "choice" && request.cardKind === BLOCKED_SCOPE_CARD_KIND && request.application === true
+    && request.sourceRoleId === "application" && request.multiple === true && !request.proposalQuestions && !request.acknowledgments?.length
+    && request.options.length > 0 && new Set(request.options.map(option => option.id)).size === request.options.length
+    && request.options.every(option => /^[a-f0-9]{64}$/.test(option.id) && option.recommended !== true);
+}
 
 function blockedScopeReplyTextValid(text: unknown): text is string {
   return typeof text === "string" && text.length <= 4000 && !!text.trim()
@@ -514,6 +531,12 @@ export function isApplicationDecisionReservedForCustomer(request: CustomerInputR
     return request.application === true && request.sourceRoleId === "application" && request.multiple !== true
       && ids.length === 2 && new Set(ids).size === 2 && ids.includes("approve-workflow-start") && ids.includes("reject-workflow-start");
   }
+  if (cardKind === EXECUTION_CONTRACT_CARD_KIND) {
+    const ids = request.options.map(option => option.id);
+    return request.application === true && request.sourceRoleId === "application" && request.multiple !== true
+      && ids.length === EXECUTION_CONTRACT_OPTIONS.length && EXECUTION_CONTRACT_OPTIONS.every(id => ids.includes(id))
+      && request.options.every(option => option.recommended !== true);
+  }
   if (cardKind === DOCUMENT_REVISION_CARD_KIND) {
     const ids = request.options.map(option => option.id);
     return request.application === true && request.sourceRoleId === "application" && request.multiple !== true
@@ -522,15 +545,19 @@ export function isApplicationDecisionReservedForCustomer(request: CustomerInputR
         || id === BLOCKED_SCOPE_REPLY_OPTION || id === DOCUMENT_REVISION_WITHDRAW_OPTION);
   }
   if (cardKind === BLOCKED_SCOPE_CARD_KIND) {
+    if (isMissingEvidenceChecklist(request)) return true;
     const ids = request.options.map(option => option.id);
     if (ids.includes(A11_ISOLATED_RETEST_OPTION)) {
       return request.application === true && request.sourceRoleId === "application" && request.multiple !== true
         && ids.length === 2 && ids.includes("stop");
     }
     const shortcuts = ids.filter(id => id !== BLOCKED_SCOPE_REPLY_OPTION);
+    const evidenceActions = shortcuts.includes(ACCEPT_MISSING_EVIDENCE_OPTION) || shortcuts.includes(OTHER_EVIDENCE_ACTIONS_OPTION)
+      || shortcuts.includes("route") && shortcuts.includes("rework") || shortcuts.includes("compromise") && shortcuts.includes("rework");
     return request.application === true && request.sourceRoleId === "application" && request.multiple !== true
       && ids.length > 0 && shortcuts.length <= 4 && new Set(ids).size === ids.length
-      && (shortcuts.every(id => id === "wait" || id === "stop" || id === "route" || id === "compromise")
+      && (evidenceActions && shortcuts.every(id => ["wait", "stop", "route", "compromise", "rework", ACCEPT_MISSING_EVIDENCE_OPTION, OTHER_EVIDENCE_ACTIONS_OPTION].includes(id))
+        || shortcuts.every(id => id === "wait" || id === "stop" || id === "route" || id === "compromise")
         || shortcuts.length <= 3 && shortcuts.every(id => id === "wait" || id === "revise" || id === "stop" || id === "rework")
           && !(shortcuts.includes("revise") && shortcuts.includes("rework")));
   }
@@ -2067,7 +2094,8 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
         const kind = cardKindOf(entry);
         if (!durable && kind !== "appointment" && kind !== "acceptance" && kind !== "decision" && kind !== "proposal") return;
         const options = entry.request.kind === "choice" ? entry.request.options.filter(option =>
-          kind !== DOCUMENT_REVISION_CARD_KIND || option.id !== DOCUMENT_REVISION_WITHDRAW_OPTION) : [
+          (kind !== DOCUMENT_REVISION_CARD_KIND || option.id !== DOCUMENT_REVISION_WITHDRAW_OPTION)
+          && (kind !== BLOCKED_SCOPE_CARD_KIND || option.id !== ACCEPT_MISSING_EVIDENCE_OPTION && option.id !== OTHER_EVIDENCE_ACTIONS_OPTION)) : [
           { id: "confirm", label: "同意" }, { id: "reject", label: "拒绝" },
         ];
         const binding = {
@@ -2659,18 +2687,24 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
     if (req.cardKind === "workflow-start" && (!ctx.persistWorkflowDecision || !isApplicationDecisionReservedForCustomer(req))) {
       return { outcome: "unavailable", reason: "Workflow activation requires an application-issued customer card." };
     }
+    if (req.cardKind === EXECUTION_CONTRACT_CARD_KIND && (!durable || !ctx.persistWorkflowDecision || !isApplicationDecisionReservedForCustomer(req))) {
+      return { outcome: "unavailable", reason: "An execution contract requires the current verified application decision card." };
+    }
     if (req.cardKind === DOCUMENT_REVISION_CARD_KIND && (!ctx.persistWorkflowDecision || !isApplicationDecisionReservedForCustomer(req))) {
       return { outcome: "unavailable", reason: "A document revision requires an application-issued customer card." };
     }
     if (req.cardKind === BLOCKED_SCOPE_CARD_KIND && (!durable || !ctx.persistWorkflowDecision || !isApplicationDecisionReservedForCustomer(req))) {
       return { outcome: "unavailable", reason: "A blocked scope decision requires a verified application-issued workflow card." };
     }
+    if (req.cardKind === BLOCKED_SCOPE_CARD_KIND && req.kind === "choice" && req.multiple === true && !durable?.customerOnly) {
+      return { outcome: "unavailable", reason: "Missing evidence must be selected by the customer in the current project window." };
+    }
     if (offersBlockedScopeReply(req) && (durable?.customerOnly || req.acknowledgments?.length)) {
       return { outcome: "unavailable", reason: "This workflow card requires its existing explicit decision." };
     }
     if (ctx.persistWorkflowDecision && (!ctx.requestId ||
       (req.cardKind !== "intent-confirm" && req.cardKind !== "proposal" && req.cardKind !== "appointment" && req.cardKind !== "workflow-start"
-        && req.cardKind !== DOCUMENT_REVISION_CARD_KIND && req.cardKind !== BLOCKED_SCOPE_CARD_KIND))) {
+        && req.cardKind !== DOCUMENT_REVISION_CARD_KIND && req.cardKind !== BLOCKED_SCOPE_CARD_KIND && req.cardKind !== EXECUTION_CONTRACT_CARD_KIND))) {
       return { outcome: "unavailable", reason: "Invalid durable workflow card." };
     }
     if (ctx.persistReleaseDecision !== undefined && (
@@ -2971,29 +3005,40 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
     const workflow = workflowChoices.get(input.id);
     if (workflow) {
       const blockedScope = workflow.request.cardKind === BLOCKED_SCOPE_CARD_KIND;
+      const decision = input.decision as OperatorDecisionPayload | undefined;
+      const manualNavigation = blockedScope && decision?.kind === "choice" && Array.isArray(decision.selected) && decision.selected.length === 1
+        && (decision.selected[0] === ACCEPT_MISSING_EVIDENCE_OPTION || decision.selected[0] === OTHER_EVIDENCE_ACTIONS_OPTION);
       const delegation = delegationState();
-      if (blockedScope && !workflow.customerOnly && delegation.enabled) return { ok: false, error: "请先关闭替我决策，再由当前窗口本人选择。" };
-      if ((workflow.request.cardKind === "workflow-start" || workflow.request.cardKind === DOCUMENT_REVISION_CARD_KIND || blockedScope) && !isMainFrameCurrent?.()) {
+      if (blockedScope && !workflow.customerOnly && delegation.enabled && !manualNavigation) return { ok: false, error: "请先关闭替我决策，再由当前窗口本人选择。" };
+      if ((workflow.request.cardKind === "workflow-start" || workflow.request.cardKind === DOCUMENT_REVISION_CARD_KIND
+        || workflow.request.cardKind === EXECUTION_CONTRACT_CARD_KIND || blockedScope) && !isMainFrameCurrent?.()) {
         return { ok: false, error: "Confirm this workflow in the current main project window." };
       }
       const entry = pending.get(input.id);
       if (!workflow.accepted && !entry?.presented) {
         return { ok: false, error: mainT("main.customerInput.noPendingRequest"), expired: true };
       }
-      const decision = input.decision as OperatorDecisionPayload | undefined;
       const invalid = { ok: false, error: "Choose an explicit decision offered by this workflow card." };
+      if (workflow.customerOnly && isMissingEvidenceChecklist(workflow.request) && decision?.kind === "choice" && decision.cancelled === true) {
+        if (workflow.accepted || !entry || Object.keys(decision).some(field => field !== "kind" && field !== "cancelled")) return invalid;
+        settleActive(entry, { outcome: "declined", operatorId, reason: mainT("main.customerInput.customerDeclined") });
+        return { ok: true };
+      }
+      if ((manualNavigation || workflow.customerOnly && isMissingEvidenceChecklist(workflow.request)) && decision?.kind === "choice"
+        && Object.keys(decision).some(field => field !== "kind" && field !== "selected")) return invalid;
       let answer: DurableCustomerAnswer;
       if (workflow.request.kind === "confirm" && decision?.kind === "confirm" && typeof decision.confirmed === "boolean") {
         const ack = decision.confirmed ? settleAcknowledgements(workflow.request, decision.acknowledged) : { ok: true as const };
         if (!ack.ok) return { ok: false, error: ack.error };
         answer = { kind: "confirm", confirmed: decision.confirmed, acknowledged: ack.acknowledged };
       } else if (decision?.kind === "reply") {
-        if ((!offersBlockedScopeReply(workflow.request) && !offersDocumentRevisionCorrection(workflow.request))
+        const contractRevision = workflow.request.cardKind === EXECUTION_CONTRACT_CARD_KIND;
+        if ((!offersBlockedScopeReply(workflow.request) && !offersDocumentRevisionCorrection(workflow.request) && !contractRevision)
           || workflow.customerOnly || !blockedScopeReplyTextValid(decision.text)
           || Object.keys(decision).some(field => field !== "kind" && field !== "text")) {
           return { ok: false, error: invalidReplyText };
         }
-        answer = { kind: "choice", selected: [BLOCKED_SCOPE_REPLY_OPTION], replyText: decision.text };
+        answer = { kind: "choice", selected: [contractRevision ? EXECUTION_CONTRACT_OPTIONS[1] : BLOCKED_SCOPE_REPLY_OPTION], replyText: decision.text };
       } else if (workflow.request.kind === "choice" && decision?.kind === "choice" && !decision.cancelled
         && Array.isArray(decision.selected) && !("text" in decision) && !("replyText" in decision)) {
         const options = new Set(workflow.request.options.map(option => option.id));
@@ -3013,7 +3058,7 @@ export function createCustomerInputChannel(opts: CreateCustomerInputChannelOptio
       }
       try {
         const current = isMainFrameCurrent && (() => isMainFrameCurrent() && (workflow.accepted || pending.get(input.id as string) === entry)
-          && (!blockedScope || workflow.customerOnly || !delegationState().enabled && delegationState().revision === delegation.revision));
+          && (!blockedScope || workflow.customerOnly || manualNavigation || !delegationState().enabled && delegationState().revision === delegation.revision));
         const saved = await workflow.persist(answer, undefined, current);
         if (!saved.ok) return { ok: false, error: saved.message, expired: saved.stale };
         workflow.accepted = true;

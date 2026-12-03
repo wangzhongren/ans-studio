@@ -36,10 +36,12 @@ test("徽标类名/文案与最后日志/最近动作提取", () => {
 
 const TASK_CENTER = readFileSync(new URL("../../app/renderer/src/chat/TaskCenterPanel.tsx", import.meta.url), "utf8");
 
-test("任务/日志面板：任务卡、短报、收口/终止/重派入口、日志徽标与视图", () => {
-  for (const marker of ["task-card", "task-status", "task-report", "closeTask", "terminate", "redispatch", "role-log-select", "role-log-view", "ui.taskCenter.logs"]) {
+test("任务面板保留只读任务、短报和运行日志，交付处置由新的工单入口承接", () => {
+  for (const marker of ["task-card", "task-status", "task-report", "role-log-select", "role-log-view", "ui.taskCenter.logs"]) {
     assert.equal(TASK_CENTER.includes(marker), true, marker);
   }
   assert.match(TASK_CENTER, /listTasks/);
   assert.match(TASK_CENTER, /readRoleActivityLog/);
+  assert.match(TASK_CENTER, /<DirectDeliveryPanel key=\{projectRoot\} projectRoot=\{projectRoot\}/);
+  assert.doesNotMatch(TASK_CENTER, /closeTask|terminateRoleRun|redispatchTask/);
 });

@@ -209,6 +209,12 @@ export interface TeamPlanFacts {
   roleRows: Array<{ roleId: string; modules: string[]; writesets: string[]; dependsOn: string[] }>;
 }
 
+export function teamBaselineCorrectionKey(previousKey: string, previousToken: string, plan: { path: string; sha256: string; version: number }): string {
+  const base = previousKey.replace(/:correction:[a-f0-9]{64}$/u, '');
+  const identity = createHash('sha256').update(JSON.stringify([previousKey, previousToken, plan.path, plan.sha256, plan.version])).digest('hex');
+  return `${base}:correction:${identity}`;
+}
+
 /** Planning coordination precedes D3 and role activation; these are never inferred from this result. */
 export function evaluatePlanningHandoff(input: { fromRoleId: string; targetRoleId: string; flowId: string;
   proposal: { path: string; sha256: string }; modules: { path: string; sha256: string }; roster: { path: string; sha256: string };
@@ -225,7 +231,8 @@ export function evaluatePlanningHandoff(input: { fromRoleId: string; targetRoleI
 /** Plan formation only: ownership comes from the supplied parsed roster, never from this plan. */
 export function parseTeamPlan(text: string, context: {
   flowId: string; version: number; modules: TeamPlanFacts["modules"]; roster: TeamPlanFacts["roster"]; rosterFacts: ProjectRoster;
-}): { ok: true; plan: TeamPlanFacts } | { ok: false; reason: string } {
+}): { ok: true; plan: TeamPlanFacts } | { ok: false; reason: string;
+  writesetViolation?: { roleId: string; rejectedPaths: string[]; approvedRoots: string[] } } {
   const invalid = (reason: string) => ({ ok: false as const, reason });
   const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
   const exact = (value: Record<string, unknown>, fields: string[]) => Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key));
@@ -254,10 +261,20 @@ export function parseTeamPlan(text: string, context: {
     const roots = owned.flatMap(module => module.paths);
     const evidence = owned.find(module => approvedEvidenceModule(module.id, module.category, context.flowId, module.paths));
     const writesets = row.writesets;
-    for (const raw of writesets) {
+    const rejectedPaths = writesets.filter(raw => {
       const normalized = normalizeModulePath(raw);
-      if (!normalized || normalized.path !== raw || /[\\:\x00-\x1f]/.test(raw) || isGovernanceDirectory(raw) && raw !== evidence?.path
-        || !roots.some(root => root === raw || (root.endsWith("/") && raw.startsWith(root)))) return invalid(`Team plan writeset exceeds its roster owner: ${row.roleId}`);
+      return !normalized || normalized.path !== raw || /[\\:\x00-\x1f]/.test(raw) || isGovernanceDirectory(raw) && raw !== evidence?.path
+        || !roots.some(root => root === raw || (root.endsWith("/") && raw.startsWith(root)));
+    });
+    if (rejectedPaths.length) {
+      const approvedRoots = [...new Set(roots)];
+      const identified = rejectedPaths.map(path => JSON.stringify(path)).join('、');
+      const allowed = approvedRoots.map(root => `${JSON.stringify(root)}（${root.endsWith('/') ? '目录' : '文件'}）`).join('、');
+      return { ok: false, writesetViolation: { roleId: row.roleId, rejectedPaths, approvedRoots },
+        reason: `角色 ${row.roleId} 的团队计划写集超出批准名册。越界路径 ${identified}。`
+          + (allowed ? `该角色获批写域为 ${allowed}。请在当前 A9 按获批范围更正团队计划后重提。` : '当前名册无可核对的获批写域，请核对已批准名单。') };
+    }
+    for (const raw of writesets) {
       if (writes.some(write => modulePathsOverlap(write.path, raw))) return invalid("Team plan contains overlapping writers or duplicate writesets");
       writes.push({ roleId: row.roleId, path: raw });
     }

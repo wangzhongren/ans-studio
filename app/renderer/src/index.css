@@ -3,10 +3,7 @@
 /*
  * ANS Studio 渲染层设计令牌（单一来源）
  *
- * 唯一依据：角色卡/UIUX设计师/docs/design/2026-10-21_design_ui-platform-nova.md §二/§三/§七
- * 与原型 2026-10-21_design_ui-platform-nova-prototype.html 的 :root。
- * 组件源码只允许引用变量，不得写裸色值；新增/修改颜色必须先改这里。
- * 主题固定深色石墨（color-scheme: dark），不提供浅色分支。
+ * 桌面深色主题的语义颜色、字体及布局令牌。组件样式引用这些变量。
  */
 
 @custom-variant dark (&:is(.dark *));
@@ -15,74 +12,73 @@
   color-scheme: dark;
 
   /* —— shadcn/ui 标准位（UIUX 规范 §2.2）—— */
-  --background: #14171a;
-  --foreground: #f2f4f6;
-  --card: #1e2328;
-  --card-foreground: #f2f4f6;
+  --background: #10161e;
+  --foreground: #edf3f8;
+  --card: #1a2634;
+  --card-foreground: var(--foreground);
   /* 面板/列表/输入外壳的抬升面；决策弹窗、dc-item 等共用（2026-10-29 透明弹窗修复）。 */
-  --surface: #1e2328;
-  --popover: #14171a;
-  --popover-foreground: #f2f4f6;
-  --primary: #6fa08b;
-  --primary-foreground: #14171a;
-  --secondary: #252a30;
-  --secondary-foreground: #f2f4f6;
-  --muted: #1e2328;
-  --muted-foreground: #949ba4;
-  --accent: #252a30;
-  --accent-foreground: #f2f4f6;
-  --destructive: #c97a6d;
-  --destructive-foreground: #14171a;
-  --border: #2c3238;
-  --border-strong: #3a4148;
-  --input: #6b757e;
-  --ring: #6fa08b;
+  --surface: var(--card);
+  --popover: #1e2c3c;
+  --popover-foreground: var(--foreground);
+  --primary: #78dfb8;
+  --primary-foreground: #102019;
+  --secondary: #233142;
+  --secondary-foreground: var(--foreground);
+  --muted: var(--surface);
+  --muted-foreground: #92a3b7;
+  --accent: var(--secondary);
+  --accent-foreground: var(--foreground);
+  --destructive: #ef9b8e;
+  --destructive-foreground: #201613;
+  --border: #2b394b;
+  --border-strong: #42536a;
+  --input: #7488a0;
+  --ring: #87afeb;
 
   /* —— 左栏位（UIUX 规范 §2.2）—— */
-  --sidebar: #1a1e22;
-  --sidebar-foreground: #f2f4f6;
-  --sidebar-primary: #6fa08b;
-  --sidebar-primary-foreground: #14171a;
-  --sidebar-accent: #252a30;
-  --sidebar-accent-foreground: #f2f4f6;
-  --sidebar-border: #2c3238;
-  --sidebar-ring: #6fa08b;
+  --sidebar: #151e29;
+  --sidebar-foreground: var(--foreground);
+  --sidebar-primary: var(--primary);
+  --sidebar-primary-foreground: var(--primary-foreground);
+  --sidebar-accent: var(--secondary);
+  --sidebar-accent-foreground: var(--foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
 
   /* —— 项目扩展位（UIUX 规范 §2.3）—— */
-  --warning: #c4a15f;
-  --warning-foreground: #14171a;
-  --warning-bg: #24211a;
-  --warning-border: #4e422a;
-  /* 工作态专用薄荷绿（高饱和/高明度，区别于低饱和的 --primary 选中绿；深色主题）。 */
-  --working: #5ee0b0;
-  --working-bg: #14261e;
-  --working-border: #3f8a68;
+  --warning: #f1c980;
+  --warning-foreground: #241a10;
+  --warning-bg: #30271b;
+  --warning-border: #715732;
+  --working: #79e6be;
+  --working-bg: #162e29;
+  --working-border: #3b7965;
   /* 流程状态「已派发/已交付」冷色（小面积 chip/进度提示，不与工作态混淆）。 */
-  --info: #86c5e3;
-  --info-bg: #182630;
-  --info-border: #4f86a3;
-  --success-bg: #22302b;
-  --success-hover: #7fb29b;
-  --primary-active: #5e8f7a;
-  --danger: #c97a6d;
-  --danger-bg: #2e2220;
-  --danger-border: #5c3832;
-  --danger-line: #c97a6d;
-  --text-2: #a7adb5;
-  --text-3: #949ba4;
+  --info: #92c8ee;
+  --info-bg: #1b2b3e;
+  --info-border: #496987;
+  --success-bg: #1a332c;
+  --success-hover: #91e9c8;
+  --primary-active: #62cba2;
+  --danger: var(--destructive);
+  --danger-bg: #3c282c;
+  --danger-border: #7a4851;
+  --danger-line: var(--danger);
+  --text-2: #b3c0cf;
+  --text-3: var(--muted-foreground);
   /* 旧组件沿用的正文色别名（与 --foreground 同值；补齐缺失令牌）。 */
-  --text: #f2f4f6;
-  --selected: #2a3037;
-  --selected-foreground: #f2f4f6;
-  --drawer-surface: #171b1f;
-  --hover: #252a30;
+  --text: var(--foreground);
+  --selected: #273b51;
+  --selected-foreground: var(--foreground);
+  --drawer-surface: #141e2a;
+  --hover: var(--secondary);
 
   /* —— 形状 / 布局（UIUX 规范 §2.3、§3.1）—— */
-  --radius: 8px;
+  --radius: 10px;
   --radius-card: var(--radius);
-  --radius-control: 6px;
+  --radius-control: 8px;
   --radius-micro: 4px;
-  --content-max: 900px;
+  --content-max: 880px;
   --sidebar-width: 248px;
   --titlebar-h: 36px;
   --session-head-h: 64px;
@@ -97,14 +93,15 @@
   --backdrop-strong: rgba(0, 0, 0, 0.55);
 
   /* —— 滚动条 / 选中文本（原型 :root）—— */
-  --scrollbar-thumb: #4a525a;
-  --scrollbar-thumb-hover: #5f6870;
-  --selection-bg: #3a4a44;
+  --scrollbar-thumb: #435469;
+  --scrollbar-thumb-hover: #667a94;
+  --selection-bg: #365475;
 
-  /* —— 字体：整页等宽（UIUX 规范 §4.1）—— */
+  /* 正文及控件用无衬线，代码、路径及机器回执保留等宽。 */
   --font-mono: ui-monospace, "Cascadia Mono", "Cascadia Code", "SF Mono", Consolas,
     "Liberation Mono", "Microsoft YaHei", monospace;
-  --font-sans: var(--font-mono);
+  --font-ui: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-sans: var(--font-ui);
 
   /* —— 动效令牌（UIUX 规范 §7.2）—— */
   --motion-fast: 120ms;
@@ -169,7 +166,7 @@
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
 
-  --font-sans: var(--font-mono);
+  --font-sans: var(--font-ui);
   --font-mono: var(--font-mono);
 }
 

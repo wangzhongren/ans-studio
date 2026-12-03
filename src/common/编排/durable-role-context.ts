@@ -1,4 +1,4 @@
-import type { GovernanceFunction, ResolvedRole } from "../../model/role.ts";
+import type { GovernanceFunction, GovernanceRoleProfile, ResolvedRole } from "../../model/role.ts";
 import type { ContractCheckFn, WorkflowStage } from "../../model/runtime.ts";
 import { readIntentEntryFacts } from "../shared/intent-entry-contract.ts";
 import { contractSchemaText, evidenceRosterScopeText, INTENT_DECISION_REQUIREMENTS_AUTHORING, loadLatestRoster } from "./workflow-preconditions.ts";
@@ -39,7 +39,21 @@ const stageDuties: Readonly<Partial<Record<GovernanceFunction | "worker", Partia
 };
 
 export function yamlSessionRole(role: ResolvedRole, stage?: WorkflowStage, implementationController = false, revisionAuthor = false,
-  environmentRecovery?: "parent" | "child"): ResolvedRole {
+  environmentRecovery?: "parent" | "child", profile?: GovernanceRoleProfile): ResolvedRole {
+  if (profile === "execution-contract/v1") {
+    const title = role.id === "chief" ? "Planner" : role.id === "convener" ? "调度官" : role.id === "verifier" ? "独立验收官" : undefined;
+    const duty = role.id === "chief"
+      ? stage === "A5"
+        ? "对照实际客户原文和当期反馈，使用 submit_execution_contract 提交结构化执行契约。明确目标、排除项、模块及其职责、写域和依赖，并列出可独立核验的行为及证据来源。应用呈现并保存客户决定。"
+        : "帮助客户澄清新工作需求。应用主窗口直接启动新版路径 A；对于已有 Git 仓库变更，只使用当前明确提供的路径 B 提议入口。"
+      : role.id === "convener"
+        ? stage?.startsWith("B") ? stageDuties.schedule?.[stage]
+          : "在已签契约内派给各工作项的实际属主。无依赖且写域互斥的项目可并行。核对正式回交和应用实际 Git、自测回执后收口。契约内缺陷定向返工；范围或标准变化交 Planner 重新签署。"
+        : role.id === "verifier"
+          ? "检视同一冻结候选及逐项真实证据。技术签发须忠实于已批准的契约行为与来源。正式回交说明实际结果、限制及可复核证据。应用管理验收产物写入和发布批准。"
+          : undefined;
+    return title && duty ? { ...role, cardText: '# ' + title + '\n\n' + duty } : role;
+  }
   const stageDuty = stage && stageDuties[role.governanceFunction ?? "worker"]?.[stage];
   const controllerDuty = implementationController
     ? "本轮负责 A11 已获批实施项。在提供的工作项内使用 dispatch_task 向指定属主派发一项，收到正式回交后用 close_created_task 核对并处置。按需要依序协调多个属主，所有工作项都通过后用 submit_report 提交子任务和实际提交汇总。"

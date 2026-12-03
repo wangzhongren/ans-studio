@@ -1,13 +1,14 @@
 import { basename, dirname, isAbsolute, join, relative, win32 } from 'node:path';
 import { createHash } from 'node:crypto';
-import { readdirSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import type { readFile } from 'node:fs/promises';
 import { parseDocument } from 'yaml';
 import { DURABLE_ACTIVITY_CONTRACT, DURABLE_EXECUTOR, DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR,
-  DURABLE_EVIDENCE_AUDIT_EXECUTOR, DURABLE_EVIDENCE_AUDIT_ACTIVITY_CONTRACT, evidenceHandbackModelKey } from '../../model/durable-workflow.ts';
+  DURABLE_EVIDENCE_AUDIT_EXECUTOR, DURABLE_EVIDENCE_AUDIT_ACTIVITY_CONTRACT, DURABLE_EXECUTION_CONTRACT_EXECUTOR,
+  DURABLE_EXECUTION_CONTRACT_ACTIVITY_CONTRACT, evidenceHandbackModelKey } from '../../model/durable-workflow.ts';
 import type {
-  DurableAcceptanceDispatchPermit, DurableAssessmentDisposition, DurableAcceptancePreparationInput, DurableAcceptancePreparationObservation,
+  DurableAcceptMissingEvidenceInput, DurableAcceptedMissingEvidenceRow, DurableAcceptanceDispatchPermit, DurableAssessmentDisposition, DurableAcceptancePreparationInput, DurableAcceptancePreparationObservation,
   DurableAcceptancePreparationPath, DurableAcceptancePreparationRework, DurableAcceptancePreparationResult,
   DurableCloseEvidenceCollectionInput, DurableDispatchEvidenceCollectionInput, DurableEvidenceAuditProjection, DurableEvidenceAuditRecord,
   DurableB2EvidenceDecision, DurableEvidenceBlockerInput, DurableEvidenceCollectionArtifact, DurableRecordEvidenceCollectionInput,
@@ -20,16 +21,23 @@ import type {
   DurableAcceptanceWorkspaceBrowserCaptureReceipt, DurableAcceptanceWorkspaceProjection, DurableAcceptanceWorkspaceRunReceipt, DurableGraphCard, DurableProposalDecision,
   DurableBlockedRoutingProjection, DurableBlockedScopeDecisionInput, DurableBlockedScopeReplyInput, DurableBlockedScopeRequest, DurableVerificationCapabilitySnapshot, DurableVerificationPreflightFn,
   DurableCapabilityEvent, DurableDecisionBinding, DurableDefinitionSelection, DurableDefinitionSnapshot, DurableDelivery, DurableDomainRequest, DurableEffect, DurableEffectClaim, DurableEffectIntent, DurableEffectOutcome, DurableEffectRecord,
+  DurableExecutionContractBaselinePermit, DurableExecutionContractDecisionInput, DurableExecutionContractPreparedRole, DurableExecutionContractReviewPermit,
+  DurableStartExecutionContractInput,
+  DurableExecutionContractIntegrationProof, DurableExecutionContractIntegrationRequest, DurableExecutionContractIntegrationReservation,
+  DurableExecutionContractWorkerRequest, DurableExecutionContractWorkerReservation, DurableExecutionTaskWorktreeBinding,
   DurableEvidenceRef, DurableFact, DurableFactReceipt, DurableInstanceRef, DurableOwner, DurablePendingTask, DurableProjection, DurableResult, DurableStartInput,
   DurableReleaseDecisionInput, DurableStartProposal, DurableStartProposalDecisionInput, DurableStartProposalInput, DurableTaskBinding, DurableReviewPreflightFn,
 } from '../../model/durable-workflow.ts';
 import {
-  changeWorkspaceOwner, DurableLedger, definitionFiles, digest, gitRead, pinRepositoryDefinition, readCandidateBlob, readImportedDefinition, readProjectFile, releaseOwner,
+  changeWorkspaceOwner, DurableLedger, definitionFiles, digest, ensureManagedDirectory, gitRead, pinRepositoryDefinition, publishRevisionProjectFile,
+  readCandidateBlob, readImportedDefinition, readProjectFile, readRevisionProjectFile, releaseOwner,
   repositoryIdentity, repositoryOwner, reserveOwnerState, reserveWorkspace, saveDefinitionFile, stableJson, workspaceIdentity, workspaceOwner,
 } from '../../provider/durable-workflow/public.ts';
 import type { OutboxItem, StoredInstance, StoredStartSelection, WorkspaceIdentity, WorkspaceReservation } from '../../provider/durable-workflow/public.ts';
 import { checkGitProtectionFactsCurrent, readGitProtectionFacts } from '../../provider/trunk/public/trunk-store.ts';
-import { deriveDurableEvidenceWriter, deriveDurablePathBWriteSets, finalizeIntent, readWorkflowLedger } from '../../common/编排/workflow-service.ts';
+import { createRuntimeSessionStore } from '../../provider/runtime/session-store.ts';
+import { deriveDurableEvidenceWriter, deriveDurablePathBWriteSets, finalizeIntent, preflightTeamPlanFixed, readWorkflowLedger } from '../../common/编排/workflow-service.ts';
+import type { CompleteTeamPlanFixedInput } from '../../common/编排/workflow-service.ts';
 import { appendTaskEvent, DEFAULT_TASKS_MAX_BYTES, readTaskState, TASKS_STATE_REL, taskEvent, validateTaskStateEvent } from '../../common/编排/task-state.ts';
 import { loadLatestRoster, parseIntentDecisionRequirements, parseProposalDecisionFields, proposalDecisionChoices, proposalDecisionQuestions, reviewRoleIdOfRoster } from '../../common/编排/workflow-preconditions.ts';
 import { parseCriteriaText, parseEvidenceMeta } from '../../common/编排/evidence-check.ts';
@@ -37,6 +45,8 @@ import { domainWorkflowView, withWorkflowValidation } from '../../common/编排/
 import { WORKFLOW_LEDGER_SCHEMA } from '../../model/runtime.ts';
 import type { ImplementationSelfTestObservation, WorkflowDocumentRef, WorkflowEvent, WorkflowStage } from '../../model/runtime.ts';
 import { readIntentEntryFacts } from '../../common/shared/intent-entry-contract.ts';
+import { RUNTIME_KINDS } from '../../common/shared/runtime-shared.ts';
+import type { RuntimeKind } from '../../common/shared/runtime-shared.ts';
 import { parseDefinition } from './definition.ts';
 import { preflightScriptVerified, recoveryEvent, recoveryMissing, recoveryOwners, recoveryProjection, validMissingEvidence } from './acceptance-environment.ts';
 import { acceptancePreparationEffectIdentity, acceptancePreparationEnabled, acceptancePreparationObservation, acceptancePreparationPermit,
@@ -49,17 +59,23 @@ import { a11DispositionProjection, a11IsolatedRetestAvailable, a11ObservationVal
   unavailableVerification, verificationCapabilitiesValid } from './blocked-routing.ts';
 import { DocumentRevisionService, currentDocumentRevision, documentRevisionEnabled, documentRevisionOwner, documentRevisionProjection, effectiveRevisionEvidence,
   revisionParksNode } from './document-revision.ts';
-import { WorkflowStartActivation } from './activation.ts';
+import { WorkflowStartActivation, readExecutionContractRequirement, validExecutionContractRequirement } from './activation.ts';
+import { deriveExecutionContract, parseExecutionContract } from './execution-contract.ts';
+import type { ExecutionContractValidationContext } from './execution-contract.ts';
 import { capabilities, graphNeedsWrite, workflowTaskRoles } from './capabilities.ts';
-import { acceptedImplementationCoverage, activeAssessmentRetry, admitCapability, applyGraph, assessmentDispositionProjection, assessmentRetryStep, auditCommandReceipt, capabilityEvidence, graphCardDigest, graphTaskId, implementationAggregate,
-  evidenceAuditDeliveryPermit, evidenceAuditProjection, implementationChildren, implementationDispatchItems, implementationHead, implementationItems,
+import { acceptedImplementationCoverage, activeAssessmentRetry, admitCapability, applyGraph, assessmentDispositionProjection, assessmentRetryStep, auditCommandReceipt, auditReportCovers, capabilityEvidence, graphCardDigest, graphTaskId, implementationAggregate,
+  evidenceAuditDeliveryPermit, evidenceAuditProjection, executionContractAuthorRejection, executionContractAuthorRejectionKey,
+  executionContractBaselinePlan, executionContractPlannerTurn, executionContractProjection, executionContractRoleEffectKey,
+  executionContractEvidenceKey, executionContractHasCollector, executionContractIntegrationPlan, executionContractOrchestratorTurn,
+  executionContractWorkerPlan, executionContractWorktreeKey,
+  implementationChildren, implementationDispatchItems, implementationHead, implementationItems,
   evidenceCollectionReportSource, evidenceCollectionReverification, evidenceFormalRecoveryFactKey, evidenceFormalRecoveryGrant, evidenceFormalRecoveryProjection, evidenceFormalRecoveryRecorded,
   evidenceHandbackExecutionKeys, evidenceHandbackFailureKey, evidenceHandbackFor, evidenceHandbackFormalReport, evidenceHandbackKey, recoveryCheckpointMatches, rejectedEvidenceReport,
-  implementationPreparationRepair, missingAuditEvidence, previousCollectorReceipt, proposalRevisionContext, runtimeReportFromEvidence, sameAuditBasis,
-  standardReworkBasis, standardReworkBudget, standardReworkProjection, validAuditCommandRecords } from './path-a.ts';
-import { graphDocumentRoots, graphImplementationPaths, requiresEffectResolution, takeEffect, settleEffect } from './effects.ts';
-import { acceptancePreparationArchitecture, admitFact, b2EvidenceDecisionProjection, currentProposalDecision, deliveryFor, evidenceRequirementsFromB1, scopeDecisionFor, storedFact } from './facts.ts';
-import { activeAction, applyStep, assessmentDispositionEnabled, decisionProvenanceMatches, engineActivityIsCurrent, engineExecutionId, equal, evidenceAuditConfiguration, factShape, fail, hashValid, liveEffect, oidValid, ok, project as baseProjection, proposalQuestionGroupsEnabled, safePath, sameInstance, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
+  chosenMissingEvidenceRows, currentEvidenceRevisionLimit, implementationPreparationRepair, missingAuditEvidence, missingEvidenceAfterChoice, pendingMissingEvidenceDecision, previousCollectorReceipt, proposalRevisionContext, revisionLimitContext, runtimeReportFromEvidence, sameAuditBasis,
+  standardReworkBasis, standardReworkBudget, standardReworkProjection, unverifiedRequirements, validAuditCommandRecords } from './path-a.ts';
+import { graphDocumentRoots, graphImplementationPaths, requiresEffectResolution, takeEffect, settleEffect, teamBaselineTurnCurrent } from './effects.ts';
+import { acceptancePreparationArchitecture, admitFact, b2EvidenceDecisionProjection, currentProposalDecision, deliveryFor, evidenceRequirementsFromB1, releaseCandidateOid, scopeDecisionFor, storedFact } from './facts.ts';
+import { actionOf, activeAction, applyStep, assessmentDispositionEnabled, decisionProvenanceMatches, engineActivityIsCurrent, engineExecutionId, equal, evidenceAuditConfiguration, factShape, fail, hashValid, liveEffect, oidValid, ok, project as baseProjection, proposalQuestionGroupsEnabled, safePath, sameInstance, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 import type { ActivityInput, ActivityOutcome } from './rules.ts';
 
 export type { ActivityInput, ActivityOutcome } from './rules.ts';
@@ -130,6 +146,14 @@ export interface DurableDefinitionEntry {
 }
 
 type Evidence = { ref: DurableEvidenceRef; bytes: Buffer };
+
+function acceptsExactMissingEvidence(bytes: Buffer | undefined, rows: readonly DurableAcceptedMissingEvidenceRow[]): boolean {
+  if (!bytes) return false;
+  const prefix = '- 客户接受未验证 | ';
+  const actual = bytes.toString('utf8').split(/\r?\n/u).filter(line => line.startsWith(prefix))
+    .map(line => line.split(' | ').slice(1, 4).join(' | ')).sort();
+  return equal(actual, rows.map(row => [row.rowId, row.decisionKey, row.requirementId].join(' | ')).sort());
+}
 type A11StandardObservation = Pick<DurableA11Disposition, 'standardState' | 'observedStandardSha256'>;
 type A11Availability = { unavailable?: string; isolatedRetest?: DurableA11IsolatedRetestPreflight };
 type A11IsolatedRetestPreflight = () => Promise<DurableResult<DurableA11IsolatedRetestPreflight>>;
@@ -225,6 +249,7 @@ function recoveryProjectionFor(ledger: DurableLedger, value: StoredInstance): Du
 
 function project(ledger: DurableLedger, value: StoredInstance): DurableProjection {
   const projection = baseProjection(ledger, value);
+  const executionContract = executionContractProjection(ledger, value);
   if (!projection.blockedReason && value.status === 'waiting' && ledger.outboxRetrying(value.ref.instanceId)) {
     projection.blockedReason = 'Dapr 尚未确认业务唤醒。应用按退避继续投递，原业务事实仍已保存。';
   }
@@ -257,7 +282,8 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
       : revision?.status === 'withdrawing' ? revision.blockedReason ?? '本人撤回已保存，等候原工作流结算' : '等候治理文件修订' : undefined;
   return { ...projection, schema: value.definition.schema, definitionSource: value.definitionSource ?? 'project', definitionFile: value.definitionFile,
     workflowOwnedDispatch: workflowOwnsDispatch(value),
-    ...(projection.action === 'operations-implementation' || routing && projection.action === 'independent-standard' ? {
+    ...(executionContract ? { executionContract } : {}),
+    ...(projection.action === 'operations-implementation' || (routing || executionContract) && projection.action === 'independent-standard' ? {
       implementationItems: implementationDispatchItems(ledger, value).filter(item => item.roleId !== value.graph?.tasks.find(task => task.stepId === value.stepId
         && task.attempt === value.attempt && task.capability === 'independent-standard')?.roleId),
     } : {}),
@@ -293,13 +319,21 @@ function project(ledger: DurableLedger, value: StoredInstance): DurableProjectio
 export class DurableWorkflowService {
   readonly #ledger: DurableLedger;
   readonly #presetRoot?: string;
+  readonly #modernPathAPreset: boolean;
   readonly #activation: WorkflowStartActivation;
   readonly #documentRevisions: DocumentRevisionService;
   readonly #finishingIntent = new Map<string, Promise<DurableResult<DurableFactReceipt>>>();
+  readonly #provisioningExecutionContracts = new Set<string>();
 
   constructor(dataDir: string, presetRoot?: string) {
     this.#ledger = new DurableLedger(dataDir);
     this.#presetRoot = presetRoot;
+    let modern = false;
+    if (presetRoot) try {
+      const preset = parseDefinition(readFileSync(join(presetRoot, 'docs', 'workflows', 'path-a.yaml'), 'utf8'));
+      modern = preset.ok && preset.value.schema === 2 && preset.value.id === 'path-a' && preset.value.executionContract?.version === 1;
+    } catch { /* Custom preset roots may contain no Path A. */ }
+    this.#modernPathAPreset = modern;
     this.#documentRevisions = new DocumentRevisionService(this.#ledger, ref => this.#find(ref), value => this.#owns(value),
       async (value, expectedCandidate) => {
         const basis = await this.#verifyImplementationAuthority(value);
@@ -308,7 +342,14 @@ export class DurableWorkflowService {
         return head && (!expectedCandidate || head === expectedCandidate) ? this.#verifyImplementationGit(value, head)
           : fail('workflow-implementation-head-missing', '原节点缺与当前作用一致的实施候选。');
       });
-    this.#activation = new WorkflowStartActivation(this.#ledger, (root, id) => this.#selectDefinition(root, id, {}, true),
+    this.#activation = new WorkflowStartActivation(this.#ledger, async (root, id) => {
+      const selected = await this.#selectDefinition(root, id, {}, true);
+      if (!selected.ok || !this.#modernPathAPreset) return selected;
+      const definition = selected.value.definition;
+      return definition.id === 'path-b' && !this.#retiredPathA(definition)
+        && (definition.schema !== 2 || actionOf(definition.steps[definition.start]!) === 'observe-existing') ? selected
+        : fail('workflow-start-purpose-retired', 'Planner 只可为已有仓库提出路径 B。新工作通过主窗口直接启动新版路径 A。');
+    },
       (input, selection, current) => this.#start(input, selection, current));
     try {
       this.#recoverBusinessRecords();
@@ -318,10 +359,30 @@ export class DurableWorkflowService {
     }
   }
 
+  get modernPathAPreset(): boolean { return this.#modernPathAPreset; }
+
+  #retiredPathA(definition: DurableDefinitionSnapshot): boolean {
+    if (!this.#modernPathAPreset || definition.schema === 2 && definition.executionContract) return false;
+    return definition.id === 'path-a' || definition.schema === 2 && Object.values(definition.steps).some(step => 'action' in step
+      && ['product-prepare', 'product-prepare-direct', 'author-intent', 'author-intent-direct', 'planning-prepare', 'author-proposal',
+        'personnel-prepare', 'activate-roles', 'team-baseline', 'confirm-appointment'].includes(step.action));
+  }
+
+  isRetiredLegacyPathA(ref: DurableInstanceRef): boolean {
+    const value = this.#find(ref);
+    return !!value && this.#retiredPathA(value.definition);
+  }
+
+  #project(value: StoredInstance): DurableProjection {
+    const view = project(this.#ledger, value);
+    return this.#retiredPathA(value.definition) ? { ...view, retiredLegacyPathA: true } : view;
+  }
+
   #recoverBusinessRecords(): void {
     const ledger = this.#ledger;
     ledger.transaction(() => {
       for (const value of ledger.missingBusinessRecords()) {
+        if (this.#retiredPathA(value.definition)) continue;
         const id = value.ref.instanceId;
         const recordedAt = new Date().toISOString();
         if (value.scope && !ledger.scopeDecision(id)) {
@@ -341,10 +402,11 @@ export class DurableWorkflowService {
   }
   close(): void { this.#ledger.close(); }
 
-  requestDocumentRevision(ref: DurableInstanceRef, input: Parameters<DocumentRevisionService['request']>[1], isCurrent: () => boolean) {
-    return this.#documentRevisions.request(ref, input, isCurrent, async ({ value, task, original, canRevise }) => {
+  async requestDocumentRevision(ref: DurableInstanceRef, input: Parameters<DocumentRevisionService['request']>[1], isCurrent: () => boolean) {
+    const result = await this.#documentRevisions.request(ref, input, isCurrent, async ({ value, task, original, canRevise }) => {
       if (!blockedRoutingEnabled(value)) return ok(true);
       const scope = blockedRoutingProjection(this.#ledger, value);
+      if (scope?.revisionLimitExhausted) return fail('document-revision-limit', '工作流修订次数已达到限制。');
       if (scope?.retiredRevisionId) return fail('document-revision-route-retired', '本次原修订路线已按本人决定撤回。');
       const wake = scope && this.#ledger.effect(ref.instanceId, 'model:a11-scope-revise:' + scope.binding.requestId);
       if ((scope?.decision?.option === 'revise' || scope?.decision?.option === 'compromise' && scope.evidenceCompromise)
@@ -355,6 +417,15 @@ export class DurableWorkflowService {
       const prepared = await this.#prepareBlockedScope(value, task, original, input.reason, undefined, canRevise, isCurrent);
       return prepared.ok ? fail('workflow-blocked-scope-decision-required', '已批准文件要改变，须先在当前应用决定卡选择实际处置。') : prepared;
     });
+    if (!result.ok && result.code === 'document-revision-limit' && isCurrent()) {
+      const value = this.#find(ref);
+      const context = value && revisionLimitContext(this.#ledger, value, evidenceAuditProjection(this.#ledger, value), blockedRoutingProjection(this.#ledger, value));
+      if (value && context && context.proof.turnId === input.source.originId && context.proof.task.taskId === input.source.parentTaskId
+        && context.proof.task.roleId === input.source.roleId && context.proof.basis.standard.path === input.path) {
+        await this.#submitAuditEvent(value, context.refusedKey, { kind: 'document-revision-limit-refused', ...context.proof }, isCurrent);
+      }
+    }
+    return result;
   }
   submitDocumentRevision(...input: Parameters<DocumentRevisionService['submit']>) { return this.#documentRevisions.submit(...input); }
   readDocumentRevisionReview(...input: Parameters<DocumentRevisionService['review']>) { return this.#documentRevisions.review(...input); }
@@ -366,7 +437,8 @@ export class DurableWorkflowService {
   failDocumentRevision(...input: Parameters<DocumentRevisionService['fail']>) { return this.#documentRevisions.fail(...input); }
 
   async listDefinitions(projectRoot: string): Promise<DurableDefinitionEntry[]> {
-    return (await this.#listDefinitions(projectRoot)).map(({ fileDigest, ...item }) => item);
+    return (await this.#listDefinitions(projectRoot)).map(({ fileDigest, ...item }) => item.definition && this.#retiredPathA(item.definition)
+      ? { ...item, ok: false, code: 'workflow-legacy-path-a-retired', message: '旧路径 A 定义仅供历史核对。' } : item);
   }
 
   async #listDefinitions(projectRoot: string): Promise<LoadedDefinitionEntry[]> {
@@ -475,8 +547,26 @@ export class DurableWorkflowService {
     return this.#start(input);
   }
 
-  async #start(input: DurableStartInput, approved?: StoredStartSelection, current?: () => boolean): Promise<DurableResult<DurableProjection>> {
+  async startExecutionContractWorkflow(input: DurableStartExecutionContractInput,
+    isCurrent: () => boolean): Promise<DurableResult<DurableProjection>> {
+    if (!isCurrent() || !validKey(input.requestId) || !validExecutionContractRequirement(input.requirement)
+      || !['project', 'preset'].includes(input.source) || !hashValid(input.expectedDigest)) {
+      return fail('execution-contract-start-invalid', '启动须绑定本窗口的客户原始需求和当前选定定义。');
+    }
+    const selected = await this.#selectDefinition(input.projectRoot, input.definitionId, input, true);
+    if (!selected.ok) return selected;
+    if (selected.value.definition.schema !== 2 || selected.value.definition.executionContract?.version !== 1)
+      return fail('execution-contract-profile-required', '选定定义未声明新版执行契约。');
+    return this.#start({ projectRoot: input.projectRoot, definitionId: input.definitionId, source: input.source, expectedDigest: input.expectedDigest,
+      requestId: 'execution-contract:' + digest(input.requirement.inputId), customerPurpose: 'new-work',
+      metadata: { executionContractRequirement: stableJson(input.requirement), runtime: input.requirement.runtime,
+        workflowOwnedDispatch: 'true', workflowReviewPreflight: 'true' } }, selected.value, isCurrent, true);
+  }
+
+  async #start(input: DurableStartInput, approved?: StoredStartSelection, current?: () => boolean, executionContract = false): Promise<DurableResult<DurableProjection>> {
     if (!validKey(input.requestId)) return fail('start-request-invalid', '启动请求缺有效且稳定的操作键。');
+    if (!executionContract && Object.hasOwn(input.metadata ?? {}, 'executionContractRequirement'))
+      return fail('execution-contract-start-invalid', '客户需求只可从当前主窗口的新版启动入口绑定。');
     const workspace = await workspaceIdentity(input.projectRoot).catch(() => undefined);
     if (!workspace) return fail('workflow-workspace-invalid', '请选择可核验的工作区根目录。');
     if (current && !current()) return startContextStale();
@@ -484,6 +574,7 @@ export class DurableWorkflowService {
     const ledger = this.#ledger;
     const fingerprint = fingerprintStart(input);
     const previous = ledger.request(workspace.projectId, input.requestId) ?? (repo && ledger.request(repo.projectId, input.requestId));
+    if (previous && this.#retiredPathA(previous.definition)) return fail('workflow-legacy-path-a-retired', '旧路径 A 执行已退休，历史仍可查阅。');
     if (previous) return (previous.startupFingerprint ? previous.startupFingerprint === fingerprint
       : previous.definition.id === input.definitionId && equal(previous.metadata, input.metadata ?? {})
         && (input.source === undefined || input.source === (previous.definitionSource ?? 'project'))
@@ -503,12 +594,18 @@ export class DurableWorkflowService {
     const heldWorkspace = workspaceOwner(workspace.root);
     if (heldWorkspace?.engine === 'dapr' && heldWorkspace.state === 'reserved' && heldWorkspace.dataDir === ledger.dataDir
       && heldWorkspace.requestId === input.requestId && heldWorkspace.definition?.schema === 2) {
+      if (this.#retiredPathA(heldWorkspace.definition)) return fail('workflow-legacy-path-a-retired', '旧路径 A 定义仅供查阅。');
+      if (!!heldWorkspace.definition.executionContract !== executionContract)
+        return fail('execution-contract-start-invalid', '新版执行契约须从专用客户入口启动。');
       if (heldWorkspace.fingerprint !== fingerprint) return fail('start-key-conflict', '原申请的来源、摘要或内容已经固定。');
       return this.#startGraph(workspace, input, heldWorkspace.definition, heldWorkspace.source ?? 'project', heldWorkspace.definitionFile, heldWorkspace, current);
     }
     const selected = approved ? ok(approved) : await this.#selectDefinition(workspace.root, input.definitionId, input);
     if (!selected.ok) return selected;
     const { definition, source: definitionSource } = selected.value;
+    if (this.#retiredPathA(definition)) return fail('workflow-legacy-path-a-retired', '旧路径 A 定义仅供历史核对。');
+    if ((definition.schema === 2 && !!definition.executionContract) !== executionContract)
+      return fail('execution-contract-start-invalid', '新版执行契约须从专用客户入口启动。');
     const definitionFile = definitionSource === 'project' ? selected.value.file : undefined;
     if (definition.schema === 2) return this.#startGraph(workspace, input, definition, definitionSource, definitionFile, undefined, current);
     if (!repo) return fail('b-repository-required', '工作流须从已有 Git 根目录启动。');
@@ -657,8 +754,10 @@ export class DurableWorkflowService {
         }
         ledger.pin(projectId, definition);
         const ref = { projectId, instanceId, definitionId: definition.id, definitionVersion: definition.version,
-          definitionDigest: definition.digest, executor: definition.evidenceAudit ? DURABLE_EVIDENCE_AUDIT_EXECUTOR : DURABLE_GRAPH_EXECUTOR,
-          activityContract: definition.evidenceAudit ? DURABLE_EVIDENCE_AUDIT_ACTIVITY_CONTRACT : DURABLE_GRAPH_ACTIVITY_CONTRACT };
+          definitionDigest: definition.digest, executor: definition.executionContract ? DURABLE_EXECUTION_CONTRACT_EXECUTOR
+            : definition.evidenceAudit ? DURABLE_EVIDENCE_AUDIT_EXECUTOR : DURABLE_GRAPH_EXECUTOR,
+          activityContract: definition.executionContract ? DURABLE_EXECUTION_CONTRACT_ACTIVITY_CONTRACT
+            : definition.evidenceAudit ? DURABLE_EVIDENCE_AUDIT_ACTIVITY_CONTRACT : DURABLE_GRAPH_ACTIVITY_CONTRACT };
         const value: StoredInstance = { ref, definition, definitionSource, definitionFile, startupFingerprint: fingerprint,
           projectRoot: root, commonDir: repo?.commonDir ?? '', requestId: input.requestId,
           metadata: { ...input.metadata, ...(current && input.metadata?.activationId ? { workflowOwnedDispatch: 'true', workflowReviewPreflight: 'true' } : {}) },
@@ -714,29 +813,31 @@ export class DurableWorkflowService {
     if (!workspace) return [];
     const local = this.#ledger.instances(workspace.projectId);
     const legacy = workspace.repository ? this.#ledger.instances(workspace.repository.projectId) : [];
-    return [...local, ...legacy].map(value => project(this.#ledger, value));
+    return [...local, ...legacy].map(value => this.#project(value));
   }
 
   async projection(projectRoot: string, instanceId?: string): Promise<DurableProjection | undefined> {
     const all = await this.listProjections(projectRoot);
-    return instanceId === undefined ? all.find(value => value.status === 'waiting' && value.schema === 2 && value.action !== 'readonly-report')
-      ?? all.find(value => value.status === 'waiting' && value.schema === 1 && value.ref.definitionId === 'path-b')
-      ?? all.find(value => value.status === 'waiting') ?? all[0] : all.find(value => value.ref.instanceId === instanceId);
+    return instanceId === undefined ? all.find(value => !value.retiredLegacyPathA && value.status === 'waiting' && value.schema === 2 && value.action !== 'readonly-report')
+      ?? all.find(value => !value.retiredLegacyPathA && value.status === 'waiting' && value.schema === 1 && value.ref.definitionId === 'path-b')
+      ?? all.find(value => !value.retiredLegacyPathA && value.status === 'waiting') ?? all[0] : all.find(value => value.ref.instanceId === instanceId);
   }
 
   lookup(ref: DurableInstanceRef): DurableProjection | undefined {
     const value = this.#find(ref);
-    return value && project(this.#ledger, value);
+    return value && this.#project(value);
   }
 
-  activeProjections(): DurableProjection[] { return this.#ledger.active().map(value => project(this.#ledger, value)); }
+  activeProjections(): DurableProjection[] {
+    return this.#ledger.active().filter(value => !this.#retiredPathA(value.definition)).map(value => this.#project(value));
+  }
 
   recoveryEngineSource(ref: DurableInstanceRef, failureFactKey: string): DurableResult<{
     executionId: string; definition: DurableDefinitionSnapshot; prepared?: DurableWorkflowRecovery;
   }> {
     const value = this.#find(ref);
     const recovery = value && recoveryProjectionFor(this.#ledger, value);
-    if (!value || recovery?.failureFactKey !== failureFactKey || !recoveryCheckpointMatches(this.#ledger, value))
+    if (!value || this.#retiredPathA(value.definition) || recovery?.failureFactKey !== failureFactKey || !recoveryCheckpointMatches(this.#ledger, value))
       return fail('workflow-recovery-source-invalid', '当前实例没有与请求匹配的已终止 A11 取证补交格式失败。');
     return ok({ executionId: value.recovery?.original.executionId ?? ref.instanceId, definition: value.definition,
       ...(value.recovery ? { prepared: recovery } : {}) });
@@ -873,6 +974,7 @@ export class DurableWorkflowService {
   }
 
   #owns(value: StoredInstance): boolean {
+    if (this.#retiredPathA(value.definition)) return false;
     if (value.definition.schema === 2) {
       if (!graphNeedsWrite(value.definition)) return true;
       const directory = workspaceOwner(value.projectRoot);
@@ -927,7 +1029,9 @@ export class DurableWorkflowService {
   }
 
   storeEvidence(ref: DurableInstanceRef, body: unknown): DurableResult<DurableEvidenceRef> {
-    if (!this.#find(ref)) return fail('workflow-not-found', '作用域与已有实例不匹配。');
+    const value = this.#find(ref);
+    if (!value) return fail('workflow-not-found', '作用域与已有实例不匹配。');
+    if (this.#retiredPathA(value.definition)) return fail('workflow-definition-retired', '历史 Path A 实例只可读取。');
     const serial = stableJson(body);
     if (serial === undefined) return fail('evidence-invalid', '持久证据需要可序列化的 JSON。');
     const bytes = Buffer.from(serial);
@@ -1225,8 +1329,18 @@ export class DurableWorkflowService {
           stepId, attempt, task, modulePaths: paths, dispatch });
       }
       const descriptor = capabilities[action];
+      const execution = executionContractProjection(this.#ledger, value);
       const selected = value.definition.steps[stepId]!;
       const selector = 'action' in selected ? selected.role ?? (descriptor.independent ? 'verifier' : workflowTaskRoles[action]) : undefined;
+      if (action === 'author-execution-contract') {
+        const requirement = readExecutionContractRequirement(value.metadata);
+        if (!requirement) return fail('execution-contract-requirement-missing', '缺原始客户输入。');
+        dispatch.text = requirement.text;
+        const feedbackKey = value.graph.proofs['execution-contract-feedback'];
+        const feedback = feedbackKey && this.#ledger.fact(ref.instanceId, feedbackKey)?.fact;
+        if (feedback && feedback.kind === 'capability-event' && feedback.event.input.kind === 'execution-contract-decided')
+          Object.assign(dispatch, { summary: feedback.event.input.feedback });
+      }
       const review = activeAssessmentRetry(this.#ledger, value);
       const parent = value.graph.tasks.find(task => task.capability === 'operations-implementation' && task.stepId === stepId
         && task.attempt === attempt && !task.workItemId && task.roleId === 'convener');
@@ -1315,6 +1429,10 @@ export class DurableWorkflowService {
         }
         if (descriptor.stage === 'A12a') {
           if (!value.baseline) return reviewFailure({ code: 'workflow-review-baseline-unavailable', message: '缺本次已核验基线。' });
+          if (execution) {
+            const authority = await this.#verifyImplementationAuthority(value);
+            if (!authority.ok) return reviewFailure(authority);
+          }
           if (standardRework && (standardRework.exhausted || standardRework.task.stageAttempt >= attempt
             || standardRework.task.roleId !== roleId || !equal(standardRework.basis, standardReworkBasis(this.#ledger, value)))) {
             return reviewFailure({ code: 'workflow-standard-authority-drift', message: '原 A12a 的质检或批准依据已变化。' });
@@ -1356,14 +1474,25 @@ export class DurableWorkflowService {
         const nextVersion = Math.max(priorVersion, ...existing) + 1;
         if (!Number.isSafeInteger(nextVersion)) return reviewFailure({ code: 'workflow-review-version-unavailable', message: '无法分配新的验收文件版本路径。' });
         reviewWritePath = 'docs/quality/' + prefix + '-v' + nextVersion + '.md';
-        const checked = await reviewerPreflight({ ...address, projectRoot, roleId, taskId, stage: descriptor.stage, path: reviewWritePath });
+        const permit = execution && this.#executionContractReviewPermit(value, taskId, roleId, descriptor.stage, reviewWritePath);
+        if (execution && !permit) return reviewFailure({ code: 'execution-contract-review-unavailable', message: '缺已签约定和同一真实验收候选。' });
+        const executionContractAuthority = permit ? { permit, isCurrent: () => {
+          const live = this.#find(ref);
+          return isCurrent() && !!live && equal(this.#executionContractReviewPermit(live, taskId, roleId, descriptor.stage as 'A12a' | 'A12b', permit.path), permit);
+        } } : undefined;
+        const checked = await reviewerPreflight({ ...address, projectRoot, roleId, taskId, stage: descriptor.stage, path: reviewWritePath, executionContractAuthority });
         if (!checked.ok) return reviewFailure(checked);
-        if (descriptor.stage === 'A12a' && (blockedRoutingEnabled(value) || evidenceAuditConfiguration(value))) {
+        if (descriptor.stage === 'A12a' && (blockedRoutingEnabled(value) || evidenceAuditConfiguration(value) || execution)) {
           if (!verificationPreflight || !value.baseline) return fail('verification-capabilities-unavailable', '独立标准需要应用实际核对验收能力。');
           const caps = await verificationPreflight({ ...address, ref, projectRoot, roleId, taskId, stage: descriptor.stage, path: reviewWritePath,
             baselineOid: value.baseline.oid, proposalDecisionDigest: currentProposalDecision(this.#ledger, value)?.selectionDigest });
           if (!caps.ok) return reviewFailure(caps);
-          if (!verificationCapabilitiesValid(caps.value, !!evidenceAuditConfiguration(value))) return fail('verification-capabilities-invalid', '应用验收能力快照不完整或无法核对。');
+          if (!verificationCapabilitiesValid(caps.value, !!evidenceAuditConfiguration(value) || !!execution))
+            return fail('verification-capabilities-invalid', '应用验收能力快照不完整或无法核对。');
+          if (execution?.review?.contract.acceptance.some(requirement => caps.value.status.find(capability =>
+            capability.capability === requirement.capability)?.status === 'unavailable')) {
+            return reviewFailure({ code: 'execution-contract-evidence-unavailable', message: '已签契约中的实际取证能力已变化。' }, caps.value);
+          }
           if (standardRework && !equal(caps.value, standardRework.capabilities)) {
             return reviewFailure({ code: 'workflow-standard-capabilities-drift', message: '原 A12a 的实际能力快照已变化，须沿原前检阻塞处置。' }, caps.value);
           }
@@ -1382,14 +1511,22 @@ export class DurableWorkflowService {
   }
 
   async #verifyImplementationGit(value: StoredInstance, tip: string, base?: string,
-    paths?: readonly string[]): Promise<DurableResult<true>> {
+    paths?: readonly string[], worktree?: DurableExecutionTaskWorktreeBinding): Promise<DurableResult<true>> {
     if (!value.baseline || !oidValid(tip) || base && !oidValid(base)) return fail('workflow-implementation-git-invalid', '缺有效的任务分支或提交起点。');
-    const read = (...args: string[]) => gitRead(value.projectRoot, ['--no-optional-locks', ...args]);
+    const root = worktree?.worktreeRoot ?? value.projectRoot;
+    const read = (...args: string[]) => gitRead(root, ['--no-optional-locks', ...args]);
+    if (worktree) {
+      const repo = await repositoryIdentity(root);
+      const index = await read('rev-parse', '--path-format=absolute', '--git-path', 'index').then(path => realpath(path));
+      if (repo.root !== root || repo.commonDir !== value.commonDir || worktree.commonDir !== repo.commonDir
+        || relative(worktree.indexPath, index) || await read('status', '--porcelain=v1', '--untracked-files=all'))
+        return fail('execution-contract-worktree-invalid', '工作项未在同一干净的独立工作树和索引中结算。');
+    }
     const [head, branch, staged, dirty] = await Promise.all([
       read('rev-parse', '--verify', 'HEAD'), read('symbolic-ref', '--short', 'HEAD'),
       read('diff', '--cached', '--name-only', '-z'), read('diff', '--name-only', '-z'),
     ]);
-    if (head !== tip || branch !== value.baseline.branch || staged || dirty) {
+    if (head !== tip || branch !== (worktree?.branch ?? value.baseline.branch) || staged || dirty) {
       return fail('workflow-implementation-head-drift', '实际 HEAD、任务分支、暂存区或已追踪文件已变化，请核对原任务。');
     }
     if (base && paths) {
@@ -1401,7 +1538,105 @@ export class DurableWorkflowService {
     return ok(true);
   }
 
+  #executionContractReviewPermit(value: StoredInstance, taskId: string, roleId: string, stage: 'A12a' | 'A12b',
+    path: string): DurableExecutionContractReviewPermit | undefined {
+    const review = executionContractProjection(this.#ledger, value);
+    const candidateOid = stage === 'A12a' ? value.baseline?.oid : value.graph?.proofs.implementationTip;
+    const action = stage === 'A12a' ? 'independent-standard' : 'independent-assessment';
+    if (value.status !== 'waiting' || value.engine !== 'healthy' || activeAction(value) !== action || roleId !== 'verifier'
+      || review?.state !== 'ready' || !review.review || !value.baseline || !candidateOid
+      || taskId !== graphTaskId(value.ref, roleId, value.stepId, value.attempt)
+      || !new RegExp('^docs/quality/' + value.graph?.flowId + '-' + (stage === 'A12a' ? 'criteria' : 'report') + '-v[1-9][0-9]*\\.md$').test(path)) return;
+    return { ref: value.ref, projectRoot: value.projectRoot, stepId: value.stepId, entry: value.entry, attempt: value.attempt,
+      roleId, taskId, stage, path, approvalDigest: review.review.digest, baselineOid: value.baseline.oid, candidateOid };
+  }
+
+  async executionContractReviewWritePermit(ref: DurableInstanceRef, task: DurableTaskBinding,
+    isCurrent: () => boolean): Promise<DurableResult<DurableExecutionContractReviewPermit>> {
+    const failPermit = () => fail('execution-contract-review-unavailable', '缺当前独立验收任务、角色文件或同一签发候选。');
+    const value = this.#find(ref);
+    const assigned = value?.graph?.tasks.find(row => sameTask(row.task, task) && !row.outcome && row.state === 'pending'
+      && row.stepId === value.stepId && row.attempt === value.attempt);
+    if (!value || !assigned?.reviewWritePath || (task.stage !== 'A12a' && task.stage !== 'A12b') || !this.#owns(value) || !isCurrent())
+      return failPermit();
+    const permit = this.#executionContractReviewPermit(value, task.taskId, task.roleId, task.stage, assigned.reviewWritePath);
+    if (!permit) return failPermit();
+    try {
+      const basis = await this.#verifyImplementationAuthority(value);
+      if (!basis.ok) return basis;
+      const head = await this.#verifyImplementationGit(value, permit.candidateOid);
+      if (!head.ok) return head;
+      const protection = await readGitProtectionFacts(value.projectRoot);
+      const linked = checkGitProtectionFactsCurrent(protection) ? undefined : await this.#executionContractPrimaryWorktrees(value, protection);
+      if (!linked && !checkGitProtectionFactsCurrent(protection)) return failPermit();
+      const live = this.#find(ref);
+      return isCurrent() && live && this.#owns(live) && equal(this.#executionContractReviewPermit(live, task.taskId, task.roleId, task.stage, permit.path), permit)
+        ? ok({ ...permit, ...(linked ? { managedWorktreeProtection: linked } : {}) }) : failPermit();
+    } catch { return failPermit(); }
+  }
+
+  async #executionContractPrimaryWorktrees(value: StoredInstance, protection: Awaited<ReturnType<typeof readGitProtectionFacts>>) {
+    const commonDir = value.commonDir;
+    if (value.definition.schema !== 2 || !value.definition.executionContract || !commonDir || protection.projectRoot !== value.projectRoot
+      || relative(join(value.projectRoot, '.git'), commonDir) || protection.coverage !== 'unknown'
+      || !equal(protection.reasons, ['Other worktree roots were found; shared execution coverage is unknown', 'Error: git-indirection-unsupported:worktrees'])) return;
+    const baselineKey = value.graph?.proofs['baseline'];
+    const baselineRow = baselineKey ? this.#ledger.fact(value.ref.instanceId, baselineKey) : undefined;
+    const baseline = baselineRow?.receipt.state === 'consumed' && baselineRow.fact.kind === 'capability-event' ? baselineRow.fact.event.input : undefined;
+    if (baseline?.kind !== 'execution-contract-baseline-verified' || !hashValid(baseline.configSha256)) return;
+    const repository = await repositoryIdentity(value.projectRoot);
+    if (repository.root !== value.projectRoot || repository.commonDir !== commonDir) return;
+    const worktrees = join(commonDir, 'worktrees');
+    const directories = [commonDir, worktrees];
+    const directoryIdentity = await Promise.all(directories.map(async directory => {
+      const info = await lstat(directory);
+      return info.isDirectory() && !info.isSymbolicLink() && !relative(directory, await realpath(directory))
+        ? [info.dev, info.ino, info.birthtimeMs] : undefined;
+    }));
+    if (directoryIdentity.some(identity => !identity)) return;
+    const unexpected = [join(value.projectRoot, '.gitmodules'), ...['commondir', 'config.worktree', 'objects/info/alternates',
+      'objects/info/http-alternates', 'info/grafts', 'shallow', 'refs/replace', 'modules'].map(path => join(commonDir, path))];
+    for (const path of unexpected) {
+      if (await lstat(path).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; })) return;
+    }
+    const entries = await readdir(worktrees, { withFileTypes: true });
+    const known = value.graph?.tasks.flatMap(task => task.contractWorktree ? [task.contractWorktree] : []) ?? [];
+    const protectedRoots = [commonDir];
+    for (const entry of entries) {
+      const here = join(worktrees, entry.name);
+      const binding = known.find(item => !relative(dirname(item.indexPath), here));
+      if (!entry.isDirectory() || !binding || binding.commonDir !== commonDir || relative(here, await realpath(here))) return;
+      const peer = await repositoryIdentity(binding.worktreeRoot);
+      if (peer.root !== binding.worktreeRoot || peer.commonDir !== commonDir) return;
+      protectedRoots.push(peer.root);
+    }
+    if (!equal(protectedRoots.sort(), protection.protectedGitRoots)) return;
+    const config = join(commonDir, 'config');
+    const configInfo = await lstat(config);
+    if (!configInfo.isFile() || configInfo.isSymbolicLink() || configInfo.nlink !== 1 || configInfo.size > 32 * 1024) return;
+    const configBytes = await readRevisionProjectFile(value.projectRoot, '.git/config', 32 * 1024).catch(() => undefined);
+    if (!configBytes || digest(configBytes) !== baseline.configSha256) return;
+    return { protectedGitRoots: protectedRoots, basisDigest: digest(stableJson([protection.basisDigest, directoryIdentity, baseline.configSha256])) };
+  }
+
   async #verifyImplementationAuthority(value: StoredInstance): Promise<DurableResult<true>> {
+    if (value.definition.schema === 2 && value.definition.executionContract) {
+      const execution = executionContractProjection(this.#ledger, value);
+      const proof = value.graph?.proofs['baseline'];
+      const row = proof && this.#ledger.fact(value.ref.instanceId, proof);
+      const baseline = row && row.receipt.state === 'consumed' && row.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
+      if (execution?.state !== 'ready' || execution.review?.digest !== (baseline?.kind === 'execution-contract-baseline-verified'
+        ? baseline.permit.approvalDigest : undefined) || baseline?.kind !== 'execution-contract-baseline-verified'
+        || !equal(value.baseline, { branch: baseline.permit.branch, oid: baseline.oid }))
+        return fail('workflow-implementation-basis-unavailable', '本次实施缺同一已签契约和已核验的实际基线。');
+      try {
+        for (const document of baseline.permit.documents) {
+          const bytes = await readRevisionProjectFile(value.projectRoot, document.path, MaxEvidenceBytes);
+          if (!bytes || digest(bytes) !== document.sha256) throw new Error(document.path);
+        }
+      } catch (error) { return fail('workflow-implementation-basis-drift', '已签约定的角色资料已变化：' + message(error)); }
+      return ok(true);
+    }
     const roles = await this.#verifyActivatedRoleDocuments(value);
     if (!roles.ok) return roles;
     const graph = value.graph!;
@@ -1422,7 +1657,10 @@ export class DurableWorkflowService {
 
   async #verifyImplementationEvent(value: StoredInstance, event: DurableCapabilityEvent): Promise<DurableResult<true>> {
     const input = event.input;
-    if ((blockedRoutingEnabled(value) || evidenceAuditConfiguration(value))
+    const executionContract = value.definition.schema === 2 && !!value.definition.executionContract;
+    if (executionContract && input.kind === 'implementation-dispatch' && !input.contractWorktree)
+      return fail('execution-contract-worktree-required', '实施派工需要当前获批工作项的实际隔离工作树。');
+    if ((blockedRoutingEnabled(value) || evidenceAuditConfiguration(value) || executionContract)
       && (input.kind === 'implementation-dispatch' || input.kind === 'task-closed' && input.outcome === 'accepted')) {
       const plan = currentVerificationPlan(this.#ledger, value);
       if (!plan) return fail('verification-standard-unavailable', '当前实施缺已签发能力标准。');
@@ -1442,11 +1680,11 @@ export class DurableWorkflowService {
         && record.state === 'succeeded' && equal(record.intent.task, input.task));
       const oid = effect?.result?.result?.oid;
       if (typeof oid !== 'string' && input.tipOid || oid !== undefined && (typeof oid !== 'string' || oid !== input.tipOid
-        || effect?.intent.expected?.head !== child.baseOid || effect.intent.expected.branch !== value.baseline?.branch)) {
+        || effect?.intent.expected?.head !== child.baseOid || effect.intent.expected.branch !== (child.contractWorktree?.branch ?? value.baseline?.branch))) {
         return fail('workflow-implementation-child-unverified', '任务提交未绑定本次已核验起点。');
       }
       const verified = await this.#verifyImplementationGit(value, typeof oid === 'string' ? oid : child.baseOid,
-        typeof oid === 'string' ? child.baseOid : undefined, child.modulePaths);
+        typeof oid === 'string' ? child.baseOid : undefined, child.modulePaths, child.contractWorktree);
       if (!verified.ok || typeof oid !== 'string') return verified;
       if (await gitRead(value.projectRoot, ['show', '-s', '--format=%P', oid]) !== child.baseOid)
         return fail('workflow-implementation-commit-chain', '子任务提交父链与已核验前序不匹配。');
@@ -1462,7 +1700,7 @@ export class DurableWorkflowService {
       if (!aggregate || !value.baseline) return fail('workflow-implementation-summary-incomplete', '仍缺少获批工作项的正式报告与提交。');
       const roles = await this.#verifyImplementationAuthority(value);
       if (!roles.ok) return roles;
-      return this.#verifyImplementationGit(value, aggregate.tipOid, value.baseline.oid, implementationItems(value).flatMap(item => item.paths));
+      return this.#verifyImplementationGit(value, aggregate.tipOid, value.baseline.oid, implementationItems(value, this.#ledger).flatMap(item => item.paths));
     }
     return ok(true);
   }
@@ -1556,9 +1794,11 @@ export class DurableWorkflowService {
     const invalid = () => fail('implementation-self-test-invalid', '模块自测须由当前获批工单在实际已提交候选上执行，正常退出并通过写入审计。');
     if (!value || !blockedRoutingEnabled(value) && !evidenceAuditConfiguration(value) || value.status !== 'waiting' || value.engine !== 'healthy'
       || activeAction(value) !== 'operations-implementation' || !isCurrent() || observation.roleId !== input.task.roleId
-      || relative(value.projectRoot, observation.cwd) || !implementationTestCommand(observation.argv)) return invalid();
+      || !implementationTestCommand(observation.argv)) return invalid();
     const child = implementationChildren(value).find(item => sameTask(item.task, input.task));
-    if (!child?.workOrder?.requirements.some(requirement => implementationTestMatches(requirement, observation.argv)) || child.report) return invalid();
+    const executionRoot = child?.contractWorktree?.worktreeRoot ?? value.projectRoot;
+    if (!child?.workOrder?.requirements.some(requirement => implementationTestMatches(requirement, observation.argv)) || child.report
+      || relative(executionRoot, observation.cwd)) return invalid();
     const disposition = a11DispositionProjection(this.#ledger, value);
     const retest = disposition?.retest && sameTask(disposition.childTask, child.task) ? disposition : undefined;
     if (retest && (retest.state !== 'resumed' || !retest.retest?.missingRequirements.some(req => implementationTestMatches(req, observation.argv))
@@ -1570,7 +1810,7 @@ export class DurableWorkflowService {
     if (typeof candidateOid !== 'string' || retest && (retest.candidateOid !== candidateOid || retest.commitEffectKey !== committed?.intent.key)) return invalid();
     try {
       const ensure = retest ? await this.#a11CleanCandidate(value, child, candidateOid)
-        : await this.#verifyImplementationGit(value, candidateOid, child.baseOid, child.modulePaths);
+        : await this.#verifyImplementationGit(value, candidateOid, child.baseOid, child.modulePaths, child.contractWorktree);
       if (retest && (!ensure.ok || (await this.#a11StandardObservation(value, retest.standard)).standardState !== 'verified'
         || !observation.writeAuditPassed || !validKey(observation.reviewedBy) || observation.outcome.exitCode !== 0
         || observation.outcome.signal || observation.outcome.timedOut || observation.outcome.error || observation.failure
@@ -1582,7 +1822,7 @@ export class DurableWorkflowService {
       if (!ensure.ok) return ensure;
       if (!implementationTransportMatches(observation, !!retest) || !observation.writeAuditPassed || !validKey(observation.reviewedBy) || observation.outcome.exitCode !== 0
         || observation.outcome.signal || observation.outcome.timedOut || observation.outcome.error) return invalid();
-      if (await gitRead(value.projectRoot, ['ls-files', '--others', '--exclude-standard', '-z', '--', ...child.workOrder.paths])) return invalid();
+      if (await gitRead(executionRoot, ['ls-files', '--others', '--exclude-standard', '-z', '--', ...child.workOrder.paths])) return invalid();
       if (observation.argv[1] === '--check') {
         const path = observation.argv[2]!.replaceAll('\\', '/').replace(/^\.\//, '');
         const repair = implementationPreparationRepair(this.#ledger, value);
@@ -1593,7 +1833,9 @@ export class DurableWorkflowService {
           || !await trackedFiles(value.projectRoot, candidateOid, [path])) return invalid();
       }
       if (observation.process && observation.argv[1] !== '--check') {
-        const checked = await verifyImplementationRetestInputs(value.projectRoot, candidateOid, child.workOrder.paths, observation.argv, child.workOrder.standard);
+        if (child.contractWorktree) await this.#capture(value, child.workOrder.standard);
+        const checked = await verifyImplementationRetestInputs(executionRoot, candidateOid, child.workOrder.paths, observation.argv,
+          child.contractWorktree ? undefined : child.workOrder.standard);
         if (!checked.ok) return checked;
       }
       if (!isCurrent()) return invalid();
@@ -2167,6 +2409,12 @@ export class DurableWorkflowService {
       if (!await this.#auditMaterialCurrent(value, audit.basis) || audit.missing.length
         || (audit.state !== 'ready' && audit.state !== 'audited')) throw new Error('audit not ready');
       for (const record of audit.records) await this.#verifyAuditRecord(value, audit.basis, record, audit.historicalCompletion === true);
+      if (audit.state === 'audited' && audit.acceptedMissingEvidence?.length) {
+        const auditor = value.graph?.tasks.find(row => audit.auditTask && sameTask(row.task, audit.auditTask));
+        const report = auditor?.report && runtimeReportFromEvidence(this.#ledger, value, auditor.report.evidence);
+        if (!report || report.origin !== 'submitted-report' || report.status !== 'completed' || !auditReportCovers(report, audit))
+          throw new Error('audit exception lineage changed');
+      }
       return ok(true);
     } catch { return fail('evidence-audit-lineage-drift', '当前候选、签发标准或已登记的实际原件无法复核。'); }
   }
@@ -2244,7 +2492,7 @@ export class DurableWorkflowService {
         ? (value.graph?.writeSets ?? []).filter(set => set.roleId !== input.task.roleId && value.graph?.tasks.some(task =>
           task.capability === 'operations-implementation' && task.task.stage === 'A11' && task.flowId === value.graph?.flowId
           && task.roleId === set.roleId && task.workItemId && task.outcome === 'accepted' && task.workOrder)).flatMap(set => set.paths)
-        : [...implementationItems(value).flatMap(item => item.paths), ...requirements.flatMap(row => row.paths ?? [])];
+        : [...implementationItems(value, this.#ledger).flatMap(item => item.paths), ...requirements.flatMap(row => row.paths ?? [])];
       if (!await this.#auditMaterialCurrent(value, audit.basis)
         || !(await verifyImplementationRetestInputs(value.projectRoot, audit.basis.candidateOid, modulePaths, observation.argv)).ok) return invalid();
       const bytes = Buffer.from(stableJson(observation), 'utf8');
@@ -2475,8 +2723,9 @@ export class DurableWorkflowService {
     const missing = missingAuditEvidence(audit.requirements, records);
     const previousScope = replaceableEvidenceScope(value, blockedRoutingProjection(this.#ledger, value), audit.basis, collector.evidenceWorkOrder?.parentTask);
     const actions = previousScope && missing.length ? await this.#evidenceBlockerActions(value, { ...audit, records, missing }) : undefined;
+    const limit = currentEvidenceRevisionLimit(this.#ledger, value, audit.basis);
     const scope = previousScope && actions ? newEvidenceAuditScope(value, previousScope.origin.task, audit.basis,
-      '已复核原取证回执，仍缺签发证据：' + [...new Set(missing.map(row => row.requirementId))].join('、') + '。', actions, input.key) : undefined;
+      '已复核原取证回执，仍缺签发证据：' + [...new Set(missing.map(row => row.requirementId))].join('、') + '。', actions, input.key, limit) : undefined;
     const replacement = previousScope ? { scopeKey: previousScope.evidenceAuditKey, ...(scope ? { scope } : {}) } : undefined;
     if (!await this.#auditMaterialCurrent(value, audit.basis).catch(() => false)) return invalid();
     return this.#submitAuditEvent(value, input.key, { kind: 'evidence-collection-revalidated', task: input.task, basis: input.basis,
@@ -2501,6 +2750,45 @@ export class DurableWorkflowService {
     } catch { return invalid(); }
   }
 
+  async acceptMissingEvidence(ref: DurableInstanceRef, input: DurableAcceptMissingEvidenceInput,
+    isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
+    const stale = () => fail('customer-missing-evidence-stale', '本人决定须对应当前候选、签发依据及未验证的具体条目。');
+    const value = this.#find(ref);
+    if (!value || !isCurrent() || input.provenance?.source !== 'customer' || !hashValid(input.digest) || !this.#owns(value)) return stale();
+    const key = 'customer-missing-evidence-accepted:' + input.digest;
+    if (!Array.isArray(input.rowIds) || !input.rowIds.length || !input.rowIds.every(hashValid)) return stale();
+    const canonical: DurableAcceptMissingEvidenceInput = { requestId: input.requestId, digest: input.digest, generation: input.generation,
+      scopeBinding: input.scopeBinding, rowIds: [...input.rowIds].sort(), provenance: { source: 'customer' } };
+    const replay = () => {
+      const stored = this.#ledger.fact(ref.instanceId, key);
+      const prior = stored?.fact.kind === 'capability-event' ? stored.fact.event.input : undefined;
+      if (prior?.kind === 'customer-missing-evidence-accepted') return stored && stored.receipt.state !== 'ignored' && equal(prior.decision, canonical)
+        ? ok(stored.receipt) : stale();
+    };
+    const previous = replay();
+    if (previous) return previous;
+    const audit = evidenceAuditProjection(this.#ledger, value);
+    const scope = blockedRoutingProjection(this.#ledger, value);
+    const rows = chosenMissingEvidenceRows(audit?.missingEvidenceDecision, canonical);
+    if (!audit || !scope || !rows) return stale();
+    try {
+      if (!await this.#auditMaterialCurrent(value, audit.basis)) return stale();
+      for (const record of audit.records) await this.#verifyAuditRecord(value, audit.basis, record);
+      const missing = missingEvidenceAfterChoice(audit, rows);
+      const selected = rows.map(row => ({ ...row, decisionKey: key }));
+      const actions = missing.length ? await this.#evidenceBlockerActions(value, { ...audit, missing,
+        acceptedMissingEvidence: [...audit.acceptedMissingEvidence ?? [], ...selected] }) : undefined;
+      const replacement = actions ? newEvidenceAuditScope(value, scope.origin.task, audit.basis,
+        '本人已选择接受部分未验证项。仍待处理：' + [...new Set(missing.map(row => row.requirementId))].join('、') + '。',
+        actions, undefined, currentEvidenceRevisionLimit(this.#ledger, value, audit.basis), key) : undefined;
+      if (!await this.#auditMaterialCurrent(value, audit.basis)) return stale();
+      const admitted = await this.#submitAuditEvent(value, key, { kind: 'customer-missing-evidence-accepted', basis: audit.basis, task: scope.origin.task,
+        entry: value.entry, executionId: engineExecutionId(value), decision: canonical, rows, acceptedAt: new Date().toISOString(),
+        ...(replacement ? { replacement } : {}) }, isCurrent);
+      return admitted.ok || !isCurrent() ? admitted : replay() ?? admitted;
+    } catch { return stale(); }
+  }
+
   async recordEvidenceBlocker(ref: DurableInstanceRef, input: DurableEvidenceBlockerInput,
     isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
     const value = this.#find(ref);
@@ -2514,7 +2802,9 @@ export class DurableWorkflowService {
       return fail('evidence-audit-blocker-stale', '缺当前运营任务或已核实的取证缺项。');
     const reason = audit.missing.map(item => item.requirementId + ' ' + item.reason).join(' ').slice(0, 700);
     const actions = await this.#evidenceBlockerActions(value, audit);
-    const scope = newEvidenceAuditScope(value, input.parentTask, audit.basis, reason, actions);
+    const limit = currentEvidenceRevisionLimit(this.#ledger, value, audit.basis);
+    const scope = newEvidenceAuditScope(value, input.parentTask, audit.basis,
+      limit ? '修订额度仍已用尽（16 次）。' + reason : reason, actions, undefined, limit);
     return this.#submitAuditEvent(value, 'evidence-audit-blocked:' + scope.evidenceAuditKey,
       { kind: 'evidence-audit-blocked', basis: audit.basis, task: audit.collector ?? input.parentTask, missing: audit.missing, scope },
       isCurrent, { task: input.parentTask, originId: input.originId });
@@ -2524,7 +2814,7 @@ export class DurableWorkflowService {
     missing: readonly DurableEvidenceAuditProjection['missing'][number][]): Promise<DurableAcceptancePreparationRework | undefined> {
     const aggregate = implementationAggregate(this.#ledger, value);
     if (!aggregate || aggregate.tipOid !== audit.basis.candidateOid) return;
-    const items = implementationItems(value);
+    const items = implementationItems(value, this.#ledger);
     const plan = currentVerificationPlan(this.#ledger, value);
     if (!plan) return;
     const facts = this.listCapabilityEvents(value.ref).filter(row => row.receipt.state !== 'ignored');
@@ -2532,10 +2822,11 @@ export class DurableWorkflowService {
       ? [event.input.requestId] : []));
     const attempted = new Set(facts.flatMap(({ event }) => {
       const scope = event.input.kind === 'evidence-audit-blocked' ? event.input.scope
+        : event.input.kind === 'evidence-revision-limit-exhausted' ? event.input.scope
         : event.input.kind === 'evidence-collection-revalidated' ? event.input.replacement?.scope : undefined;
       return scope && resumed.has(scope.binding.requestId) ? scope.evidenceRework?.paths ?? [] : [];
     }));
-    for (const requirement of audit.requirements.filter(item => item.source === 'candidate-file'
+    for (const requirement of unverifiedRequirements(audit).map(row => row.requirement).filter(item => item.source === 'candidate-file'
       && missing.some(gap => gap.requirementId === item.id))) {
       for (const path of requirement.paths ?? []) {
         if (!safePath(path) || attempted.has(path)) continue;
@@ -2568,8 +2859,9 @@ export class DurableWorkflowService {
   }
 
   async #evidenceBlockerActions(value: StoredInstance, audit: DurableEvidenceAuditProjection): Promise<Pick<DurableBlockedRoutingProjection, 'evidenceRoute' | 'evidenceCompromise' | 'evidenceRework'>> {
+    const limit = currentEvidenceRevisionLimit(this.#ledger, value, audit.basis);
     const review = activeAssessmentRetry(this.#ledger, value);
-    if (review?.kind === 'scope' && review.scopeRevision && sameAuditBasis(review.basis, audit.basis)) {
+    if (!limit && review?.kind === 'scope' && review.scopeRevision && sameAuditBasis(review.basis, audit.basis)) {
       const revision = await this.#assessmentScopeRevision(value, audit, review.scopeRevision.requirementIds);
       return equal(revision, review.scopeRevision) ? { evidenceCompromise: review.scopeRevision } : {};
     }
@@ -2583,6 +2875,7 @@ export class DurableWorkflowService {
     const operations = activeAction(value) === 'operations-implementation';
     const scopes = currentFacts.flatMap(({ event }) => {
       const scope = event.kind === 'evidence-audit-blocked' ? event.scope
+        : event.kind === 'evidence-revision-limit-exhausted' ? event.scope
         : event.kind === 'evidence-collection-revalidated' ? event.replacement?.scope : undefined;
       return scope && 'basis' in event && sameAuditBasis(event.basis, audit.basis)
         && currentFacts.some(row => row.event.kind === 'blocked-scope-resumed' && row.event.evidenceAction === 'route'
@@ -2595,7 +2888,7 @@ export class DurableWorkflowService {
       if (!await this.#auditMaterialCurrent(value, audit.basis)) return {};
       const recorded = runtimeReportFromEvidence(this.#ledger, value, collector.report.evidence);
       if (!recorded || typeof recorded.at !== 'string') return {};
-      for (const requirement of audit.requirements.filter(item => missing.has(item.id))) {
+      for (const requirement of unverifiedRequirements(audit).map(row => row.requirement).filter(item => missing.has(item.id))) {
         const proposed: DurableEvidenceCollectionArtifact[] = requirement.source === 'candidate-file' ? (requirement.paths ?? []).map(path => ({
           requirementId: requirement.id, path, source: 'candidate-file',
         })) : requirement.source === 'task-command' ? this.#implementationAuditReceipts(value, audit)
@@ -2612,12 +2905,13 @@ export class DurableWorkflowService {
         }
       }
       const unique = [...new Map(artifacts.map(artifact => [stableJson(artifact), artifact])).values()];
-      const unresolved = missingAuditEvidence(audit.requirements, [...audit.records, ...verified]);
+      const unresolved = missingEvidenceAfterChoice({ ...audit, records: [...audit.records, ...verified] }, []);
       const evidenceRoute = unique.length && (operations || !unresolved.length)
         && !scopes.some(scope => equal(scope.evidenceRoute?.artifacts, unique))
         ? { roleId: audit.collectorRoleId, artifacts: unique, fromGeneration: audit.basis.generation } : undefined;
       const evidenceRework = operations ? await this.#evidenceFileRework(value, audit, unresolved).catch(() => undefined) : undefined;
       const available = { ...(evidenceRoute ? { evidenceRoute } : {}), ...(evidenceRework ? { evidenceRework } : {}) };
+      if (limit) return available;
       const standardOwner = value.graph?.flowId
         ? documentRevisionOwner(audit.basis.standard.path, value.graph.flowId, value.graph.expectedRoles ?? []) : undefined;
       const standard = value.graph?.tasks.find(task => task.outcome === 'accepted' && task.task.stage === 'A12a' && task.roleId === 'verifier'
@@ -2635,7 +2929,7 @@ export class DurableWorkflowService {
           || !sameTask(signed.input.task, standard.task) || !signed.input.documents?.some(ref =>
             equal(effectiveRevisionEvidence(value, ref), audit.basis.standard))) return available;
         const paths = new Set<string>();
-        const production = implementationItems(value);
+        const production = implementationItems(value, this.#ledger);
         const reasons = reviewItems.map(item => {
           const signedPaths = new Set(audit.requirements.filter(requirement => requirement.id === item.requirementId
             && requirement.source === 'candidate-file').flatMap(requirement => requirement.paths ?? []));
@@ -2668,6 +2962,7 @@ export class DurableWorkflowService {
 
   async #assessmentScopeRevision(value: StoredInstance, audit: DurableEvidenceAuditProjection,
     requirementIds: readonly string[]): Promise<DurableAssessmentDisposition['scopeRevision']> {
+    if (value.definition.schema === 2 && value.definition.executionContract) return;
     const targets = requirementIds.map(id => audit.requirements.filter(row => row.id === id).flatMap(row => row.paths ?? []));
     if (!requirementIds.length || targets.some(paths => !paths.length) || !value.graph?.flowId
       || documentRevisionOwner(audit.basis.standard.path, value.graph.flowId, value.graph.expectedRoles ?? [])?.kind !== 'criteria') return;
@@ -2688,9 +2983,49 @@ export class DurableWorkflowService {
     if (!value) return fail('workflow-not-found', '证据核验缺当前实例。');
     const current = evidenceAuditProjection(this.#ledger, value);
     const action = activeAction(value);
+    if (current?.state === 'collecting' && !current.collector && value.definition.schema === 2 && value.definition.executionContract
+      && !executionContractHasCollector(this.#ledger, value) && value.graph?.flowId && value.engine === 'healthy' && this.#owns(value)) {
+      const key = executionContractEvidenceKey(current.basis);
+      if (this.#ledger.fact(ref.instanceId, key)) return ok(current);
+      try {
+        if (!await this.#auditMaterialCurrent(value, current.basis)) return ok(current);
+        const records = new Map<string, DurableEvidenceAuditRecord>();
+        const at = new Date().toISOString();
+        for (const requirement of current.requirements) {
+          if (requirement.source === 'candidate-commit') {
+            const sourceId = current.basis.candidateOid;
+            const id = digest(stableJson([current.basis, requirement.id, sourceId]));
+            records.set(id, { id, requirementId: requirement.id, source: 'candidate-commit', sourceId, observedAt: at, outcome: 'recorded' });
+          } else if (requirement.source === 'candidate-file') {
+            for (const path of requirement.paths ?? []) {
+              try {
+                const result = await this.#recordAuditArtifact(value, current, { requirementId: requirement.id, source: 'candidate-file', path }, at);
+                if (result) records.set(result.id, result);
+              } catch { /* A missing or changed candidate file remains an unmet signed requirement. */ }
+            }
+          }
+        }
+        const sameCandidate = () => {
+          const live = this.#find(ref);
+          return !!live && this.#owns(live) && live.entry === value.entry && live.engine === 'healthy'
+            && equal(evidenceAuditProjection(this.#ledger, live)?.basis, current.basis);
+        };
+        const registered = await this.#recordExecutionContract(value, key, { kind: 'execution-contract-evidence-recorded',
+          basis: current.basis, records: [...records.values()] }, sameCandidate,
+        { roleId: 'host', originId: ref.instanceId, parentTaskId: ref.instanceId });
+        return registered.ok ? ok(evidenceAuditProjection(this.#ledger, this.#find(ref)!)) : registered;
+      } catch (error) { return fail('execution-contract-evidence-stale', message(error)); }
+    }
     if (current?.state === 'blocked' && !current.legacy) {
       const scope = blockedRoutingProjection(this.#ledger, value);
-      if (!scope?.evidenceAuditKey || scope.evidenceReverificationKey || scope.decision && scope.decision.option !== 'wait') return ok(current);
+      if (pendingMissingEvidenceDecision(this.#ledger, value, scope)) return ok(current);
+      const revisionLimit = revisionLimitContext(this.#ledger, value, current, scope);
+      if (revisionLimit) {
+        await this.#prepareRevisionLimit(value, current, revisionLimit);
+        const live = this.#find(ref);
+        return ok(live ? evidenceAuditProjection(this.#ledger, live) : current);
+      }
+      if (!scope?.evidenceAuditKey || scope.evidenceReverificationKey || scope.revisionLimitExhausted || scope.decision && scope.decision.option !== 'wait') return ok(current);
       const actions = await this.#evidenceBlockerActions(value, current);
       if (equal(actions.evidenceRoute, scope.evidenceRoute) && equal(actions.evidenceCompromise, scope.evidenceCompromise)
         && equal(actions.evidenceRework, scope.evidenceRework)) return ok(current);
@@ -2756,6 +3091,42 @@ export class DurableWorkflowService {
       { kind: 'evidence-audit-blocked', basis, task, scope, missing, legacy: true }, () => true);
     const live = this.#find(ref);
     return stored.ok && live ? ok(evidenceAuditProjection(this.#ledger, live)) : stored.ok ? ok(undefined) : stored;
+  }
+
+  async #prepareRevisionLimit(value: StoredInstance, audit: DurableEvidenceAuditProjection, context: NonNullable<ReturnType<typeof revisionLimitContext>>): Promise<void> {
+    const id = value.ref.instanceId;
+    if (this.#ledger.fact(id, context.key)) return;
+    const { proof } = context;
+    if (!(RUNTIME_KINDS as readonly string[]).includes(proof.runtime)) return;
+    try {
+      const role = createRuntimeSessionStore({ projectRoot: value.projectRoot, roleId: proof.task.roleId, runtime: proof.runtime as RuntimeKind });
+      const [{ reports }, replay] = await Promise.all([role.readReports!(), role.readReplay()]);
+      const exact = (row: NonNullable<typeof replay[number]['event']>) => row.roleId === proof.task.roleId && row.runtime === proof.runtime && row.turnId === proof.turnId;
+      const settled = replay.findLastIndex(row => row.event?.kind === 'settled' && exact(row.event));
+      if (settled === -1) return;
+      const report = reports.find(row => row.origin === 'submitted-report' && row.status === 'blocked' && row.taskId === proof.task.taskId
+        && row.source.roleId === proof.task.roleId && row.source.runtime === proof.runtime && row.source.turnId === proof.turnId);
+      if (!report || !await this.#auditMaterialCurrent(value, audit.basis)) return;
+      const refused = this.#ledger.fact(id, context.refusedKey);
+      const source = refused?.receipt.state !== 'ignored' && refused?.fact.kind === 'capability-event'
+        && refused.fact.event.input.kind === 'document-revision-limit-refused' ? 'request-limit' : 'historical-limit';
+      if (source === 'historical-limit' && !replay.slice(0, settled).some(row => {
+        const event = row.event;
+        if (event?.kind !== 'denied' || !exact(event)) return false;
+        const detail = event.detail as { phase?: string; toolName?: string; ok?: boolean; display?: { resultText?: { text?: string } } } | undefined;
+        return detail?.phase === 'result' && detail.toolName === 'request_document_revision' && detail.ok === false
+          && detail.display?.resultText?.text === 'request_document_revision：document-revision-limit · 工作流修订次数已达到限制。';
+      })) return;
+      const info = { key: context.key, previousRequestId: proof.previous.requestId, limit: 16 as const };
+      const actions = await this.#evidenceBlockerActions(value, audit);
+      const reason = '本次 A11 修订额度已用尽（16 次）。仍缺签发证据：' + [...new Set(audit.missing.map(row => row.requirementId))].join('、') + '。';
+      const next = newEvidenceAuditScope(value, proof.task, proof.basis, reason, actions, undefined, info);
+      const bytes = Buffer.from(stableJson({ report }));
+      const sha256 = digest(bytes);
+      const evidence = { path: 'ans-evidence/' + sha256, sha256 };
+      await this.#submitAuditEvent(value, context.key, { kind: 'evidence-revision-limit-exhausted', ...proof, report: evidence,
+        scope: next, missing: audit.missing, source, ...(context.replaces ? { replaces: context.replaces } : {}) }, () => true, undefined, { ref: evidence, bytes });
+    } catch { /* The original blocker remains current if the role or signed material cannot be verified. */ }
   }
 
   async #acceptancePreparationMaterials(value: StoredInstance,
@@ -2830,7 +3201,7 @@ export class DurableWorkflowService {
     const prior = value.graph?.tasks.findLast(task => task.capability === 'operations-implementation' && task.state === 'accepted'
       && task.aggregate?.tipOid === candidate);
     if (!prior?.aggregate || !value.implementation) return;
-    const items = implementationItems(value);
+    const items = implementationItems(value, this.#ledger);
     const slot = (path: string, scope: readonly string[]) => scope.some(root => path === root || root.endsWith('/') && path.startsWith(root));
     const owners = paths.map(path => items.filter(item => slot(path, item.paths)));
     const item = owners[0]?.[0];
@@ -2849,7 +3220,7 @@ export class DurableWorkflowService {
     const effects = this.#ledger.effects(value.ref.instanceId);
     const commit = effects.find(effect => effect.intent.kind === 'task-commit' && effect.state === 'succeeded'
       && sameTask(effect.intent.task, child.task) && effect.result?.result?.oid === child.commitOid
-      && effect.intent.expected?.branch === branch && effect.intent.expected.head === child.baseOid);
+      && effect.intent.expected?.branch === (child.contractWorktree?.branch ?? branch) && effect.intent.expected.head === child.baseOid);
     if (!commit) return;
     const writeEffectKeys: string[] = [];
     for (const path of paths) {
@@ -3089,7 +3460,7 @@ export class DurableWorkflowService {
       const approved = currentProposalDecision(this.#ledger, value);
       if (approved && !this.#reviewMatchesProposal(bytes.bytes.toString('utf8'), approved)) return invalid();
       const planned = readVerificationPlan(input.document, bytes.bytes, task.flowId, task.verificationCapabilities,
-        implementationItems(value).filter(item => item.roleId !== task.roleId), false, 'issue');
+        implementationItems(value, this.#ledger).filter(item => item.roleId !== task.roleId), false, 'issue');
       const missing = planned.ok && unavailableVerification(planned.value);
       if (!missing || missing.capability !== input.capability) return invalid();
       const reason = '当前标准要求 ' + missing.capability + '，实际应用能力不可用。' + (missing.reason ?? '');
@@ -3170,8 +3541,12 @@ export class DurableWorkflowService {
       || !scope.candidateOid || scope.binding.requestId !== decision.requestId) return fail('workflow-blocked-scope-stale', '决定未匹配当前阻塞卡。');
     if (scope.evidenceAuditKey) {
       if (!scope.options.some(option => option.id === decision.option)) return fail('workflow-blocked-scope-stale', '冻结节点没有本决定的现行出口。');
+      if (scope.revisionLimitExhausted && decision.option === 'stop' && decision.provenance.source !== 'customer')
+        return fail('workflow-blocked-scope-stale', '当前实例须由本人决定停止。');
       const audit = evidenceAuditProjection(this.#ledger, value);
       if (!audit || scope.binding.generation !== audit.basis.generation) return fail('workflow-blocked-scope-stale', '已换代的证据卡无法结算。');
+      if (scope.revisionLimitExhausted && decision.option === 'stop' && !await this.#auditMaterialCurrent(value, audit.basis).catch(() => false))
+        return fail('workflow-blocked-scope-stale', '候选或签发依据已变化，请重新核对当前处置。');
       if (decision.option === 'route' || decision.option === 'compromise' || decision.option === 'rework') {
         const available = await this.#evidenceBlockerActions(value, audit);
         const expected = decision.option === 'route' ? scope.evidenceRoute : decision.option === 'rework' ? scope.evidenceRework : scope.evidenceCompromise;
@@ -3305,6 +3680,546 @@ export class DurableWorkflowService {
     return this.#submitCapability(ref, event, isCurrent);
   }
 
+  async submitExecutionContract(ref: DurableInstanceRef, input: { task: DurableTaskBinding; originId: string; contract: unknown },
+    context: ExecutionContractValidationContext, isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
+    const ledger = this.#ledger;
+    const value = this.#find(ref);
+    const stale = () => fail('execution-contract-source-invalid', '执行契约须由当前应用实际派发的 Planner 回合提交。');
+    const requirement = value && readExecutionContractRequirement(value.metadata);
+    const flowId = value?.graph?.flowId;
+    if (!value || !requirement || !flowId || !isCurrent() || !this.#owns(value)) return stale();
+    const referral = executionContractProjection(ledger, value)?.referral;
+    if (value.graph?.proofs['execution-contract-referral'] && !referral) return stale();
+    const key = 'execution-contract-submitted:' + input.task.taskId;
+    const existing = ledger.fact(ref.instanceId, key);
+    if (!existing && !executionContractPlannerTurn(ledger, value, input.task, input.originId)) return stale();
+    const source = { roleId: 'chief', originId: input.originId, parentTaskId: ref.instanceId };
+    const reject = async (code: string, field: string, message: string) => {
+      if (!existing) {
+        let artifact: Evidence | undefined;
+        if (code === 'shape') {
+          try {
+            const raw = JSON.stringify(input.contract);
+            if (raw && Buffer.byteLength(raw) <= 48 * 1024) {
+              const bytes = Buffer.from(raw);
+              const sha256 = digest(bytes);
+              artifact = { ref: { path: 'ans-evidence/' + sha256, sha256 }, bytes };
+            }
+          } catch { /* An unserializable draft cannot be retried automatically. */ }
+        }
+        const rejectionKey = executionContractAuthorRejectionKey(input.task, !!artifact);
+        if (!ledger.fact(ref.instanceId, rejectionKey)) await this.#recordExecutionContract(value, rejectionKey,
+          { kind: 'execution-contract-author-rejected', task: input.task,
+            diagnostic: { field, message, ...(artifact ? { draft: artifact.ref } : {}) } }, isCurrent, source, artifact);
+      }
+      return { ok: false as const, code: 'execution-contract-' + code, message, path: field };
+    };
+    if (!verificationCapabilitiesValid(context.capabilities, true) || context.capabilities.stage !== 'A12a')
+      return reject('availability', 'acceptance', '当前应用的取证能力快照未通过核验。');
+    const parsed = parseExecutionContract(input.contract, { ...context, evidenceWriteRoot: 'docs/verification/' + flowId + '/' });
+    if (!parsed.ok) {
+      const issue = parsed.issues[0]!;
+      return reject(issue.code, issue.field, issue.message);
+    }
+    if (referral?.previousContractSha256 === parsed.sha256)
+      return reject('conflict', 'contract', '请根据已核验的范围问题提出实际不同的新版本。');
+    if (existing?.fact.kind === 'capability-event') {
+      const prior = existing.fact.event;
+      return prior.input.kind === 'execution-contract-submitted' && prior.source.originId === input.originId
+        && sameTask(prior.input.task, input.task) && prior.input.contractSha256 === parsed.sha256
+        && equal(prior.input.capabilities, context.capabilities) ? ok(existing.receipt) : stale();
+    }
+    const bytes = Buffer.from(stableJson(parsed.contract));
+    if (bytes.length > MaxEvidenceBytes) return reject('shape', 'contract', '执行契约原件超出应用存档容量。');
+    const artifact = { path: 'ans-evidence/' + parsed.sha256, sha256: parsed.sha256 };
+    return this.#recordExecutionContract(value, key, {
+      kind: 'execution-contract-submitted', task: input.task, contract: parsed.contract, contractSha256: parsed.sha256,
+      artifact, inputDigest: requirement.digest, capabilities: structuredClone(context.capabilities),
+    }, isCurrent, source, { ref: artifact, bytes });
+  }
+
+  async settleExecutionContractAuthor(ref: DurableInstanceRef, input: { task: DurableTaskBinding; turnId: string },
+    isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt | undefined>> {
+    const ledger = this.#ledger;
+    const { task, turnId } = input;
+    const current = () => {
+      const live = this.#find(ref);
+      return isCurrent() && !!live && this.#owns(live) && executionContractPlannerTurn(ledger, live, task, turnId);
+    };
+    const value = this.#find(ref);
+    if (!value || !isCurrent() || !this.#owns(value)) return ok(undefined);
+    const key = 'execution-contract-author-ended:' + task.taskId;
+    const prior = ledger.fact(ref.instanceId, key);
+    if (prior?.fact.kind === 'capability-event' && prior.fact.event.input.kind === 'execution-contract-author-ended'
+      && prior.fact.event.input.turnId === turnId && sameTask(prior.fact.event.input.task, task)) return ok(prior.receipt);
+    const rejected = executionContractAuthorRejection(ledger, value, task, turnId);
+    const runtime = value.metadata.runtime as RuntimeKind;
+    if (!rejected || !current() || !RUNTIME_KINDS.includes(runtime)) return ok(undefined);
+    try {
+      const session = createRuntimeSessionStore({ projectRoot: value.projectRoot, roleId: 'chief', runtime });
+      const { reports } = await session.readReports!();
+      const report = reports.find(item => item.taskId === task.taskId && item.source.roleId === 'chief'
+        && item.source.runtime === runtime && item.source.turnId === turnId);
+      if (!report || report.origin !== 'terminal-fallback' || report.status === 'completed' || !current()) return ok(undefined);
+      const bytes = Buffer.from(stableJson({ report }));
+      const sha256 = digest(bytes);
+      const artifact = { path: 'ans-evidence/' + sha256, sha256 };
+      return this.#recordExecutionContract(value, key, { kind: 'execution-contract-author-ended', task, turnId,
+        rejectionKey: rejected.key, report: artifact }, current, { roleId: 'host', originId: turnId, parentTaskId: ref.instanceId },
+      { ref: artifact, bytes });
+    } catch (error) { return fail('execution-contract-author-report-unreadable', message(error)); }
+  }
+
+  decideExecutionContract(ref: DurableInstanceRef, input: DurableExecutionContractDecisionInput,
+    isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
+    const value = this.#find(ref);
+    const stale = () => fail('execution-contract-review-stale', '决定须对应当期真实客户窗口和同一个执行契约批准对象。');
+    if (!value || !isCurrent() || !input.provenance || !decisionProvenanceMatches(input.authority, input.provenance, input))
+      return Promise.resolve(stale());
+    const { requestId, digest: sha256, generation, decision, authority, provenance, feedback } = input;
+    const event = { kind: 'execution-contract-decided' as const, requestId, digest: sha256, generation, decision, authority,
+      provenance, ...(feedback === undefined ? {} : { feedback }) };
+    const key = 'execution-contract-decided:' + requestId;
+    const previous = this.#ledger.fact(ref.instanceId, key);
+    if (previous?.fact.kind === 'capability-event') return Promise.resolve(equal(previous.fact.event.input, event) ? ok(previous.receipt) : stale());
+    if (!value.graph?.flowId || !this.#owns(value) || value.engine !== 'healthy') return Promise.resolve(stale());
+    return this.#recordExecutionContract(value, key, event, isCurrent, { roleId: 'host', originId: requestId, parentTaskId: ref.instanceId });
+  }
+
+  #recordExecutionContract(value: StoredInstance, key: string, input: DurableCapabilityEvent['input'], isCurrent: () => boolean,
+    source: DurableCapabilityEvent['source'], evidence?: Evidence): Promise<DurableResult<DurableFactReceipt>> {
+    return this.#submitCapability(value.ref, { stepId: value.stepId, attempt: value.attempt, flowId: value.graph!.flowId!, key, input, source },
+      isCurrent, false, false, evidence, true);
+  }
+
+  async provisionExecutionContractRoles(ref: DurableInstanceRef, isCurrent: () => boolean): Promise<DurableResult<DurableProjection>> {
+    const ledger = this.#ledger;
+    const value = this.#find(ref);
+    const projection = value && executionContractProjection(ledger, value);
+    const review = projection?.review;
+    const approvalKey = value?.graph?.proofs['execution-contract-approved'];
+    const stale = () => fail('execution-contract-provision-stale', '角色准备须属于同一项目已签发的有效契约。');
+    if (!value || !review || !approvalKey || !isCurrent() || !this.#owns(value)) return stale();
+    const id = ref.instanceId;
+    if (projection.state === 'ready' || this.#provisioningExecutionContracts.has(id)) return ok(project(ledger, value));
+    if (projection.state !== 'provisioning' || value.engine !== 'healthy') return stale();
+    const current = () => {
+      const live = this.#find(ref);
+      return isCurrent() && !!live && this.#owns(live) && live.entry === value.entry && live.status === 'waiting' && live.engine === 'healthy'
+        && activeAction(live) === 'provision-execution-contract-roles' && live.graph?.proofs['execution-contract-approved'] === approvalKey;
+    };
+    const event = (input: Extract<DurableCapabilityEvent['input'], { kind: 'execution-contract-roles-prepared' | 'execution-contract-roles-blocked' }>) =>
+      this.#recordExecutionContract(value, input.kind + ':' + digest(approvalKey), input, current,
+        { roleId: 'host', originId: id, parentTaskId: id });
+    const finish = () => ok(project(ledger, this.#find(ref)!));
+    const read = async (path: string) => readRevisionProjectFile(value.projectRoot, path, MaxEvidenceBytes).catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return undefined;
+    });
+    if (['execution-contract-roles-blocked', 'execution-contract-roles-prepared'].some(kind =>
+      ledger.fact(id, kind + ':' + digest(approvalKey))?.receipt.state === 'pending')) return finish();
+    this.#provisioningExecutionContracts.add(id);
+    try {
+      for (const document of review.generated.roles.flatMap(role => role.documents)) {
+        try {
+          const existing = await read(document.path);
+          if (!existing || digest(existing) === document.sha256) continue;
+        } catch {
+          // The protected reader refuses role paths with ambiguous identity or ownership.
+        }
+        const blocked = await event({ kind: 'execution-contract-roles-blocked', approvalKey,
+          reason: '既有角色资料与当前签发模板冲突或无法核验：' + document.path + '。请核对现有文件与契约。' });
+        return blocked.ok ? finish() : blocked;
+      }
+      const roles: DurableExecutionContractPreparedRole[] = [];
+      for (const role of review.generated.roles) {
+        const documents = role.documents.map(({ path, sha256 }) => ({ path, sha256 }));
+        const key = executionContractRoleEffectKey(approvalKey, role.roleId);
+        const intent: DurableEffectIntent = { kind: 'role-activation', key, stepId: value.stepId, attempt: value.attempt,
+          requestId: review.requestId, snapshotDigest: review.digest,
+          expected: { approvalKey, roleId: role.roleId, documents: documents.map(doc => doc.sha256) } };
+        const claim = ledger.transaction(() => current() ? takeEffect(ledger, this.#find(ref)!, intent) : stale());
+        if (!claim.ok) return claim;
+        try {
+          if (!current()) return stale();
+          await ensureManagedDirectory(value.projectRoot, ['角色卡', role.roleId]);
+          for (const document of role.documents) {
+            if (!current()) return stale();
+            const existing = await read(document.path);
+            if (existing && digest(existing) !== document.sha256) throw new Error('角色文件已变化：' + document.path);
+            if (!existing && claim.value.state !== 'succeeded') {
+              await publishRevisionProjectFile(value.projectRoot, document.path, Buffer.from(document.content), !claim.value.execute);
+            }
+            const actual = await read(document.path);
+            if (!actual || digest(actual) !== document.sha256) throw new Error('角色文件读回与签发摘要不一致：' + document.path);
+          }
+          if (!current()) return stale();
+          if (claim.value.state !== 'succeeded') {
+            const saved = ledger.transaction(() => current() ? settleEffect(ledger, this.#find(ref)!, {
+              key, token: claim.value.token, outcome: 'succeeded', evidence: '应用逐字读回同一批准的角色三件套。',
+              result: { approvalKey, roleId: role.roleId, documents: documents.map(doc => doc.sha256) },
+            }) : stale());
+            if (!saved.ok) return saved;
+          }
+        } catch (error) {
+          if (claim.value.state === 'claimed' && current()) ledger.transaction(() => settleEffect(ledger, this.#find(ref)!, {
+            key, token: claim.value.token, outcome: 'unknown', evidence: '应用角色准备待按原签发摘要核对。',
+          }));
+          return fail('execution-contract-provision-unresolved', message(error));
+        }
+        roles.push({ roleId: role.roleId, effectKey: key, documents });
+      }
+      const complete = await event({ kind: 'execution-contract-roles-prepared', approvalKey, roles });
+      return complete.ok ? finish() : complete;
+    } finally { this.#provisioningExecutionContracts.delete(id); }
+  }
+
+  async executionContractBaselinePermit(ref: DurableInstanceRef, isCurrent: () => boolean): Promise<DurableResult<DurableExecutionContractBaselinePermit>> {
+    const stale = () => fail('execution-contract-baseline-stale', 'Git 基线缺实际项目所有权、当前签发或已读回角色资料。');
+    const value = this.#find(ref);
+    const permit = value && executionContractBaselinePlan(this.#ledger, value);
+    if (!value || !permit || !isCurrent() || !this.#owns(value)) return stale();
+    try {
+      const workspace = await workspaceIdentity(value.projectRoot);
+      if (workspace.root !== value.projectRoot || workspace.projectId !== ref.projectId) return stale();
+      for (const document of permit.documents) {
+        const bytes = await readRevisionProjectFile(value.projectRoot, document.path, MaxEvidenceBytes);
+        if (!bytes || digest(bytes) !== document.sha256)
+          return fail('execution-contract-role-drift', '已准备的角色文件已变化：' + document.path);
+      }
+    } catch (error) { return fail('execution-contract-role-drift', message(error)); }
+    const live = this.#find(ref);
+    return isCurrent() && live && this.#owns(live) && equal(permit, executionContractBaselinePlan(this.#ledger, live)) ? ok(permit) : stale();
+  }
+
+  async claimExecutionContractBaseline(ref: DurableInstanceRef, input: { permit: DurableExecutionContractBaselinePermit;
+    repositoryBefore: 'absent' | 'existing'; mainBefore: string }, isCurrent: () => boolean): Promise<DurableResult<DurableEffectClaim>> {
+    const verified = await this.executionContractBaselinePermit(ref, isCurrent);
+    if (!verified.ok) return verified;
+    const stale = () => fail('execution-contract-baseline-stale', '基线认领与当前实际仓库起点或签发不匹配。');
+    const { permit, repositoryBefore, mainBefore } = input;
+    if (!equal(verified.value, permit) || !['absent', 'existing'].includes(repositoryBefore)
+      || (repositoryBefore === 'absent' ? mainBefore !== '' : mainBefore !== '' && !oidValid(mainBefore))) return stale();
+    const ledger = this.#ledger;
+    const value = this.#find(ref)!;
+    const intent: DurableEffectIntent = { key: permit.key, kind: 'baseline', attempt: permit.attempt, stepId: permit.stepId,
+      snapshotDigest: permit.approvalDigest, expected: { branch: permit.branch, contractSha256: permit.contractSha256,
+        entry: String(permit.entry), repositoryBefore, mainBefore } };
+    const prior = ledger.effect(ref.instanceId, permit.key);
+    if (!prior || prior.state === 'not-started') {
+      try {
+        const { repository } = await workspaceIdentity(value.projectRoot);
+        if (repository ? repositoryBefore !== 'existing' || dirname(repository.commonDir) !== repository.root
+          || repository.commonDir !== value.commonDir
+          || await gitRead(repository.root, ['rev-parse', '--verify', 'refs/heads/main']).catch(() => '') !== mainBefore
+          : repositoryBefore !== 'absent' || !!value.commonDir) return stale();
+      } catch { return stale(); }
+    }
+    return ledger.transaction(() => {
+      const live = this.#find(ref);
+      if (!isCurrent() || !live || !this.#owns(live) || !equal(executionContractBaselinePlan(ledger, live), permit)) return stale();
+      return takeEffect(ledger, live, intent);
+    });
+  }
+
+  async settleExecutionContractBaseline(ref: DurableInstanceRef, outcome: DurableEffectOutcome,
+    isCurrent: () => boolean): Promise<DurableResult<DurableProjection>> {
+    const verified = await this.executionContractBaselinePermit(ref, isCurrent);
+    if (!verified.ok) return verified;
+    const ledger = this.#ledger;
+    const permit = verified.value;
+    const value = this.#find(ref)!;
+    const effect = ledger.effect(ref.instanceId, permit.key);
+    const stale = () => fail('execution-contract-baseline-stale', '基线回执须由当前专用作用和实际任务分支共同证明。');
+    if (outcome.key !== permit.key || effect?.token !== outcome.token || effect.intent.kind !== 'baseline'
+      || effect.intent.snapshotDigest !== permit.approvalDigest || !outcome.evidence.trim()) return stale();
+    if (outcome.outcome === 'not-started' && effect.state === 'unknown') return stale();
+    const current = () => {
+      const live = this.#find(ref);
+      return isCurrent() && !!live && this.#owns(live) && equal(executionContractBaselinePlan(ledger, live), permit);
+    };
+    if (outcome.outcome !== 'succeeded') {
+      const settled = ledger.transaction(() => current() ? settleEffect(ledger, this.#find(ref)!, outcome) : stale());
+      return settled.ok ? ok(project(ledger, this.#find(ref)!)) : settled;
+    }
+    const oid = outcome.result?.oid;
+    if (typeof oid !== 'string' || !oidValid(oid) || outcome.result?.branch !== permit.branch) return stale();
+    try {
+      const repo = await repositoryIdentity(value.projectRoot);
+      const protection = await readGitProtectionFacts(repo.root);
+      const configSha256 = protection.identity?.configDigest;
+      if (repo.root !== value.projectRoot || dirname(repo.commonDir) !== repo.root || value.commonDir && value.commonDir !== repo.commonDir
+        || !configSha256 || !checkGitProtectionFactsCurrent(protection)) return stale();
+      const read = (args: readonly string[]) => gitRead(repo.root, ['--no-optional-locks', ...args]);
+      const [head, branch, main, reflog, dirty] = await Promise.all([
+        read(['rev-parse', '--verify', 'HEAD']), read(['symbolic-ref', '--short', 'HEAD']),
+        read(['rev-parse', '--verify', 'refs/heads/main']), read(['reflog', '-1', '--format=%gs', 'refs/heads/' + permit.branch]),
+        read(['status', '--porcelain=v1', '-uno']),
+      ]);
+      const marker = digest(ref.instanceId + '\0' + outcome.token);
+      if (head !== oid || main !== oid || branch !== permit.branch || reflog !== 'ANS durable baseline ' + marker || dirty !== '') return stale();
+      const mainBefore = effect.intent.expected?.mainBefore;
+      if (mainBefore !== oid) {
+        const [parents, body, changed] = await Promise.all([
+          read(['show', '-s', '--format=%P', oid]), read(['show', '-s', '--format=%B', oid]),
+          read(['diff-tree', '--root', '--no-commit-id', '--name-only', '-r', oid]),
+        ]);
+        if (parents !== mainBefore || !body.split(/\r?\n/).includes('ANS durable baseline ' + marker) || changed !== '.gitignore') return stale();
+      }
+      const settled = ledger.transaction(() => {
+        if (!current() || !checkGitProtectionFactsCurrent(protection)) return stale();
+        const live = this.#find(ref)!;
+        if (reserveOwnerState(repo, { engine: 'dapr', instanceId: ref.instanceId, dataDir: ledger.dataDir }) === 'conflict') return stale();
+        live.commonDir = repo.commonDir;
+        const recorded = settleEffect(ledger, live, { ...outcome, result: { ...outcome.result, configSha256 } });
+        if (recorded.ok) ledger.save(live);
+        return recorded;
+      });
+      if (!settled.ok) return settled;
+      const fact = await this.#recordExecutionContract(value, 'baseline-verified:' + permit.key,
+        { kind: 'execution-contract-baseline-verified', permit, oid, configSha256 }, current,
+        { roleId: 'host', originId: ref.instanceId, parentTaskId: ref.instanceId });
+      return fact.ok ? ok(project(ledger, this.#find(ref)!)) : fact;
+    } catch (error) { return fail('execution-contract-baseline-unverified', message(error)); }
+  }
+
+  async reserveExecutionContractWorker(ref: DurableInstanceRef, input: DurableExecutionContractWorkerRequest,
+    isCurrent: () => boolean): Promise<DurableResult<DurableExecutionContractWorkerReservation>> {
+    const ledger = this.#ledger;
+    const value = this.#find(ref);
+    const denied = () => fail('execution-contract-worktree-invalid', '隔离工作树须来自当前获批实施工单和调度官实际回合。');
+    if (!value || !isCurrent() || !this.#owns(value)) return denied();
+    const planned = executionContractWorkerPlan(ledger, value, input);
+    if (!planned.ok) return planned;
+    const authority = await this.#verifyImplementationAuthority(value);
+    if (!authority.ok) return authority;
+    const plan = currentVerificationPlan(ledger, value);
+    if (!plan) return fail('verification-standard-unavailable', '实施派发须等候已签发且与契约一致的独立验收计划。');
+    try {
+      await this.#capture(value, plan.standard);
+      const { task, item, baseOid, contractSha256 } = planned.value;
+      const key = executionContractWorktreeKey(task);
+      const storage = await this.#executionContractStorage(value);
+      const worktree = { projectRoot: value.projectRoot, worktreeRoot: join(storage, digest(task.taskId).slice(0, 24)), workflowId: ref.instanceId,
+        parentTaskId: task.parentTaskId, taskId: task.taskId, workItemId: item.id, contractSha256, baseOid, paths: [...item.paths].sort() };
+      const review = executionContractProjection(ledger, value)?.review;
+      const intent: DurableEffectIntent = { key, kind: 'execution-contract-worktree', task, stepId: value.stepId, attempt: value.attempt,
+        snapshotDigest: review?.digest, expected: { worktreeRoot: worktree.worktreeRoot, commonDir: value.commonDir, baseOid, contractSha256,
+          workItemId: item.id, paths: worktree.paths } };
+      return ledger.transaction(() => {
+        const live = this.#find(ref);
+        if (!isCurrent() || !live || !this.#owns(live) || live.entry !== value.entry
+          || !equal(executionContractWorkerPlan(ledger, live, input), planned)) return denied();
+        const active = implementationChildren(live);
+        const busy = active.some(child => child.taskId !== task.taskId && child.roleId === task.roleId && !child.outcome)
+          || ledger.effects(ref.instanceId).some(effect => effect.intent.kind === 'execution-contract-worktree' && effect.intent.key !== key
+            && effect.intent.stepId === live.stepId && effect.intent.attempt === live.attempt && effect.intent.task?.roleId === task.roleId
+            && (liveEffect(effect.state) || effect.state === 'succeeded' && !active.some(child => sameTask(effect.intent.task, child.task))));
+        if (busy || ledger.effects(ref.instanceId).some(effect => effect.intent.kind === 'execution-contract-integration'
+          && effect.intent.stepId === live.stepId && effect.intent.attempt === live.attempt && (liveEffect(effect.state)
+            || effect.state === 'succeeded' && ledger.fact(ref.instanceId, 'execution-contract-integrated:' + digest(effect.intent.key))?.receipt.state !== 'consumed')))
+          return fail('execution-contract-worker-busy', '工作角色已有实际工单或当前整合仍在核对。');
+        const claim = takeEffect(ledger, live, intent);
+        return claim.ok ? ok({ claim: claim.value, task, worktree: { ...worktree, ...(!claim.value.execute ? { reconcileOnly: true } : {}) } }) : claim;
+      });
+    } catch (error) { return fail('execution-contract-worktree-invalid', message(error)); }
+  }
+
+  async confirmExecutionContractWorker(ref: DurableInstanceRef, input: { request: DurableExecutionContractWorkerRequest;
+    reservation: DurableExecutionContractWorkerReservation; binding: DurableExecutionTaskWorktreeBinding },
+    isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
+    const ledger = this.#ledger;
+    const value = this.#find(ref);
+    const { request, reservation, binding } = input;
+    const denied = () => fail('execution-contract-worktree-invalid', '工单任务、写域或独立 Git 工作树与实际认领不一致。');
+    if (!value || !isCurrent() || !this.#owns(value)) return denied();
+    const planned = executionContractWorkerPlan(ledger, value, request);
+    if (!planned.ok) return planned;
+    const key = executionContractWorktreeKey(planned.value.task);
+    const effect = ledger.effect(ref.instanceId, key);
+    const actual = effect?.intent.expected;
+    const evidence = { branch: binding.branch, indexPath: binding.indexPath, worktreeRoot: binding.worktreeRoot, commonDir: binding.commonDir };
+    if (effect?.intent.kind !== 'execution-contract-worktree' || effect.state === 'not-started' || effect.token !== reservation.claim.token
+      || reservation.claim.key !== key || !sameTask(reservation.task, planned.value.task) || !sameTask(effect.intent.task, planned.value.task)
+      || !actual || binding.projectRoot !== value.projectRoot || binding.workflowId !== ref.instanceId || binding.taskId !== reservation.task.taskId
+      || binding.parentTaskId !== request.parentTask.taskId || binding.workItemId !== request.workItemId || binding.baseOid !== actual.baseOid
+      || binding.contractSha256 !== actual.contractSha256 || !equal(binding.paths, actual.paths)
+      || binding.worktreeRoot !== actual.worktreeRoot || binding.commonDir !== actual.commonDir || binding.commonDir !== value.commonDir
+      || !/^ans\/contract-worker\/[a-f0-9]{64}$/.test(binding.branch) || !isAbsolute(binding.indexPath)) return denied();
+    const eventKey = 'a11-dispatch:' + request.parentTask.taskId + ':' + reservation.task.taskId;
+    const previous = ledger.fact(ref.instanceId, eventKey);
+    if (previous?.fact.kind === 'capability-event' && previous.fact.event.input.kind === 'implementation-dispatch')
+      return equal(previous.fact.event.input.contractWorktree, binding) ? ok(previous.receipt) : denied();
+    const current = () => {
+      const live = this.#find(ref);
+      return isCurrent() && !!live && this.#owns(live) && live.entry === value.entry && equal(executionContractWorkerPlan(ledger, live, request), planned);
+    };
+    try {
+      const repo = await repositoryIdentity(binding.worktreeRoot);
+      const [branch, head, indexPath] = await Promise.all([
+        gitRead(repo.root, ['symbolic-ref', '--short', 'HEAD']), gitRead(repo.root, ['rev-parse', '--verify', 'HEAD']),
+        gitRead(repo.root, ['rev-parse', '--path-format=absolute', '--git-path', 'index']).then(path => realpath(path)),
+      ]);
+      const indexRelative = relative(join(value.commonDir, 'worktrees'), indexPath);
+      if (repo.root !== binding.worktreeRoot || repo.commonDir !== binding.commonDir || branch !== binding.branch || head !== binding.baseOid
+        || relative(indexPath, binding.indexPath) || !indexRelative || isAbsolute(indexRelative) || indexRelative.split(/[\\/]/).includes('..')) return denied();
+      const recorded = ledger.transaction(() => {
+        const live = this.#find(ref);
+        const prior = ledger.effect(ref.instanceId, key);
+        if (!live || !current() || prior?.token !== effect.token) return denied();
+        if (prior.state === 'succeeded') return equal(prior.result?.result, evidence) ? ok(true) : denied();
+        const result = settleEffect(ledger, live, { key, token: effect.token, outcome: 'succeeded',
+          evidence: '应用核验实际任务分支、批准基点、共用仓库与独立 index。', result: evidence });
+        return result.ok ? ok(true) : result;
+      });
+      if (!recorded.ok) return recorded;
+      return this.#recordExecutionContract(value, eventKey, { kind: 'implementation-dispatch', roleId: request.roleId,
+        workItemId: request.workItemId, requestId: reservation.task.taskId, text: request.text || '处理当前已签工作项。',
+        rework: !!request.rework, modulePaths: planned.value.item.paths, contractWorktree: binding },
+      current, { roleId: 'convener', originId: request.originId, parentTaskId: request.parentTask.taskId });
+    } catch (error) { return fail('execution-contract-worktree-invalid', message(error)); }
+  }
+
+  failExecutionContractWorker(ref: DurableInstanceRef, reservation: DurableExecutionContractWorkerReservation,
+    reason: string, isCurrent: () => boolean): DurableResult<DurableEffectClaim> {
+    const ledger = this.#ledger;
+    return ledger.transaction(() => {
+      const value = this.#find(ref);
+      const key = executionContractWorktreeKey(reservation.task);
+      const effect = ledger.effect(ref.instanceId, key);
+      if (!value || !this.#owns(value) || !isCurrent() || activeAction(value) !== 'operations-implementation'
+        || effect?.intent.kind !== 'execution-contract-worktree' || effect.intent.stepId !== value.stepId || effect.intent.attempt !== value.attempt
+        || effect.state !== 'claimed' || effect.token !== reservation.claim.token || !sameTask(effect.intent.task, reservation.task) || !reason.trim())
+        return fail('execution-contract-worktree-invalid', '仅当前已认领作用可以保留待核对结果。');
+      return settleEffect(ledger, value, { key, token: effect.token, outcome: 'unknown', evidence: reason.slice(0, 1800) });
+    });
+  }
+
+  executionContractWorkerBinding(ref: DurableInstanceRef, taskId: string, roleId: string): DurableExecutionTaskWorktreeBinding | undefined {
+    const value = this.#find(ref);
+    if (!value || !this.#owns(value) || value.status !== 'waiting' || value.engine !== 'healthy' || activeAction(value) !== 'operations-implementation') return;
+    const task = implementationChildren(value).find(row => row.taskId === taskId && row.roleId === roleId && !row.outcome && row.contractWorktree);
+    const fact = task?.bindingKey && this.#ledger.fact(ref.instanceId, task.bindingKey);
+    if (fact && fact.receipt.state === 'consumed') return task!.contractWorktree;
+  }
+
+  async #executionContractStorage(value: StoredInstance): Promise<string> {
+    const applicationRoot = await realpath(this.#ledger.dataDir);
+    const outside = relative(value.projectRoot, applicationRoot);
+    if (!outside || !isAbsolute(outside) && outside !== '..' && !/^\.\.[\\/]/.test(outside))
+      throw new Error('工作树只能使用项目仓库以外的应用专用目录。');
+    return ensureManagedDirectory(applicationRoot, ['ec-worktrees', digest(value.ref.instanceId).slice(0, 24)]);
+  }
+
+  async reserveExecutionContractIntegration(ref: DurableInstanceRef, request: DurableExecutionContractIntegrationRequest,
+    isCurrent: () => boolean): Promise<DurableResult<DurableExecutionContractIntegrationReservation | undefined>> {
+    const ledger = this.#ledger;
+    const value = this.#find(ref);
+    const denied = () => fail('execution-contract-integration-stale', '整合须对应当前调度官回合和已收口的同基点工单。');
+    if (!value || !this.#owns(value) || !isCurrent() || !executionContractOrchestratorTurn(ledger, value, request.parentTask, request.originId)) return denied();
+    const planned = executionContractIntegrationPlan(ledger, value, request);
+    if (!planned) return ok(undefined);
+    const authority = await this.#verifyImplementationAuthority(value);
+    if (!authority.ok) return authority;
+    try {
+      const storage = await this.#executionContractStorage(value);
+      const { operationKey, baseOid, commits, contractSha256, approvalDigest } = planned;
+      const worktreeRoot = join(storage, 'i-' + digest(operationKey).slice(0, 24));
+      const intent: DurableEffectIntent = { key: operationKey, kind: 'execution-contract-integration', task: request.parentTask,
+        stepId: value.stepId, attempt: value.attempt, snapshotDigest: approvalDigest,
+        expected: { branch: value.baseline!.branch, baseOid, contractSha256, worktreeRoot,
+          commits: commits.map(item => item.binding.taskId + ':' + item.commitOid) } };
+      return ledger.transaction(() => {
+        const live = this.#find(ref);
+        if (!live || !this.#owns(live) || !isCurrent() || live.entry !== value.entry
+          || !equal(executionContractIntegrationPlan(ledger, live, request), planned)) return denied();
+        if (ledger.effects(ref.instanceId).some(effect => effect.intent.stepId === live.stepId && effect.intent.attempt === live.attempt
+          && effect.intent.key !== operationKey && liveEffect(effect.state)
+          && ['execution-contract-worktree', 'execution-contract-integration', 'task-write', 'task-commit'].includes(effect.intent.kind)))
+          return fail('execution-contract-integration-busy', '仍有工作树、文件或提交作用等待核对。');
+        const claim = takeEffect(ledger, live, intent);
+        return claim.ok ? ok({ claim: claim.value, plan: { operationKey, baseOid, contractSha256, worktreeRoot, commits,
+          projectRoot: value.projectRoot, workflowId: ref.instanceId, parentTaskId: request.parentTask.taskId,
+          ...(value.definitionFile ? { definitionFile: value.definitionFile } : {}), ...(!claim.value.execute ? { reconcileOnly: true } : {}) } }) : claim;
+      });
+    } catch (error) { return fail('execution-contract-integration-stale', message(error)); }
+  }
+
+  async settleExecutionContractIntegration(ref: DurableInstanceRef, input: { request: DurableExecutionContractIntegrationRequest;
+    reservation: DurableExecutionContractIntegrationReservation; proof: DurableExecutionContractIntegrationProof },
+    isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt>> {
+    const ledger = this.#ledger;
+    const value = this.#find(ref);
+    const { request, reservation, proof } = input;
+    const denied = () => fail('execution-contract-integration-stale', '整合后的候选、原提交或当前调度授权不匹配。');
+    if (!value || !this.#owns(value) || !isCurrent() || !Array.isArray(proof.commits) || !Array.isArray(proof.changedPaths)) return denied();
+    const prepared = executionContractIntegrationPlan(ledger, value, request);
+    const effect = ledger.effect(ref.instanceId, reservation.claim.key);
+    const { replay: _nativeReplay, ...nativeProof } = proof;
+    // The native receipt orders commits by taskId. The reservation identity orders them by workItemId.
+    const artifact = { ...nativeProof, commits: [...proof.commits].sort((a, b) => a.workItemId.localeCompare(b.workItemId)) };
+    const eventKey = 'execution-contract-integrated:' + digest(reservation.claim.key);
+    const prior = ledger.fact(ref.instanceId, eventKey);
+    if (prior?.fact.kind === 'capability-event' && prior.fact.event.input.kind === 'execution-contract-integrated'
+      && effect?.token === reservation.claim.token && sameTask(effect.intent.task, request.parentTask))
+      return equal(prior.fact.event.input.proof, artifact) ? ok(prior.receipt) : denied();
+    if (!prepared || !value.baseline || effect?.intent.kind !== 'execution-contract-integration' || effect.token !== reservation.claim.token
+      || reservation.claim.key !== prepared.operationKey || effect.intent.snapshotDigest !== prepared.approvalDigest
+      || !sameTask(effect.intent.task, request.parentTask) || !oidValid(proof.candidateOid) || proof.baseOid !== prepared.baseOid
+      || proof.branch !== value.baseline.branch) return denied();
+    const claimed = prepared.commits.map(item => item.binding.taskId + ':' + item.commitOid);
+    if (!equal(effect.intent.expected?.commits, claimed) || !equal(artifact.commits.map(({ commitOid, changedPaths, ...binding }) => ({ commitOid, binding })),
+      prepared.commits)) return denied();
+    try {
+      const read = (...args: string[]) => gitRead(value.projectRoot, ['--no-optional-locks', ...args]);
+      const pathnameDiff = async (oid: string) => (await read('diff', '--no-renames', '--name-only', '-z', prepared.baseOid, oid)).split('\0').filter(Boolean).sort();
+      const files = new Set<string>();
+      for (const child of proof.commits) {
+        const actual = await this.#verifyImplementationGit(value, child.commitOid, prepared.baseOid, child.paths, child);
+        if (!actual.ok || await read('show', '-s', '--format=%P', child.commitOid) !== prepared.baseOid) return denied();
+        const changed = await pathnameDiff(child.commitOid);
+        if (!equal(changed, [...child.changedPaths].sort()) || changed.some(path => files.has(path))) return denied();
+        for (const file of changed) files.add(file);
+        const tree = (oid: string) => read('ls-tree', '-r', '-z', oid, '--', ...changed.map(path => ':(literal)' + path));
+        if (await tree(child.commitOid) !== await tree(proof.candidateOid)) return denied();
+      }
+      const verified = await this.#verifyImplementationGit(value, proof.candidateOid, prepared.baseOid, [...files]);
+      if (!verified.ok || !equal([...files].sort(), [...proof.changedPaths].sort()) || !equal(await pathnameDiff(proof.candidateOid), [...files].sort())
+        || await read('show', '-s', '--format=%P', proof.candidateOid) !== prepared.baseOid) return denied();
+      const current = () => {
+        const live = this.#find(ref);
+        return isCurrent() && !!live && this.#owns(live) && live.entry === value.entry
+          && equal(executionContractIntegrationPlan(ledger, live, request), prepared);
+      };
+      const settled = ledger.transaction(() => {
+        if (!current()) return denied();
+        return settleEffect(ledger, this.#find(ref)!, { key: prepared.operationKey, token: effect.token, outcome: 'succeeded',
+          evidence: '应用读回实际整合候选及每项独立提交的变动路径与文件快照。',
+          result: { candidateOid: proof.candidateOid, baseOid: prepared.baseOid, commits: claimed } });
+      });
+      if (!settled.ok) return settled;
+      return this.#recordExecutionContract(value, eventKey,
+        { kind: 'execution-contract-integrated', parentTask: request.parentTask, operationKey: prepared.operationKey,
+          contractSha256: prepared.contractSha256, proof: artifact }, current,
+        { roleId: 'convener', originId: request.originId, parentTaskId: request.parentTask.taskId });
+    } catch (error) { return fail('execution-contract-integration-stale', message(error)); }
+  }
+
+  failExecutionContractIntegration(ref: DurableInstanceRef, reservation: DurableExecutionContractIntegrationReservation,
+    reason: string, isCurrent: () => boolean): DurableResult<DurableEffectClaim> {
+    const ledger = this.#ledger;
+    return ledger.transaction(() => {
+      const value = this.#find(ref);
+      const key = reservation.plan.operationKey;
+      const effect = ledger.effect(ref.instanceId, key);
+      if (!value || !this.#owns(value) || !isCurrent() || activeAction(value) !== 'operations-implementation'
+        || effect?.intent.kind !== 'execution-contract-integration' || effect.intent.stepId !== value.stepId || effect.intent.attempt !== value.attempt
+        || effect.state !== 'claimed' || effect.token !== reservation.claim.token || !reason.trim())
+        return fail('execution-contract-integration-stale', '仅当前整合作用可以保留待核对结果。');
+      return settleEffect(ledger, value, { key, token: effect.token, outcome: 'unknown', evidence: reason.slice(0, 1800) });
+    });
+  }
+
   #a11ParkedParentReport(value: StoredInstance, event: DurableCapabilityEvent): boolean {
     const disposition = a11DispositionProjection(this.#ledger, value);
     return disposition?.state === 'parked' && event.input.kind === 'task-report' && sameTask(event.input.task, disposition.parentTask);
@@ -3408,7 +4323,7 @@ export class DurableWorkflowService {
     if (!observed.ok) return observed;
     const original = observed.value;
     const checked = original ? readVerificationPlan(original.ref, original.bytes, event.flowId, capabilities,
-      implementationItems(value).filter(item => item.roleId !== task.roleId), true, 'issue')
+      implementationItems(value, this.#ledger).filter(item => item.roleId !== task.roleId), true, 'issue')
       : fail('workflow-standard-original-missing', `当前正式回交未交付本次唯一预检文件 ${task.reviewWritePath}。请在新分配路径交付完整标准。`);
     const diagnostic = !checked.ok ? { code: checked.code, message: checked.message }
       : basis.proposal && original && !this.#reviewMatchesProposal(original.bytes.toString('utf8'), basis.proposal)
@@ -3425,17 +4340,20 @@ export class DurableWorkflowService {
   }
 
   async #submitCapability(ref: DurableInstanceRef, event: DurableCapabilityEvent, isCurrent?: () => boolean,
-    trustedEnvironment = false, trustedBlockedRouting = false, observedEvidence?: Evidence): Promise<DurableResult<DurableFactReceipt>> {
+    trustedEnvironment = false, trustedBlockedRouting = false, observedEvidence?: Evidence, trustedExecutionContract = false): Promise<DurableResult<DurableFactReceipt>> {
     const ledger = this.#ledger;
     const value = this.#find(ref);
     if (!value) return fail('workflow-not-found', '作用域与已有实例不匹配。');
     if (!recoveryCheckpointMatches(ledger, value)) return fail('workflow-recovery-checkpoint-invalid', '当前执行缺少匹配的恢复检查点。');
     const submitted = event;
-    const closingStandard = proposalQuestionGroupsEnabled(value) && submitted.input.kind === 'task-closed'
+    const executionContract = executionContractProjection(ledger, value);
+    const closingStandard = !executionContract && proposalQuestionGroupsEnabled(value) && submitted.input.kind === 'task-closed'
       && submitted.input.task.stage === 'A12a' && submitted.input.outcome === 'accepted';
     const standardRequestDigest = closingStandard ? digest(stableJson(submitted)) : undefined;
     const decision = event.input.kind === 'card-decided' ? event.input : undefined;
     const sourceStale = () => fail('capability-source-stale', '原应用来源或授权已变化。');
+    if ((event.input.kind.startsWith('execution-contract-') || event.input.kind === 'implementation-dispatch' && event.input.contractWorktree)
+      && (!trustedExecutionContract || !isCurrent?.())) return sourceStale();
     if (decision && !isCurrent?.()) return sourceStale();
     if (recoveryEvent(event.input) && (!trustedEnvironment || !isCurrent?.())) return sourceStale();
     if (blockedScopeEvent(event.input) && (!trustedBlockedRouting || !isCurrent?.())) return sourceStale();
@@ -3445,7 +4363,8 @@ export class DurableWorkflowService {
     let fact: Extract<DurableFact, { kind: 'capability-event' }> = { kind: 'capability-event', source: 'host', key: event.key, stepId: event.stepId, attempt: event.attempt, event };
     const replay = (original: ReturnType<DurableLedger['fact']>): DurableResult<DurableFactReceipt> | undefined => {
       if (!original) return;
-      if (equal(original.fact, fact) || decision && original.fact.kind === 'capability-event' && equal(original.fact.event, event)) {
+      if (equal(original.fact, fact) || (decision || event.input.kind === 'execution-contract-decided')
+        && original.fact.kind === 'capability-event' && equal(original.fact.event, event)) {
         return ok(original.receipt);
       }
       const prior = original.fact.kind === 'capability-event' ? original.fact.event : undefined;
@@ -3556,6 +4475,24 @@ export class DurableWorkflowService {
       for (const item of capabilityEvidence(event)) {
         if (!evidence.some(captured => equal(captured.ref, item))) evidence.push(await this.#capture(value, item));
       }
+      if (input.kind === 'archive-verified') {
+        const audit = evidenceAuditProjection(ledger, value);
+        const accepted = audit?.acceptedMissingEvidence ?? [];
+        const captured = (ref: DurableEvidenceRef) => evidence.find(item => equal(item.ref, ref))?.bytes;
+        if (!equal(input.acceptedMissingEvidence ?? [], accepted)
+          || accepted.length && (!audit || audit.state !== 'audited' || !(await this.#verifyCurrentAudit(value, audit)).ok
+            || !acceptsExactMissingEvidence(captured(input.report), accepted) || !acceptsExactMissingEvidence(captured(input.archive), accepted))) {
+          return fail('evidence-audit-exception-archive-invalid', '归档和审计正文须保留当前本人接受未验证清单及原决定引用。');
+        }
+      }
+      if (activeAction(value) === 'independent-assessment' && input.kind === 'task-closed' && input.outcome === 'accepted') {
+        const audit = evidenceAuditProjection(ledger, value);
+        const accepted = audit?.acceptedMissingEvidence ?? [];
+        const author = value.graph?.tasks.find(row => sameTask(row.task, input.task));
+        const report = evidence.find(item => item.ref.path === author?.reviewWritePath);
+        if (accepted.length && !acceptsExactMissingEvidence(report?.bytes, accepted))
+          return fail('evidence-audit-exception-report-invalid', '独立审计正文须逐项标明客户接受未验证及原决定引用。');
+      }
       if (input.kind === 'card-prepared' && input.card.cardKind === 'intent-confirm') {
         const actual = intentPath ?? (await readIntentEntryFacts({ projectRoot: value.projectRoot, flowId: event.flowId })).productIntentPath;
         const checked = this.#verifyIntentDecisionCard(input.card, actual, evidence);
@@ -3581,14 +4518,21 @@ export class DurableWorkflowService {
         }
       }
       const auditConfigured = !!evidenceAuditConfiguration(value);
-      if (!standardClose && input.kind === 'task-closed' && input.outcome !== 'rework' && (blockedRoutingEnabled(value) || auditConfigured)
+      if (!standardClose && input.kind === 'task-closed' && input.outcome !== 'rework' && (blockedRoutingEnabled(value) || auditConfigured || executionContract)
         && reviewAction === 'independent-standard') {
         const assigned = value.graph?.tasks.find(task => sameTask(task.task, input.task));
         const standard = evidence.find(item => item.ref.path === assigned?.reviewWritePath);
         if (assigned?.verificationCapabilities && standard) {
           const plan = readVerificationPlan(standard.ref, standard.bytes, event.flowId, assigned.verificationCapabilities,
-            implementationItems(value).filter(item => item.roleId !== assigned.roleId), auditConfigured, 'issue');
+            implementationItems(value, this.#ledger).filter(item => item.roleId !== assigned.roleId), auditConfigured || !!executionContract, 'issue',
+            !!executionContract);
           if (!plan.ok && input.outcome === 'accepted') return plan;
+          if (input.outcome === 'accepted' && executionContract && (!executionContract.review || !plan.ok
+            || !equal(plan.value.requirements, executionContract.review.contract.acceptance)
+            || !this.#ledger.effects(ref.instanceId).some(effect => effect.state === 'succeeded' && effect.intent.kind === 'task-write'
+              && sameTask(effect.intent.task, input.task) && equal(effect.intent.expected?.paths, [standard.ref.path])
+              && effect.intent.expected?.contentSha256 === standard.ref.sha256)))
+            return fail('execution-contract-standard-drift', '独立验收签发须沿用已批准的完整行为、能力、写域和证据，并引用当前实际文件写入。');
           const missing = plan.ok && unavailableVerification(plan.value);
           if (missing && !auditConfigured) {
             const opened = await this.prepareBlockedScopeChange(ref, { task: input.task, document: standard.ref,
@@ -3631,8 +4575,9 @@ export class DurableWorkflowService {
         if ((blockedRoutingEnabled(value) || auditConfigured) && outcome === 'accepted') {
           const plan = currentVerificationPlan(ledger, value);
           const independent = plan?.requirements.filter(row => row.stage === 'A12b');
-          const required = independent && [...new Set(independent.map(row => row.id))].sort();
-          if (!required?.length || !Array.isArray(facts.verifiedCriteria) || !equal([...facts.verifiedCriteria].sort(), required)) {
+          const excepted = new Set(evidenceAuditProjection(ledger, value)?.acceptedMissingEvidence?.map(row => row.requirementId) ?? []);
+          const required = independent && [...new Set(independent.filter(row => !excepted.has(row.id)).map(row => row.id))].sort();
+          if (!independent?.length || !Array.isArray(facts.verifiedCriteria) || !equal([...facts.verifiedCriteria].sort(), required)) {
             return fail('verification-assessment-proof-required', '正式独立验收报告未逐项回交当前签发要求。');
           }
           const actual = closingWorkspace;
@@ -3697,14 +4642,18 @@ export class DurableWorkflowService {
         if (!await trackedFiles(value.projectRoot, head, paths)) return fail('workflow-existing-purpose-unverified', '既有范围须核验到具体已追踪的普通文件。');
       }
       if (event.input.kind === 'task-bound' && (activeAction(value) === 'independent-standard' || activeAction(value) === 'independent-assessment')) {
-        const roster = await loadLatestRoster({ projectRoot: value.projectRoot, flowId: event.flowId, evidenceCollectorRoleId: evidenceAuditConfiguration(value)?.collectorRoleId });
-        const step = value.definition.steps[event.stepId];
-        const role = step && 'action' in step ? step.role ?? 'verifier' : undefined;
-        const explicit = role !== undefined && role !== 'independent-reviewer';
-        if (!roster.ok || (explicit ? role !== event.input.task.roleId || role !== 'verifier' && !roster.roster.roles.some(entry => entry.id === role)
-          : reviewRoleIdOfRoster(roster.roster) !== event.input.task.roleId)
-          || value.graph?.proposalRoster && !equal(value.graph.proposalRoster, { path: roster.path, sha256: roster.sha256 })) {
-          return fail('capability-task-role-invalid', '独立验收角色须来自当前已核验名单。');
+        if (executionContract && event.input.task.roleId !== 'verifier')
+          return fail('capability-task-role-invalid', '新版验收任务只由实际独立验收官负责。');
+        if (!executionContract) {
+          const roster = await loadLatestRoster({ projectRoot: value.projectRoot, flowId: event.flowId, evidenceCollectorRoleId: evidenceAuditConfiguration(value)?.collectorRoleId });
+          const step = value.definition.steps[event.stepId];
+          const role = step && 'action' in step ? step.role ?? 'verifier' : undefined;
+          const explicit = role !== undefined && role !== 'independent-reviewer';
+          if (!roster.ok || (explicit ? role !== event.input.task.roleId || role !== 'verifier' && !roster.roster.roles.some(entry => entry.id === role)
+            : reviewRoleIdOfRoster(roster.roster) !== event.input.task.roleId)
+            || value.graph?.proposalRoster && !equal(value.graph.proposalRoster, { path: roster.path, sha256: roster.sha256 })) {
+            return fail('capability-task-role-invalid', '独立验收角色须来自当前已核验名单。');
+          }
         }
       }
       if (decision && activeAction(value) === 'confirm-intent') {
@@ -3792,7 +4741,8 @@ export class DurableWorkflowService {
             return fail('environment-preflight-install-tree-changed', '原项目依赖目录状态已变化，需重新核对本次候选的安装位置。');
           }
         }
-        const admitted = admitCapability(ledger, current, event, isCurrent !== undefined, trustedEnvironment, trustedBlockedRouting || !!standardClose);
+        const admitted = admitCapability(ledger, current, event, isCurrent !== undefined, trustedEnvironment, trustedBlockedRouting || !!standardClose,
+          false, trustedExecutionContract);
         if (!admitted.ok) return admitted;
         if (current.graph && intentId) current.graph.proofs.intentId = intentId;
         if (current.graph && confirmedRoster?.ok && event.input.kind === 'card-decided') {
@@ -3804,7 +4754,8 @@ export class DurableWorkflowService {
         }
         for (const item of evidence) ledger.saveEvidence(ref.instanceId, item.ref.sha256, item.bytes);
         ledger.save(current);
-        ledger.saveFact(ref.instanceId, storedFact(decision ? { ...fact, decisionRecordedAt: new Date().toISOString() } : fact, admitted.value));
+        ledger.saveFact(ref.instanceId, storedFact(decision || event.input.kind === 'execution-contract-decided'
+          ? { ...fact, decisionRecordedAt: new Date().toISOString() } : fact, admitted.value));
         return admitted;
       });
     } catch (error) { return fail('capability-evidence-invalid', message(error)); }
@@ -3925,10 +4876,7 @@ export class DurableWorkflowService {
       || !value.baseline || snapshot.baselineOid !== value.baseline.oid || snapshot.branch !== value.baseline.branch
       || value.implementation?.key !== snapshot.b3CloseKey || !equal(value.implementation.operatorReport, snapshot.operatorReport)) return stale();
     const ledger = this.#ledger;
-    const id = value.ref.instanceId;
-    const actual = ledger.effects(id).findLast(effect => effect.intent.kind === 'task-commit' && effect.state === 'succeeded'
-      && equal(effect.intent.task, value.implementation?.task));
-    if (actual?.result?.result?.oid !== snapshot.tipOid) return stale();
+    if (releaseCandidateOid(ledger, value) !== snapshot.tipOid) return stale();
     const documents = [snapshot.operatorReport, ...(snapshot.operatorReportArtifacts ?? [])];
     if (evidenceAuditConfiguration(value) || value.scope?.evidenceRequirements?.length) {
       const audit = evidenceAuditProjection(ledger, value);
@@ -3938,7 +4886,9 @@ export class DurableWorkflowService {
       const recorded = this.listCapabilityEvents(value.ref).findLast(row => row.receipt.state === 'consumed'
         && row.event.input.kind === 'archive-verified' && row.event.input.tipOid === snapshot.tipOid)?.event.input;
       if (recorded?.kind !== 'archive-verified' || !equal(recorded.archive, snapshot.acceptanceArchive)
-        || !equal(recorded.archive, value.graph?.acceptanceArchive)) return stale();
+        || !equal(recorded.archive, value.graph?.acceptanceArchive)
+        || !equal(recorded.acceptedMissingEvidence ?? [], snapshot.acceptedMissingEvidence ?? [])
+        || !equal(recorded.acceptedMissingEvidence ?? [], evidenceAuditProjection(ledger, value)?.acceptedMissingEvidence ?? [])) return stale();
       documents.push(recorded.criteria, recorded.report, recorded.archive);
     }
     try {
@@ -3947,7 +4897,8 @@ export class DurableWorkflowService {
         if (!isCurrent()) return stale();
       }
       const protection = await readGitProtectionFacts(value.projectRoot);
-      if (!isCurrent() || !checkGitProtectionFactsCurrent(protection)) return stale();
+      if (!isCurrent() || !checkGitProtectionFactsCurrent(protection)
+        && !await this.#executionContractPrimaryWorktrees(value, protection)) return stale();
       const [branch, tip, main, dirty] = await Promise.all([
         gitRead(value.projectRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD']),
         gitRead(value.projectRoot, ['rev-parse', '--verify', 'HEAD']),
@@ -4112,6 +5063,12 @@ export class DurableWorkflowService {
 
   claimEffect(ref: DurableInstanceRef, intent: DurableEffectIntent): DurableResult<DurableEffectClaim> {
     if (intent.kind === 'a11-index-recovery') return fail('workflow-a11-recovery-claim-invalid', '索引恢复需要实际保留 Git 验证锁的应用入口。');
+    if (intent.key.startsWith('execution-contract-role:')) return fail('execution-contract-provision-stale', '角色资料只可由专用签发后的宿主入口准备。');
+    if (intent.key.startsWith('git:execution-contract-baseline:')) return fail('execution-contract-baseline-stale', '新版基线须由专用宿主入口实际核对后认领。');
+    if (intent.kind === 'execution-contract-worktree' || intent.key.startsWith('git:execution-contract-worktree:'))
+      return fail('execution-contract-worktree-invalid', '工作树由当期调度官工单专用入口认领。');
+    if (intent.kind === 'execution-contract-integration' || intent.key.startsWith('git:execution-contract-integration:'))
+      return fail('execution-contract-integration-stale', '整合由已核对的当前调度官和正式工单在专用入口认领。');
     return this.#ledger.transaction(() => {
       const value = this.#find(ref);
       if (!value) return fail('workflow-not-found', '作用域与已有实例不匹配。');
@@ -4192,9 +5149,14 @@ export class DurableWorkflowService {
   }
 
   settleEffect(ref: DurableInstanceRef, outcome: DurableEffectOutcome): DurableResult<DurableEffectClaim> {
+    if (outcome.key.startsWith('execution-contract-role:')) return fail('execution-contract-provision-stale', '角色准备回执须来自实际读回。');
+    if (outcome.key.startsWith('git:execution-contract-baseline:')) return fail('execution-contract-baseline-stale', '新版基线回执须由专用宿主入口核对实际仓库。');
+    if (outcome.key.startsWith('git:execution-contract-worktree:')) return fail('execution-contract-worktree-invalid', '工作树回执须来自专用的实际 Git 核验。');
+    if (outcome.key.startsWith('git:execution-contract-integration:')) return fail('execution-contract-integration-stale', '整合回执须来自专用的实际 Git 核验。');
     return this.#ledger.transaction(() => {
       const value = this.#find(ref);
       if (!value) return fail('workflow-not-found', '作用域与已有实例不匹配。');
+      if (this.#retiredPathA(value.definition)) return fail('workflow-legacy-path-a-retired', '历史旧路径 A 作用不再接受结算。');
       if (!recoveryCheckpointMatches(this.#ledger, value)) return fail('workflow-recovery-checkpoint-invalid', '当前执行缺少匹配的恢复检查点。');
       return settleEffect(this.#ledger, value, outcome);
     });
@@ -4244,7 +5206,7 @@ export class DurableWorkflowService {
   block(ref: DurableInstanceRef, code: string, detail: string): void {
     this.#ledger.transaction(() => {
       const value = this.#find(ref);
-      if (!value || value.status !== 'waiting') return;
+      if (!value || value.status !== 'waiting' || this.#retiredPathA(value.definition)) return;
       value.businessReason = code + ': ' + detail;
       this.#ledger.save(value);
     });
@@ -4271,7 +5233,49 @@ export class DurableWorkflowService {
     return ok(true);
   }
 
-  async withDomainOperation<T>(ref: DurableInstanceRef, request: DurableDomainRequest, operation: () => Promise<T>): Promise<DurableResult<T>> {
+  async preflightTeamBaseline(ref: DurableInstanceRef, input: {
+    stepId: string; attempt: number; flowId: string; task: DurableTaskBinding; originId: string; operationId: string; plan: CompleteTeamPlanFixedInput['plan'];
+  }, isCurrent: () => boolean) {
+    const stale = () => ({ ok: false as const, code: 'workflow-baseline-forbidden', message: '团队计划预检须绑定当前实际运营回合和批准名单。' });
+    const value = this.#find(ref);
+    if (!value || value.baseline || !this.#owns(value) || value.stepId !== input.stepId || value.attempt !== input.attempt || value.graph?.flowId !== input.flowId
+      || !teamBaselineTurnCurrent(this.#ledger, value, input.task, input.originId) || !isCurrent()) return stale();
+    const graph = value.graph;
+    const approved = graph.proofs['proposal-approved'] && this.#ledger.fact(ref.instanceId, graph.proofs['proposal-approved']);
+    const decision = approved && approved.receipt.state === 'consumed' && approved.fact.kind === 'capability-event' ? approved.fact.event.input : undefined;
+    const prepared = decision?.kind === 'card-decided' && decision.decision === 'approve' && this.#ledger.fact(ref.instanceId, 'card-prepared:' + decision.requestId);
+    const card = prepared && prepared.receipt.state === 'consumed' && prepared.fact.kind === 'capability-event' ? prepared.fact.event.input : undefined;
+    const roster = graph.proposalRoster;
+    if (card?.kind !== 'card-prepared' || !roster || !card.card.documents.some(document => equal(document, roster))) return stale();
+    const evidenceCollectorRoleId = evidenceAuditConfiguration(value)?.collectorRoleId;
+    const current = () => {
+      const live = this.#find(ref);
+      return isCurrent() && !!live && this.#owns(live) && !live.baseline && live.entry === value.entry
+        && live.stepId === input.stepId && live.attempt === input.attempt && live.graph?.flowId === input.flowId
+        && live.graph.proofs['proposal-approved'] === graph.proofs['proposal-approved'] && equal(live.graph.proposalRoster, roster)
+        && teamBaselineTurnCurrent(this.#ledger, live, input.task, input.originId);
+    };
+    try {
+      const checkedRoster = await loadLatestRoster({ projectRoot: value.projectRoot, flowId: input.flowId, evidenceCollectorRoleId });
+      if (!checkedRoster.ok || roster.path !== checkedRoster.path || roster.sha256 !== checkedRoster.sha256 || !current()) return stale();
+      const preparedPlan = await this.#withDomainOperation(ref, { stepId: input.stepId, attempt: input.attempt, flowId: input.flowId,
+        taskId: input.task.taskId, operation: 'team-baseline' }, () => preflightTeamPlanFixed({ projectRoot: value.projectRoot,
+        flowId: input.flowId, workflowId: ref.instanceId, actorRoleId: input.task.roleId, operationId: input.operationId, plan: input.plan, evidenceCollectorRoleId }), current);
+      if (!current()) return stale();
+      if (!preparedPlan.ok) return preparedPlan;
+      if (!preparedPlan.value.ok) return preparedPlan.value;
+      const authorities = preparedPlan.value.documents.filter(document => document.kind === 'roster' || document.kind === 'modules');
+      if (authorities.length !== 2 || !authorities.every(document => card.card.documents.some(ref => ref.path === document.path && ref.sha256 === document.sha256))) return stale();
+      return { ...preparedPlan.value, entry: value.entry };
+    } catch { return stale(); }
+  }
+
+  withDomainOperation<T>(ref: DurableInstanceRef, request: DurableDomainRequest, operation: () => Promise<T>): Promise<DurableResult<T>> {
+    return this.#withDomainOperation(ref, request, operation);
+  }
+
+  async #withDomainOperation<T>(ref: DurableInstanceRef, request: DurableDomainRequest, operation: () => Promise<T>,
+    preflightCurrent?: () => boolean): Promise<DurableResult<T>> {
     const value = this.#find(ref);
     const graph = value?.graph;
     if (!value || !graph || !this.#owns(value) || value.status !== 'waiting' || graph.flowId !== request.flowId || revisionParksNode(value)
@@ -4300,7 +5304,8 @@ export class DurableWorkflowService {
     if (request.reconcileEffectKey && request.operation !== 'team-baseline') {
       return fail('workflow-domain-effect-missing', '该兼容操作没有待核对的恢复入口。');
     }
-    if (expectedEffect && !this.#ledger.effects(ref.instanceId).some(effect => effect.intent.kind === expectedEffect
+    if (expectedEffect && !(expectedEffect === 'baseline' && !request.reconcileEffectKey && preflightCurrent?.())
+      && !this.#ledger.effects(ref.instanceId).some(effect => effect.intent.kind === expectedEffect
       && effect.intent.stepId === request.stepId && effect.intent.attempt === request.attempt
       && (request.reconcileEffectKey ? request.reconcileEffectKey === effect.intent.key && ['claimed', 'unknown'].includes(effect.state)
         : effect.state === 'claimed') && (!request.taskId || effect.intent.task?.taskId === request.taskId))) {
@@ -4349,6 +5354,7 @@ export class DurableWorkflowService {
 
   taskGitScope(ref: DurableInstanceRef, taskId: string, roleId: string): {
     taskId: string; workflowId: string; branch: string; paths: string[];
+    worktreeRoot?: string; indexPath?: string;
   } | undefined {
     const value = this.#find(ref);
     if (!value || value.status !== 'waiting' || !value.baseline || !this.#owns(value) || revisionParksNode(value) || a11DispositionProjection(this.#ledger, value)?.state === 'parked'
@@ -4358,6 +5364,11 @@ export class DurableWorkflowService {
     if (activeAction(value) === 'governed-implementation' || activeAction(value) === 'operations-implementation') {
       const task = value.graph?.tasks.find(item => item.taskId === taskId && item.roleId === roleId);
       const paths = graphImplementationPaths(value, task);
+      if (value.definition.schema === 2 && value.definition.executionContract && task?.workItemId) {
+        const actual = this.executionContractWorkerBinding(ref, taskId, roleId);
+        return actual && paths.length ? { taskId, workflowId: ref.instanceId, branch: actual.branch, paths: [...paths],
+          worktreeRoot: actual.worktreeRoot, indexPath: actual.indexPath } : undefined;
+      }
       return paths.length ? { taskId, workflowId: ref.instanceId, branch: value.baseline.branch, paths: [...paths] } : undefined;
     }
     if (activeAction(value) !== 'b3-implement-and-accept' || value.task?.taskId !== taskId || value.task.roleId !== roleId) return undefined;
@@ -4403,6 +5414,7 @@ export class DurableWorkflowService {
 
   checkCompatibility(contracts: readonly { executor: string; activityContract: number }[]): string | undefined {
     for (const value of this.#ledger.active()) {
+      if (this.#retiredPathA(value.definition)) continue;
       if (!this.#owns(value)) return '在途实例缺仓库持久所有权：' + value.ref.instanceId;
       const { digest: storedDigest, ...definition } = value.definition;
       if (!contracts.some(contract => contract.executor === value.ref.executor && contract.activityContract === value.ref.activityContract)
@@ -4416,6 +5428,7 @@ export class DurableWorkflowService {
   engineStatus(status: DurableProjection['engine'], reason?: string, ref?: DurableInstanceRef, executionId?: string): void {
     this.#ledger.transaction(() => {
       for (const value of this.#ledger.active()) {
+        if (this.#retiredPathA(value.definition)) continue;
         if (ref && !sameInstance(ref, value.ref)) continue;
         if (executionId !== undefined && engineExecutionId(value) !== executionId) continue;
         if (value.engine === 'history-missing' && status === 'offline') continue;
@@ -4429,6 +5442,7 @@ export class DurableWorkflowService {
   engineInputs(): { ref: DurableInstanceRef; definition: DurableDefinitionSnapshot; scheduled: boolean; scheduling: boolean;
     executionId: string; recovery?: DurableWorkflowRecoveryCheckpoint }[] {
     return this.#ledger.active().flatMap(value => {
+      if (this.#retiredPathA(value.definition)) return [];
       if (!recoveryCheckpointMatches(this.#ledger, value)) {
         this.engineStatus('history-missing', '当前执行缺少匹配的恢复检查点。', value.ref, engineExecutionId(value));
         return [];
@@ -4446,7 +5460,7 @@ export class DurableWorkflowService {
     let current = false;
     this.#ledger.transaction(() => {
       const value = this.#find(ref);
-      if (!value || value.status !== 'waiting' || engineExecutionId(value) !== executionId
+      if (!value || this.#retiredPathA(value.definition) || value.status !== 'waiting' || engineExecutionId(value) !== executionId
         || !recoveryCheckpointMatches(this.#ledger, value) || !scheduled && value.scheduled) return;
       value.scheduling = !scheduled;
       value.scheduled = scheduled;
@@ -4498,7 +5512,26 @@ export class DurableWorkflowService {
       && input.stepId === value.stepId && input.entry === value.entry) return this.#documentRevisions.prepareWithdrawal(input.ref);
   }
 
-  apply(input: ActivityInput, withdrawal?: Awaited<ReturnType<DocumentRevisionService['prepareWithdrawal']>>): ActivityOutcome {
+  async prepareCustomerMissingEvidenceReduction(input: ActivityInput): Promise<string | undefined> {
+    const value = this.#find(input.ref);
+    if (!value || !engineActivityIsCurrent(value, input) || !recoveryCheckpointMatches(this.#ledger, value)
+      || value.status !== 'waiting' || value.engine !== 'healthy' || value.stepId !== input.stepId || value.entry !== input.entry
+      || !this.#owns(value) || activeAction(value) !== 'operations-implementation') return;
+    const pending = this.#ledger.facts(value.ref.instanceId, true).find(row => row.fact.kind === 'capability-event'
+      && row.fact.stepId === value.stepId && row.fact.attempt === value.attempt && row.fact.event.input.kind === 'customer-missing-evidence-accepted');
+    if (pending?.fact.kind !== 'capability-event' || pending.fact.event.input.kind !== 'customer-missing-evidence-accepted') return;
+    const decision = pending.fact.event.input;
+    const audit = evidenceAuditProjection(this.#ledger, value);
+    if (!audit || !equal(decision.basis, audit.basis) || !equal(chosenMissingEvidenceRows(audit.missingEvidenceDecision, decision.decision), decision.rows)) return;
+    try {
+      if (!await this.#auditMaterialCurrent(value, audit.basis)) return;
+      for (const record of audit.records) await this.#verifyAuditRecord(value, audit.basis, record);
+      return pending.fingerprint;
+    } catch { /* Preserve the actual missing rows when signed material or evidence cannot be rechecked. */ }
+  }
+
+  apply(input: ActivityInput, withdrawal?: Awaited<ReturnType<DocumentRevisionService['prepareWithdrawal']>>, verifiedMissingEvidence?: string): ActivityOutcome {
+    if (this.isRetiredLegacyPathA(input.ref)) return { entry: input.entry };
     const ledger = this.#ledger;
     const next = ledger.transaction(() => {
       const value = this.#find(input.ref);
@@ -4515,7 +5548,7 @@ export class DurableWorkflowService {
         this.#documentRevisions.reduceWithdrawal(value, withdrawal);
         outcome = { entry: value.entry };
       } else {
-        outcome = value.definition.schema === 2 ? applyGraph(ledger, value, input) : applyStep(ledger, value, input);
+        outcome = value.definition.schema === 2 ? applyGraph(ledger, value, input, verifiedMissingEvidence) : applyStep(ledger, value, input);
       }
       ledger.save(value);
       ledger.saveActivity(value.ref.instanceId, key, outcome);
@@ -4538,7 +5571,9 @@ export class DurableWorkflowService {
   }
 
   pendingOutbox(instanceIds?: readonly string[]): OutboxItem[] {
-    return this.#ledger.outbox(Date.now(), instanceIds).flatMap(item => {
+    const eligible = this.#modernPathAPreset ? this.#ledger.active().filter(value => !this.#retiredPathA(value.definition)
+      && (!instanceIds || instanceIds.includes(value.ref.instanceId))).map(value => value.ref.instanceId) : instanceIds;
+    return this.#ledger.outbox(Date.now(), eligible).flatMap(item => {
       const value = this.#ledger.instance(item.instanceId);
       return value?.status === 'waiting' && recoveryCheckpointMatches(this.#ledger, value) ? [{ ...item, executionId: engineExecutionId(value) }] : [];
     });
@@ -4547,7 +5582,8 @@ export class DurableWorkflowService {
   claimOutbox(item: OutboxItem): OutboxItem | undefined {
     return this.#ledger.transaction(() => {
       const value = this.#ledger.instance(item.instanceId);
-      if (value?.status !== 'waiting' || engineExecutionId(value) !== item.executionId || !recoveryCheckpointMatches(this.#ledger, value)) return;
+      if (value?.status !== 'waiting' || this.#retiredPathA(value.definition) || engineExecutionId(value) !== item.executionId
+        || !recoveryCheckpointMatches(this.#ledger, value)) return;
       return this.#ledger.claimOutbox(item, Date.now());
     });
   }
@@ -4555,7 +5591,8 @@ export class DurableWorkflowService {
   postponeOutbox(item: OutboxItem, accepted: boolean): void {
     this.#ledger.transaction(() => {
       const value = this.#ledger.instance(item.instanceId);
-      if (value?.status === 'waiting' && engineExecutionId(value) === (item.executionId ?? item.instanceId) && recoveryCheckpointMatches(this.#ledger, value))
+      if (value?.status === 'waiting' && !this.#retiredPathA(value.definition)
+        && engineExecutionId(value) === (item.executionId ?? item.instanceId) && recoveryCheckpointMatches(this.#ledger, value))
         this.#ledger.postponed(item, accepted);
     });
   }

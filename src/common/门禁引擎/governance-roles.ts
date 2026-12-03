@@ -20,7 +20,9 @@ import type {
   GovernanceCapabilities as ModelGovernanceCapabilities,
   GovernanceCardKind,
   GovernanceFunction,
+  GovernanceRoleProfile,
 } from "../../model/role.ts";
+import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE, isRetiredGovernanceRoleId } from "../../model/role.ts";
 // E2 X-R1–X-R6（数据门面切换 + 收口）：六角色规格全部由角色模块经 `specOf` 零复制投影装配，
 // `builtInRoleModules` 是完整模块 map（唯一来源；契约 §10.2 D2/D6/D8）。
 import { chiefRoleModule } from "../roles/chief/index.ts";
@@ -311,8 +313,9 @@ const BUILT_IN_ROLE_MATRIX_FIXED: Readonly<Partial<Record<BuiltInRoleId, BuiltIn
 export function builtInRoleMatrixSummaryOf(
   roleId: string,
   matrix: DispatchMatrixMode = "legacy-v1",
+  profile?: GovernanceRoleProfile,
 ): BuiltInGovernanceMatrixSummary | undefined {
-  if (!isTrioGovernanceRoleId(roleId)) return undefined;
+  if (!isTrioGovernanceRoleId(roleId, profile)) return undefined;
   const id = roleId as BuiltInRoleId;
   if (matrix === "two-fixed-paths/v1") return BUILT_IN_ROLE_MATRIX_FIXED[id];
   return BUILT_IN_ROLE_MATRIX[id];
@@ -376,6 +379,31 @@ export const BUILT_IN_GOVERNANCE_ROLES: readonly BuiltInGovernanceRoleSpec[] = O
   ),
 );
 
+const CONTRACT_ROLE_NAMES = Object.freeze({
+  chief: "规划",
+  convener: "执行",
+  verifier: "验收",
+} satisfies Partial<Record<BuiltInRoleId, string>>);
+
+const CONTRACT_GOVERNANCE_ROLES = Object.freeze(
+  (["chief", "convener", "verifier"] as const).map((id) =>
+    Object.freeze({ ...specOf(builtInRoleModules[id]), displayName: CONTRACT_ROLE_NAMES[id] })),
+);
+
+export function builtInGovernanceRolesFor(profile?: GovernanceRoleProfile): readonly BuiltInGovernanceRoleSpec[] {
+  return profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE ? CONTRACT_GOVERNANCE_ROLES : BUILT_IN_GOVERNANCE_ROLES;
+}
+
+export function executionContractRoleBlock(roleId: string, profile?: GovernanceRoleProfile): string | undefined {
+  if (profile !== EXECUTION_CONTRACT_GOVERNANCE_PROFILE) return undefined;
+  if (isRetiredGovernanceRoleId(roleId)) return `角色 ${roleId} 已退役，不可开启`;
+  const normalized = roleId.toLowerCase();
+  if (roleId !== normalized && governanceRoleOf(normalized, profile)) {
+    return `角色 ${roleId} 使用保留的内置角色名，不可开启`;
+  }
+  return undefined;
+}
+
 // —————————————————————— 角色模块门面 lookup（X-R6 收口）——————————————————————
 //
 // 契约 §10.2 D2（E0.2 已接受本替代方案）：E0 的零复制数据投影 `builtInRoleModuleDataOf(id)` 在
@@ -390,8 +418,8 @@ export const BUILT_IN_GOVERNANCE_ROLES: readonly BuiltInGovernanceRoleSpec[] = O
  * X-R6 起六角色全部装配（chief/product/rapporteur/nominator/convener/verifier）；`su` 与项目角色
  * 恒返回 undefined——调用方必须 fail-closed（undefined ≠ 允许），不得自行兜底。
  */
-export function builtInRoleModuleOf(id: string): BuiltInRoleModule | undefined {
-  return isTrioGovernanceRoleId(id) ? builtInRoleModules[id as BuiltInRoleId] : undefined;
+export function builtInRoleModuleOf(id: string, profile?: GovernanceRoleProfile): BuiltInRoleModule | undefined {
+  return isTrioGovernanceRoleId(id, profile) ? builtInRoleModules[id as BuiltInRoleId] : undefined;
 }
 
 /** fixed 卡种读取的 fail-closed 空集（冻结；不伪造第二份白名单）。 */
@@ -410,8 +438,9 @@ const NO_CARD_KINDS_FIXED: readonly GovernanceCardKind[] = Object.freeze([]);
 export function cardKindsOf(
   roleId: string,
   matrix: DispatchMatrixMode = "legacy-v1",
+  profile?: GovernanceRoleProfile,
 ): readonly GovernanceCardKind[] {
-  const module = builtInRoleModuleOf(roleId);
+  const module = builtInRoleModuleOf(roleId, profile);
   if (module === undefined) return NO_CARD_KINDS_FIXED;
   if (matrix === "two-fixed-paths/v1") return module.fixedCards ?? NO_CARD_KINDS_FIXED;
   return module.cards;
@@ -436,23 +465,23 @@ export const LEGACY_SU_CAPABILITIES: GovernanceCapabilities = {
  * X-R1–X-R6：六角色规格全部由 `specOf(<id>RoleModule)` 装配（与模块字段同一引用），门面不再有
  * 内联规格副本。
  */
-export function governanceRoleOf(id: string): GovernanceRoleSpec | undefined {
-  return BUILT_IN_GOVERNANCE_ROLES.find((spec) => spec.id === id);
+export function governanceRoleOf(id: string, profile?: GovernanceRoleProfile): GovernanceRoleSpec | undefined {
+  return builtInGovernanceRolesFor(profile).find((spec) => spec.id === id);
 }
 
 /** trio 内置角色的职能；`su` 与项目角色返回 undefined。 */
-export function governanceFunctionOf(id: string): GovernanceFunction | undefined {
-  return governanceRoleOf(id)?.function;
+export function governanceFunctionOf(id: string, profile?: GovernanceRoleProfile): GovernanceFunction | undefined {
+  return governanceRoleOf(id, profile)?.function;
 }
 
 /**
  * 能力矩阵查询（评审 §5.6「单点」）：trio 五人读注册表；`su` 返回
  * `LEGACY_SU_CAPABILITIES`；项目角色/未知 id 返回 undefined（调用方不得自行兜底成 su 能力）。
  */
-export function governanceCapabilitiesOf(id: string): GovernanceCapabilities | undefined {
-  const spec = governanceRoleOf(id);
+export function governanceCapabilitiesOf(id: string, profile?: GovernanceRoleProfile): GovernanceCapabilities | undefined {
+  const spec = governanceRoleOf(id, profile);
   if (spec !== undefined) return spec.capabilities;
-  if (id === "su") return LEGACY_SU_CAPABILITIES;
+  if (id === "su" && profile !== EXECUTION_CONTRACT_GOVERNANCE_PROFILE) return LEGACY_SU_CAPABILITIES;
   return undefined;
 }
 
@@ -460,13 +489,13 @@ export function governanceCapabilitiesOf(id: string): GovernanceCapabilities | u
  * 是否为内置治理角色 id（trio 六角色 + 旧 su）。
  * 用途：`dispatch_task` 目标拒绝、角色目录保留 id、技能/MCP 安装与恢复提议的目标守卫。
  */
-export function isBuiltInGovernanceRoleId(id: string): boolean {
-  return id === "su" || governanceRoleOf(id) !== undefined;
+export function isBuiltInGovernanceRoleId(id: string, profile?: GovernanceRoleProfile): boolean {
+  return governanceRoleOf(id, profile) !== undefined || id === "su" && profile !== EXECUTION_CONTRACT_GOVERNANCE_PROFILE;
 }
 
 /** 是否为 trio 的六个内置角色 id（不含 su 与已退休的旧 liaison）。 */
-export function isTrioGovernanceRoleId(id: string): boolean {
-  return BUILT_IN_GOVERNANCE_ROLES.some((spec) => spec.id === id);
+export function isTrioGovernanceRoleId(id: string, profile?: GovernanceRoleProfile): boolean {
+  return governanceRoleOf(id, profile) !== undefined;
 }
 
 /**

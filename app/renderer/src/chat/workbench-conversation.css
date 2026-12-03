@@ -1,0 +1,288 @@
+/* The conversation and input share the workbench's reading column. */
+.col-mid .chat.workbench-conversation {
+  padding: 24px var(--gutter) 20px;
+  scrollbar-gutter: stable both-edges;
+  font-family: var(--font-sans);
+}
+
+.workbench-conversation:has(.chat-empty) > .chat-pane:empty {
+  display: none;
+}
+
+.workbench-conversation .chat-empty {
+  max-width: min(100%, 420px);
+  padding: 22px 12px 28px;
+}
+
+.conversation-empty-icon {
+  display: grid;
+  width: 48px;
+  height: 48px;
+  place-items: center;
+  margin-bottom: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--card);
+  color: var(--text-2);
+}
+
+.chat.workbench-conversation .empty-title {
+  margin: 0;
+  color: var(--foreground);
+  font-size: clamp(18px, 2vw, 24px);
+  font-weight: 650;
+  line-height: 1.4;
+  text-wrap: balance;
+}
+
+.chat.workbench-conversation .empty-sub {
+  max-width: 38ch;
+  margin-top: 8px;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+
+.workbench-conversation .chat-cta {
+  min-height: 34px;
+  padding-inline: 14px;
+  margin: 18px 0 0;
+}
+
+.workbench-conversation .chat-row:has(> :is(.msg-user, .msg-assistant)) {
+  padding-bottom: 24px;
+}
+
+.workbench-conversation .chat-row > .msg-user {
+  max-width: min(86%, 70ch);
+  padding: 11px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px 12px 4px 12px;
+  background: color-mix(in srgb, var(--selected) 60%, var(--card));
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+.workbench-conversation .msg-assistant {
+  font-size: 14px;
+  line-height: 1.75;
+}
+
+.workbench-conversation .msg-meta {
+  gap: 8px;
+  margin-bottom: 9px;
+  color: var(--text-2);
+  font-size: 11px;
+}
+
+.workbench-conversation .msg-avatar {
+  width: 23px;
+  height: 23px;
+  border-radius: 7px;
+}
+
+.workbench-conversation .msg-role {
+  color: var(--foreground);
+}
+
+.workbench-conversation .msg p {
+  margin-bottom: 10px;
+}
+
+.workbench-conversation .msg p:last-child {
+  margin-bottom: 0;
+}
+
+.workbench-conversation .msg :is(h1, h2) {
+  font-size: 17px;
+}
+
+.workbench-conversation .msg h3 {
+  font-size: 15px;
+}
+
+.workbench-conversation .msg li + li {
+  margin-top: 3px;
+}
+
+.workbench-conversation .msg blockquote {
+  padding: 5px 0 5px 12px;
+}
+
+.workbench-conversation .msg .md-pre {
+  max-width: 100%;
+  padding: 12px 14px;
+  margin-block: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--card);
+}
+
+.workbench-conversation .msg pre code {
+  padding: 0;
+  background: transparent;
+}
+
+.workbench-conversation .msg table {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  outline: none;
+}
+
+.workbench-conversation .msg :is(th, td) {
+  padding: 8px 12px;
+}
+
+.workbench-conversation :is(.sys, .sys-denied, .queue-row) {
+  padding-block: 6px;
+}
+
+.workbench-conversation .queue-row {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+
+.workbench-conversation .queue-row .queue-src {
+  justify-self: end;
+}
+
+.workbench-conversation .queue-row:has(.queue-withdraw) {
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+}
+
+.col-mid .composer.workbench-composer {
+  padding: 0 var(--gutter) 12px;
+  border-top: 0;
+  background: var(--background);
+  box-shadow: none;
+}
+
+.workbench-composer .capsule {
+  gap: 8px;
+  padding: 12px 14px 10px;
+  border-color: var(--border-strong);
+  border-radius: 14px;
+  background: var(--card);
+  box-shadow: 0 3px 14px rgb(0 0 0 / 14%);
+}
+
+.workbench-composer .capsule:focus-within {
+  border-color: var(--info);
+  box-shadow: 0 0 0 2px var(--info-border);
+}
+
+.workbench-composer[data-readonly] .capsule {
+  background: color-mix(in srgb, var(--card) 58%, var(--background));
+  box-shadow: none;
+}
+
+.workbench-composer .capsule #inp-message {
+  background: transparent;
+  color: var(--foreground);
+  font: 14px/22px var(--font-sans);
+}
+
+.workbench-composer .capsule #inp-message::placeholder {
+  color: var(--text-2);
+}
+
+.col-mid .workbench-composer .composer-bottom {
+  gap: 7px;
+}
+
+.workbench-composer .composer-bottom .composer-trust-hint {
+  overflow-wrap: anywhere;
+  white-space: normal;
+  color: var(--text-2);
+}
+
+.col-mid .workbench-composer .composer-controls {
+  gap: 5px 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.workbench-composer .cap-icon {
+  width: 30px;
+  height: 30px;
+}
+
+.col-mid .workbench-composer .composer-auto-approve {
+  min-height: 28px;
+  border-radius: var(--radius-control);
+}
+
+.col-mid .workbench-composer .composer-keyboard {
+  display: inline-flex;
+  flex: 0 1 auto;
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: normal;
+}
+
+.workbench-composer .composer-keyboard-compact {
+  display: none;
+}
+
+.workbench-composer .composer-actions {
+  margin-left: auto;
+}
+
+.col-mid .workbench-composer .compose-note {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  color: var(--text-2);
+}
+
+.workbench-composer .compose-note #composer-demo-status:not(:empty) {
+  flex: 1 1 230px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.workbench-composer .compose-note #composer-demo-status:empty {
+  display: none;
+}
+
+.workbench-composer .compose-note .runtime-note {
+  margin-left: auto;
+}
+
+.workbench-composer .judge-warning {
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+}
+
+@container composer (max-width: 520px) {
+  .col-mid .workbench-composer .composer-scope,
+  .workbench-composer .composer-keyboard-full {
+    display: none;
+  }
+
+  .workbench-composer .composer-keyboard-compact {
+    display: inline;
+  }
+}
+
+@media (max-width: 760px) {
+  .col-mid .chat.workbench-conversation {
+    padding-block: 16px;
+  }
+
+  .col-mid .composer.workbench-composer {
+    padding-bottom: 8px;
+  }
+
+  .workbench-composer .capsule {
+    padding: 8px 10px 7px;
+  }
+
+  .col-mid .workbench-composer .compose-note:not([data-feedback]),
+  .workbench-composer .compose-note .runtime-note {
+    display: none;
+  }
+}

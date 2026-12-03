@@ -714,7 +714,8 @@ function activeWorkflowIdsOf(events: readonly WorkflowEvent[]): string[] {
   });
 }
 
-export type WorkflowServiceFailure = { ok: false; code: string; message: string; missing?: string[] };
+export type WorkflowServiceFailure = { ok: false; code: string; message: string; missing?: string[];
+  rejectedTeamPlan?: { path: string; version: number; sha256: string; roleId: string; rejectedPaths: string[]; approvedRoots: string[] } };
 
 function serviceFailure(code: string, message: string, missing?: string[]): WorkflowServiceFailure {
   return { ok: false, code, message, ...(missing !== undefined ? { missing } : {}) };
@@ -2260,8 +2261,7 @@ async function snapshotExistingBasisDocuments(
  * A9 基线 3 件小事中的「文档哈希入账 + 团队计划结构校验」（git init/.gitignore 由宿主 GitPort 执行，
  * 本服务只读校验并记录 `repo` 快照）。path-b 为只读快照（Q4：只读、不产生写权、drift fail-closed）。
  */
-export async function recordBasis(input: RecordBasisInput): Promise<RecordBasisResult> {
-  const now = input.now ?? (() => new Date());
+async function preflightRecordBasis(input: RecordBasisInput) {
   const reason = input.reason ?? "baseline";
   const flowId = typeof input.flowId === "string" ? input.flowId.trim() : "";
   if (!isWorkflowSlug(flowId)) return serviceFailure("baseline-identity-invalid", `flowId 非法：${String(input.flowId)}`);
@@ -2341,7 +2341,10 @@ export async function recordBasis(input: RecordBasisInput): Promise<RecordBasisR
       roster: { path: roster.path, sha256: roster.sha256 },
       rosterFacts: roster.roster,
     });
-    if (!parsed.ok) return serviceFailure("baseline-team-plan-invalid", parsed.reason);
+    if (!parsed.ok) {
+      const failure = serviceFailure("baseline-team-plan-invalid", `团队计划 ${planPath}（SHA-256 ${planSha}）。${parsed.reason}`);
+      return parsed.writesetViolation ? { ...failure, rejectedTeamPlan: { path: planPath, version, sha256: planSha, ...parsed.writesetViolation } } : failure;
+    }
   }
   const read = reason === "baseline"
     ? await recordBasisDocuments(input.projectRoot, flowId)
@@ -2371,6 +2374,14 @@ export async function recordBasis(input: RecordBasisInput): Promise<RecordBasisR
       `operationId ${input.operationId} 已用于不同的基线内容（${priorOperation.idempotencyKey}）；请用新 operationId 重试。`,
     );
   }
+  return { ok: true as const, flowId, reason, tasks, read, reviewRoleId, idempotencyKey };
+}
+
+export async function recordBasis(input: RecordBasisInput): Promise<RecordBasisResult> {
+  const checked = await preflightRecordBasis(input);
+  if (!checked.ok) return checked;
+  const { flowId, reason, tasks, read, reviewRoleId, idempotencyKey } = checked;
+  const now = input.now ?? (() => new Date());
   // B3（§5.2/§4.3 MF-12）：注入端口时在文档校验通过之后、basis.recorded 写入之前执行最小 Git 准备
   // （git init -b main / ans-managed `.gitignore` + baseline commit / 任务分支 / dirty 判定）。
   // 失败即 fail-closed（真实原因码），不写 basis、不产生客户卡；path-b 不自动 init（b-repository-required）。
@@ -4107,6 +4118,34 @@ export type CompleteTeamPlanFixedResult =
     }
   | WorkflowServiceFailure;
 
+function fixedTeamPlanBasisInput(input: Omit<CompleteTeamPlanFixedInput, 'port'>): { ok: true; value: RecordBasisInput } | WorkflowServiceFailure {
+  if (input.runId !== undefined || input.baseDigest !== undefined) {
+    return serviceFailure('baseline-legacy-field-forbidden', 'fixed 路径不接受 legacy 字段 runId/baseDigest（出现即拒绝；旧字段仅 legacy 兼容）。', ['runId/baseDigest']);
+  }
+  if (input.actorRoleId !== undefined && input.actorRoleId !== 'convener') {
+    return serviceFailure('baseline-identity-invalid', `complete_team_plan 为运营（convener）专属；调用角色 ${input.actorRoleId} 不允许。`);
+  }
+  if (input.plan === undefined || !isProjectRelativePath(input.plan.path)) {
+    return serviceFailure('baseline-team-plan-invalid', 'plan.path 非法（须项目相对 docs/scheduling/<flowId>-team-vN.md）。');
+  }
+  return { ok: true, value: {
+    projectRoot: input.projectRoot, evidenceCollectorRoleId: input.evidenceCollectorRoleId, flowId: input.flowId,
+    workflowId: input.workflowId, operationId: input.operationId, planPath: input.plan.path,
+    planVersion: input.plan.version, planSha256: input.plan.sha256, reason: 'baseline', now: input.now,
+  } };
+}
+
+/** Checks the official A9 documents and operation without writing the ledger or invoking Git. */
+export async function preflightTeamPlanFixed(input: Omit<CompleteTeamPlanFixedInput, 'port'>): Promise<
+  { ok: true; plan: NonNullable<RecordBasisReceipt['teamPlan']>; documents: BasisDocumentView[] } | WorkflowServiceFailure> {
+  const request = fixedTeamPlanBasisInput(input);
+  if (!request.ok) return request;
+  const checked = await preflightRecordBasis(request.value);
+  if (!checked.ok) return checked;
+  return checked.read.teamPlan ? { ok: true, plan: checked.read.teamPlan, documents: checked.read.documents }
+    : serviceFailure('baseline-team-plan-invalid', '团队计划发现结果缺失（baseline 必须记录 teamPlan）。');
+}
+
 /**
  * `complete_team_plan` v4（A9）应用服务：legacy 字段拒绝 → 文档/团队计划校验 → Git 最小准备
  * （git init -b main/.gitignore+baseline commit/任务分支/dirty）→ `basis.recorded` → `stage.completed A9`。
@@ -4124,35 +4163,9 @@ export async function completeTeamPlanFixed(input: CompleteTeamPlanFixedInput): 
     });
     return failure;
   };
-  if (input.runId !== undefined || input.baseDigest !== undefined) {
-    return fail(serviceFailure(
-      "baseline-legacy-field-forbidden",
-      "fixed 路径不接受 legacy 字段 runId/baseDigest（出现即拒绝；旧字段仅 legacy 兼容）。",
-      ["runId/baseDigest"],
-    ));
-  }
-  if (input.actorRoleId !== undefined && input.actorRoleId !== "convener") {
-    return fail(serviceFailure(
-      "baseline-identity-invalid",
-      `complete_team_plan 为运营（convener）专属；调用角色 ${input.actorRoleId} 不允许。`,
-    ));
-  }
-  if (input.plan === undefined || !isProjectRelativePath(input.plan.path)) {
-    return fail(serviceFailure("baseline-team-plan-invalid", "plan.path 非法（须项目相对 docs/scheduling/<flowId>-team-vN.md）。"));
-  }
-  const recorded = await recordBasis({
-    projectRoot: input.projectRoot,
-    evidenceCollectorRoleId: input.evidenceCollectorRoleId,
-    flowId: input.flowId,
-    workflowId: input.workflowId,
-    operationId: input.operationId,
-    planPath: input.plan.path,
-    ...(input.plan.version !== undefined ? { planVersion: input.plan.version } : {}),
-    ...(input.plan.sha256 !== undefined ? { planSha256: input.plan.sha256 } : {}),
-    port: input.port,
-    reason: "baseline",
-    now,
-  });
+  const request = fixedTeamPlanBasisInput(input);
+  if (!request.ok) return fail(request);
+  const recorded = await recordBasis({ ...request.value, port: input.port, now });
   if (!recorded.ok) {
     await appendBaselineBlocked({
       projectRoot: input.projectRoot,

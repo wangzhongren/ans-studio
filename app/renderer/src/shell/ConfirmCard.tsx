@@ -312,7 +312,7 @@ function ShellConfirmCard({ card }: { card: ConfirmCardRecord | null }) {
   return (
     <div
       id="shell-confirm"
-      className={"sc-overlay" + (suApproval ? " is-su-approval" : "")}
+      className={"sc-overlay workbench-confirm" + (suApproval ? " is-su-approval" : "")}
       hidden={!card}
     >
       {card ? (
@@ -475,7 +475,7 @@ function ShellEscalationCard({ card }: { card: ConfirmCardRecord | null }) {
   return (
     <div
       id="shell-escalation"
-      className="sc-overlay is-escalation"
+      className="sc-overlay workbench-confirm is-escalation"
       hidden={!card}
     >
       {card && view ? (
@@ -736,7 +736,7 @@ function RecoveryConfirmCard({ card }: { card: ConfirmCardRecord | null }) {
   return (
     <div
       id="recovery-confirm"
-      className={"sc-overlay" + (expired ? " is-expired" : "")}
+      className={"sc-overlay workbench-confirm" + (expired ? " is-expired" : "")}
       hidden={!card}
     >
       {card ? (

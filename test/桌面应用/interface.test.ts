@@ -23,6 +23,8 @@ import {
   type DesktopInterface,
 } from "../../app/desktop/interface.ts";
 import { buildProjectConfig } from "../../app/desktop/project.ts";
+import { BLOCKED_SCOPE_REPLY_COMMAND } from "../../app/desktop/durable-blocked-routing.ts";
+import type { DesktopDurableWorkflow } from "../../app/desktop/durable-workflow.ts";
 import {
   createPreferencesService,
   preferencesFilePath,
@@ -33,7 +35,13 @@ import { inspectRoleSessionOpenFailure, recheckRoleSessionOpenFailure } from "..
 import { beginGitHostAction, endGitHostAction, inspectGitHostCoordinator } from "../../src/pipeline/orchestration/trunk-runtime.ts";
 import type { ProjectListing } from "../../src/service/role/resolve-role.ts";
 import type { OrchestrationEvent } from "../../src/common/编排/handback.ts";
+import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE } from "../../src/model/role.ts";
+import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, type DurableBlockedScopeReplyInput, type DurableProjection } from "../../src/model/durable-workflow.ts";
+import { durableHash } from "../../app/desktop/durable-workflow.ts";
 import { readSessionSource } from "./session-source.ts";
+import { createEventQueue } from "../../src/common/pi-adapter/event-queue.ts";
+import type { SessionEvent } from "../../src/model/runtime.ts";
+import { registerControlledDisplayProfile } from "../runtime-core/fixtures.ts";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), "utf8");
@@ -265,6 +273,270 @@ function twoRoleListing(projectRoot: string): ProjectListing {
   };
 }
 
+test("three-role desktop registry is active before startup and never opens retired roles", async () => {
+  const dir = tempDir("ans-interface-default-roles-");
+  const projectRoot = fs.realpathSync(dir.dir);
+  const handle = fakeHandle();
+  const opened: Parameters<typeof import("../../src/pipeline/orchestration/run-role.ts").openRoleSession>[0][] = [];
+  const desktop = createDesktopInterface({ pickDirectory: async () => projectRoot, emitEvent: () => {},
+    openRoleSessionFn: async input => { opened.push(input); return handle; } });
+  try {
+    await desktop.pickProject();
+    const empty = await desktop.listProject({ projectRoot });
+    assert.equal(empty.governanceRoleProfile, EXECUTION_CONTRACT_GOVERNANCE_PROFILE);
+    assert.equal(empty.primaryRoleId, "chief");
+    assert.equal(empty.hasRoles, false);
+    const expected = [["chief", "规划"], ["convener", "执行"], ["verifier", "验收"]];
+    assert.deepEqual(empty.roles.map(role => [role.roleId, role.displayName]), expected);
+    for (const roleId of ["su", "Product", "rapporteur", "nominator", "liaison"]) {
+      const historical = path.join(projectRoot, "角色卡", roleId);
+      fs.mkdirSync(historical, { recursive: true });
+      fs.writeFileSync(path.join(historical, "role-card.md"), `# ${roleId}\n`);
+      fs.writeFileSync(path.join(historical, "boundary.yaml"), `role: ${roleId}\nentries: []\n`);
+    }
+    const reloaded = await desktop.listProject({ projectRoot });
+    assert.deepEqual(reloaded.roles.map(role => [role.roleId, role.displayName]), expected);
+    for (const roleId of ["su", "Product", "rapporteur", "nominator", "liaison"]) {
+      assert.equal((await desktop.openSession({ projectRoot, roleId, runtime: "demo" })).ok, false);
+    }
+    assert.equal(opened.length, 0);
+    assert.equal((await desktop.openSession({ projectRoot, roleId: "chief", runtime: "demo" })).ok, true);
+    const planner = opened[0]!;
+    assert.equal(planner.project.governanceRoleProfile, EXECUTION_CONTRACT_GOVERNANCE_PROFILE);
+    assert.equal(planner.project.genesisBootstrap, undefined);
+    assert.equal(planner.durableFixedWorkflow, true);
+    assert.equal(planner.executionContractProfile, EXECUTION_CONTRACT_GOVERNANCE_PROFILE);
+    assert.equal(planner.submitExecutionContract, undefined);
+  } finally { await desktop.stopSession(); dir.cleanup(); }
+});
+
+test("desktop direct delivery requires the native project and main frame and does not reopen legacy sessions", async () => {
+  const first = tempDir("ans-interface-direct-selected-");
+  const second = tempDir("ans-interface-direct-other-");
+  const projectRoot = fs.realpathSync(first.dir);
+  const otherRoot = fs.realpathSync(second.dir);
+  let picked = projectRoot;
+  const requests: unknown[] = [];
+  const resumes: string[] = [];
+  type DirectHost = import("../../app/desktop/direct-delivery.ts").DesktopDirectDelivery;
+  type Ports = import("../../app/desktop/direct-delivery.ts").DirectDeliveryProjectPorts;
+  const reply = { ok: true as const, value: null };
+  const host = {
+    start: async (input: Parameters<DirectHost["start"]>[0], ports: Ports) => {
+      assert.equal(ports.isCurrent?.(), true);
+      assert.equal(ports.project.projectRoot, projectRoot);
+      requests.push(input);
+      return reply;
+    },
+    read: async () => reply,
+    resume: async (ports: Ports) => { resumes.push(ports.project.projectRoot); return reply; },
+  } as unknown as DirectHost;
+  const desktop = createDesktopInterface({ directDelivery: host, pickDirectory: async () => picked, emitEvent: () => {},
+    openRoleSessionFn: async () => { throw new Error("legacy model session must not open"); } });
+  const request = { projectRoot, requestId: "req-direct-1", runtime: "claude", requirement: "  保留需求原文\n第二行。  " };
+  try {
+    assert.equal((await desktop.directDeliveryStart(request, () => true)).ok, false);
+    await assert.rejects(desktop.listProject({ projectRoot }), /目录选择器/);
+    assert.equal(await desktop.pickProject(), projectRoot);
+    await assert.rejects(desktop.listProject({ projectRoot: otherRoot }), /目录选择器/);
+    await desktop.listProject({ projectRoot });
+    assert.deepEqual(resumes, [projectRoot]);
+    assert.equal((await desktop.directDeliveryStart(request, () => false)).ok, false);
+    assert.equal((await desktop.directDeliveryStart({ ...request, images: [{}] }, () => true)).ok, false);
+    assert.equal((await desktop.directDeliveryRead({ projectRoot: otherRoot }, () => true)).ok, false);
+    assert.equal((await desktop.directDeliveryStart(request, () => true)).ok, true);
+    assert.deepEqual(requests, [request]);
+    const target = { projectRoot, roleId: "chief", runtime: "claude" as const };
+    assert.equal((await desktop.openSession(target)).ok, true);
+    assert.equal((await desktop.sendSession({ target, text: "old message" }, () => true)).ok, false);
+    picked = otherRoot;
+    assert.equal(await desktop.pickProject(), otherRoot);
+    await desktop.listProject({ projectRoot: otherRoot });
+    assert.deepEqual(resumes, [projectRoot, otherRoot]);
+    assert.equal((await desktop.directDeliveryRead({ projectRoot }, () => true)).ok, false);
+  } finally {
+    desktop.disposeProjectDocuments();
+    first.cleanup();
+    second.cleanup();
+  }
+});
+
+test("desktop direct delegation runs Planning with only the host-authorized repair and preserves manual control on refusal or interruption", async () => {
+  const fixture = tempDir("ans-interface-direct-decision-");
+  const projectRoot = fs.realpathSync(fixture.dir);
+  type DirectHost = import("../../app/desktop/direct-delivery.ts").DesktopDirectDelivery;
+  type Ports = import("../../app/desktop/direct-delivery.ts").DirectDeliveryProjectPorts;
+  let capture: Ports | undefined;
+  const host = {
+    resume: async (ports: Ports) => { capture = ports; return { ok: true as const, value: null }; },
+  } as unknown as DirectHost;
+  let answer = "{}";
+  let entered: (() => void) | undefined;
+  let finish: Promise<void> | undefined;
+  let aborted = 0;
+  const prompts: string[] = [];
+  const desktop = createDesktopInterface({ directDelivery: host, pickDirectory: async () => projectRoot, emitEvent: () => {},
+    preferencesPath: preferencesFilePath(fixture.dir), runtimeOptions: { providerFactories: { claude: options => {
+      registerControlledDisplayProfile(options);
+      assert.deepEqual(options.tools.map(tool => tool.name), ["read_file", "list_dir"]);
+      const events = createEventQueue<SessionEvent>();
+      return { composeContext: async role => ({ systemPrompt: role.cardText }), async bindRole() {
+        return { async prompt(text) {
+          prompts.push(text);
+          entered?.();
+          await finish;
+          events.push({ kind: "message", summary: answer });
+          events.push({ kind: "settled", summary: "completed", detail: { outcome: "completed" } });
+        }, events: () => events.stream, async abort() { aborted += 1; events.close(); }, async dispose() { events.close(); } };
+      } };
+    } } } });
+  const request: Parameters<NonNullable<Ports["decide"]>>[0] = {
+    delivery: { id: "original-delivery", requirement: "同一个项目原需求", runtime: "claude", inputs: [], jobs: [], activeWorkers: [], canStart: false },
+    approval: { id: "repair-document", kind: "issue", summary: "契约字段格式仍欠修正", details: "保留原工单及范围",
+      options: [{ id: "repair-plan", label: "保留草案并从原工单修正" }, { id: "accept-missing", label: "接受缺项" },
+        { id: "cancel", label: "结束交付" }] },
+    allowedOptions: [{ id: "repair-plan", label: "保留草案并从原工单修正" }],
+    recommendedOption: "repair-plan", signal: new AbortController().signal,
+  };
+  const delegate = () => capture?.decide;
+  try {
+    await desktop.pickProject();
+    await desktop.listProject({ projectRoot });
+    assert.equal(delegate(), undefined);
+    await desktop.setDecisionJudgeEnabled({ enabled: true });
+    const decide = delegate();
+    assert.ok(decide);
+    answer = JSON.stringify({ id: "repair-plan", detail: "只补验收编号，保持原范围。" });
+    assert.deepEqual(await decide(request), { id: "repair-plan", detail: "只补验收编号，保持原范围。" });
+    assert.ok(prompts[0]?.includes("同一个项目原需求"));
+    assert.ok(prompts[0]?.includes('"id":"repair-plan"'));
+    assert.doesNotMatch(prompts[0]!, /accept-missing|结束交付/);
+    answer = JSON.stringify({ id: "accept-missing", detail: "不核验就批准" });
+    assert.equal(await decide(request), undefined);
+    answer = "{}";
+    assert.equal(await decide(request), undefined);
+
+    const signal = AbortSignal.abort();
+    assert.equal(await decide({ ...request, signal }), undefined);
+    assert.equal(prompts.length, 3);
+
+    const reachedAbort = Promise.withResolvers<void>();
+    const holdUntilAborted = Promise.withResolvers<void>();
+    entered = reachedAbort.resolve;
+    finish = holdUntilAborted.promise;
+    const controller = new AbortController();
+    answer = JSON.stringify({ id: "repair-plan", detail: "已撤销的回合不能处置。" });
+    const abortedReply = decide({ ...request, signal: controller.signal });
+    await reachedAbort.promise;
+    controller.abort();
+    holdUntilAborted.resolve();
+    assert.equal(await abortedReply, undefined);
+    assert.equal(aborted, 1);
+
+    const begun = Promise.withResolvers<void>();
+    const stalled = Promise.withResolvers<void>();
+    entered = begun.resolve;
+    finish = stalled.promise;
+    answer = JSON.stringify({ id: "repair-plan", detail: "这是迟到的代决策。" });
+    const pending = decide(request);
+    await begun.promise;
+    await desktop.setDecisionJudgeEnabled({ enabled: false });
+    stalled.resolve();
+    assert.equal(await pending, undefined);
+    assert.equal(delegate(), undefined);
+  } finally {
+    desktop.disposeProjectDocuments();
+    fixture.cleanup();
+  }
+});
+
+test("three-role desktop registry preserves an active Path B session's fixed workflow adapter", async () => {
+  const dir = tempDir("ans-interface-default-path-b-");
+  const projectRoot = fs.realpathSync(dir.dir);
+  const ref = { projectId: "fixture", instanceId: "dw-existing", definitionId: "path-b", definitionVersion: 6,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT } as const;
+  const view: DurableProjection = { ref, projectRoot, schema: 2, definitionName: "Path B", action: "b1-impact-readonly",
+    engine: "healthy", status: "waiting", stepId: "analyse", stepName: "Analyse", attempt: 1, pendingFacts: 0,
+    metadata: { runtime: "demo" }, workflowOwnedDispatch: true };
+  const durable = { owns: async () => true, find: async () => view, observeProject: () => () => {}, markSession: async () => {},
+    taskEffectClaims: () => undefined } as unknown as DesktopDurableWorkflow;
+  const opened: Parameters<typeof import("../../src/pipeline/orchestration/run-role.ts").openRoleSession>[0][] = [];
+  const desktop = createDesktopInterface({ pickDirectory: async () => projectRoot, emitEvent: () => {}, durableWorkflow: durable,
+    openRoleSessionFn: async input => { opened.push(input); return fakeHandle(); } });
+  try {
+    await desktop.pickProject();
+    const listing = await desktop.listProject({ projectRoot });
+    assert.equal(listing.governanceRoleProfile, EXECUTION_CONTRACT_GOVERNANCE_PROFILE);
+    assert.deepEqual(listing.roles.map(role => role.roleId), ["chief", "convener", "verifier"]);
+    assert.equal((await desktop.openSession({ projectRoot, roleId: "convener", runtime: "demo" })).ok, true);
+    assert.equal(opened[0]?.project.governanceRoleProfile, EXECUTION_CONTRACT_GOVERNANCE_PROFILE);
+    assert.equal(opened[0]?.durableFixedWorkflow, true);
+    assert.equal(opened[0]?.workflowMode, "fixed");
+    assert.equal(opened[0]?.executionContractProfile, undefined);
+    assert.equal(opened[0]?.submitExecutionContract, undefined);
+  } finally { await desktop.stopSession(); dir.cleanup(); }
+});
+
+test("execution-contract starts from the selected main frame, freezes the raw requirement and opens no bootstrap turn", async () => {
+  const dir = tempDir("ans-interface-execution-contract-");
+  const projectRoot = fs.realpathSync(dir.dir);
+  const ref = { projectId: "fixture", instanceId: "dw-contract", definitionId: "path-a", definitionVersion: 12,
+    definitionDigest: "a".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT } as const;
+  const text = "  原始需求\n保留第二行与首尾空白。  ";
+  const request = { projectRoot, text, definitionId: ref.definitionId, source: "preset", expectedDigest: ref.definitionDigest,
+    requestId: "contract-window-start", runtime: "demo" };
+  let frame = true, expire = false, opens = 0;
+  let view: DurableProjection | undefined;
+  const issued: { inputId: string; text: string; digest: string; runtime: string }[] = [];
+  const durable = { hasStoredBusiness: async () => !!view, find: async () => view, observeProject: () => () => {}, activate: () => {},
+    view: () => ({ instance: { instanceId: ref.instanceId } }), store: async () => ({
+      async startExecutionContractWorkflow(input: { projectRoot: string; definitionId: string; source: string; expectedDigest: string;
+        requestId: string; requirement: (typeof issued)[number] }, current: () => boolean) {
+        const { requirement, ...address } = input;
+        assert.deepEqual(address, { projectRoot, definitionId: ref.definitionId, source: request.source,
+          expectedDigest: ref.definitionDigest, requestId: request.requestId });
+        if (expire) frame = false;
+        if (!current()) return { ok: false, code: "stale", message: "主窗口已变化" };
+        issued.push(requirement);
+        view = { ref, engine: "healthy", status: "waiting", schema: 2, definitionName: "Contract",
+          projectRoot, stepId: "planner", stepName: "Planner", action: "author-execution-contract", attempt: 1,
+          metadata: { runtime: "demo" }, pendingFacts: 0,
+          executionContract: { profile: EXECUTION_CONTRACT_GOVERNANCE_PROFILE, state: "planning", requirement } };
+        return { ok: true, value: view };
+      },
+    }) } as unknown as DesktopDurableWorkflow;
+  const profiles: (string | undefined)[] = [];
+  const desktop = createDesktopInterface({ pickDirectory: async () => projectRoot, emitEvent: () => {}, durableWorkflow: durable,
+    listProjectFn: async (root, profile) => {
+      profiles.push(profile);
+      return { ...twoRoleListing(root), hasRoles: false, ...(profile ? { governanceRoleProfile: profile } : {}) };
+    }, openRoleSessionFn: async () => { opens++; return fakeHandle(); } });
+  try {
+    await desktop.listProject({ projectRoot });
+    assert.equal((await desktop.startDurableWorkflow(request, () => frame)).ok, false);
+    await desktop.pickProject();
+    await desktop.listProject({ projectRoot });
+    assert.equal((await desktop.startDurableWorkflow(request, () => false)).ok, false);
+    assert.equal((await desktop.startDurableWorkflow({ ...request, attachments: [] }, () => frame)).ok, false);
+    assert.equal((await desktop.startDurableWorkflow({ ...request, projectRoot: path.join(projectRoot, "other") }, () => frame)).ok, false);
+    expire = true;
+    assert.equal((await desktop.startDurableWorkflow(request, () => frame)).ok, false);
+    expire = false;
+    frame = true;
+    assert.equal((await desktop.startDurableWorkflow(request, () => frame)).ok, true);
+    assert.equal((await desktop.startDurableWorkflow(request, () => frame)).ok, true);
+    assert.equal(issued.length, 2);
+    assert.deepEqual(issued[0], { inputId: issued[1]!.inputId, text, digest: durableHash(text), runtime: "demo" });
+    assert.equal(opens, 0);
+    await desktop.listProject({ projectRoot });
+    assert.equal(profiles.at(-1), EXECUTION_CONTRACT_GOVERNANCE_PROFILE);
+    const verifiedListing: ProjectListing = { ...twoRoleListing(projectRoot), governanceRoleProfile: EXECUTION_CONTRACT_GOVERNANCE_PROFILE, hasRoles: false };
+    const config = buildProjectConfig(verifiedListing, { accepted: true, source: "test" });
+    assert.equal(config.governanceRoleProfile, EXECUTION_CONTRACT_GOVERNANCE_PROFILE);
+    assert.equal(config.genesisBootstrap, undefined);
+  } finally { await desktop.stopSession(); dir.cleanup(); }
+});
+
 test("requestRoleStates：客户仅chief可发；其他角色伪内部来源拒绝，停止/诊断与状态重放仍可用", async () => {
   const t = tempDir("ans-interface-replay-");
   // B5（2026-11-16）：真实 mkdtemp 项目根（B7-3 口径）。v2.0.0 的 Git host action 租约按项目根
@@ -330,6 +602,85 @@ test("requestRoleStates：客户仅chief可发；其他角色伪内部来源拒�
     await desktop.requestRoleStates();
     assert.equal(states.length, 2);
     assert.ok(states.every((s) => s.busy === false), "结束后重放为空闲");
+  } finally {
+    await desktop.stopSession();
+    t.cleanup();
+  }
+});
+
+test("chief composer uses only the current trusted A11 evidence reply address", async () => {
+  const t = tempDir("ans-interface-a11-evidence-reply-");
+  const projectRoot = fs.realpathSync(t.dir);
+  const ref = { projectId: "project", instanceId: "dw-current", definitionId: "path-a", definitionVersion: 11,
+    definitionDigest: "1".repeat(64), executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
+  const task = { taskId: "original-operations", roleId: "convener", parentTaskId: ref.instanceId, stage: "A11" as const,
+    stageAttempt: 2, executionAttempt: 1 };
+  const binding = { requestId: "reply-for-the-current-card", digest: "2".repeat(64), generation: 7 };
+  const basis = { branch: "ans/task/game", candidateOid: "3".repeat(40), generation: 7, approvalDigest: "4".repeat(64),
+    standard: { path: "docs/quality/signed.md", sha256: "5".repeat(64) } };
+  const scope = { kind: "scope-change" as const, binding, replyRequest: binding,
+    origin: { stepId: "implement", entry: 14, attempt: 2, task }, document: basis.standard, candidateOid: basis.candidateOid,
+    governanceDigest: basis.approvalDigest, evidenceAuditKey: "current-audit", reason: "缺实际证据", options: [] };
+  const original: DurableProjection = { schema: 2, ref, projectRoot, status: "waiting", engine: "healthy", stepId: "implement",
+    stepName: "A11", action: "operations-implementation", attempt: 2, pendingFacts: 0, metadata: { runtime: "demo" },
+    definitionName: "Path A", flowId: "game", blockedRouting: scope, evidenceAudit: { basis, state: "blocked",
+      requirements: [], records: [], writePaths: [], missing: [{ requirementId: "AC-15", reason: "缺实际证据" }] },
+    pendingTasks: [{ task, taskId: task.taskId, roleId: task.roleId, state: "pending", stepId: "implement", attempt: 2,
+      flowId: "game", capability: "operations-implementation", dispatch: { actor: "application", flowId: "game", text: "原任务" } }] };
+  let live = original;
+  let ambiguous = false;
+  let expireDuringSave = false;
+  let activations = 0;
+  const saved: DurableBlockedScopeReplyInput[] = [];
+  const store = { listProjections: async () => ambiguous ? [live, { ...original, ref: { ...ref, instanceId: "dw-other" },
+      blockedRouting: { ...scope, origin: { ...scope.origin, task: { ...task, parentTaskId: "dw-other" } } },
+      pendingTasks: [{ ...original.pendingTasks![0]!, task: { ...task, parentTaskId: "dw-other" } }] }] : [live],
+    lookup: () => live,
+    decideBlockedScopeChange: async (actual: typeof ref, reply: DurableBlockedScopeReplyInput, current: () => boolean) => {
+      assert.deepEqual(actual, ref);
+      if (expireDuringSave) live = { ...live, blockedRouting: { ...scope, replyRequest: { ...binding, generation: 8 } } };
+      if (!current()) return { ok: false, message: "原卡已失效" };
+      saved.push(reply);
+      live = { ...live, blockedRouting: { ...scope, replyRequest: undefined } };
+      return { ok: true, value: { state: "pending" } };
+    } };
+  const durable = { owns: async () => true, store: async () => store, observeProject: () => () => {},
+    activate: () => { activations++; } } as unknown as DesktopDurableWorkflow;
+  const listing = twoRoleListing(projectRoot);
+  listing.roles[0] = { ...listing.roles[0]!, roleId: "chief", builtIn: true, governanceFunction: "chief" };
+  listing.primaryRoleId = "chief";
+  listing.governanceModel = "trio";
+  const chief = fakeHandle();
+  const desktop = createDesktopInterface({ pickDirectory: async () => projectRoot, emitEvent: () => {},
+    listProjectFn: async () => listing, durableWorkflow: durable, openRoleSessionFn: async () => chief });
+  const target = { projectRoot, roleId: "chief", runtime: "demo" as const };
+  const text = "停止\n\t请说明还缺哪份原回执。";
+  try {
+    await desktop.listProject({ projectRoot });
+    assert.equal((await desktop.sendSession({ text, target }, () => true)).ok, false);
+    assert.equal(await desktop.pickProject(), projectRoot);
+    await desktop.listProject({ projectRoot });
+    assert.equal((await desktop.sendSession({ text, target }, () => false)).ok, false);
+    assert.equal((await desktop.sendSession({ text, target: { ...target, projectRoot: path.join(projectRoot, "other") } }, () => true)).ok, false);
+    assert.equal((await desktop.sendSession({ text, target: { ...target, roleId: "B" } }, () => true)).ok, false);
+    for (const bad of [{ text, images: [{}] }, { text: "  " }, { text: "x".repeat(4001) }, { text: "a\u0000b" }]) {
+      assert.match((await desktop.sendSession({ target, ...bad }, () => true)).error ?? "", /单独提交非空正文/);
+    }
+    const explicit = await desktop.sendSession({ text: BLOCKED_SCOPE_REPLY_COMMAND, target }, () => false);
+    assert.match(explicit.error ?? "", /单独输入回复指令/);
+    ambiguous = true;
+    assert.match((await desktop.sendSession({ text, target }, () => true)).error ?? "", /没有唯一/);
+    ambiguous = false;
+    expireDuringSave = true;
+    assert.equal((await desktop.sendSession({ text, target }, () => true)).error, "原卡已失效");
+    expireDuringSave = false;
+    live = original;
+    assert.deepEqual(saved, []);
+    assert.deepEqual(await desktop.sendSession({ text, target, metadata: { background: true, kind: "system" } }, () => true), { ok: true });
+    assert.deepEqual(saved, [{ ...binding, kind: "reply", text, provenance: { source: "customer" } }]);
+    assert.equal(activations, 1);
+    assert.match((await desktop.sendSession({ text, target }, () => true)).error ?? "", /\/回复当前阻塞/);
+    assert.deepEqual(chief.sendCalls, []);
   } finally {
     await desktop.stopSession();
     t.cleanup();

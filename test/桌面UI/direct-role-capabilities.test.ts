@@ -59,7 +59,7 @@ test("真实chief非推荐选择/拒绝/退修保留完整来源，关闭后的�
   assert.equal(governanceJudgeResultView({ group: "decision", reasonCode: "chief-delegated" }), null);
 });
 
-test("唯一勾选位于chief顶部；非chief输入与发送处理器有约束，停止控制保留", () => {
+test("唯一勾选位于规划顶部；仅规划输入可以创建或补充交付，停止控制保留", () => {
   const read = (path: string) => readFileSync(new URL("../../" + path, import.meta.url), "utf8");
   const header = read("app/renderer/src/shell/ChatHeader.tsx");
   const composer = read("app/renderer/src/shell/Composer.tsx");
@@ -70,6 +70,8 @@ test("唯一勾选位于chief顶部；非chief输入与发送处理器有约束�
   assert.match(composer, /const customerEntry = selectedRoleId === "chief"/);
   assert.match(composer, /disabled=\{!customerEntry\}/);
   const send = composer.slice(composer.indexOf("const send = async"), composer.indexOf("const halt = async"));
+  assert.ok(send.indexOf('roleId !== "chief"') < send.indexOf("bridge.directDeliveryStart("));
+  assert.match(send, /requirement: rawDraft/);
   assert.ok(send.indexOf('roleId !== "chief"') < send.indexOf("bridge.sendSession("));
   assert.match(send, /useUiStore.getState\(\).selectedRoleId !== "chief"/);
   assert.match(composer, /id="btn-halt"/);

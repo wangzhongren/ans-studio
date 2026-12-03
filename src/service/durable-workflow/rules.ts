@@ -19,10 +19,11 @@ export const workflowOwnsDispatch = (value: StoredInstance): boolean =>
 export const evidenceAuditConfiguration = (value: StoredInstance) =>
   value.definition.schema === 2 && workflowOwnsDispatch(value) ? value.definition.evidenceAudit : undefined;
 export const assessmentDispositionEnabled = (value: StoredInstance): boolean =>
-  value.definitionSource === 'preset' && value.definition.id === 'path-a' && value.definition.version >= 10
-    && !!evidenceAuditConfiguration(value);
+  !!evidenceAuditConfiguration(value) && (value.definition.schema === 2 && !!value.definition.executionContract
+    || value.definitionSource === 'preset' && value.definition.id === 'path-a' && value.definition.version >= 10);
 export const proposalQuestionGroupsEnabled = (value: StoredInstance): boolean =>
-  assessmentDispositionEnabled(value) && value.definition.version >= 11;
+  assessmentDispositionEnabled(value) && value.definition.version >= 11
+    && (value.definition.schema !== 2 || !value.definition.executionContract);
 
 export function decisionProvenanceMatches(source: unknown, provenance: DurableDecisionProvenance | undefined, binding: DurableDecisionBinding): boolean {
   if (source === 'customer') return provenance === undefined || equal(provenance, { source });

@@ -34,7 +34,7 @@ import { EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX } from "../../../../src/model/dur
 import type { DurableBlockedScopeReply, DurableCapabilityEvent, DurableDispatchDetails, DurableEffectIntent, DurableEvidenceRef, DurableFact, DurablePendingTask, DurableProjection, DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { isRuntimeKind } from "../../runtime-config.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice } from "../../durable-workflow.ts";
-import { b3EvidenceDelivery, blockedScopeReplyDeliveryCurrent, closeDesktopGraphCard, evidenceOperatorBinding, evidenceOperatorInstructions, evidenceFormalRecoveryForDelivery, evidenceRevisionDispositionKey, evidenceRevisionRetryExpected, evidenceRouteDelivery, isEvidenceRevisionRetry, graphEventAddress, graphTaskProfile, pendingDeliveryBlocksQueue, preflightDesktopEnvironmentOwner, preflightDesktopImplementationOwner, preflightDesktopReviewer, requestEvidenceCollectionFromTurn, requestOperationsChild, workflowRoleDuty, workflowTaskBindingMatches, workflowTaskEffectMatches } from "../../durable-workflow-a.ts";
+import { b3EvidenceDelivery, blockedScopeReplyDeliveryCurrent, closeDesktopGraphCard, evidenceOperatorBinding, evidenceOperatorInstructions, evidenceFormalRecoveryForDelivery, evidenceRevisionDispositionKey, evidenceRevisionRetryExpected, evidenceRouteDelivery, executionContractPlannerTask, isEvidenceRevisionRetry, graphEventAddress, graphTaskProfile, pendingDeliveryBlocksQueue, preflightDesktopEnvironmentOwner, preflightDesktopImplementationOwner, preflightDesktopReviewer, requestEvidenceCollectionFromTurn, requestOperationsChild, workflowRoleDuty, workflowTaskBindingMatches, workflowTaskEffectMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard } from "../../durable-document-revision.ts";
 import { closeBlockedScopeCard, desktopVerificationPreflight, retireStaleBlockedScopeCard } from "../../durable-blocked-routing.ts";
 import { assessmentHasEnvironmentFact, mirrorAcceptanceEnvironmentClosures } from "../../durable-acceptance-environment.ts";
@@ -173,6 +173,7 @@ export class FixedWorkflowRoute {
     closeRelease(): void;
   }): () => void {
     const unobserve = this.deps.durableWorkflow?.observeProject(projectRoot, async projection => {
+      if (projection.action !== "author-execution-contract" && await this.stageDispatch.syncExecutionContract(projection)) return;
       await ports.resumeReports(projection, (roleId, runtime) => {
         const session = this.sessions.get(this.sessionKey(projectRoot, roleId, runtime));
         if (session?.busy || projection.evidenceFormalRecovery?.task.roleId === roleId && session?.origins.running) return true;
@@ -200,6 +201,7 @@ export class FixedWorkflowRoute {
   async syncDurableTasks(projection: DurableProjection): Promise<void> {
     const durable = this.deps.durableWorkflow;
     if (!durable || projection.engine !== "healthy") return;
+    if (projection.executionContract && await this.stageDispatch.syncExecutionContract(projection)) return;
     retireStaleBlockedScopeCard(durable, projection.projectRoot);
     const chief = this.chiefTaskRoleIdOf(projection.projectRoot);
     if (chief && projection.blockedRoutingEnabled) await this.syncBlockedScopeReplies(projection, chief);
@@ -546,6 +548,8 @@ export class FixedWorkflowRoute {
       if (existing && existing.state !== "not-started" || pendingDeliveryBlocksQueue(projection, key, queued())) return false;
       if (task?.stage === "A12b" && projection.acceptanceEnvironment?.enabled && assessmentHasEnvironmentFact(store, projection, task)) return false;
       const live = store.lookup(ref);
+      if (projection.action === "author-execution-contract" && (!executionContractPlannerTask(live, roleId, taskId)
+        || live?.executionContract?.requirement.digest !== projection.executionContract?.requirement.digest)) return false;
       return live?.engine === "healthy" && live.status === "waiting" &&
         live.a11Disposition?.state !== "parked" && (parentGeneration === undefined || live.evidenceAudit?.basis.generation === parentGeneration) &&
         (live.stepId === stepId && live.attempt === attempt || live.pendingTasks?.some(item =>
@@ -658,7 +662,9 @@ export class FixedWorkflowRoute {
       ? `${input.details.text}\n工作流 ${ref.instanceId}，flowId ${input.details.flowId ?? ""}，当前阶段 ${input.stage}。` : input.details.text };
     const options = { sourceRoleId: input.sourceRoleId === "application" ? "工作流" : this.roleDisplayName(projectRoot, input.sourceRoleId), taskId: input.taskId };
     let text: string;
-    if (directIntent || projection.workflowOwnedDispatch) {
+    if (executionContractPlannerTask(projection, input.roleId, input.taskId)) {
+      text = input.details.text;
+    } else if (directIntent || projection.workflowOwnedDispatch) {
       // Request text and the optional A1 context are content, not mandatory document references.
       text = renderDispatchPrompt(dispatch, options);
     } else {
@@ -685,7 +691,9 @@ export class FixedWorkflowRoute {
     const current = () => !!source && this.sessions.get(this.sessionKey(projectRoot, fromRoleId, runtime)) === source.entry
       && source.entry.busy && source.entry.origins.running === source.origin && !source.origin.settled
       && !source.entry.interactionState.lifetime.signal.aborted && !source.entry.interactionState.turn.signal.aborted
-      && durable.delivery(projectRoot, source.origin.clientMessageId)?.ref.instanceId === ref.instanceId;
+      && durable.delivery(projectRoot, source.origin.clientMessageId)?.ref.instanceId === ref.instanceId
+      && (!projection.executionContract || !!durable.delivery(projectRoot, source.origin.clientMessageId)?.selectionId
+        && durable.delivery(projectRoot, source.origin.clientMessageId)?.selectionId === this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId);
     if (!current() || !source?.origin.turnId || projection.engine !== "healthy" || projection.status !== "waiting") {
       return reject("workflow-owner-conflict", "The current turn does not own this durable workflow.");
     }

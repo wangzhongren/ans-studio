@@ -1,8 +1,9 @@
-import { DaprWorkflowClient, WorkflowRuntime, WorkflowRuntimeStatus } from '@dapr/dapr';
-import type { Task, WorkflowContext } from '@dapr/dapr';
+import type { DaprWorkflowClient, Task, WorkflowContext, WorkflowRuntime, WorkflowRuntimeStatus } from '@dapr/dapr';
 import { DURABLE_ACTIVITY, DURABLE_ACTIVITY_CONTRACT, DURABLE_EXECUTOR, DURABLE_WAKE_EVENT, DURABLE_GRAPH_ACTIVITY,
   DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, DURABLE_GRAPH_WAKE_EVENT, DURABLE_EVIDENCE_AUDIT_EXECUTOR,
-  DURABLE_EVIDENCE_AUDIT_ACTIVITY, DURABLE_EVIDENCE_AUDIT_ACTIVITY_CONTRACT, DURABLE_EVIDENCE_AUDIT_WAKE_EVENT } from '../../model/durable-workflow.ts';
+  DURABLE_EVIDENCE_AUDIT_ACTIVITY, DURABLE_EVIDENCE_AUDIT_ACTIVITY_CONTRACT, DURABLE_EVIDENCE_AUDIT_WAKE_EVENT,
+  DURABLE_EXECUTION_CONTRACT_ACTIVITY, DURABLE_EXECUTION_CONTRACT_ACTIVITY_CONTRACT, DURABLE_EXECUTION_CONTRACT_EXECUTOR,
+  DURABLE_EXECUTION_CONTRACT_WAKE_EVENT } from '../../model/durable-workflow.ts';
 import type { DurableConnection, DurableDefinitionSnapshot, DurableInstanceRef, DurableResult, DurableWorkerStatus,
   DurableWorkflowRecovery, DurableWorkflowRecoveryCheckpoint } from '../../model/durable-workflow.ts';
 import { DurableWorkflowService } from '../../service/durable-workflow/public.ts';
@@ -24,8 +25,11 @@ export interface OpenDurableWorkflowOptions {
 const compiledContract: Contract = { executor: DURABLE_EXECUTOR, activityContract: DURABLE_ACTIVITY_CONTRACT };
 const graphContract: Contract = { executor: DURABLE_GRAPH_EXECUTOR, activityContract: DURABLE_GRAPH_ACTIVITY_CONTRACT };
 const auditContract: Contract = { executor: DURABLE_EVIDENCE_AUDIT_EXECUTOR, activityContract: DURABLE_EVIDENCE_AUDIT_ACTIVITY_CONTRACT };
-const compiled = [compiledContract, graphContract, auditContract];
+const executionContract: Contract = { executor: DURABLE_EXECUTION_CONTRACT_EXECUTOR, activityContract: DURABLE_EXECUTION_CONTRACT_ACTIVITY_CONTRACT };
+const compiled = [compiledContract, graphContract, auditContract, executionContract];
 function channel(contract: number) {
+  if (contract === DURABLE_EXECUTION_CONTRACT_ACTIVITY_CONTRACT)
+    return { activity: DURABLE_EXECUTION_CONTRACT_ACTIVITY, wakeEvent: DURABLE_EXECUTION_CONTRACT_WAKE_EVENT };
   if (contract === DURABLE_EVIDENCE_AUDIT_ACTIVITY_CONTRACT) return { activity: DURABLE_EVIDENCE_AUDIT_ACTIVITY, wakeEvent: DURABLE_EVIDENCE_AUDIT_WAKE_EVENT };
   if (contract === DURABLE_GRAPH_ACTIVITY_CONTRACT) return { activity: DURABLE_GRAPH_ACTIVITY, wakeEvent: DURABLE_GRAPH_WAKE_EVENT };
   return { activity: DURABLE_ACTIVITY, wakeEvent: DURABLE_WAKE_EVENT };
@@ -94,10 +98,12 @@ function* executeDefinition(ctx: WorkflowContext, input: Execution): Generator<T
 
 export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
   const service = new DurableWorkflowService(options.dataDir, options.presetRoot);
-  const registered = compiled.filter(item => !options.registeredContracts || options.registeredContracts.some(selected =>
-    item.executor === selected.executor && item.activityContract === selected.activityContract));
+  const registered = compiled.filter(item => !(service.modernPathAPreset && item === auditContract)
+    && (!options.registeredContracts || options.registeredContracts.some(selected =>
+      item.executor === selected.executor && item.activityContract === selected.activityContract)));
   let runtime: WorkflowRuntime | undefined;
   let client: DaprWorkflowClient | undefined;
+  let runtimeStatus: typeof WorkflowRuntimeStatus | undefined;
   let reconciliation: Promise<void> | undefined;
   let closed = false;
   let status: DurableWorkerStatus = { state: 'pending', ...compiledContract };
@@ -124,26 +130,38 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
     }
     const { daprHost, daprPort, daprApiToken } = connection;
     const starting = service.engineInputs();
-    const candidate = new WorkflowRuntime({ daprHost, daprPort, daprApiToken });
-    const candidateClient = new DaprWorkflowClient({ daprHost, daprPort, daprApiToken });
-    for (const contract of registered) {
-      const { activity } = channel(contract.activityContract);
-      candidate.registerWorkflowByName(contract.executor, executeDefinition);
-      candidate.registerActivityWithName<ActivityInput, ActivityOutcome>(activity, async (context, input) => {
-        if (context.getWorkflowInstanceId() !== (input.executionId ?? input.ref.instanceId) || input.ref.executor !== contract.executor
-          || input.ref.activityContract !== contract.activityContract) throw new Error('活动调用的实例或契约不匹配。');
-        await service.prepareA11BlockedReduction(input);
-        const withdrawal = await service.prepareDocumentRevisionWithdrawal(input);
-        return service.apply(input, withdrawal);
-      });
-    }
+    let candidate: WorkflowRuntime | undefined;
+    let candidateClient: DaprWorkflowClient | undefined;
     try {
+      const sdk = await import('@dapr/dapr');
+      if (closed) return status;
+      candidate = new sdk.WorkflowRuntime({ daprHost, daprPort, daprApiToken });
+      candidateClient = new sdk.DaprWorkflowClient({ daprHost, daprPort, daprApiToken });
+      for (const contract of registered) {
+        const { activity } = channel(contract.activityContract);
+        candidate.registerWorkflowByName(contract.executor, executeDefinition);
+        candidate.registerActivityWithName<ActivityInput, ActivityOutcome>(activity, async (context, input) => {
+          if (context.getWorkflowInstanceId() !== (input.executionId ?? input.ref.instanceId) || input.ref.executor !== contract.executor
+            || input.ref.activityContract !== contract.activityContract) throw new Error('活动调用的实例或契约不匹配。');
+          if (service.isRetiredLegacyPathA(input.ref)) return { entry: input.entry };
+          await service.prepareA11BlockedReduction(input);
+          const withdrawal = await service.prepareDocumentRevisionWithdrawal(input);
+          const acceptedMissing = await service.prepareCustomerMissingEvidenceReduction(input);
+          return service.apply(input, withdrawal, acceptedMissing);
+        });
+      }
       await candidate.start();
+      if (closed) {
+        await Promise.allSettled([candidate.stop(), candidateClient.stop()]);
+        return status;
+      }
       runtime = candidate;
       client = candidateClient;
+      runtimeStatus = sdk.WorkflowRuntimeStatus;
       return setStatus('registered');
     } catch (error) {
-      await Promise.allSettled([candidate.stop(), candidateClient.stop()]);
+      await Promise.allSettled([candidate?.stop(), candidateClient?.stop()]);
+      if (closed) return status;
       const reason = '无法连接 Dapr Workflow Worker：' + (error instanceof Error ? error.message : String(error));
       for (const input of starting) service.engineStatus('offline', reason, input.ref, input.executionId);
       return setStatus('offline', reason);
@@ -153,7 +171,8 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
   async function reconcileWorker(): Promise<void> {
     const worker = runtime;
     const dapr = client;
-    if (!worker || !dapr || closed) return;
+    const workerStatus = runtimeStatus;
+    if (!worker || !dapr || !workerStatus || closed) return;
     if (!worker.isReady) {
       service.engineStatus('offline', '本地 Workflow Worker 正在重连。');
       setStatus('offline', '本地 Workflow Worker 正在重连。');
@@ -179,7 +198,7 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
           const stored = history.getInput<Execution>();
           if (!sameExecution(execution, stored)
             || history.name !== input.ref.executor || ![
-              WorkflowRuntimeStatus.RUNNING, WorkflowRuntimeStatus.PENDING,
+              workerStatus.RUNNING, workerStatus.PENDING,
             ].includes(history.runtimeStatus)) {
             if (service.lookup(input.ref)?.status === 'waiting') {
               service.engineStatus('history-missing', '引擎历史身份或执行状态与 ANS 事实不一致。', input.ref, id);
@@ -224,15 +243,16 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
     if (!source.ok) return source;
     if (source.value.prepared) return { ok: true, value: source.value.prepared };
     const dapr = client;
+    const workerStatus = runtimeStatus;
     const unavailable = () => ({ ok: false as const, code: 'workflow-recovery-engine-unavailable',
       message: '本地 Dapr 工作流未就绪，无法核对原执行真实终态。' });
-    if (!dapr || !runtime?.isReady || closed) return unavailable();
+    if (!dapr || !workerStatus || !runtime?.isReady || closed) return unavailable();
     try {
       const history = await dapr.getWorkflowState(source.value.executionId, true, AbortSignal.timeout(4000));
       if (!isCurrent()) return stale();
       if (client !== dapr) return unavailable();
       if (!history?.exists || history.instanceId !== source.value.executionId || history.name !== ref.executor
-        || history.runtimeStatus !== WorkflowRuntimeStatus.COMPLETED || history.getOutput() !== 'blocked'
+        || history.runtimeStatus !== workerStatus.COMPLETED || history.getOutput() !== 'blocked'
         || !sameExecution({ ref, definition: source.value.definition }, history.getInput<Execution>())) {
         return { ok: false, code: 'workflow-recovery-terminal-invalid', message: '原 Dapr 实例的定义、执行地址或真实已阻塞结果无法核对。' };
       }
@@ -250,6 +270,7 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
     const stopping = stoppingRuntime ? service.engineInputs() : [];
     runtime = undefined;
     client = undefined;
+    runtimeStatus = undefined;
     await reconciliation;
     await Promise.allSettled([stoppingRuntime?.stop(), stoppingClient?.stop()]);
     for (const input of stopping) service.engineStatus('offline', '本地工作流 Worker 已停止。', input.ref, input.executionId);
@@ -278,6 +299,21 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
     listDefinitions: service.listDefinitions.bind(service), validateDefinition: service.validateDefinition.bind(service),
     copyPreset: service.copyPreset.bind(service), importDefinition: service.importDefinition.bind(service),
     start: service.start.bind(service), owner: service.owner.bind(service), projection: service.projection.bind(service),
+    startExecutionContractWorkflow: service.startExecutionContractWorkflow.bind(service),
+    submitExecutionContract: service.submitExecutionContract.bind(service), decideExecutionContract: service.decideExecutionContract.bind(service),
+    settleExecutionContractAuthor: service.settleExecutionContractAuthor.bind(service),
+    provisionExecutionContractRoles: service.provisionExecutionContractRoles.bind(service),
+    executionContractBaselinePermit: service.executionContractBaselinePermit.bind(service),
+    claimExecutionContractBaseline: service.claimExecutionContractBaseline.bind(service),
+    settleExecutionContractBaseline: service.settleExecutionContractBaseline.bind(service),
+    reserveExecutionContractWorker: service.reserveExecutionContractWorker.bind(service),
+    confirmExecutionContractWorker: service.confirmExecutionContractWorker.bind(service),
+    failExecutionContractWorker: service.failExecutionContractWorker.bind(service),
+    executionContractWorkerBinding: service.executionContractWorkerBinding.bind(service),
+    executionContractReviewWritePermit: service.executionContractReviewWritePermit.bind(service),
+    reserveExecutionContractIntegration: service.reserveExecutionContractIntegration.bind(service),
+    settleExecutionContractIntegration: service.settleExecutionContractIntegration.bind(service),
+    failExecutionContractIntegration: service.failExecutionContractIntegration.bind(service),
     proposeWorkflowStart: service.proposeWorkflowStart.bind(service), listWorkflowStartProposals: service.listWorkflowStartProposals.bind(service),
     refreshWorkflowStartProposal: service.refreshWorkflowStartProposal.bind(service),
     decideWorkflowStart: service.decideWorkflowStart.bind(service), startApprovedWorkflow: service.startApprovedWorkflow.bind(service),
@@ -295,6 +331,7 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
     prepareEvidenceAudit: service.prepareEvidenceAudit.bind(service),
     dispatchEvidenceCollection: service.dispatchEvidenceCollection.bind(service),
     recordEvidenceCollection: service.recordEvidenceCollection.bind(service),
+    acceptMissingEvidence: service.acceptMissingEvidence.bind(service),
     reverifyEvidenceCollection: service.reverifyEvidenceCollection.bind(service),
     requestEvidenceFormalRecovery: service.requestEvidenceFormalRecovery.bind(service),
     verifyEvidenceFormalRecovery: service.verifyEvidenceFormalRecovery.bind(service),
@@ -322,6 +359,7 @@ export function openDurableWorkflow(options: OpenDurableWorkflowOptions) {
     completeIntentDecision: service.completeIntentDecision.bind(service), decideRelease: service.decideRelease.bind(service),
     graphCardDigest: service.graphCardDigest, bindRepository: service.bindRepository.bind(service),
     withDomainOperation: service.withDomainOperation.bind(service), checkExistingBaseline: service.checkExistingBaseline.bind(service),
+    preflightTeamBaseline: service.preflightTeamBaseline.bind(service),
     listProjections: service.listProjections.bind(service), submit: service.submit.bind(service),
     listFacts: service.listFacts.bind(service), readEvidence: service.readEvidence.bind(service),
     storeEvidence: service.storeEvidence.bind(service), getEvidence: service.getEvidence.bind(service),

@@ -9,7 +9,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { MessageSquareText } from "lucide-react";
+import { ClipboardList, FolderOpen, MessageSquareText } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { getRowModel, useChatStore } from "@/chat/chat-store";
 import { BusySpinner } from "@/chat/BusySpinner";
@@ -25,8 +25,9 @@ import {
 } from "@/chat/confirm-logic";
 import { getDesktopBridge } from "@/lib/platform";
 import { useUiStore } from "@/stores/ui-store";
-import { useDrawerStore } from "@/stores/drawer-store";
+import { openDrawerTab } from "@/stores/drawer-store";
 import { translate, useLocaleState, useT } from "@/i18n";
+import "@/chat/workbench-conversation.css";
 
 /** 稳定缺省引用：zustand selector 不得每次返回新数组（getSnapshot 缓存要求）。 */
 const EMPTY_QUEUE: Array<Record<string, unknown>> = [];
@@ -132,7 +133,6 @@ export function ChatStream() {
   const projectRoot = useChatStore((s) => s.projectRoot);
   const hasRoles = useChatStore((s) => s.hasRoles);
   const roles = useChatStore((s) => s.roles);
-  const governanceModel = useChatStore((s) => s.governanceModel);
   const selectedRoleId = useUiStore((s) => s.selectedRoleId);
   const sessionOpenRoleId = useChatStore((s) => s.sessionOpenRoleId);
   const roleBusy = useChatStore((s) => s.roleBusy);
@@ -160,14 +160,19 @@ export function ChatStream() {
   const rowCount = model ? model.rows.length : 0;
   const sessionOpen = sessionOpenRoleId === selectedRoleId;
   const loading = meta?.loading === true;
+  const directDelivery = typeof getDesktopBridge()?.directDeliveryStart === "function";
+  const planning = selectedRoleId === "chief";
   let emptyTitle = "";
   let emptySub = "";
-  let emptyHint = "";
-  let showStart = false;
+  let emptyAction: "message" | "tasks" | "session" | undefined;
   if (!projectRoot) {
     emptyTitle = t("ui.sidebar.noProject");
-    emptySub = t("ui.chatStream.empty.noProjectSub");
-  } else if (hasRoles === false) {
+    emptySub = t(directDelivery ? "ui.chatStream.empty.directNoProject" : "ui.chatStream.empty.noProjectSub");
+  } else if (rowCount === 0 && !loading && directDelivery && role?.builtIn) {
+    emptyTitle = t(planning ? "ui.chatStream.empty.directPlanning" : "ui.taskCenter.title");
+    emptySub = t(planning ? "ui.chatStream.empty.directPlanningSub" : "ui.chatStream.empty.directTasksSub");
+    emptyAction = planning ? "message" : "tasks";
+  } else if (rowCount === 0 && !loading && !directDelivery && hasRoles === false) {
     // S0 真实空项目（hasRoles=false 仍返回内置角色）：与主入口对话，让它把角色建出来。
     emptyTitle = t("ui.chatStream.empty.notBootstrappedTitle");
     emptySub =
@@ -176,7 +181,7 @@ export function ChatStream() {
             roleName: roleDisplayName(role, locale),
           })
         : t("ui.chatStream.empty.notBootstrappedSubPrimary");
-    showStart = !!selectedRoleId;
+    if (selectedRoleId) emptyAction = "session";
   } else if (roles.length === 0) {
     emptyTitle = t("ui.chatStream.empty.noRolesTitle");
     emptySub = t("ui.chatStream.empty.noRolesSub");
@@ -189,7 +194,7 @@ export function ChatStream() {
         roleName: roleDisplayName(role, locale),
       });
       emptySub = t("ui.chatStream.empty.startSub");
-      showStart = true;
+      emptyAction = "session";
     } else {
       emptyTitle = t("ui.chatStream.empty.openedTitle");
       emptySub = t("ui.chatStream.empty.openedSub");
@@ -199,7 +204,7 @@ export function ChatStream() {
   return (
     <div
       id="chat"
-      className="chat"
+      className="chat workbench-conversation"
       data-state={busy ? "run" : error ? "err" : "idle"}
       ref={chatRef}
     >
@@ -218,20 +223,32 @@ export function ChatStream() {
 
       {emptyTitle ? (
         <div className="chat-empty">
-          <MessageSquareText size={36} strokeWidth={1.5} className="empty-icon" aria-hidden="true" />
-          <p className="empty-title">{emptyTitle}</p>
+          <div className="conversation-empty-icon" aria-hidden="true">
+            {!projectRoot ? <FolderOpen size={23} strokeWidth={1.5} />
+              : emptyAction === "tasks" ? <ClipboardList size={23} strokeWidth={1.5} />
+                : <MessageSquareText size={23} strokeWidth={1.5} />}
+          </div>
+          <h2 className="empty-title">{emptyTitle}</h2>
           <p className="empty-sub">{emptySub}</p>
-          {emptyHint ? <p className="empty-hint muted small">{emptyHint}</p> : null}
-          {showStart && selectedRoleId ? (
+          {emptyAction && selectedRoleId ? (
             <Button
               id="btn-start-primary"
               className="chat-cta"
+              variant={emptyAction === "tasks" ? "outline" : "default"}
               type="button"
-              onClick={() => void selectRole(selectedRoleId)}
+              onClick={(event) => {
+                if (emptyAction === "message") {
+                  document.getElementById("inp-message")?.focus();
+                } else if (emptyAction === "tasks") {
+                  openDrawerTab("tasks", event.currentTarget);
+                } else {
+                  void selectRole(selectedRoleId);
+                }
+              }}
             >
-              {t("ui.chatStream.startConversation", {
-                roleName: roleDisplayName(role, locale),
-              })}
+              {emptyAction === "message" ? t("ui.chatStream.empty.focusInput")
+                : emptyAction === "tasks" ? t("ui.chatStream.empty.showTasks")
+                  : t("ui.chatStream.startConversation", { roleName: roleDisplayName(role, locale) })}
             </Button>
           ) : null}
         </div>

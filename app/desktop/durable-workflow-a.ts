@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { parse } from "yaml";
@@ -6,7 +6,7 @@ import { loadEffectiveConfig } from "../../src/common/shared/config-loader.ts";
 import { createTranslator } from "../../src/common/shared/i18n/index.ts";
 import { renderWorkReportPrompt } from "../../src/common/编排/handback.ts";
 import { parseIntentDecisionRequirements, parseProposalDecisionFields, proposalDecisionAnswers, proposalDecisionChoiceId,
-  proposalDecisionChoices, proposalDecisionQuestions } from "../../src/common/编排/workflow-preconditions.ts";
+  proposalDecisionChoices, proposalDecisionQuestions, teamBaselineCorrectionKey } from "../../src/common/编排/workflow-preconditions.ts";
 import { preflightDurableEnvironmentOwner, preflightDurableImplementationOwner, preflightDurableReviewWrite } from "../../src/pipeline/orchestration/run-role.ts";
 import { implementationWorkOrderText, implementationTestRulesText } from "../../src/pipeline/orchestration/durable-workflow.ts";
 import {
@@ -14,11 +14,13 @@ import {
   loadLatestRoster, parseTeamPlan, prepareIntent, readBasisLedger, readTaskState, taskBranchName, taskEvent,
   type CompleteTeamPlanFixedInput, type CompleteTeamPlanFixedResult, type FixedActivateRoleDocumentsDep, type TaskHandback,
 } from "./workflow.ts";
-import type { DurableCapability, DurableCapabilityEvent, DurableDomainOperation, DurableEffectIntent, DurableEffectRecord, DurableEvidenceAuditBasis, DurableEvidenceRef, DurableGraphCard, DurablePendingTask, DurableProjection, DurableResult, DurableReviewPreflight, DurableTaskBinding } from "../../src/model/durable-workflow.ts";
+import type { DurableCapability, DurableCapabilityEvent, DurableDomainOperation, DurableEffectIntent, DurableEffectRecord, DurableEvidenceAuditBasis, DurableEvidenceRef, DurableFactReceipt, DurableGraphCard, DurablePendingTask, DurableProjection, DurableResult, DurableReviewPreflight, DurableTaskBinding, DurableVerificationCapabilitySnapshot } from "../../src/model/durable-workflow.ts";
 import { DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX, documentRevisionCorrectionModelKey, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableEvidenceCollectionHandback, type DurableEvidenceFormalRecovery, type DurableProposalDecisionValue } from "../../src/model/durable-workflow.ts";
-import type { CustomerInputMetadata, CustomerInputOutcome, CustomerInputRequest, DispatchReceipt, DispatchTaskPayload, GovernedPackageLockGenerator, ImplementationSelfTestObservation, RuntimeReportSnapshotV1, TaskClosedOutcome, WorkflowDocumentRef, WorkflowStage } from "../../src/model/runtime.ts";
+import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE } from "../../src/model/role.ts";
+import type { CustomerInputMetadata, CustomerInputOutcome, CustomerInputRequest, DispatchReceipt, DispatchTaskPayload, GovernedPackageLockGenerator, ImplementationSelfTestObservation, ReportHandbackMetadata, ReportHandbackPayload, RuntimeReportSnapshotV1, SubmitExecutionContractFn, TaskClosedOutcome, WorkflowDocumentRef, WorkflowStage } from "../../src/model/runtime.ts";
+import type { ExecutionContractValidationContext } from "../../src/service/durable-workflow/execution-contract.ts";
 import { normalizeProposalQuestionSelection } from "../../src/model/runtime.ts";
-import { durableDecisionProvenance, type ChiefDecisionExecutor, type ChiefDecisionHost, type DesktopCustomerInputFn, type PersistDurableCustomerAnswer } from "./customer-input.ts";
+import { customerAcceptedMissingEvidenceText, durableDecisionProvenance, EXECUTION_CONTRACT_CARD_KIND, EXECUTION_CONTRACT_OPTIONS, type ChiefDecisionExecutor, type ChiefDecisionHost, type DesktopCustomerInputFn, type PersistDurableCustomerAnswer } from "./customer-input.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableHash, type DesktopDurableWorkflow } from "./durable-workflow.ts";
 import type { RuntimeKind } from "../../src/common/shared/runtime-shared.ts";
 import { isRuntimeKind } from "./runtime-config.ts";
@@ -27,8 +29,8 @@ import type { SessionManagerDeps } from "./session/contracts/deps.ts";
 import type { ActualDispatchSource, LiveSession } from "./session/contracts/session-types.ts";
 import { buildEffectiveProjectConfig } from "./project.ts";
 import { refreshListingNow } from "./session/shared/roles.ts";
-import { acquireProjectGitCriticalSection, createDurableGraphBaselineGitPort, durableBaselineOrigin, observeA11Git, previewDurableMerge,
-  verifyDurableGraphBaseline, type DurableBaselineOrigin } from "./workflow-git.ts";
+import { acquireProjectGitCriticalSection, createDurableGraphBaselineGitPort, durableBaselineOrigin, integrateExecutionTaskCommits, observeA11Git, prepareExecutionTaskWorktree, previewDurableMerge,
+  verifyDurableGraphBaseline, verifyDurableTaskCommit, verifyExecutionTaskCommit, type DurableBaselineOrigin } from "./workflow-git.ts";
 import { mainLocale, mainT, type MainTranslate } from "./i18n.ts";
 import roleText from "./durable-workflow-role-text.json" with { type: "json" };
 
@@ -78,6 +80,16 @@ export function workflowRoleDuty(stage: WorkflowStage, flowId: string, proposalR
 
 export function graphImplementationTip(store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>, view: DurableProjection): string | undefined {
   const task = view.implementation?.task;
+  if (view.executionContract) {
+    if (!task || !view.baseline) return;
+    const contract = view.executionContract.review?.contractSha256;
+    const integrated = store.listCapabilityEvents(view.ref).findLast(({ event, receipt }) => receipt.state === "consumed"
+      && event.input.kind === "execution-contract-integrated" && event.input.contractSha256 === contract
+      && event.input.parentTask.taskId === task.parentTaskId && event.input.proof.branch === view.baseline?.branch)?.event.input;
+    if (integrated?.kind !== "execution-contract-integrated") return;
+    return store.listEffects(view.ref, "execution-contract-integration").some(effect => effect.intent.key === integrated.operationKey
+      && effect.state === "succeeded" && effect.result?.result?.candidateOid === integrated.proof.candidateOid) ? integrated.proof.candidateOid : undefined;
+  }
   const recorded = task && store.listEffects(view.ref, "task-commit").findLast(row =>
     row.state === "succeeded" && row.intent.task?.taskId === task.taskId && row.intent.task.stageAttempt === task.stageAttempt)?.result?.result?.oid;
   return typeof recorded === "string" ? recorded : undefined;
@@ -161,6 +173,26 @@ export function evidenceReverifiedOperationsWake(view: DurableProjection | undef
   return { key, closeKey, runtime: view.metadata.runtime, parent, collector, proof };
 }
 
+export function acceptedMissingEvidenceOperationsWake(view: DurableProjection | undefined) {
+  const audit = view?.evidenceAudit;
+  const close = audit?.missingEvidenceClose;
+  const accepted = audit?.acceptedMissingEvidence;
+  if (view?.status !== "waiting" || view.engine !== "healthy" || view.action !== "operations-implementation"
+    || view.blockedRouting || !view.workflowOwnedDispatch || !view.flowId || !isRuntimeKind(view.metadata.runtime)
+    || !audit || !close || !accepted?.length || audit.missing.length || !close.key.startsWith("a11-wake:")
+    || !close.key.includes(":accepted-missing:")) return;
+  const { parent, children } = operationsTasks(view);
+  const collector = children.find(task => (task.state === "reported" || task.state === "accepted") && task.report?.key === close.reportKey
+    && task.flowId === view.flowId && workflowTaskBindingMatches(audit.collector, task.task)
+    && task.evidenceWorkOrder && workflowTaskBindingMatches(task.evidenceWorkOrder.parentTask, close.parentTask));
+  if (!parent || parent.state !== "pending" || parent.flowId !== view.flowId || !workflowTaskBindingMatches(parent.task, close.parentTask)
+    || !collector) return;
+  const closeKey = "evidence-collection-closed:" + collector.taskId + ":" + close.reportKey;
+  const progress = collector.state === "accepted";
+  const key = progress ? "a11-progress:" + collector.taskId + ":" + closeKey : close.key;
+  return { key, closeKey, progress, runtime: view.metadata.runtime, parent, collector, accepted, basis: audit.basis };
+}
+
 export function a11RetestReviewWakeKey(view: DurableProjection | undefined): string | undefined {
   const disposition = view?.a11Disposition;
   if (view?.status !== "waiting" || view.engine !== "healthy" || !disposition?.retest || disposition.state !== "resumed") return undefined;
@@ -225,6 +257,8 @@ export function documentRevisionCorrectionForDelivery(view: DurableProjection | 
 }
 
 export function evidenceRevisionDispositionKey(view: DurableProjection | undefined, key: string, task?: DurableTaskBinding): string | undefined {
+  const acceptedMissing = acceptedMissingEvidenceOperationsWake(view);
+  if (acceptedMissing?.key === key && (!task || workflowTaskBindingMatches(task, acceptedMissing.parent.task))) return key;
   const progress = key.startsWith("a11-progress:");
   const reverified = evidenceReverifiedOperationsWake(view, progress ? "accepted" : "reported");
   if (reverified?.key === key && (!task || workflowTaskBindingMatches(task, reverified.parent.task))) return progress ? key : reverified.proof.key;
@@ -280,7 +314,32 @@ export async function preflightDesktopReviewer(input: DurableReviewPreflight, de
   const { project } = await buildEffectiveProjectConfig(listing, {
     buildProjectConfig: deps.buildProjectConfig, loadEffectiveConfig: deps.loadEffectiveConfig ?? loadEffectiveConfig,
   });
-  return preflightDurableReviewWrite({ project, roleId: input.roleId, path: input.path });
+  return preflightDurableReviewWrite({ project, roleId: input.roleId, path: input.path,
+    ...(input.executionContractAuthority ? { executionContractAuthority: input.executionContractAuthority } : {}) });
+}
+
+export async function executionContractReviewerSession(durable: DesktopDurableWorkflow, view: DurableProjection, roleId: string,
+  taskId: string | undefined, isRegistered: () => boolean) {
+  const assigned = view.executionContract && roleId === "verifier" && taskId ? view.pendingTasks?.find(task =>
+    task.taskId === taskId && task.roleId === roleId && task.state === "pending" && task.reviewWritePath
+    && (task.capability === "independent-standard" || task.capability === "independent-assessment")) : undefined;
+  if (!assigned) return;
+  const store = await durable.store();
+  const current = () => {
+    const live = store.lookup(view.ref);
+    return isRegistered() && live?.status === "waiting" && live.engine === "healthy" && live.stepId === view.stepId && live.attempt === view.attempt
+      && live.executionContract?.review?.digest === view.executionContract?.review?.digest
+      && live.pendingTasks?.some(row => row.state === "pending" && row.reviewWritePath === assigned.reviewWritePath
+        && workflowTaskBindingMatches(row.task, assigned.task)) === true;
+  };
+  const proof = await store.executionContractReviewWritePermit(view.ref, assigned.task, current);
+  if (!proof.ok) return proof;
+  const isCurrent = async () => {
+    if (!current()) return false;
+    const checked = await store.executionContractReviewWritePermit(view.ref, assigned.task, current);
+    return checked.ok && JSON.stringify(checked.value) === JSON.stringify(proof.value) && current();
+  };
+  return { ok: true as const, value: { permit: proof.value, isCurrent } };
 }
 
 export async function preflightDesktopEnvironmentOwner(projectRoot: string, roleId: string, deps: SessionManagerDeps): Promise<DurableResult<true>> {
@@ -543,6 +602,7 @@ export async function requestOperationsChild(
     || request.stage !== undefined && request.stage !== "A11" || request.workflowId !== undefined && request.workflowId !== view.ref.instanceId
     || request.flowId !== undefined && request.flowId !== parent.flowId || request.reworkOf !== undefined && request.reworkOf !== "A11"
     || request.sideEffect !== undefined && request.sideEffect !== "code") return reject(roleText.pathA.dispatchOnlyApprovedA11);
+  if (view.executionContract) return requestExecutionContractWorker(store, view, parent, request, targetRoleId, text, turnId, isCurrent);
   const requestedPaths = request.modulePaths;
   const matchesPaths = (paths: readonly string[]) => !!requestedPaths?.length && new Set(requestedPaths).size === requestedPaths.length
     && JSON.stringify([...requestedPaths].sort()) === JSON.stringify([...paths].sort());
@@ -580,6 +640,124 @@ export async function requestOperationsChild(
     : `${assigned}${roleText.pathA.assignmentKeyReceipt[1]}${saved.value.key}${roleText.pathA.assignmentKeyReceipt[2]}` };
 }
 
+const executionWorktreeDispatches = new Map<string, Promise<void>>();
+const executingContractIntegrations = new Map<string, Promise<DurableResult<DurableFactReceipt | undefined>>>();
+
+export async function integrateExecutionContractWork(store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>, view: DurableProjection,
+  parentTask: DurableTaskBinding, originId: string, isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt | undefined>> {
+  const key = JSON.stringify([view.ref.projectId, view.ref.instanceId, view.stepId, view.attempt]);
+  const preceding = executingContractIntegrations.get(key);
+  if (preceding) return preceding;
+  const pending = applyExecutionContractIntegration(store, view, parentTask, originId, isCurrent);
+  executingContractIntegrations.set(key, pending);
+  try { return await pending; }
+  finally { if (executingContractIntegrations.get(key) === pending) executingContractIntegrations.delete(key); }
+}
+
+async function applyExecutionContractIntegration(store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>, view: DurableProjection,
+  parentTask: DurableTaskBinding, originId: string, isCurrent: () => boolean): Promise<DurableResult<DurableFactReceipt | undefined>> {
+  const request = { parentTask, originId };
+  const reserved = await store.reserveExecutionContractIntegration(view.ref, request, isCurrent);
+  if (!reserved.ok) return reserved;
+  if (!reserved.value) return { ok: true, value: undefined };
+  const reservation = reserved.value;
+  let applied = await integrateExecutionTaskCommits(reservation.plan, isCurrent);
+  if (!applied.ok && applied.code === "execution-integration-not-applied" && reservation.plan.reconcileOnly && isCurrent()) {
+    applied = await integrateExecutionTaskCommits({ ...reservation.plan, reconcileOnly: false }, isCurrent);
+  }
+  if (!applied.ok) {
+    if (reservation.claim.execute && isCurrent()) await store.failExecutionContractIntegration(view.ref, reservation, applied.message, isCurrent);
+    return applied;
+  }
+  const recorded = await store.settleExecutionContractIntegration(view.ref, { request, reservation, proof: applied.value }, isCurrent);
+  if (recorded.ok && recorded.value.state === "pending" && isCurrent()) await store.reconcile();
+  return recorded.ok && recorded.value.state === "ignored"
+    ? graphFailure("execution-contract-integration-stale", recorded.value.reason ?? "当期候选的整合回执未被处理。") : recorded;
+}
+
+export async function integrateClosedContractWork(store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>, view: DurableProjection,
+  isSelected: () => boolean): Promise<DurableResult<"continue" | "wait" | "settled">> {
+  const review = view.executionContract?.review;
+  const { parent, children } = operationsTasks(view);
+  const { ref, flowId, stepId, attempt } = view;
+  const runtime = view.metadata.runtime;
+  const continueDispatch = { ok: true as const, value: "continue" as const };
+  const wait = { ok: true as const, value: "wait" as const };
+  if (!review || view.executionContract?.state !== "ready" || !view.baseline || !parent || parent.state !== "pending" || parent.report
+    || !flowId || !isRuntimeKind(runtime) || !isSelected()) return continueDispatch;
+  const consumed = () => store.listCapabilityEvents(ref).flatMap(({ event, receipt }) => receipt.state === "consumed"
+    && event.stepId === stepId && event.attempt === attempt && event.flowId === flowId ? [event] : []);
+  const events = consumed();
+  const integrated = new Set(events.flatMap(({ input }) => input.kind === "execution-contract-integrated" && input.contractSha256 === review.contractSha256
+    && workflowTaskBindingMatches(input.parentTask, parent.task) ? input.proof.commits.map(commit => `${commit.taskId}:${commit.commitOid}`) : []));
+  const workers = children.filter(child => child.contractWorktree?.contractSha256 === review.contractSha256
+    && !integrated.has(`${child.taskId}:${child.commitOid}`));
+  const waiting = workers.filter(child => child.state === "accepted" && child.outcome === "accepted");
+  if (!waiting.length || workers.some(child => child.state === "pending" || child.state === "reported")) return continueDispatch;
+  const closes = (events: readonly DurableCapabilityEvent[], tasks: readonly DurablePendingTask[]) => events.filter(({ source, input }) =>
+    input.kind === "task-closed" && input.outcome === "accepted" && source.roleId === parent.roleId && source.parentTaskId === parent.taskId
+    && tasks.some(task => task.state === "accepted" && task.outcome === "accepted" && task.commitOid && task.report
+      && workflowTaskBindingMatches(input.task, task.task) && input.tipOid === task.commitOid && input.reportKey === task.report.key));
+  const accepted = closes(events, waiting);
+  if (!waiting.every(task => accepted.some(({ input }) => input.kind === "task-closed" && workflowTaskBindingMatches(input.task, task.task)))) return wait;
+  const acknowledged = (turnId: string) => store.listEffects(ref, "model-send").some(effect => effect.state === "succeeded"
+    && isOperationsParentEffect(effect, parent) && effect.intent.expected?.roleId === parent.roleId
+    && effect.intent.expected.runtime === runtime && effect.result?.result?.turnId === turnId);
+  const source = accepted.findLast(event => acknowledged(event.source.originId));
+  if (!source) return graphFailure("execution-contract-integration-source-unverified", "已关单的实施任务缺少实际调度官回合的送达证明，暂不整合。");
+  const current = () => {
+    if (!isSelected()) return false;
+    const live = store.lookup(ref);
+    const graph = live && operationsTasks(live);
+    return live?.status === "waiting" && live.engine === "healthy" && live.projectRoot === view.projectRoot
+      && live.stepId === stepId && live.attempt === attempt && live.flowId === flowId && live.metadata.runtime === runtime
+      && live.executionContract?.state === "ready" && live.executionContract.review?.digest === review.digest
+      && graph?.parent?.state === "pending" && !graph.parent.report && workflowTaskBindingMatches(graph.parent.task, parent.task)
+      && closes(consumed(), graph.children).some(event => event.key === source.key && event.source.originId === source.source.originId)
+      && acknowledged(source.source.originId);
+  };
+  if (!current()) return wait;
+  const saved = await integrateExecutionContractWork(store, view, parent.task, source.source.originId, current);
+  if (!saved.ok) return saved;
+  return saved.value && consumed().some(event => event.key === saved.value?.key) ? { ok: true, value: "settled" } : wait;
+}
+
+async function requestExecutionContractWorker(store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>, view: DurableProjection,
+  parent: DurablePendingTask, request: DispatchTaskPayload, roleId: string, text: string, originId: string,
+  isCurrent: () => boolean): Promise<DispatchReceipt> {
+  const reject = (code: string, message: string): DispatchReceipt => ({ ok: false, message: `${code}: ${message}` });
+  const item = view.implementationItems?.find(item => item.id === request.moduleId && item.roleId === roleId);
+  const paths = request.modulePaths;
+  if (!item || !paths || paths.length !== item.paths.length || new Set(paths).size !== paths.length
+    || !item.paths.every(file => paths.includes(file))) return reject("execution-contract-worker-invalid", "请指定已签工作项、原属主及其完整字面写域。");
+  const input = { parentTask: parent.task, originId, workItemId: item.id, roleId, paths, text, rework: request.reworkOf === "A11" };
+  const project = view.projectRoot;
+  const perform = (executionWorktreeDispatches.get(project) ?? Promise.resolve()).then(async () => {
+    if (!isCurrent()) return reject("execution-contract-worker-stale", "原调度回合已经变化。");
+    const dependency = view.executionContract?.review?.generated.workItems.find(row => row.id === item.id);
+    if (dependency?.dependsOn.length) {
+      const integrated = await integrateExecutionContractWork(store, view, parent.task, originId, isCurrent);
+      if (!integrated.ok) return reject(integrated.code, integrated.message);
+    }
+    const reserved = await store.reserveExecutionContractWorker(view.ref, input, isCurrent);
+    if (!reserved.ok) return reject(reserved.code, reserved.message);
+    const reservation = reserved.value;
+    const prepared = await prepareExecutionTaskWorktree(reservation.worktree, isCurrent);
+    if (!prepared.ok) {
+      if (reservation.claim.execute && isCurrent()) await store.failExecutionContractWorker(view.ref, reservation, prepared.message, isCurrent);
+      return reject(prepared.code, prepared.message);
+    }
+    const confirmed = await store.confirmExecutionContractWorker(view.ref, { request: input, reservation, binding: prepared.value }, isCurrent);
+    if (!confirmed.ok) return reject(confirmed.code, confirmed.message);
+    if (confirmed.value.state === "ignored") return reject("execution-contract-worker-stale", confirmed.value.reason ?? "已退役工单不会派发。");
+    return { ok: true, message: `已为工作项 ${item.id} 的原属主保留隔离工单 ${reservation.task.taskId}。` };
+  });
+  const tail = perform.then(() => undefined, () => undefined);
+  executionWorktreeDispatches.set(project, tail);
+  try { return await perform; }
+  finally { if (executionWorktreeDispatches.get(project) === tail) executionWorktreeDispatches.delete(project); }
+}
+
 function implementationWorkOrderPrompt(task: DurablePendingTask): string | undefined {
   const order = task.workOrder;
   if (!order || order.task.taskId !== task.taskId || order.task.roleId !== task.roleId || order.workItemId !== task.workItemId
@@ -614,7 +792,7 @@ function implementationRepairPrompt(view: DurableProjection, task: DurablePendin
 }
 
 export function nextOperationsDelivery(
-  store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>, view: DurableProjection, parentBusy: boolean,
+  store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>, view: DurableProjection, parentBusy: boolean, isolatedTaskId?: string,
 ): { task: DurablePendingTask; text: string; wake?: { key: string; sourceRoleId: string } } | undefined {
   const { parent, children } = operationsTasks(view);
   if (!parent || parent.state !== "pending") return undefined;
@@ -622,7 +800,9 @@ export function nextOperationsDelivery(
   const evidenceRefresh = assessment?.notified && view.attempt === assessment.task.stageAttempt + 1
     && (assessment.kind === "evidence" || assessment.kind === "scope" && assessment.scopeRevision) ? assessment : undefined;
   const refreshItems = evidenceRefresh ? `\n${roleText.pathA.rerunAssessmentEvidence}${evidenceRefresh.requirements?.join("、") ?? ""}。` : "";
-  const active = children.find(child => child.state === "pending");
+  const active = children.find(child => child.state === "pending" && (view.executionContract
+    ? isolatedTaskId ? child.contractWorktree && child.taskId === isolatedTaskId : !child.contractWorktree : true));
+  if (isolatedTaskId && !active) return;
   if (active) {
     if (active.evidenceWorkOrder) return { task: active, text: evidenceCollectionPrompt(active, view.evidenceAudit?.reuseOnly) + refreshItems };
     const work = view.blockedRoutingEnabled ? implementationWorkOrderPrompt(active) : active.dispatch.text;
@@ -668,7 +848,8 @@ export function nextOperationsDelivery(
     const submit = git ? roleText.pathA.governedGitEnabled : "";
     const approved = view.blockedRoutingEnabled && view.proposalDecision;
     const values = approved ? `${roleText.pathA.approvedProposalDecisions[0]}${JSON.stringify(approved.values)}${roleText.pathA.approvedProposalDecisions[1]}${approved.selectionDigest}${roleText.pathA.approvedProposalDecisions[2]}` : "";
-    return { task: active, text: `${work}${values}${roleText.pathA.implementationBoundPrompt[2]}${duty}${roleText.pathA.implementationBoundPrompt[3]}${active.modulePaths?.join("、") ?? ""}${roleText.pathA.implementationBoundPrompt[4]}${active.baseOid ?? ""}${roleText.pathA.implementationBoundPrompt[5]}${submit}${implementationRepairPrompt(view, active)}` };
+    const isolated = active.contractWorktree ? `\nWorker 任务使用应用核验的独立工作树与分支 ${active.contractWorktree.branch}，基点 ${active.contractWorktree.baseOid}。命令只在本工单工作树执行，按实际工单写域提交。` : "";
+    return { task: active, text: `${work}${values}${roleText.pathA.implementationBoundPrompt[2]}${duty}${roleText.pathA.implementationBoundPrompt[3]}${active.modulePaths?.join("、") ?? ""}${roleText.pathA.implementationBoundPrompt[4]}${active.baseOid ?? ""}${roleText.pathA.implementationBoundPrompt[5]}${submit}${implementationRepairPrompt(view, active)}${isolated}` };
   }
   const plan = view.implementationItems?.map(item => {
     const child = children.findLast(child => child.workItemId === item.id);
@@ -677,9 +858,18 @@ export function nextOperationsDelivery(
     return `${roleText.pathA.operationsWorkItemRow[0]}${item.id}${roleText.pathA.operationsWorkItemRow[1]}${item.roleId}${roleText.pathA.operationsWorkItemRow[2]}${item.paths.join("、")}${roleText.pathA.operationsWorkItemRow[3]}${child?.state ?? roleText.pathA.awaitingDispatch}${child ? `${roleText.pathA.operationsWorkItemBinding[0]}${child.taskId}${roleText.pathA.operationsWorkItemBinding[1]}${child.commitOid ?? recordedTip ?? roleText.pathA.awaitingCommitVerification}` : ""}`;
   }).join("\n");
   const repair = view.implementationRepair;
+  const contractEvents = view.executionContract ? store.listCapabilityEvents(view.ref).filter(row => row.receipt.state === "consumed") : [];
+  const candidate = contractEvents.findLast(({ event }) => event.input.kind === "execution-contract-integrated" && event.input.parentTask.taskId === parent.taskId)?.event.input;
+  const contractInstructions = view.executionContract ? [
+    "按签发的依赖次序派出已就绪的工作项。不同属主且互不冲突的全部就绪项可在同一轮派出。",
+    "每次 dispatch_task 指定工作项 ID（moduleId）、原属主和完整字面 modulePaths。",
+    JSON.stringify(view.executionContract.review?.generated.workItems.map(({ id, roleId, paths, dependsOn }) => ({ id, roleId, paths, dependsOn }))),
+    "收到每份真实回交后用 close_created_task 核对原工单。应用串行整合已核验的提交。提交正式汇总时列工单号、实际提交与已签取证结果。",
+    ...(candidate?.kind === "execution-contract-integrated" ? [`已核验整合候选 ${candidate.proof.candidateOid}，整合回执 ${candidate.operationKey}。`] : []),
+  ].join("\n") : undefined;
   const instructions = evidenceRefresh ? [roleText.pathA.refreshAssessmentEvidence, refreshItems,
     ...(evidenceRefresh.inherited ?? []).map(entry => `${roleText.pathA.retainAcceptedImplementation[0]}${entry.workItemId}${roleText.pathA.retainAcceptedImplementation[1]}${entry.taskId}${roleText.pathA.retainAcceptedImplementation[2]}${entry.commitOid}${roleText.pathA.retainAcceptedImplementation[3]}`)].join("\n")
-    : roleText.pathA.dispatchEachApprovedWorkItem +
+    : contractInstructions ?? roleText.pathA.dispatchEachApprovedWorkItem +
     roleText.pathA.closeReportedImplementation +
     (repair ? "" : roleText.pathA.reworkAttemptRequirement) +
     roleText.pathA.completeAllImplementationItems +
@@ -695,7 +885,14 @@ export function nextOperationsDelivery(
   const evidenceInstructions = view.evidenceAudit ? evidenceOperatorInstructions(view)
     : view.evidenceAuditEnabled ? roleText.pathA.verifyEvidenceAfterImplementation : "";
   const text = `${parent.dispatch.text}${roleText.pathA.operationsParentPrompt[1]}${view.ref.instanceId}${roleText.pathA.operationsParentPrompt[2]}${parent.flowId}${roleText.pathA.operationsParentPrompt[3]}${plan ?? ""}${roleText.pathA.operationsParentPrompt[4]}${instructions}${repairText}${evidenceInstructions}`;
-  const last = children.at(-1);
+  const latestClose = contractEvents.findLast(({ event: { input } }) => (input.kind === "task-closed" || input.kind === "evidence-collection-closed")
+    && children.some(child => child.taskId === input.task.taskId && child.state === input.outcome))?.event.input;
+  const latestClosedTask = latestClose?.kind === "task-closed" || latestClose?.kind === "evidence-collection-closed"
+    ? children.find(child => child.taskId === latestClose.task.taskId) : undefined;
+  const last = view.executionContract ? children.find(child => child.state === "reported" && child.report &&
+    !store.listEffects(view.ref, "model-send").some(effect => effect.intent.key === "model:" + operationsWakeKey(child.taskId, child.report!.key)
+      && effect.state !== "not-started")) ?? latestClosedTask ?? children.at(-1)
+    : children.at(-1);
   if (!last) return { task: parent, text };
   if (!last.report) return undefined;
   if (last.state === "accepted" || last.state === "rework") {
@@ -722,6 +919,17 @@ export function workflowTaskEffectMatches(effect: Pick<DurableEffectRecord, "int
   const { stepId, attempt, task } = effect.intent;
   return stepId === pending.stepId && attempt === pending.attempt && task?.taskId === pending.taskId
     && task.roleId === pending.roleId && workflowTaskBindingMatches(task, pending.task);
+}
+
+export async function verifyDesktopWorkerCommit(view: DurableProjection, pending: DurablePendingTask, effect: DurableEffectRecord) {
+  const expected = effect.intent.expected;
+  if (!expected || !workflowTaskEffectMatches(effect, pending) || expected.head !== pending.baseOid) return;
+  const isolated = pending.contractWorktree;
+  if (!view.executionContract) return isolated ? undefined : verifyDurableTaskCommit(view.projectRoot, expected);
+  if (!isolated || isolated.projectRoot !== view.projectRoot || isolated.taskId !== pending.taskId || isolated.workflowId !== view.ref.instanceId
+    || expected.branch !== isolated.branch || expected.worktreeRoot !== isolated.worktreeRoot || expected.indexPath !== isolated.indexPath) return;
+  const native = await verifyDurableTaskCommit(isolated.worktreeRoot, expected);
+  return native && (await verifyExecutionTaskCommit(isolated, native.oid)).ok ? native : undefined;
 }
 
 export function workflowTaskBindingMatches(task: DurableTaskBinding | undefined, expected: DurableTaskBinding): boolean {
@@ -889,7 +1097,8 @@ export function recoveryDispositionShellDenial(durable: DesktopDurableWorkflow, 
   const key = delivery?.intent.key;
   const evidenceClose = task?.roleId === "convener" && task.stage === "A11" && delivery?.assignmentTaskId === task.taskId
     && delivery.recoveryDispositionKey && (key?.startsWith("model:a11-wake:")
-      && key.endsWith(evidenceReverifiedWakeSuffix + delivery.recoveryDispositionKey)
+      && (key.endsWith(evidenceReverifiedWakeSuffix + delivery.recoveryDispositionKey)
+        || key.includes(":accepted-missing:") && key === "model:" + delivery.recoveryDispositionKey)
       || delivery.recoveryDispositionKey.startsWith("a11-progress:") && key === "model:" + delivery.recoveryDispositionKey);
   if (!delivery?.recoveryDispositionKey || !delivery.selectionId && !evidenceClose || !key || !task || delivery.roleId !== entry.roleId
     || delivery.runtime !== entry.runtime || task.roleId !== entry.roleId
@@ -958,15 +1167,133 @@ export function authorizeA11PackageLock(durable: DesktopDurableWorkflow, session
   };
 }
 
+export function executionContractPlannerTask(view: DurableProjection | undefined, roleId: string, taskId: string | undefined) {
+  const plan = view?.executionContract;
+  const assigned = plan?.plannerTask;
+  if (view?.status !== "waiting" || view.engine !== "healthy" || view.action !== "author-execution-contract"
+    || plan?.profile !== EXECUTION_CONTRACT_GOVERNANCE_PROFILE || plan.state !== "planning" || !assigned
+    || roleId !== "chief" || assigned.roleId !== roleId || assigned.taskId !== taskId || assigned.stage !== "A5"
+    || assigned.parentTaskId !== view.ref.instanceId || assigned.stageAttempt !== view.attempt) return;
+  return view.pendingTasks?.find(pending => pending.state === "pending" && pending.capability === "author-execution-contract" && pending.dispatch.actor === "application"
+    && pending.stepId === view.stepId && pending.attempt === view.attempt && pending.flowId === view.flowId
+    && workflowTaskBindingMatches(pending.task, assigned));
+}
+
+export function executionContractCapabilitySnapshot(deps: SessionManagerDeps, projectRoot: string, runtime: RuntimeKind): DurableVerificationCapabilitySnapshot | undefined {
+  const listing = deps.getListing(projectRoot);
+  if (listing?.governanceRoleProfile !== EXECUTION_CONTRACT_GOVERNANCE_PROFILE
+    || !listing.roles.some(role => role.roleId === "verifier" && role.builtIn)) return;
+  const shell = runtime !== "demo" && (!!deps.shellGate || !!deps.shellArming && !!deps.shellOperatorChannel);
+  return { stage: "A12a", status: [
+    { capability: "module-inspection", status: "available", reason: roleText.blocker.moduleInspectionCapability },
+    { capability: "module-shell", status: shell ? "available" : "unavailable", reason: shell
+      ? roleText.blocker.moduleShellCapability : roleText.blocker.governedShellApprovalUnavailable },
+    { capability: "governed-commit", status: shell ? "available" : "unavailable", reason: shell
+      ? roleText.blocker.governedCommitCapability : roleText.blocker.governedShellDeliveryUnavailable },
+    { capability: "external-execution", status: "unavailable", reason: roleText.blocker.externalExecutionUnverified },
+    { capability: "approved-build", status: "unavailable", reason: roleText.blocker.approvedBuildUnverified },
+  ] };
+}
+
+async function observeContractPaths(projectRoot: string, contract: unknown): Promise<ReadonlySet<string>> {
+  const observed = new Set<string>();
+  const root = await realpath(projectRoot);
+  if (path.relative(projectRoot, root) !== "" || contract === null || typeof contract !== "object") return observed;
+  const proposal = contract as Record<string, unknown>;
+  const paths = new Set<string>();
+  for (const [collection, property] of [["roles", "writePaths"], ["workItems", "paths"], ["acceptance", "paths"]] as const) {
+    const rows = proposal[collection];
+    if (!Array.isArray(rows)) continue;
+    for (const row of rows.slice(0, 128)) {
+      const values = row && typeof row === "object" ? (row as Record<string, unknown>)[property] : undefined;
+      if (!Array.isArray(values)) continue;
+      for (const value of values.slice(0, 24)) {
+        if (typeof value === "string" && value.length <= 4096 && value.replace(/\/$/, "").split("/")
+          .every(segment => segment !== "." && segment !== ".." && /^[\p{L}\p{M}\p{N}._@+ -]+$/u.test(segment)
+            && !/[. ]$/.test(segment) && !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(segment))) paths.add(value);
+      }
+    }
+  }
+  const entries = new Map<string, "file" | "directory" | "missing" | "blocked">();
+  for (const relative of paths) {
+    const segments = relative.replace(/\/$/, "").split("/");
+    let target = root;
+    for (const [index, name] of segments.entries()) {
+      target = path.join(target, name);
+      let kind = entries.get(target);
+      if (!kind) {
+        kind = await lstat(target).then(async stat => {
+          if (stat.isSymbolicLink() || path.relative(target, await realpath(target)) !== "") return "blocked";
+          return stat.isDirectory() ? "directory" : stat.isFile() && stat.nlink === 1 ? "file" : "blocked";
+        }).catch((error: NodeJS.ErrnoException) => error.code === "ENOENT" ? "missing" : "blocked");
+        entries.set(target, kind);
+      }
+      if (kind === "missing" || index === segments.length - 1 && kind === (relative.endsWith("/") ? "directory" : "file")) {
+        observed.add(relative);
+        break;
+      }
+      if (kind !== "directory") break;
+    }
+  }
+  return observed;
+}
+
 export function graphRolePorts(input: {
   durable: DesktopDurableWorkflow;
   session: () => LiveSession | undefined;
   customer?: DesktopCustomerInputFn;
   isRegistered: () => boolean;
   executeDecision?: ChiefDecisionExecutor;
+  executionContractCapabilities?: () => DurableVerificationCapabilitySnapshot | undefined;
 }) {
   const get = graphTurn(input.durable, input.session);
+  const submitExecutionContract: SubmitExecutionContractFn = async ({ contract }, signal) => {
+    const live = await get();
+    const stale = () => graphFailure("execution-contract-source-unverified", "执行契约必须由当前受派的 Planner 回合提交。");
+    if (!live || signal?.aborted || !input.isRegistered()) return stale();
+    const { view, source, delivery, entry } = live;
+    const planner = executionContractPlannerTask(view, entry.roleId, entry.assignedTaskId);
+    if (!planner || !view.flowId || source.parentTaskId !== planner.taskId || !workflowTaskBindingMatches(delivery.intent.task, planner.task)) return stale();
+    const store = await input.durable.store();
+    const current = () => !signal?.aborted && input.isRegistered() && live.current()
+      && !!executionContractPlannerTask(store.lookup(view.ref), entry.roleId, entry.assignedTaskId);
+    const capabilities = input.executionContractCapabilities?.();
+    if (!current() || !capabilities) return stale();
+    let submission: unknown, observed: ReadonlySet<string>;
+    try {
+      submission = structuredClone(contract);
+      observed = await observeContractPaths(view.projectRoot, submission);
+    } catch { return stale(); }
+    if (!current()) return stale();
+    const context: ExecutionContractValidationContext = { capabilities, evidenceWriteRoot: `docs/verification/${view.flowId}/`,
+      pathAllowed: candidate => observed.has(candidate) };
+    const result = await store.submitExecutionContract(view.ref, { task: planner.task, originId: source.originId, contract: submission }, context, current);
+    if (result.ok && result.value.state !== "ignored") input.durable.activate();
+    return result;
+  };
   return {
+    submitExecutionContract,
+    async validateExecutionContractOperationsReport(report: ReportHandbackPayload, metadata: ReportHandbackMetadata | undefined) {
+      if (report.status !== "completed") return;
+      const live = await get();
+      const parent = live && operationsTasks(live.view).parent;
+      const current = () => !!live && input.isRegistered() && live.current();
+      if (!live?.view.executionContract || !parent || !current() || parent.taskId !== live.entry.assignedTaskId || parent.taskId !== live.source.parentTaskId
+        || parent.roleId !== live.entry.roleId || metadata?.turnId !== live.source.originId)
+        return "正式实施汇总必须由当前受派并获确认的调度官回合提交。";
+      const store = await input.durable.store();
+      const integrated = await integrateExecutionContractWork(store, live.view, parent.task, live.source.originId, current);
+      if (!integrated.ok) return integrated.message;
+      const latest = store.lookup(live.view.ref);
+      const tasks = latest && operationsTasks(latest).children;
+      const work = latest?.implementationItems;
+      const integratedTasks = new Set(store.listCapabilityEvents(live.view.ref).flatMap(({ event, receipt }) =>
+        receipt.state === "consumed" && event.input.kind === "execution-contract-integrated" && event.input.parentTask.taskId === parent.taskId
+          ? event.input.proof.commits.map(commit => `${commit.taskId}:${commit.commitOid}`) : []));
+      if (!current() || !work?.length || !work.every(item => tasks?.some(task => task.workItemId === item.id && task.state === "accepted"
+        && task.commitOid && integratedTasks.has(`${task.taskId}:${task.commitOid}`))))
+        return "仍有工作项或同基点整合回执需要正式收口，请核对实际工单和候选后再汇总。";
+    },
     async workflowDomain<T>(operation: DurableDomainOperation, run: () => Promise<T>): Promise<T> {
       const live = await get();
       if (!live) throw new Error("The current role turn does not own this workflow operation.");
@@ -1052,50 +1379,105 @@ function graphFailure(code: string, message: string) {
 
 export async function completeGraphBaseline(
   durable: DesktopDurableWorkflow, live: NonNullable<Awaited<ReturnType<ReturnType<typeof graphTurn>>>>,
-  request: CompleteTeamPlanFixedInput,
+  request: CompleteTeamPlanFixedInput, sourceIsCurrent: () => boolean = live.current,
 ): Promise<CompleteTeamPlanFixedResult> {
-  const { view, current, source, delivery } = live;
+  const { view, source, delivery } = live;
   const { ref, projectRoot, flowId } = view;
-  if (view.action !== "team-baseline" || !flowId || flowId !== request.flowId || request.workflowId !== ref.instanceId
-    || source.roleId !== "convener" || !source.parentTaskId || !current() || !request.plan
-    || request.runId !== undefined || request.baseDigest !== undefined) {
-    return graphFailure("workflow-baseline-forbidden", "Baseline preparation requires the actual assigned operations task.");
+  const task = delivery.intent.task;
+  const forbidden = () => graphFailure("workflow-baseline-forbidden", "基线准备需要当前真实受派的 A9 运营回合。");
+  if (view.action !== "team-baseline" || projectRoot !== request.projectRoot || !flowId || flowId !== request.flowId || request.workflowId !== ref.instanceId
+    || !task || task.stage !== "A9" || task.stageAttempt !== view.attempt || task.roleId !== "convener" || source.roleId !== task.roleId
+    || source.parentTaskId !== task.taskId || !sourceIsCurrent() || !request.plan) return forbidden();
+  if (request.runId !== undefined || request.baseDigest !== undefined) {
+    return graphFailure("baseline-legacy-field-forbidden", "固定 A9 不接受 runId 或 baseDigest。");
   }
   const store = await durable.store();
-  const plan = await store.readEvidence(projectRoot, request.plan.path);
-  if (!plan.ok || request.plan.sha256 && plan.value.sha256 !== request.plan.sha256) {
-    return graphFailure("workflow-baseline-plan-drift", "The actual submitted team plan changed.");
-  }
-  const key = `git:baseline:${view.stepId}:${view.attempt}`;
-  const prior = store.listEffects(ref, "baseline").find(effect => effect.intent.key === key && effect.state !== "not-started");
-  if (prior) {
-    if (prior.intent.expected?.operationId !== request.operationId || prior.intent.expected?.planSha256 !== plan.value.sha256) {
-      return graphFailure("workflow-baseline-conflict", "A different team plan operation is already in progress.");
+  const current = () => {
+    const now = store.lookup(ref);
+    const assigned = now?.pendingTasks?.filter(row => row.stepId === view.stepId && row.attempt === view.attempt && row.capability === "team-baseline");
+    return sourceIsCurrent() && live.current() && now?.status === "waiting" && now.engine === "healthy" && now.action === "team-baseline"
+      && now.projectRoot === projectRoot && now.flowId === flowId && now.stepId === view.stepId && now.attempt === view.attempt
+      && (assigned?.length ? assigned.some(row => row.state === "pending" && workflowTaskBindingMatches(row.task, task))
+        : now.task ? workflowTaskBindingMatches(now.task, task) : !now.workflowOwnedDispatch);
+  };
+  const initialKey = graphBaselineKey(view);
+  const release = acquireProjectGitCriticalSection(projectRoot, initialKey);
+  if (!release) return graphFailure("workflow-baseline-busy", "本项目的基线作用正在处理，请等待原操作核对。");
+  try {
+    if (!current()) return forbidden();
+    const effects = graphBaselineEffects(store, view);
+    const started = effects.filter(effect => effect.state !== "not-started");
+    if (started.length) {
+      const prior = started.length === 1 ? started[0] : undefined;
+      const expected = prior?.intent.expected;
+      const plan = await store.readEvidence(projectRoot, request.plan.path);
+      if (!prior || !expected || !workflowTaskBindingMatches(prior.intent.task, task) || !plan.ok
+        || expected.operationId !== request.operationId || expected.planPath !== plan.value.path || expected.planSha256 !== plan.value.sha256
+        || request.plan.sha256 !== undefined && request.plan.sha256 !== plan.value.sha256
+        || request.plan.version !== undefined && String(request.plan.version) !== expected.planVersion) {
+        return graphFailure("workflow-baseline-conflict", "已有基线作用待核对，只能核对原操作和原团队计划。");
+      }
+      return current() ? await executeGraphBaseline(durable, view, prior.intent, prior.token) : forbidden();
     }
-    return executeGraphBaseline(durable, view, prior.intent, prior.token, true);
+    const checked = await store.preflightTeamBaseline(ref, { ...graphEventAddress(view), flowId, task, originId: source.originId,
+      operationId: request.operationId, plan: request.plan }, current);
+    if (!current()) return forbidden();
+    if (!checked.ok) {
+      store.block(ref, checked.code, checked.message);
+      return checked;
+    }
+    const { plan } = checked;
+    const original = await durableBaselineOrigin(projectRoot, ref.instanceId);
+    if (!original.ok) return original;
+    const basis = await readBasisLedger(projectRoot);
+    if (basis.badLines || basis.errors.length || basis.events.some(event => "workflowId" in event && event.workflowId === ref.instanceId)) return baselineReconciliationRequired();
+    const previous = effects.at(-1);
+    if (previous && (!graphBaselineNeverStarted(previous, view, task, original.value)
+      || previous.intent.expected?.planPath !== plan.path || previous.intent.expected.planVersion !== String(plan.version))) {
+      return graphFailure("workflow-baseline-correction-conflict", "只可更正同一版团队计划；原基线须有实际未开始回执，且真实仓库与起始状态一致。");
+    }
+    if (!current()) return forbidden();
+    const key = previous ? teamBaselineCorrectionKey(previous.intent.key, previous.token, plan) : initialKey;
+    const intent: DurableEffectIntent = { ...graphEventAddress(view), key, kind: "baseline", task,
+      expected: { ...original.value, workflowId: ref.instanceId, planPath: plan.path, planSha256: plan.sha256,
+        planVersion: String(plan.version), operationId: request.operationId, baselineEntry: String(checked.entry),
+        originId: source.originId, parentTaskId: task.taskId, branch: taskBranchName(ref.instanceId),
+        ...(previous ? { previousBaselineKey: previous.intent.key, previousBaselineToken: previous.token } : {}) } };
+    const claim = await store.claimEffect(ref, intent);
+    if (!claim.ok) return claim;
+    return await executeGraphBaseline(durable, view, intent, claim.value.token, claim.value.execute ? {
+      current, documents: [...checked.documents, plan],
+    } : undefined);
+  } finally {
+    release();
   }
-  const original = await durableBaselineOrigin(projectRoot, ref.instanceId);
-  if (!original.ok) return original;
-  const planVersion = request.plan.version ?? Number(/-v([1-9]\d*)\.md$/.exec(plan.value.path)?.[1]);
-  if (!Number.isSafeInteger(planVersion) || planVersion < 1) return graphFailure("workflow-baseline-plan-invalid", "The actual versioned team plan is required.");
-  if (!current()) return graphFailure("workflow-baseline-forbidden", "The originating operations turn changed.");
-  const intent = { ...graphEventAddress(view), key, kind: "baseline" as const, task: delivery.intent.task,
-    expected: { ...original.value, workflowId: ref.instanceId, planPath: plan.value.path, planSha256: plan.value.sha256,
-      planVersion: String(planVersion), operationId: request.operationId,
-      originId: source.originId, parentTaskId: source.parentTaskId, branch: taskBranchName(ref.instanceId) } };
-  const claim = await store.claimEffect(ref, intent);
-  if (!claim.ok) return claim;
-  if (!current()) {
-    if (claim.value.execute) await store.settleEffect(ref, { key, token: claim.value.token, outcome: "not-started", evidence: "Operations turn ended before baseline preparation." });
-    return graphFailure("workflow-baseline-forbidden", "The originating operations turn changed.");
-  }
-  return executeGraphBaseline(durable, view, intent, claim.value.token, !claim.value.execute);
+}
+
+function graphBaselineKey(view: DurableProjection) {
+  return `git:baseline:${view.stepId}:${view.attempt}`;
+}
+
+function graphBaselineEffects(store: Awaited<ReturnType<DesktopDurableWorkflow["store"]>>, view: DurableProjection) {
+  return store.listEffects(view.ref, "baseline").filter(effect => effect.intent.stepId === view.stepId && effect.intent.attempt === view.attempt);
+}
+
+function graphBaselineNeverStarted(effect: DurableEffectRecord, view: DurableProjection, task: DurableTaskBinding, origin: DurableBaselineOrigin): boolean {
+  const expected = effect.intent.expected;
+  return effect.state === "not-started" && effect.result?.outcome === "not-started" && effect.result.key === effect.intent.key
+    && effect.result.token === effect.token && !!expected && expected.workflowId === view.ref.instanceId
+    && expected.parentTaskId === task.taskId && expected.branch === taskBranchName(view.ref.instanceId)
+    && expected.repositoryBefore === origin.repositoryBefore && expected.mainBefore === origin.mainBefore
+    && workflowTaskBindingMatches(effect.intent.task, task);
+}
+
+function baselineReconciliationRequired() {
+  return graphFailure("workflow-baseline-reconciliation-required", "原基线的实际 Git 状态或回执需要核对。请保留工作区与原操作。");
 }
 
 async function recordGraphBaseline(
   durable: DesktopDurableWorkflow, view: DurableProjection, key: string, token: string,
   source: DurableCapabilityEvent["source"], original: DurableBaselineOrigin, result: Extract<CompleteTeamPlanFixedResult, { ok: true }>,
-): Promise<DurableResult<unknown>> {
+): Promise<DurableResult<DurableFactReceipt>> {
   const store = await durable.store();
   const { ref, projectRoot } = view;
   const actualBasis = (await readBasisLedger(projectRoot)).events.find(event => event.kind === "basis.recorded"
@@ -1112,7 +1494,7 @@ async function recordGraphBaseline(
   const docs = result.documents.map(({ path, sha256 }) => ({ path, sha256 }));
   const modules = result.documents.find(document => document.kind === "modules");
   const planText = await readFile(path.join(projectRoot, result.plan.path), "utf8").catch(() => undefined);
-  if (!plan.ok || plan.value.sha256 !== result.plan.sha256 || typeof planText !== "string" || !roster.ok || !modules) {
+  if (!plan.ok || plan.value.sha256 !== result.plan.sha256 || typeof planText !== "string" || durableHash(planText) !== result.plan.sha256 || !roster.ok || !modules) {
     return graphFailure("workflow-baseline-documents-unavailable", "The team plan documents could not be verified.");
   }
   const settings = parseTeamPlan(planText, { flowId: result.flowId, version: result.plan.version,
@@ -1131,12 +1513,12 @@ async function recordGraphBaseline(
 
 async function executeGraphBaseline(
   durable: DesktopDurableWorkflow, view: DurableProjection,
-  intent: import("../../src/model/durable-workflow.ts").DurableEffectIntent, token: string, recovering: boolean,
+  intent: DurableEffectIntent, token: string, fresh?: { current: () => boolean; documents: readonly DurableEvidenceRef[] },
 ): Promise<CompleteTeamPlanFixedResult> {
   const { projectRoot, flowId, ref } = view;
   const key = intent.key;
   const expected = intent.expected;
-  const invalid = () => graphFailure("workflow-baseline-reconciliation-required", "The original team-plan operation could not be identified.");
+  const invalid = baselineReconciliationRequired;
   if (!flowId || !expected) return invalid();
   const { operationId, originId, parentTaskId, repositoryBefore, mainBefore, planPath, planSha256, planVersion } = expected;
   if (typeof operationId !== "string" || typeof originId !== "string" || typeof parentTaskId !== "string"
@@ -1145,49 +1527,132 @@ async function executeGraphBaseline(
   const original = { repositoryBefore, mainBefore } satisfies DurableBaselineOrigin;
   const source = { roleId: "convener", originId, parentTaskId };
   const store = await durable.store();
-  const release = acquireProjectGitCriticalSection(projectRoot, key);
-  if (!release) return graphFailure("workflow-baseline-busy", "The original baseline operation is already in progress.");
+  let gitStarted = false;
+  const fail = async (failure: ReturnType<typeof graphFailure>) => {
+    if (fresh) await store.settleEffect(ref, { key, token, outcome: gitStarted ? "unknown" : "not-started", evidence: failure.message });
+    store.block(ref, failure.code, failure.message);
+    return failure;
+  };
+  const ledger = await readBasisLedger(projectRoot);
+  const previous = graphBaselineEffects(store, view).find(effect => effect.intent.key === key && effect.token === token);
+  if (ledger.badLines || ledger.errors.length || !previous || previous.state === "not-started") return fail(invalid());
+  const basis = ledger.events.find(event => "workflowId" in event && event.workflowId === ref.instanceId);
+  let result: CompleteTeamPlanFixedResult;
+  if (basis) {
+    if (fresh || basis.kind !== "basis.recorded" || basis.operationId !== operationId || basis.flowId !== flowId
+      || basis.teamPlan?.path !== planPath || basis.teamPlan.sha256 !== planSha256 || String(basis.teamPlan.version) !== planVersion) return fail(invalid());
+    result = { ok: true, operationId, flowId, workflowId: ref.instanceId, basisId: basis.basisId,
+      plan: basis.teamPlan, documents: basis.documents, replay: true, stageCompleted: false };
+  } else {
+    const matchesOriginal = async () => {
+      const actual = await durableBaselineOrigin(projectRoot, ref.instanceId).catch(() => undefined);
+      return actual?.ok && actual.value.repositoryBefore === repositoryBefore && actual.value.mainBefore === mainBefore;
+    };
+    if (!fresh && previous.state === "succeeded") return fail(invalid());
+    const proven = await createDurableGraphBaselineGitPort({ projectRoot, workflowId: ref.instanceId, token,
+      origin: original, definitionFile: view.definitionSource === "project" ? view.definitionFile : undefined });
+    if (!proven.ok) return fail(proven);
+    const { ensureRepository } = proven.value;
+    const appResult = await runGraphDomain(durable, view, "team-baseline", () => completeTeamPlanFixed({
+      projectRoot, flowId, workflowId: ref.instanceId, operationId, actorRoleId: "convener", evidenceCollectorRoleId: view.evidenceCollectorRoleId,
+      plan: { path: planPath, sha256: planSha256, version: Number(planVersion) },
+      port: { ...proven.value, ensureRepository: async input => {
+        if (fresh) {
+          const [unchangedGit, currentBasis, ...materials] = await Promise.all([matchesOriginal(), readBasisLedger(projectRoot),
+            ...fresh.documents.map(document => store.readEvidence(projectRoot, document.path))] as const);
+          if (!fresh.current() || !unchangedGit || currentBasis.badLines || currentBasis.errors.length
+            || currentBasis.events.some(event => "workflowId" in event && event.workflowId === ref.instanceId)
+            || materials.some((actual, index) => !actual.ok || actual.value.sha256 !== fresh.documents[index]?.sha256)) {
+            return graphFailure("workflow-baseline-plan-drift", "当前运营回合、提交计划、获批依据或 Git 起始状态已变化，未开始基线写入。");
+          }
+        }
+        gitStarted = true;
+        return ensureRepository(input);
+      } },
+    }), parentTaskId, fresh ? undefined : key);
+    result = appResult.ok ? appResult.value : appResult;
+    if (!result.ok) return fail(result);
+  }
+  const saved = await recordGraphBaseline(durable, view, key, token, source, original, result);
+  return !saved.ok ? saved : saved.value.state === "ignored" ? invalid() : result;
+}
+
+export async function resumeGraphBaseline(durable: DesktopDurableWorkflow, view: DurableProjection): Promise<void> {
+  if (view.action !== "team-baseline" || view.status !== "waiting" || view.engine !== "healthy") return;
+  const store = await durable.store();
+  const release = acquireProjectGitCriticalSection(view.projectRoot, graphBaselineKey(view));
+  if (!release) return;
   try {
-    const basis = (await readBasisLedger(projectRoot)).events.find(event => event.kind === "basis.recorded"
-      && event.workflowId === ref.instanceId && event.operationId === operationId);
-    let result: CompleteTeamPlanFixedResult;
-    if (basis?.kind === "basis.recorded" && basis.teamPlan && basis.flowId === flowId) {
-      result = { ok: true, operationId, flowId, workflowId: ref.instanceId, basisId: basis.basisId,
-        plan: basis.teamPlan, documents: basis.documents, replay: true, stageCompleted: false };
-    } else {
-      const proven = await createDurableGraphBaselineGitPort({ projectRoot, workflowId: ref.instanceId, token,
-        origin: original, definitionFile: view.definitionSource === "project" ? view.definitionFile : undefined });
-      if (!proven.ok) {
-        store.block(ref, proven.code, proven.message);
-        return proven;
-      }
-      let gitStarted = false;
-      const { ensureRepository } = proven.value;
-      const appResult = await runGraphDomain(durable, view, "team-baseline", () => completeTeamPlanFixed({
-        projectRoot, flowId, workflowId: ref.instanceId, operationId, actorRoleId: "convener", evidenceCollectorRoleId: view.evidenceCollectorRoleId,
-        plan: { path: planPath, sha256: planSha256, version: Number(planVersion) },
-        port: { ...proven.value, ensureRepository: input => { gitStarted = true; return ensureRepository(input); } },
-      }), parentTaskId, recovering ? key : undefined);
-      result = appResult.ok ? appResult.value : appResult;
-      if (!result.ok) {
-        if (!recovering) await store.settleEffect(ref, { key, token, outcome: gitStarted ? "unknown" : "not-started", evidence: result.message });
-        store.block(ref, result.code, result.message);
-        return result;
-      }
-    }
-    const saved = await recordGraphBaseline(durable, view, key, token, source, original, result);
-    return saved.ok ? result : saved;
+    const current = store.lookup(view.ref);
+    if (current?.action !== "team-baseline" || current.status !== "waiting" || current.engine !== "healthy"
+      || current.stepId !== view.stepId || current.attempt !== view.attempt) return;
+    const started = graphBaselineEffects(store, current).filter(effect => effect.state !== "not-started");
+    const previous = started.length === 1 ? started[0] : undefined;
+    if (previous) await executeGraphBaseline(durable, current, previous.intent, previous.token);
   } finally {
     release();
   }
 }
 
-export async function resumeGraphBaseline(durable: DesktopDurableWorkflow, view: DurableProjection): Promise<void> {
-  if (view.action !== "team-baseline") return;
+export async function syncExecutionContractBaseline(durable: DesktopDurableWorkflow, view: DurableProjection,
+  isCurrent: () => boolean): Promise<DurableResult<DurableProjection | undefined>> {
+  const { ref, projectRoot } = view;
   const store = await durable.store();
-  const key = `git:baseline:${view.stepId}:${view.attempt}`;
-  const previous = store.listEffects(view.ref, "baseline").find(effect => effect.intent.key === key && effect.state !== "not-started");
-  if (previous) await executeGraphBaseline(durable, view, previous.intent, previous.token, true);
+  const initial = await store.executionContractBaselinePermit(ref, isCurrent);
+  if (!initial.ok) return initial;
+  const permit = initial.value;
+  const unlock = acquireProjectGitCriticalSection(projectRoot, permit.key);
+  if (!unlock) return { ok: true, value: undefined };
+  try {
+    const prior = store.listEffects(ref, "baseline").find(effect => effect.intent.key === permit.key);
+    const priorOrigin = prior?.intent.expected;
+    const savedOrigin: DurableBaselineOrigin | undefined = priorOrigin?.repositoryBefore === "absent" || priorOrigin?.repositoryBefore === "existing"
+      ? typeof priorOrigin.mainBefore === "string" ? { repositoryBefore: priorOrigin.repositoryBefore, mainBefore: priorOrigin.mainBefore } : undefined
+      : undefined;
+    const before = prior ? savedOrigin && { ok: true as const, value: savedOrigin } : await durableBaselineOrigin(projectRoot, ref.instanceId);
+    if (!before) return baselineReconciliationRequired();
+    if (!before.ok) return before;
+    const origin = before.value;
+    const claim = await store.claimExecutionContractBaseline(ref, { permit, ...origin }, isCurrent);
+    if (!claim.ok) return claim;
+    const { key, token } = claim.value;
+    const verify = () => verifyDurableGraphBaseline(projectRoot, ref.instanceId, token, origin);
+    let actual = await verify();
+    let gitStarted = false;
+    const reject = async (failure: ReturnType<typeof graphFailure>) => {
+      if (claim.value.execute && isCurrent()) await store.settleExecutionContractBaseline(ref, { key, token,
+        outcome: gitStarted ? "unknown" : "not-started", evidence: failure.message }, isCurrent);
+      return failure;
+    };
+    const fresh = async () => {
+      const verified = await store.executionContractBaselinePermit(ref, isCurrent);
+      return verified.ok && JSON.stringify(verified.value) === JSON.stringify(permit) && isCurrent();
+    };
+    if (!actual.ok && claim.value.execute) {
+      const port = await createDurableGraphBaselineGitPort({ projectRoot, workflowId: ref.instanceId, token, origin,
+        definitionFile: view.definitionSource === "project" ? view.definitionFile : undefined });
+      if (!port.ok) return reject(port);
+      if (!await fresh()) return reject(graphFailure("execution-contract-baseline-stale", "基线作用开始前项目、签发或角色文件已变化。"));
+      gitStarted = true;
+      const repository = await port.value.ensureRepository({ projectRoot, allowInit: origin.repositoryBefore === "absent" });
+      if (!repository.ok) return reject(repository);
+      if (!await fresh()) return reject(graphFailure("execution-contract-baseline-stale", "准备基线期间项目、签发或角色文件已变化。"));
+      const ignores = await port.value.ensureGitignore({ projectRoot });
+      if (!ignores.ok) return reject(ignores);
+      const worktree = await port.value.inspectWorktree({ projectRoot });
+      if (!worktree.ok) return reject(worktree);
+      if (worktree.trackedChanges || worktree.untracked.length) return reject(graphFailure("baseline-repository-dirty",
+        `工作区有 ${worktree.trackedChanges} 项跟踪改动、${worktree.untracked.length} 项未跟踪文件，请核对原工作区。`));
+      if (!await fresh()) return reject(graphFailure("execution-contract-baseline-stale", "创建任务分支前项目、签发或角色文件已变化。"));
+      const branch = await port.value.prepareTaskBranch({ projectRoot, workflowId: ref.instanceId, base: "main", allowReuse: false });
+      if (!branch.ok) return reject(branch);
+      actual = await verify();
+    }
+    if (!actual.ok) return reject(actual);
+    if (actual.value.branch !== permit.branch) return reject(baselineReconciliationRequired());
+    return store.settleExecutionContractBaseline(ref, { key, token, outcome: "succeeded", result: actual.value,
+      evidence: "原 Git 端口核对了原操作标记、main 与任务分支的实际提交。" }, isCurrent);
+  } finally { unlock(); }
 }
 
 export async function syncGraphArchive(durable: DesktopDurableWorkflow, view: DurableProjection): Promise<void> {
@@ -1199,9 +1664,7 @@ export async function syncGraphArchive(durable: DesktopDurableWorkflow, view: Du
   const standard = closes.findLast(item => item.task.stage === "A12a");
   const assessment = closes.findLast(item => item.task.stage === "A12b");
   const implementation = view.implementation;
-  const candidate = implementation && store.listEffects(ref, "task-commit").findLast(effect => effect.state === "succeeded"
-    && effect.intent.task?.taskId === implementation.task.taskId
-    && effect.intent.task.stageAttempt === implementation.task.stageAttempt)?.result?.result?.oid;
+  const candidate = graphImplementationTip(store, view);
   const exactName = (kind: "criteria" | "report", file: string) =>
     file.startsWith(`docs/quality/${flowId}-${kind}-v`) && /-v[1-9]\d*\.md$/.test(file);
   const current = view.evidenceAudit;
@@ -1242,6 +1705,8 @@ export async function syncGraphArchive(durable: DesktopDurableWorkflow, view: Du
   }
   const version = /-v([1-9]\d*)\.md$/.exec(report.path)?.[1];
   const archivePath = `docs/acceptance/${flowId}-acceptance-v${version}.md`;
+  const acceptedMissingEvidence = current?.acceptedMissingEvidence?.length ? current.acceptedMissingEvidence : undefined;
+  const acceptedMissingText = acceptedMissingEvidence ? customerAcceptedMissingEvidenceText(acceptedMissingEvidence) : "";
   const key = `acceptance-archive:${view.stepId}:${view.attempt}`;
   const claim = await store.claimEffect(ref, { ...graphEventAddress(view), key, kind: "acceptance-archive",
     expected: { criteriaPath: criteria.path, criteriaSha256: criteria.sha256, reportPath: report.path, reportSha256: report.sha256,
@@ -1253,7 +1718,8 @@ export async function syncGraphArchive(durable: DesktopDurableWorkflow, view: Du
   if (claim.value.execute) {
     const result = await runGraphDomain(durable, view, "archive-acceptance", () => archiveAcceptance({
       projectRoot, flowId, workflowId: ref.instanceId, criteriaPath: criteria.path, reportPath: report.path,
-      conclusion: snapshot.handback!.summary, ...(staffDecision ? { staffDecision } : {}),
+      conclusion: acceptedMissingText ? snapshot.handback!.summary + "\n\n" + acceptedMissingText : snapshot.handback!.summary,
+      ...(staffDecision ? { staffDecision } : {}),
     }));
     if (!result.ok || !result.value.ok) {
       const failure = result.ok ? result.value : result;
@@ -1266,7 +1732,8 @@ export async function syncGraphArchive(durable: DesktopDurableWorkflow, view: Du
   const archivedText = archive.ok ? await readFile(path.join(projectRoot, archivePath), "utf8").catch(() => "") : "";
   const metadata = archivedText.split(/^---\s*$/m)[1]?.trim().split(/\r?\n/) ?? [];
   if (!archive.ok || ![`workflowId: ${ref.instanceId}`, `criteria: ${criteria.path}`, `criteriaSha256: ${criteria.sha256}`,
-    `report: ${report.path}`, `reportSha256: ${report.sha256}`, `idempotencyKey: acceptance:${ref.instanceId}:${report.sha256}`].every(value => metadata.includes(value))) {
+    `report: ${report.path}`, `reportSha256: ${report.sha256}`, `idempotencyKey: acceptance:${ref.instanceId}:${report.sha256}`].every(value => metadata.includes(value))
+    || acceptedMissingText && !archivedText.replaceAll("\r\n", "\n").includes(acceptedMissingText.replaceAll("\r\n", "\n"))) {
     store.block(ref, "workflow-acceptance-archive-unverified", "The archive does not match the original verification evidence.");
     return;
   }
@@ -1280,7 +1747,7 @@ export async function syncGraphArchive(durable: DesktopDurableWorkflow, view: Du
   const recorded = await store.submitCapability(ref, { ...graphEventAddress(view), key: `archive-verified:${key}`, flowId,
     source: { roleId: "host", originId: key },
     input: { kind: "archive-verified", effectKey: key, criteria, report, archive: archive.value, tipOid: candidate,
-      runtimeVerified: false } });
+      runtimeVerified: false, ...(acceptedMissingEvidence ? { acceptedMissingEvidence } : {}) } });
   if (!recorded.ok) store.block(ref, recorded.code, recorded.message);
 }
 
@@ -1381,6 +1848,83 @@ export function closeDesktopGraphCard(durable: DesktopDurableWorkflow, projectRo
     byProject?.delete(projectRoot);
     presentation.controller.abort();
   }
+}
+
+export async function presentExecutionContractReview(durable: DesktopDurableWorkflow, view: DurableProjection, window: GraphCardWindow): Promise<boolean> {
+  const state = view.executionContract;
+  const review = state?.review;
+  if (view.action !== "confirm-execution-contract" || state?.profile !== EXECUTION_CONTRACT_GOVERNANCE_PROFILE
+    || state.state !== "awaiting-approval" || !review || !window.isRegistered()) return false;
+  const { ref, projectRoot } = view;
+  const store = await durable.store();
+  let projectCards = presentations.get(durable);
+  if (!projectCards) { projectCards = new Map(); presentations.set(durable, projectCards); }
+  const existing = projectCards.get(projectRoot);
+  if (existing?.requestId === review.requestId) return true;
+  closeDesktopGraphCard(durable, projectRoot);
+  const controller = new AbortController();
+  const current = () => {
+    if (!window.isRegistered() || controller.signal.aborted) return false;
+    const live = store.lookup(ref);
+    const actual = live?.executionContract;
+    return live?.projectRoot === projectRoot && live.action === view.action && live.status === "waiting" && live.engine === "healthy"
+      && live.stepId === view.stepId && live.attempt === view.attempt && actual?.profile === state.profile && actual.state === "awaiting-approval"
+      && actual.requirement.inputId === state.requirement.inputId && actual.requirement.digest === state.requirement.digest
+      && actual.review?.requestId === review.requestId && actual.review.digest === review.digest && actual.review.generation === review.generation
+      && actual.review.contractSha256 === review.contractSha256 && actual.review.artifact.path === review.artifact.path
+      && actual.review.artifact.sha256 === review.artifact.sha256;
+  };
+  if (!current()) return false;
+  const { contract, generated } = review;
+  const request: CustomerInputRequest = {
+    kind: "choice", application: true, cardKind: EXECUTION_CONTRACT_CARD_KIND, sourceRoleId: "application", flowId: view.flowId,
+    title: "签署执行契约", question: "是否批准本版执行契约与所列工作范围？",
+    options: EXECUTION_CONTRACT_OPTIONS.map((id, index) => ({ id, label: ["批准契约", "退回修改", "拒绝契约"][index]! })),
+    preview: [
+      `项目 ${projectRoot}`, `原始需求 ${state.requirement.inputId} · SHA-256 ${state.requirement.digest}`, state.requirement.text,
+      `执行契约第 ${review.generation} 版 · SHA-256 ${review.contractSha256}`, JSON.stringify(contract, null, 2),
+      "批准后将派生的角色文件与摘要", JSON.stringify(generated.roles.map(role => ({ roleId: role.roleId,
+        documents: role.documents.map(({ path, sha256 }) => ({ path, sha256 })) })), null, 2),
+      "实际可用的取证能力", JSON.stringify(state.capabilities?.status ?? [], null, 2),
+    ].join("\n\n"),
+  };
+  const isRuntime = isRuntimeKind(state.requirement.runtime);
+  let accepted: { decision: string; feedback?: string; key: string } | undefined;
+  const outcome = Promise.resolve(window.customer(request, {
+    roleId: "chief", projectRoot, ...(isRuntime ? { runtime: state.requirement.runtime as RuntimeKind } : {}),
+    requestId: review.requestId, sessionSignal: controller.signal, governanceModel: "trio",
+    durableDecision: { cardKind: EXECUTION_CONTRACT_CARD_KIND, generation: review.generation, ...(window.executeDecision ? { host: {
+      execute: window.executeDecision,
+      prepare: async () => {
+        if (!current()) throw new Error("当前契约或签署依据已换代。");
+        return { baseDigest: review.digest, isCurrent: async () => current(), context: request.preview!,
+          evidenceRefs: [{ ...review.artifact, snapshotId: review.digest }] };
+      },
+    } } : {}) },
+    persistWorkflowDecision: async (answer, delegated, isMainFrameCurrent) => {
+      const sourceCurrent = () => window.isRegistered() && (delegated ? delegated.isCurrent() : isMainFrameCurrent?.() === true);
+      const selected = answer.kind === "choice" && answer.selected.length === 1 ? answer.selected[0] : undefined;
+      const decision = selected === EXECUTION_CONTRACT_OPTIONS[0] ? "approve" : selected === EXECUTION_CONTRACT_OPTIONS[1] ? "revise"
+        : selected === EXECUTION_CONTRACT_OPTIONS[2] ? "reject" : undefined;
+      const feedback = answer.kind === "choice" ? answer.replyText : undefined;
+      if (!sourceCurrent() || !decision || feedback !== undefined && (decision !== "revise" || delegated)) return staleCard("请从当前项目主窗口处理本版执行契约。");
+      if (accepted && !delegated && accepted.decision === decision && accepted.feedback === feedback) return { ok: true, decisionId: accepted.key };
+      const allowed = () => current() && sourceCurrent();
+      if (!allowed()) return staleCard("当前契约或签署依据已换代。");
+      const provenance = durableDecisionProvenance(review.generation, delegated);
+      const saved = await store.decideExecutionContract(ref, { requestId: review.requestId, digest: review.digest, generation: review.generation,
+        decision, authority: provenance.source, provenance, ...(feedback === undefined ? {} : { feedback }) }, allowed);
+      if (!saved.ok) return { ok: false, stale: !allowed(), message: saved.message };
+      if (saved.value.state === "ignored") return staleCard(saved.value.reason ?? "当前执行契约决定未被受理。");
+      accepted = { decision, feedback, key: saved.value.key };
+      durable.activate();
+      return { ok: true, decisionId: accepted.key };
+    },
+  }));
+  const presentation = { requestId: review.requestId, controller, outcome };
+  projectCards.set(projectRoot, presentation);
+  void outcome.catch(() => undefined).finally(() => { if (projectCards.get(projectRoot) === presentation) projectCards.delete(projectRoot); });
+  return true;
 }
 
 function staleCard(message: string) {

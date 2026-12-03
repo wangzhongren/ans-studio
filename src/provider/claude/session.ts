@@ -324,7 +324,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
     }
     // 判断会话不拼接项目技能注入节：判断只按稳定 rubric + 按需 judge_read_file 读证据，
     // 不让角色/技能文本进入系统提示（普通角色会话逐字不变）。
-    const installedSkills = judgeMode ? "" : renderInstalledSkillsSection(options.projectRoot, role.id);
+    const installedSkills = judgeMode || options.projectSkills === false ? "" : renderInstalledSkillsSection(options.projectRoot, role.id);
     let contextSections: readonly string[] = [];
     if (!judgeMode) {
       contextSections = (options.contextSections ?? []).filter((section) => section.length > 0);
@@ -418,6 +418,13 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
       let promptStartedAt = 0;
       let temporaryDirectory: string | undefined;
       let teardownError: Error | undefined;
+      const removeTemporaryDirectory = async () => {
+        if (!temporaryDirectory) return;
+        // Query.close requests shutdown while the Windows CLI can still flush its private session metadata.
+        // Retry only this owned directory cleanup. A persistent filesystem error still rejects disposal.
+        await rm(temporaryDirectory, { recursive: true, force: true, maxRetries: 4, retryDelay: 40 });
+        temporaryDirectory = undefined;
+      };
       // A failed/cancelled compatibility attempt stays local to its prompt.
       let reasoningCompatible = false;
       let reasoningConfigReported = false;
@@ -654,7 +661,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
         const sdk = await (dependencies.loadSdk?.() ?? import("@anthropic-ai/claude-agent-sdk"));
         const z = await (dependencies.loadZod?.() ?? import("zod"));
         if (turn.controller.signal.aborted || disposed) {
-          if (temporaryDirectory) { await rm(temporaryDirectory, { recursive: true, force: true }); temporaryDirectory = undefined; }
+          await removeTemporaryDirectory();
           throw abortError();
         }
         const apiKey = env[credentialName]?.trim();
@@ -669,7 +676,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
           configDirectory = temporaryDirectory;
         }
         if (turn.controller.signal.aborted || disposed) {
-          if (temporaryDirectory) { await rm(temporaryDirectory, { recursive: true, force: true }); temporaryDirectory = undefined; }
+          await removeTemporaryDirectory();
           throw abortError();
         }
         const childEnv: Record<string, string | undefined> = {};
@@ -772,7 +779,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
         // Web search capability bit (construction-time env snapshot). Default off is fail-closed:
         // unset/0/off/unknown keeps tools/allowedTools/hooks exactly as before. 判断模式强制关闭：
         // 忽略 ANS_CLAUDE_WEB_SEARCH，网络工具不得进入只读判断会话（PM 评审 §6.1/A35）。
-        const webSearchEnabled = !judgeMode && ["1", "on"].includes((env.ANS_CLAUDE_WEB_SEARCH ?? "").trim().toLowerCase());
+        const webSearchEnabled = !judgeMode && options.webSearch !== false && ["1", "on"].includes((env.ANS_CLAUDE_WEB_SEARCH ?? "").trim().toLowerCase());
         const queryOptions: SDK.Options = {
           cwd: options.projectRoot, systemPrompt: systemPrompt(role),
           tools: webSearchEnabled ? ["WebSearch"] : [],
@@ -1269,7 +1276,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
           active?.controller.abort();
           if (engine) closeEngine(engine);
           events.close();
-          if (temporaryDirectory) { await rm(temporaryDirectory, { recursive: true, force: true }); temporaryDirectory = undefined; }
+          await removeTemporaryDirectory();
           if (teardownError) throw teardownError;
         },
       };

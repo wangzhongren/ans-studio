@@ -7,7 +7,7 @@ import type { WorkflowStage } from "../../../../src/model/runtime.ts";
 import type { RuntimeKind } from "../../../../src/common/shared/runtime-shared.ts";
 import { documentRevisionCorrectionModelKey, evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableAssessmentDisposition, type DurableDispatchDetails, type DurableEffectRecord, type DurableEvidenceRef, type DurablePendingTask, type DurableProjection, type DurableTaskBinding } from "../../../../src/model/durable-workflow.ts";
 import { durableHash, durableTaskId, isDirectProductCapability, recordWorkflowNotice, workspacePreparationSummary } from "../../durable-workflow.ts";
-import { a11ResumeKey, closeDesktopGraphCard, closeWorkflowTask, consumedEvidenceReverification, documentRevisionCorrectionForDelivery, evidenceCollectionHandbackDelivery, evidenceFormalRecoveryDelivery, evidenceFormalRecoveryForDelivery, evidenceOperatorInstructions, evidenceReverifiedOperationsWake, evidenceRevisionAuthorTurn, evidenceRevisionBehaviorLengthRetryPrefix, evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphCardProfile, graphImplementationTip, graphTaskProfile, isOperationsParentEffect, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
+import { a11ResumeKey, acceptedMissingEvidenceOperationsWake, closeDesktopGraphCard, closeWorkflowTask, consumedEvidenceReverification, documentRevisionCorrectionForDelivery, evidenceCollectionHandbackDelivery, evidenceFormalRecoveryDelivery, evidenceFormalRecoveryForDelivery, evidenceOperatorInstructions, evidenceReverifiedOperationsWake, evidenceRevisionAuthorTurn, evidenceRevisionBehaviorLengthRetryPrefix, evidenceRevisionDispositionKey, evidenceRevisionFormatRetryPrefix, graphCardProfile, graphImplementationTip, graphTaskProfile, isOperationsParentEffect, mirrorStandardWorkflowClosure, nextOperationsDelivery, operationsTasks, preflightDesktopImplementationOwner, resumeDesktopGraphCard, resumeGraphBaseline, syncGraphArchive, workflowReviewProof, workflowRoleDuty, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
 import { closeDocumentRevisionCard, presentDocumentRevisionCard } from "../../durable-document-revision.ts";
 import { BLOCKED_SCOPE_REPLY_COMMAND, EVIDENCE_FORMAL_RECOVERY_COMMAND, EVIDENCE_REVERIFICATION_COMMAND, desktopVerificationPreflight, evidenceReviewOnlyExplanation, holdDesktopUnavailableAssessment, preflightDesktopA11IsolatedRecovery, presentB2EvidenceScopeCard, presentBlockedScopeCard, reconcileDesktopA11Disposition, retireStaleBlockedScopeCard, verificationAssessmentPrompt, verificationStandardPrompt } from "../../durable-blocked-routing.ts";
 import { acceptanceEnvironmentTask, confirmAcceptanceEnvironmentAssessment, recoveryWakeKey } from "../../durable-acceptance-environment.ts";
@@ -20,6 +20,7 @@ import { shortenText } from "../shared/text.ts";
 import { mainT } from "../../i18n.ts";
 import { isRuntimeKind } from "../../runtime-config.ts";
 import roleText from "../../durable-workflow-role-text.json" with { type: "json" };
+import { executionContractCapabilitySnapshot, executionContractPlannerTask, integrateClosedContractWork, presentExecutionContractReview, syncExecutionContractBaseline } from "../../durable-workflow-a.ts";
 
 export type DurableTaskMaterialization = {
   taskId: string; sourceRoleId: string; roleId: string; stage: WorkflowStage; details: DurableDispatchDetails;
@@ -64,6 +65,7 @@ export class FixedWorkflowStageDispatch {
   private readonly assessmentNotices = new Map<string, Promise<void>>();
 
   readonly sync = {
+    syncExecutionContract: this.syncExecutionContract.bind(this),
     syncGraphTasks: this.syncGraphTasks.bind(this),
     noteWorkflowException: this.noteWorkflowException.bind(this),
     syncA11Disposition: this.syncA11Disposition.bind(this),
@@ -86,6 +88,69 @@ export class FixedWorkflowStageDispatch {
 
   private sessionKey(projectRoot: string, roleId: string, runtime: RuntimeKind): string {
     return sessionKey(projectRoot, roleId, runtime);
+  }
+
+  private async syncExecutionContract(view: DurableProjection): Promise<boolean> {
+    const contract = view.executionContract;
+    const action = view.action;
+    if (!contract || (action !== "author-execution-contract" && action !== "confirm-execution-contract"
+      && action !== "retry-execution-contract" && action !== "provision-execution-contract-roles"
+      && action !== "establish-execution-contract-baseline")) return false;
+    const { ref, projectRoot } = view;
+    const durable = this.deps.durableWorkflow!;
+    const selection = () => this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
+    const selected = selection();
+    if (view.status !== "waiting" || view.engine !== "healthy" || !selected) return true;
+    const store = await durable.store();
+    const current = () => {
+      const live = store.lookup(ref);
+      return selection() === selected && live?.status === "waiting" && live.engine === "healthy"
+        && live.action === action && live.stepId === view.stepId && live.attempt === view.attempt
+        && live.executionContract?.profile === contract.profile && live.executionContract.requirement.digest === contract.requirement.digest;
+    };
+    if (!current() || !isRuntimeKind(contract.requirement.runtime)) return true;
+    const runtime = contract.requirement.runtime;
+    if (action === "author-execution-contract") {
+      if (!executionContractCapabilitySnapshot(this.deps, projectRoot, runtime)) await this.deps.refreshListing?.(projectRoot);
+      const capabilities = executionContractCapabilitySnapshot(this.deps, projectRoot, runtime);
+      if (!current() || !capabilities) return true;
+      const prepared = await store.prepareWorkflowDispatch(ref);
+      if (!current()) return true;
+      if (!prepared.ok) {
+        await this.noteWorkflowException(view, "chief", prepared.code, prepared.message);
+        return true;
+      }
+      const pending = executionContractPlannerTask(prepared.value, "chief", prepared.value.executionContract?.plannerTask?.taskId);
+      if (!pending || pending.dispatch.text !== contract.requirement.text || pending.dispatch.runtime !== runtime
+        || durableHash(pending.dispatch.text) !== contract.requirement.digest) return true;
+      const format = prepared.value.executionContract?.formatRetry;
+      const original = format && store.getEvidence(ref, format.draft);
+      if (format && original === undefined) {
+        await this.noteWorkflowException(view, "chief", "execution-contract-draft-unavailable", "Planner 无法核对原格式退回草案，已暂停派送。", pending.taskId);
+        return true;
+      }
+      const text = [
+        `Planner 工单 ${pending.taskId}，项目 ${projectRoot}，实例 ${ref.instanceId}，flowId ${pending.flowId}。`,
+        `请通过 submit_execution_contract({contract}) 交付 schemaVersion 1 结构化契约，列明三角色、精确工作项、写域和验收取证。`,
+        `真实取证能力 ${JSON.stringify(capabilities.status)}。当前取证写域为 docs/verification/${pending.flowId}/。`,
+        ...(pending.dispatch.summary ? [`客户对上一版的意见\n${pending.dispatch.summary}`] : []),
+        ...(format ? [`上一版草案的格式诊断\n${format.field}\n${format.message}`, `原草案 SHA-256 ${format.draft.sha256}\n${JSON.stringify(original, null, 2)}`,
+          "请在本次 Planner 工单中修正所列格式，再由 submit_execution_contract 提交。沿用原客户需求与其余有效字段。"] : []),
+        `原始客户需求 ${contract.requirement.inputId} · SHA-256 ${contract.requirement.digest}\n${pending.dispatch.text}`,
+      ].join("\n\n");
+      await this.materializeDurableTask(prepared.value, { taskId: pending.taskId, binding: pending.task, stage: "A5", roleId: "chief",
+        sourceRoleId: "application", sideEffect: "read-only", details: { ...pending.dispatch, text } });
+    } else if (action === "confirm-execution-contract" && this.deps.customerInput) {
+      await presentExecutionContractReview(durable, view, { customer: this.deps.customerInput, isRegistered: current,
+        executeDecision: this.port.durableDecisionExecutor(projectRoot, runtime) });
+    } else if (action === "provision-execution-contract-roles" && contract.state === "provisioning") {
+      const result = await store.provisionExecutionContractRoles(ref, current);
+      if (!result.ok && current()) await this.noteWorkflowException(view, "chief", result.code, result.message);
+    } else if (action === "establish-execution-contract-baseline" && contract.state === "ready") {
+      const result = await syncExecutionContractBaseline(durable, view, current);
+      if (!result.ok && current()) await this.noteWorkflowException(view, "chief", result.code, result.message);
+    }
+    return true;
   }
 
   private async syncGraphTasks(view: DurableProjection, chief: string, convener: string): Promise<void> {
@@ -397,7 +462,8 @@ export class FixedWorkflowStageDispatch {
     const registration = this.deps.getRegisteredProjectLifecycle?.(projectRoot);
     const isRegistered = () => !!registration && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === registration.selectionId;
     if (!scope.decision) {
-      if (scope.reply || !scope.options.length && !scope.replyRequest) return true;
+      const offer = view.evidenceAudit?.missingEvidenceDecision;
+      if (scope.reply && !scope.revisionLimitExhausted && !offer || !scope.options.length && !scope.replyRequest && !offer) return true;
       if (this.deps.customerInput) await presentBlockedScopeCard({ durable, view, chief, customer: this.deps.customerInput, isRegistered,
         preflightIsolatedRetest: (projection, disposition, observation) => preflightDesktopA11IsolatedRecovery(projection, disposition, this.deps, observation),
         executeDecision: this.port.durableDecisionExecutor(projectRoot, view.metadata.runtime) });
@@ -407,6 +473,10 @@ export class FixedWorkflowStageDispatch {
     if (scope.decision.option === "wait" && scope.replyRequest && isRegistered()) {
       await this.noteWorkflowException(view, chief, `${scope.replyRequest.requestId}:reply-entry`,
         `工作流仍在等待。可在当前项目幕僚输入框输入 ${BLOCKED_SCOPE_REPLY_COMMAND}，打开独立回复卡。`, scope.origin.task.taskId);
+    }
+    if (scope.decision.option === "wait" && view.evidenceAudit?.missingEvidenceDecision && this.deps.customerInput) {
+      await presentBlockedScopeCard({ durable, view, chief, customer: this.deps.customerInput, isRegistered,
+        executeDecision: this.port.durableDecisionExecutor(projectRoot, view.metadata.runtime) });
     }
     if (scope.a11DispositionKey || scope.a12bPrepareKey || !isRegistered() || scope.decision.option === "stop") return true;
     const choice = scope.decision.option;
@@ -732,6 +802,43 @@ export class FixedWorkflowStageDispatch {
     }
   }
 
+  private async syncAcceptedMissingEvidenceClose(view: DurableProjection, convener: string): Promise<boolean> {
+    const wake = acceptedMissingEvidenceOperationsWake(view);
+    if (!wake) return false;
+    const { parent, collector, accepted, basis, key, closeKey, progress, runtime } = wake;
+    const { projectRoot, ref } = view;
+    const selection = this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
+    if (!selection || parent.roleId !== convener) return true;
+    const store = await this.deps.durableWorkflow!.store();
+    const live = acceptedMissingEvidenceOperationsWake(store.lookup(ref));
+    const effects = store.listEffects(ref, "model-send");
+    const consumed = store.listCapabilityEvents(ref).flatMap(({ event, receipt }) => receipt.state === "consumed" ? [event] : []);
+    if (this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId !== selection || live?.key !== key || live.runtime !== runtime
+      || !workflowTaskBindingMatches(live.parent.task, parent.task) || !workflowTaskBindingMatches(live.collector.task, collector.task)
+      || accepted.some(row => !consumed.some(event => event.key === row.decisionKey && event.source.roleId === "host"
+        && event.input.kind === "customer-missing-evidence-accepted" && event.input.rows.some(item => item.rowId === row.rowId)))
+      || effects.some(row => row.intent.key === "model:" + key && row.state !== "not-started")
+      || [...this.sessions.values()].some(row => row.projectRoot === projectRoot && row.roleId === parent.roleId && (row.busy || row.origins.running))) return true;
+    if (progress && !consumed.some(event => event.key === closeKey && event.stepId === view.stepId && event.attempt === view.attempt
+      && event.flowId === view.flowId && event.source.roleId === parent.roleId && event.source.parentTaskId === parent.taskId
+      && event.input.kind === "evidence-collection-closed" && event.input.outcome === "accepted"
+      && workflowTaskBindingMatches(event.input.task, collector.task) && workflowTaskBindingMatches(event.input.parentTask, parent.task)
+      && effects.some(row => row.state === "succeeded" && isOperationsParentEffect(row, parent)
+        && row.result?.result?.turnId === event.source.originId))) return true;
+    const text = progress ? [
+      "原取证任务已正式关门。只读核对后用 submit_report 完成原 A11 运营汇总，明确保留客户接受未验证项及决定引用。",
+      JSON.stringify({ closeKey, basis, accepted, workItems: operationsTasks(view).children.filter(row => row.state === "accepted" && row.workItemId)
+        .map(row => ({ workItemId: row.workItemId, taskId: row.taskId, commitOid: row.commitOid, reportKey: row.report?.key })), inherited: view.implementationRepair?.inherited }),
+    ] : [
+      "所选缺证已由本人逐项接受，当前无未处置缺项。请只读核对同一候选、原取证正式报告、真实证据和客户接受未验证项。",
+      JSON.stringify({ taskId: collector.taskId, reportKey: collector.report?.key, basis, accepted }),
+      "对原取证任务 #" + collector.taskId + " 调用 close_created_task，outcome 选 accepted。收到正式关门回执后结束本回合。",
+    ];
+    text.push("不修改项目、不运行命令或后台任务、不重跑测试、不重新派工。A12b 由应用在原 A11 正式收口后按原门派发。");
+    await this.queueDurablePrompt(view, parent.roleId, "application", text.join("\n"), runtime, key, undefined, parent.task, parent.taskId);
+    return true;
+  }
+
   private async syncWorkflowGraphTasks(view: DurableProjection, chief: string, convener: string): Promise<void> {
     if (view.action === "independent-standard" && view.standardRework) {
       const rework = view.standardRework;
@@ -750,6 +857,22 @@ export class FixedWorkflowStageDispatch {
       }
       const durable = this.deps.durableWorkflow!;
       const store = await durable.store();
+      if (view.executionContract) {
+        const selection = () => this.deps.getRegisteredProjectLifecycle?.(view.projectRoot)?.selectionId;
+        const selected = selection();
+        const integrated = await integrateClosedContractWork(store, view, () => !!selected && selection() === selected);
+        if (!integrated.ok) {
+          if (integrated.code !== "execution-git-busy" && integrated.code !== "execution-contract-integration-busy") {
+            await this.noteWorkflowException(view, chief, integrated.code, integrated.message);
+          }
+          return;
+        }
+        if (integrated.value !== "continue") {
+          if (integrated.value === "settled") durable.activate();
+          return;
+        }
+      }
+      if (await this.syncAcceptedMissingEvidenceClose(view, convener)) return;
       const restored = evidenceReverifiedOperationsWake(view) ?? evidenceReverifiedOperationsWake(view, "accepted");
       if (restored) {
         const { parent, collector, proof, key, closeKey } = restored;
@@ -789,6 +912,12 @@ export class FixedWorkflowStageDispatch {
         await this.queueDurablePrompt(view, parent.roleId, "application", text, restored.runtime, key, undefined, parent.task, parent.taskId);
         return;
       }
+      if (view.executionContract) await Promise.all(operationsTasks(view).children.filter(task => task.state === "pending" && task.contractWorktree).map(async child => {
+        const order = nextOperationsDelivery(store, view, false, child.taskId);
+        if (!order || order.task.taskId !== child.taskId) return;
+        await this.materializeDurableTask(view, { taskId: child.taskId, sourceRoleId: "application", roleId: child.roleId, stage: "A11",
+          binding: child.task, modulePaths: child.modulePaths, parentTaskId: child.task.parentTaskId, sideEffect: "code", details: { ...child.dispatch, text: order.text } });
+      }));
       const next = nextOperationsDelivery(store, view, this.sessions.get(this.sessionKey(view.projectRoot, convener, runtime))?.busy ?? false);
       if (!next) return;
       const { task, text, wake } = next;
@@ -856,11 +985,13 @@ export class FixedWorkflowStageDispatch {
       }
       const capability = stage === "A12a" && view.blockedRoutingEnabled ? verificationStandardPrompt(verified, view.implementationItems)
         : stage === "A12b" && view.blockedRoutingEnabled ? verificationAssessmentPrompt(view.verificationPlan) : "";
+      const contract = stage === "A12a" ? view.executionContract?.review : undefined;
+      const signedStandard = contract ? `\n签发依据为已批准的契约 ${contract.contractSha256}。请完整保留以下每一项已签验收要求的行为、工单、来源和路径。若技术上无法签发，请通过正式回交说明实际差异。\n${JSON.stringify(contract.contract.acceptance, null, 2)}` : "";
       await this.materializeDurableTask(view, {
         taskId: pending.taskId, sourceRoleId: "application", roleId: pending.roleId, stage,
         binding: pending.task, modulePaths: pending.modulePaths,
         sideEffect: stage === "A11" ? "code" : stage === "A4" || stage === "A7" ? "read-only" : "docs",
-        details: { ...pending.dispatch, text: `${pending.dispatch.text}\n${workflowRoleDuty(stage, pending.flowId, proposalRequestId, view.evidenceCollectorRoleId)}${candidate}${capability}${pending.reviewWritePath ? `${roleText.dispatch.preflightEvidenceWritePath[0]}${pending.reviewWritePath}` : ""}` },
+        details: { ...pending.dispatch, text: `${pending.dispatch.text}\n${workflowRoleDuty(stage, pending.flowId, proposalRequestId, view.evidenceCollectorRoleId)}${candidate}${capability}${signedStandard}${pending.reviewWritePath ? `${roleText.dispatch.preflightEvidenceWritePath[0]}${pending.reviewWritePath}` : ""}` },
       });
       return;
     }

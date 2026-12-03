@@ -306,15 +306,18 @@ async function sanitizedGitEnv(projectRoot: string): Promise<NodeJS.ProcessEnv> 
 async function runGit(
   projectRoot: string,
   argv: readonly string[],
-  options: { input?: string; timeoutMs?: number; outputLimit?: number; indexFile?: string } = {},
+  options: { input?: string; timeoutMs?: number; outputLimit?: number; indexFile?: string; environmentRoot?: string; commitDate?: string } = {},
 ): Promise<GitRunResult> {
-  const env = await sanitizedGitEnv(projectRoot);
+  const environmentRoot = options.environmentRoot ?? projectRoot;
+  const env = await sanitizedGitEnv(environmentRoot);
+  env.GIT_CEILING_DIRECTORIES = projectRoot;
   if (options.indexFile !== undefined) env.GIT_INDEX_FILE = options.indexFile;
-  const hooksDir = path.join(projectRoot, ".ans", "git-home", "hooks-empty");
+  if (options.commitDate !== undefined) env.GIT_AUTHOR_DATE = env.GIT_COMMITTER_DATE = options.commitDate;
+  const hooksDir = path.join(environmentRoot, ".ans", "git-home", "hooks-empty");
   // B4.2：调用方可给更小的输出预算；硬上限仍是本模块的 `GIT_OUTPUT_LIMIT`（绝不放大）。
   const outputLimit = Math.max(1, Math.min(Math.floor(options.outputLimit ?? GIT_OUTPUT_LIMIT), GIT_OUTPUT_LIMIT));
   // `-c core.hooksPath` 把用户/仓库 hooks 关在门外（不做副作用）；其余参数由调用方固定给出。
-  const args = ["-c", `core.hooksPath=${hooksDir}`, ...argv];
+  const args = ["-c", `core.hooksPath=${hooksDir}`, "-c", "core.longpaths=true", ...argv];
   return await new Promise<GitRunResult>((resolve) => {
     let stdout = "";
     let stderr = "";
@@ -430,7 +433,7 @@ function parsePorcelainZ(raw: string): PorcelainEntry[] {
   return entries;
 }
 
-async function statusEntriesOf(projectRoot: string, definitionFile?: string): Promise<PorcelainEntry[] | undefined> {
+async function statusEntriesOf(projectRoot: string, definitionFile?: string, executionContract = false): Promise<PorcelainEntry[] | undefined> {
   let selectedDefinition: string | undefined;
   if (definitionFile && /^docs\/workflows\/[\w][\w.-]*\.ya?ml$/i.test(definitionFile)) {
     const abs = path.join(projectRoot, definitionFile);
@@ -439,8 +442,8 @@ async function statusEntriesOf(projectRoot: string, definitionFile?: string): Pr
     const expectedPath = path.join(await fs.realpath(projectRoot), definitionFile);
     if (actualPath && path.relative(expectedPath, actualPath) === "") selectedDefinition = definitionFile;
   }
-  const result = await runGit(projectRoot, ["status", "--porcelain=v1", "-z",
-    selectedDefinition ? "--untracked-files=all" : "--untracked-files=normal"]);
+  const args = ["status", "--porcelain=v1", "-z", selectedDefinition ? "--untracked-files=all" : "--untracked-files=normal"];
+  const result = executionContract ? await executionGit(projectRoot, projectRoot, args) : await runGit(projectRoot, args);
   if (!result.ok) return undefined;
   return parsePorcelainZ(result.stdout).filter(entry => entry.status !== "??" || entry.path !== selectedDefinition);
 }
@@ -2097,4 +2100,405 @@ export async function verifyDurableTaskCommit(
   if (parents !== head || !body.includes(marker) || hashSha256(diff.stdout) !== diffDigest
     || JSON.stringify(files) !== JSON.stringify([...paths].sort())) return undefined;
   return { oid: tip.hex, diffDigest };
+}
+
+/** This input comes from a claimed application effect, never from a worker tool call. */
+export interface ExecutionTaskWorktreeInput {
+  projectRoot: string;
+  worktreeRoot: string;
+  workflowId: string;
+  parentTaskId: string;
+  taskId: string;
+  workItemId: string;
+  contractSha256: string;
+  baseOid: string;
+  paths: readonly string[];
+  reconcileOnly?: boolean;
+}
+
+export interface ExecutionTaskWorktreeBinding extends Omit<ExecutionTaskWorktreeInput, "reconcileOnly"> {
+  commonDir: string;
+  indexPath: string;
+  branch: string;
+}
+
+export interface ExecutionTaskCommitProof extends ExecutionTaskWorktreeBinding {
+  commitOid: string;
+  changedPaths: readonly string[];
+}
+
+export interface ExecutionIntegrationInput {
+  projectRoot: string;
+  workflowId: string;
+  parentTaskId: string;
+  contractSha256: string;
+  baseOid: string;
+  operationKey: string;
+  /** External application-owned scratch directory, distinct from the workers. */
+  worktreeRoot: string;
+  definitionFile?: string;
+  commits: readonly { binding: ExecutionTaskWorktreeBinding; commitOid: string }[];
+  reconcileOnly?: boolean;
+}
+
+export interface ExecutionIntegrationProof {
+  candidateOid: string;
+  baseOid: string;
+  branch: string;
+  commits: readonly ExecutionTaskCommitProof[];
+  changedPaths: readonly string[];
+  replay: boolean;
+}
+
+type NativeExecutionRepository = { root: string; commonDir: string; gitDir: string; indexPath: string };
+type ExecutionGitChange = { path: string; beforeMode: string; afterMode: string; beforeOid: string; afterOid: string };
+
+const executionBindingFailure = () => portFailure("execution-worktree-binding-invalid", "无法核实工单的项目、Git 工作树或专用索引。");
+const executionReconciliationRequired = () => portFailure("execution-git-reconciliation-required",
+  "原工作项的 Git 作用尚未核实，请保留工作树、索引和分支以便对账。");
+const executionGitBusy = () => portFailure("execution-git-busy", "本项目已有 Git 作用正在处理。");
+const executionId = (value: unknown): value is string => typeof value === "string" && /^[\w][\w-]{0,127}$/.test(value);
+const executionOid = (value: unknown): value is string => typeof value === "string" && /^(?:[a-f\d]{40}|[a-f\d]{64})$/.test(value);
+const executionSha = (value: unknown): value is string => typeof value === "string" && /^[a-f\d]{64}$/.test(value);
+const equalPhysicalPath = (first: string, second: string) => path.relative(first, second) === "";
+
+function containsPhysicalPath(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep));
+}
+
+function executionCodePath(value: unknown): value is string {
+  if (!isTaskGitPortLiteralPath(value)) return false;
+  const file = value.replace(/\/$/, "");
+  const protectedRoots = [".gitignore", ".gitattributes", ".gitmodules", ".ans", "角色卡", "governance-boundary.yaml", "docs"];
+  const governance = /^(?:docs\/(?:intents|product|proposals|contracts|scheduling|governance|audit|quality|verification|acceptance|evidence|skills|mcp|workflows)(?:\/|$)|docs\/(?:workflow|bootstrap-manifest)\.md$)/i;
+  return workspaceFilePath(file) && !file.includes("\uFFFD") && !file.split("/").some(part => part.toLowerCase() === ".ans")
+    && !protectedRoots.includes(file.toLowerCase()) && !governance.test(file);
+}
+
+function executionScopesOverlap(left: string, right: string): boolean {
+  const a = left.replace(/\/$/, "").toLowerCase(), b = right.replace(/\/$/, "").toLowerCase();
+  return a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+}
+
+function executionPathOwned(file: string, granted: readonly string[]): boolean {
+  return granted.some(scope => scope === file || scope.endsWith("/") && file.startsWith(scope));
+}
+
+function executionGit(root: string, environmentRoot: string, argv: readonly string[], options?: {
+  input?: string; indexFile?: string; commitDate?: string;
+}) {
+  return runGit(root, ["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", "-c", "core.symlinks=false",
+    "-c", "submodule.recurse=false", ...argv], { ...options, environmentRoot });
+}
+
+async function nativeExecutionRepository(root: string, environmentRoot: string): Promise<NativeExecutionRepository | undefined> {
+  const top = await fs.realpath(root);
+  if (!path.isAbsolute(root) || !equalPhysicalPath(top, root) || !(await fs.lstat(root)).isDirectory()) return;
+  const result = await executionGit(root, environmentRoot, ["rev-parse", "--path-format=absolute", "--show-toplevel",
+    "--git-common-dir", "--absolute-git-dir", "--git-path", "index", "--shared-index-path"]);
+  if (!result.ok) return;
+  const [reportedRoot, common, gitDir, index, shared, ...extra] = result.stdout.trimEnd().split(/\r?\n/);
+  if (!reportedRoot || !common || !gitDir || !index || shared || extra.length
+    || ![reportedRoot, common, gitDir, index].every(part => path.isAbsolute(part) && !/[\x00-\x1f]/.test(part))) return;
+  const [actualRoot, commonDir, actualGitDir, indexPath] = await Promise.all([reportedRoot, common, gitDir, index].map(part => fs.realpath(part)));
+  if (!equalPhysicalPath(actualRoot!, top) || !equalPhysicalPath(indexPath!, path.join(actualGitDir!, "index"))
+    || !containsPhysicalPath(commonDir!, actualGitDir!) || !(await fs.lstat(index)).isFile()
+    || await indexPathState(index + ".lock") !== null) return;
+  return { root: top, commonDir: commonDir!, gitDir: actualGitDir!, indexPath: indexPath! };
+}
+
+async function executionRepository(projectRoot: string): Promise<NativeExecutionRepository | undefined> {
+  if (!path.isAbsolute(projectRoot) || /[\x00-\x1f]/.test(projectRoot)) return;
+  for (const parts of [[".ans"], [".ans", "git-home"], [".ans", "git-home", "hooks-empty"]]) {
+    const state = await indexPathState(path.join(projectRoot, ...parts));
+    if (state === undefined || state && !state.isDirectory()) return;
+  }
+  const emptyConfig = await indexPathState(path.join(projectRoot, ".ans", "git-home", "gitconfig-empty"));
+  if (emptyConfig === undefined || emptyConfig && (!emptyConfig.isFile() || emptyConfig.size !== 0)) return;
+  const hooks = path.join(projectRoot, ".ans", "git-home", "hooks-empty");
+  if (await indexPathState(hooks) !== null && (await fs.readdir(hooks)).length) return;
+  return nativeExecutionRepository(projectRoot, projectRoot);
+}
+
+async function externalExecutionDirectory(target: string, repo: NativeExecutionRepository): Promise<string | undefined> {
+  if (!path.isAbsolute(target) || /[\x00-\x1f]/.test(target) || path.basename(target) === "") return;
+  const root = path.resolve(target);
+  const parent = await fs.realpath(path.dirname(root));
+  if (!equalPhysicalPath(parent, path.dirname(root)) || !(await fs.lstat(path.dirname(root))).isDirectory()) return;
+  if ([repo.root, repo.commonDir].some(other => containsPhysicalPath(other, root) || containsPhysicalPath(root, other))) return;
+  const state = await indexPathState(root);
+  if (state === undefined || state && (!state.isDirectory() || !equalPhysicalPath(await fs.realpath(root), root))) return;
+  return root;
+}
+
+async function executionGrant(input: ExecutionTaskWorktreeInput) {
+  const { workflowId, parentTaskId, taskId, workItemId, contractSha256, baseOid, paths } = input;
+  if (![workflowId, parentTaskId, taskId, workItemId].every(executionId) || taskId === parentTaskId
+    || !executionSha(contractSha256) || !executionOid(baseOid) || !Array.isArray(paths) || !paths.length || paths.length > 128
+    || !Array.from(paths).every(executionCodePath) || paths.some((item, index) => paths.slice(0, index).some(previous => executionScopesOverlap(item, previous)))) return;
+  const repo = await executionRepository(input.projectRoot);
+  const worktreeRoot = repo && await externalExecutionDirectory(input.worktreeRoot, repo);
+  if (!repo || !worktreeRoot) return;
+  const grant = { projectRoot: repo.root, worktreeRoot, workflowId, parentTaskId, taskId, workItemId, contractSha256, baseOid, paths: [...paths].sort() };
+  const key = hashSha256(JSON.stringify([grant, repo.commonDir]));
+  return { repo, grant, key, branch: "ans/contract-worker/" + key };
+}
+
+type ExecutionGrant = NonNullable<Awaited<ReturnType<typeof executionGrant>>>;
+
+async function executionStatus(root: string, projectRoot: string) {
+  const state = await executionGit(root, projectRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"]);
+  return state.ok ? parsePorcelainZ(state.stdout) : undefined;
+}
+
+async function regularExecutionPath(root: string, item: string): Promise<boolean> {
+  const segment = item.replace(/\/$/, "").split("/");
+  let next = root;
+  for (const [index, name] of segment.entries()) {
+    next = path.join(next, name);
+    const state = await indexPathState(next);
+    if (state === null) return true;
+    if (!state || (index === segment.length - 1 && !item.endsWith("/") ? !state.isFile() : !state.isDirectory())) return false;
+  }
+  return true;
+}
+
+async function executionParent(root: string, environmentRoot: string, oid: string): Promise<string | undefined> {
+  const item = await executionGit(root, environmentRoot, ["show", "-s", "--format=%P", oid]);
+  const parent = item.ok ? item.stdout.trim() : undefined;
+  return executionOid(parent) ? parent : undefined;
+}
+
+async function executionCheckoutAllowed(projectRoot: string): Promise<boolean> {
+  // A checkout may invoke configured filters even with Git hooks disabled.
+  const filters = await executionGit(projectRoot, projectRoot, ["config", "--get-regexp", "^filter\\..*\\.(process|smudge|clean)$"]);
+  return !filters.ok && filters.exitCode === 1 && !filters.error && !filters.stdout && !filters.stderr;
+}
+
+async function executionMarkerEquals(file: string, value: string): Promise<boolean> {
+  const state = await indexPathState(file);
+  return !!state?.isFile() && state.size === Buffer.byteLength(value) && await fs.readFile(file, "utf8") === value;
+}
+
+async function observeExecutionWorktree(context: ExecutionGrant): Promise<ExecutionTaskWorktreeBinding | undefined> {
+  const { repo, grant, key, branch } = context;
+  if (!await executionMarkerEquals(path.join(repo.commonDir, "ans-execution-worktree-" + key), key)) return;
+  const actual = await nativeExecutionRepository(grant.worktreeRoot, grant.projectRoot);
+  if (!actual || !equalPhysicalPath(actual.commonDir, repo.commonDir) || equalPhysicalPath(actual.indexPath, repo.indexPath)
+    || !containsPhysicalPath(path.join(repo.commonDir, "worktrees"), actual.gitDir)) return;
+  const [primaryIndex, workerIndex] = await Promise.all([fs.lstat(repo.indexPath), fs.lstat(actual.indexPath)]);
+  if (primaryIndex.dev === workerIndex.dev && primaryIndex.ino === workerIndex.ino) return;
+  const tip = await executionGit(actual.root, repo.root, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  const ref = await executionGit(actual.root, repo.root, ["symbolic-ref", "HEAD"]);
+  const oid = tip.ok ? tip.stdout.trim() : undefined;
+  if (!ref.ok || ref.stdout.trim() !== "refs/heads/" + branch || !executionOid(oid) || !await executionCheckoutAllowed(repo.root)) return;
+  if (oid !== grant.baseOid) {
+    const [parent, changes] = await Promise.all([
+      executionParent(actual.root, repo.root, oid), executionCommitChanges(repo.root, grant.baseOid, oid),
+    ]);
+    if (parent !== grant.baseOid || !changes?.length || !changes.every(item => executionPathOwned(item.path, grant.paths))) return;
+  }
+  const status = await executionStatus(actual.root, repo.root);
+  if (!status || status.some(entry => !executionCodePath(entry.path) || !executionPathOwned(entry.path, grant.paths)
+    || ["DD", "AU", "UD", "UA", "DU", "AA", "UU"].includes(entry.status))) return;
+  const plain = await Promise.all([...grant.paths, ...status.map(entry => entry.path)].map(item => regularExecutionPath(actual.root, item)));
+  if (!plain.every(Boolean)) return;
+  return { ...grant, commonDir: actual.commonDir, indexPath: actual.indexPath, branch };
+}
+
+export async function prepareExecutionTaskWorktree(input: ExecutionTaskWorktreeInput,
+  isCurrent = () => true): Promise<DurableResult<ExecutionTaskWorktreeBinding>> {
+  try {
+    const context = await executionGrant(input);
+    if (!context || !isCurrent()) return executionBindingFailure();
+    const { repo, grant, key, branch } = context;
+    const release = acquireProjectGitCriticalSection(repo.root, "execution-worktree:" + key);
+    if (!release) return executionGitBusy();
+    try {
+      const marker = path.join(repo.commonDir, "ans-execution-worktree-" + key);
+      if (await indexPathState(marker) !== null || input.reconcileOnly) {
+        const restored = await observeExecutionWorktree(context);
+        return restored && isCurrent() ? { ok: true, value: restored } : executionReconciliationRequired();
+      }
+      const [head, existing, target, canCheckout] = await Promise.all([durableTaskGitIndex(repo.root),
+        revParseOid(repo.root, "refs/heads/" + branch), indexPathState(grant.worktreeRoot), executionCheckoutAllowed(repo.root)]);
+      if (!head || head.branch !== taskBranchName(grant.workflowId) || head.head !== grant.baseOid || existing || target !== null
+        || !canCheckout || !isCurrent()) return executionBindingFailure();
+      // Persist the exact local intent before Git can create either the ref or worktree.
+      await fs.writeFile(marker, key, { flag: "wx", mode: 0o600, flush: true });
+      if (!isCurrent()) return executionReconciliationRequired();
+      const created = await executionGit(repo.root, repo.root, ["worktree", "add", "-b", branch, "--", grant.worktreeRoot, grant.baseOid]);
+      if (!created.ok) return executionReconciliationRequired();
+      const actual = await observeExecutionWorktree(context);
+      return actual && isCurrent() ? { ok: true, value: actual } : executionReconciliationRequired();
+    } finally {
+      release();
+    }
+  } catch {
+    return executionReconciliationRequired();
+  }
+}
+
+export async function verifyExecutionTaskWorktree(binding: ExecutionTaskWorktreeBinding): Promise<DurableResult<ExecutionTaskWorktreeBinding>> {
+  try {
+    const context = await executionGrant(binding);
+    const actual = context && await observeExecutionWorktree(context);
+    return actual && actual.branch === binding.branch && equalPhysicalPath(actual.commonDir, binding.commonDir)
+      && equalPhysicalPath(actual.indexPath, binding.indexPath) ? { ok: true, value: actual } : executionBindingFailure();
+  } catch {
+    return executionBindingFailure();
+  }
+}
+
+async function executionCommitChanges(root: string, base: string, tip: string): Promise<ExecutionGitChange[] | undefined> {
+  const result = await executionGit(root, root, ["diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-commit-id", base, tip]);
+  if (!result.ok || !result.stdout.endsWith("\0")) return;
+  const values = result.stdout.slice(0, -1).split("\0");
+  const permittedMode = (mode: string) => mode === "100644" || mode === "100755" || mode === "000000";
+  const validObject = (oid: string, mode: string) => oid.length === base.length && executionOid(oid)
+    && (mode === "000000") === /^0+$/.test(oid);
+  const changes: ExecutionGitChange[] = [];
+  for (let index = 0; index < values.length; index += 2) {
+    const header = /^:(\d{6}) (\d{6}) ([a-f\d]+) ([a-f\d]+) ([AMD])$/.exec(values[index]!);
+    const file = values[index + 1];
+    if (!header || !executionCodePath(file) || file.endsWith("/") || !permittedMode(header[1]!) || !permittedMode(header[2]!)
+      || !validObject(header[3]!, header[1]!) || !validObject(header[4]!, header[2]!)) return;
+    changes.push({ path: file, beforeMode: header[1]!, afterMode: header[2]!, beforeOid: header[3]!, afterOid: header[4]! });
+  }
+  return changes;
+}
+
+async function executionTaskProof(binding: ExecutionTaskWorktreeBinding, commitOid: string) {
+  const actual = await verifyExecutionTaskWorktree(binding);
+  if (!actual.ok || !executionOid(commitOid)) return;
+  const { projectRoot, branch, baseOid, worktreeRoot, paths } = actual.value;
+  const tip = await revParseOid(projectRoot, "refs/heads/" + branch);
+  if (tip?.hex !== commitOid || await executionParent(projectRoot, projectRoot, commitOid) !== baseOid) return;
+  const [changes, status] = await Promise.all([
+    executionCommitChanges(projectRoot, baseOid, commitOid), executionStatus(worktreeRoot, projectRoot),
+  ]);
+  if (!changes?.length || !status || status.length || !changes.every(item => executionPathOwned(item.path, paths))) return;
+  const proof: ExecutionTaskCommitProof = { ...actual.value, commitOid, changedPaths: changes.map(item => item.path).sort() };
+  return { proof, changes };
+}
+
+export async function verifyExecutionTaskCommit(binding: ExecutionTaskWorktreeBinding,
+  commitOid: string): Promise<DurableResult<ExecutionTaskCommitProof>> {
+  try {
+    const value = await executionTaskProof(binding, commitOid);
+    return value ? { ok: true, value: value.proof } : portFailure("execution-worktree-commit-invalid",
+      "实际工作项提交与原始基点、签发写域或已结算工作树不一致。");
+  } catch {
+    return executionBindingFailure();
+  }
+}
+
+async function executionPrimaryClean(repo: NativeExecutionRepository, branch: string, expected: string, definitionFile?: string) {
+  const [index, status] = await Promise.all([durableTaskGitIndex(repo.root), statusEntriesOf(repo.root, definitionFile, true)]);
+  return index && index.branch === branch && index.head === expected && status?.length === 0 ? index : undefined;
+}
+
+const orderExecutionChanges = (a: ExecutionGitChange, b: ExecutionGitChange) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+
+async function executionCandidateMatches(root: string, base: string, candidate: string, marker: string, changes: readonly ExecutionGitChange[]) {
+  const [object, delta] = await Promise.all([
+    executionGit(root, root, ["show", "-s", "--format=%P%n%B", candidate]), executionCommitChanges(root, base, candidate),
+  ]);
+  return object.ok && object.stdout.replace(/\r\n/g, "\n").trimEnd() === base + "\nANS execution candidate\n\n" + marker
+    && delta && JSON.stringify(delta.sort(orderExecutionChanges)) === JSON.stringify(changes);
+}
+
+async function createExecutionCandidate(root: string, scratch: string, base: string, marker: string, changes: readonly ExecutionGitChange[]) {
+  await fs.mkdir(scratch, { mode: 0o700 });
+  const indexFile = path.join(scratch, "integration.index");
+  const seeded = await executionGit(root, root, ["read-tree", base], { indexFile });
+  if (!seeded.ok) return;
+  const removed = changes.filter(item => item.afterMode === "000000");
+  const written = changes.filter(item => item.afterMode !== "000000");
+  for (const entries of [removed, written]) {
+    if (!entries.length) continue;
+    const input = entries.map(item => item.afterMode + " " + item.afterOid + "\t" + item.path + "\0").join("");
+    const result = await executionGit(root, root, ["update-index", "-z", "--index-info"], { indexFile, input });
+    if (!result.ok) return;
+  }
+  const tree = await executionGit(root, root, ["write-tree"], { indexFile });
+  const epoch = await executionGit(root, root, ["show", "-s", "--format=%ct", base]);
+  const treeOid = tree.ok ? tree.stdout.trim() : undefined;
+  const baseTime = epoch.ok && /^\d+$/.test(epoch.stdout.trim()) ? Number(epoch.stdout.trim()) : NaN;
+  if (!executionOid(treeOid) || !Number.isSafeInteger(baseTime) || baseTime < 0) return;
+  const result = await executionGit(root, root, ["-c", "commit.gpgsign=false", "commit-tree", treeOid, "-p", base,
+    "-m", "ANS execution candidate", "-m", marker], { commitDate: "@" + (baseTime + 1) + " +0000" });
+  const candidateOid = result.ok ? result.stdout.trim() : undefined;
+  return executionOid(candidateOid) ? candidateOid : undefined;
+}
+
+export async function integrateExecutionTaskCommits(input: ExecutionIntegrationInput,
+  isCurrent = () => true): Promise<DurableResult<ExecutionIntegrationProof>> {
+  try {
+    const { workflowId, parentTaskId, contractSha256, baseOid, operationKey, definitionFile } = input;
+    if (!executionId(workflowId) || !executionId(parentTaskId) || !executionSha(contractSha256) || !executionOid(baseOid)
+      || typeof operationKey !== "string" || !operationKey.trim() || operationKey.length > 256 || /[\x00-\x1f]/.test(operationKey)
+      || !Array.isArray(input.commits) || !input.commits.length || input.commits.length > 64 || !isCurrent()) return executionBindingFailure();
+    const repo = await executionRepository(input.projectRoot);
+    const scratch = repo && await externalExecutionDirectory(input.worktreeRoot, repo);
+    if (!repo || !scratch) return executionBindingFailure();
+    const branch = taskBranchName(workflowId);
+    const key = hashSha256(JSON.stringify([repo.root, repo.commonDir, workflowId, parentTaskId, contractSha256, baseOid, operationKey]));
+    const release = acquireProjectGitCriticalSection(repo.root, "execution-integration:" + key);
+    if (!release) return executionGitBusy();
+    try {
+      const commits: ExecutionTaskCommitProof[] = [];
+      const changes: ExecutionGitChange[] = [];
+      for (const { binding, commitOid } of input.commits) {
+        const actual = await executionTaskProof(binding, commitOid);
+        if (!actual || !equalPhysicalPath(actual.proof.projectRoot, repo.root) || !equalPhysicalPath(actual.proof.commonDir, repo.commonDir)
+          || actual.proof.workflowId !== workflowId || actual.proof.parentTaskId !== parentTaskId || actual.proof.contractSha256 !== contractSha256
+          || actual.proof.baseOid !== baseOid || containsPhysicalPath(actual.proof.worktreeRoot, scratch)
+          || containsPhysicalPath(scratch, actual.proof.worktreeRoot) || commits.some(previous => previous.taskId === actual.proof.taskId
+            || previous.workItemId === actual.proof.workItemId || previous.commitOid === commitOid
+            || previous.paths.some(left => actual.proof.paths.some(right => executionScopesOverlap(left, right))))) return executionBindingFailure();
+        commits.push(actual.proof);
+        changes.push(...actual.changes);
+      }
+      commits.sort((a, b) => a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0);
+      changes.sort(orderExecutionChanges);
+      const payload = hashSha256(JSON.stringify([key, scratch, commits, changes]));
+      const marker = "ANS-Execution-Integration: " + payload;
+      const intent = path.join(repo.commonDir, "ans-execution-integration-" + key);
+      const ref = "refs/ans/execution-integration/" + key;
+      const observed = await revParseOid(repo.root, ref);
+      const completed = (candidateOid: string, replay: boolean): DurableResult<ExecutionIntegrationProof> =>
+        ({ ok: true, value: { candidateOid, baseOid, branch, commits, changedPaths: changes.map(item => item.path), replay } });
+      if (observed) {
+        if (!await executionMarkerEquals(intent, payload) || !await executionCandidateMatches(repo.root, baseOid, observed.hex, marker, changes)
+          || !isCurrent()) return executionReconciliationRequired();
+        if (await executionPrimaryClean(repo, branch, observed.hex, definitionFile) && isCurrent()) return completed(observed.hex, true);
+        if (input.reconcileOnly) return portFailure("execution-integration-not-applied", "已核实原候选，项目仍须在原作用中完成快进。");
+      } else if (input.reconcileOnly || await indexPathState(intent) !== null || await indexPathState(scratch) !== null) {
+        return executionReconciliationRequired();
+      }
+      const before = await executionPrimaryClean(repo, branch, baseOid, definitionFile);
+      if (!before || !await executionCheckoutAllowed(repo.root) || !isCurrent())
+        return portFailure("execution-integration-primary-dirty", "项目必须在原任务分支和原基点，且工作区及实际索引干净。");
+      let candidateOid = observed?.hex;
+      if (!candidateOid) {
+        await fs.writeFile(intent, payload, { flag: "wx", mode: 0o600, flush: true });
+        if (!isCurrent()) return executionReconciliationRequired();
+        candidateOid = await createExecutionCandidate(repo.root, scratch, baseOid, marker, changes);
+        if (!candidateOid || !await executionCandidateMatches(repo.root, baseOid, candidateOid, marker, changes) || !isCurrent()) return executionReconciliationRequired();
+        const saved = await executionGit(repo.root, repo.root, ["update-ref", ref, candidateOid, "0".repeat(baseOid.length)]);
+        if (!saved.ok) return executionReconciliationRequired();
+      }
+      if (!sameDurableTaskGitIndex(before, await executionPrimaryClean(repo, branch, baseOid, definitionFile)) || !isCurrent())
+        return executionReconciliationRequired();
+      const merged = await executionGit(repo.root, repo.root, ["merge", "--ff-only", "--no-edit", "--no-autostash", candidateOid]);
+      if (!merged.ok || !await executionPrimaryClean(repo, branch, candidateOid, definitionFile) || !isCurrent()) return executionReconciliationRequired();
+      return completed(candidateOid, observed !== undefined);
+    } finally {
+      release();
+    }
+  } catch {
+    return executionReconciliationRequired();
+  }
 }

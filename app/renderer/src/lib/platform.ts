@@ -22,6 +22,7 @@ import type {
   ProjectStateView,
 } from "../../../../src/model/project-state.ts";
 import type { MessageKey, Translator } from "../i18n/index.ts";
+import type { RuntimeId } from "../stores/ui-store.ts";
 
 export type { ProjectStateView } from "../../../../src/model/project-state.ts";
 
@@ -84,6 +85,38 @@ export type OperatorDecisionPayload =
       text: string;
     };
 
+export interface DirectDeliveryApproval {
+  id: string;
+  kind: "contract" | "delivery" | "issue";
+  summary: string;
+  details?: string;
+  options: readonly { id: string; label: string; requiresDetail?: boolean }[];
+}
+
+export interface DirectDeliveryView {
+  id: string;
+  requirement: string;
+  inputs?: readonly { id: string; text: string }[];
+  runtime: RuntimeId;
+  summary?: string;
+  canStart?: boolean;
+  activeWorkers?: readonly { id: string; role: string }[];
+  jobs: readonly {
+    id: string;
+    role: string;
+    title: string;
+    status: "queued" | "active" | "done" | "attention";
+    detail?: string;
+    retryable?: boolean;
+  }[];
+  approval?: DirectDeliveryApproval;
+  lastDecision?: { id: string; actor: "customer" | "delegated"; label: string; detail?: string };
+  receipt?: { digest: string; summary: string; files?: readonly string[] };
+}
+
+export type DirectDeliveryResult = { ok: true; value: DirectDeliveryView | null }
+  | { ok: false; code: string; message: string };
+
 /** preload 暴露面的本阶段子集；方法逐个探测，不假定整体存在。 */
 export interface DesktopBridge {
   minimizeWindow?: DesktopWindowControls["minimizeWindow"];
@@ -115,6 +148,12 @@ export interface DesktopBridge {
   stopBackgroundTask?: (input: unknown) => Promise<unknown>;
   // —— E 批：任务/运行日志/收口/终止重派（定义/实现属桌面窗口；此处只按名消费）——
   listTasks?: (input: { projectRoot: string }) => Promise<unknown>;
+  directDeliveryStart?: (input: { projectRoot: string; requestId: string; requirement: string;
+    runtime: RuntimeId; images?: readonly { type: "image"; data: string; mimeType: string }[] }) => Promise<DirectDeliveryResult>;
+  directDeliveryRead?: (input: { projectRoot: string }) => Promise<DirectDeliveryResult>;
+  directDeliveryRetry?: (input: { projectRoot: string; jobId: string }) => Promise<DirectDeliveryResult>;
+  directDeliveryDecide?: (input: { projectRoot: string; deliveryId: string; approvalId: string;
+    option: string; detail?: string }) => Promise<DirectDeliveryResult>;
   restoreTasks?: (input: { projectRoot: string }) => Promise<unknown>;
   readRoleActivityLog?: (input: { projectRoot: string; roleId: string; since?: string; limit?: number }) => Promise<unknown>;
   terminateRoleRun?: (input: unknown) => Promise<unknown>;

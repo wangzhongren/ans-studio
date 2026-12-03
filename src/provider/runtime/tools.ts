@@ -70,7 +70,7 @@ import type {
   PlanEscalationFn, PlanEscalationInput,
   DocumentRevisionToolReceipt, RequestDocumentRevisionFn, SubmitDocumentRevisionFn,
   VersionChangeTargetSubmission,
-  SelectRunChangeInput, CompleteTeamPlanInput, ActivateRoleDocumentsInput, CloseCreatedTaskInput,
+  SelectRunChangeInput, CompleteTeamPlanInput, SubmitExecutionContractInput, SubmitExecutionContractFn, ActivateRoleDocumentsInput, CloseCreatedTaskInput,
   FixedCloseCreatedTaskInput, FixedActivateRoleDocumentsInput, TaskClosedOutcome,
   DecidePendingRequestInput, DecidePendingRequestFn, ChiefDecisionExecutionContext,
   WorkflowAction, WorkflowStage, WorkflowPath,
@@ -79,6 +79,7 @@ import type {
 } from "../../model/runtime.ts";
 import { isDirectActionReceipt, isDirectActionSource, isGitOid, isGitBasis, isGitLiteralPath, isGitCapabilityResult } from "../../model/trunk.ts";
 import { isWorkflowPath, isWorkflowStage } from "../../model/runtime.ts";
+import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE, isRetiredGovernanceRoleId } from "../../model/role.ts";
 import {
   DOCUMENT_REVISION_CONTENT_MAX_BYTES,
   DOCUMENT_REVISION_PATH_MAX_CHARS,
@@ -507,9 +508,10 @@ function stagedFileGate(gate: WriteGate, name: string, invocation: FileInvocatio
 }
 function fileGateHost(options?: GovernedToolsOptions): FileGateHost | undefined {
   if (options?.fileGateProtocol === undefined) return undefined;
-  const projectRoot = options.projectRoot ?? "", skillRoot = options.skillRoot ?? "";
+  const configuredRoot = () => options.executionContractWorker ? options.writeRoot ?? "" : options.projectRoot ?? "";
+  const projectRoot = configuredRoot(), skillRoot = options.skillRoot ?? "";
   const source = options.fileGateProtection;
-  const capture = () => { try { return JSON.stringify({ projectRoot: options.projectRoot ?? "", skillRoot: options.skillRoot ?? "",
+  const capture = () => { try { return JSON.stringify({ projectRoot: configuredRoot(), skillRoot: options.skillRoot ?? "",
     protection: options.fileGateProtection, roots: options.protectedGitRoots }); } catch { return undefined; } };
   const signature = capture();
   const protection = source && Object.freeze({ ...source,
@@ -1956,7 +1958,7 @@ function strictAuditResult(audit: ShellStrictAuditObservation | undefined, viola
   return { status: "failed", reason: audit?.status === "failed" && audit.reason ? audit.reason : "缺少已结算的补测写审计" };
 }
 
-function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutMs: number, execTimeoutMs: number, gate?: InteractionGate, diagnostics?: DiagnosticLog, currentTurnId?: () => string | undefined, extraCredentialEnvVars?: readonly string[], shellPostAudit?: ShellPostAuditFn, lifecycle?: RuntimeToolLifecycle, roleId?: string, readonlyGit?: ReadonlyGitCapability, observers?: Pick<GovernedToolsOptions, "observeAcceptanceEnvironmentShell" | "observeImplementationSelfTest">, collectionCurrent?: EvidenceAuditCurrent): ExecutableTool {
+function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutMs: number, execTimeoutMs: number, gate?: InteractionGate, diagnostics?: DiagnosticLog, currentTurnId?: () => string | undefined, extraCredentialEnvVars?: readonly string[], shellPostAudit?: ShellPostAuditFn, lifecycle?: RuntimeToolLifecycle, roleId?: string, readonlyGit?: ReadonlyGitCapability, observers?: Pick<GovernedToolsOptions, "observeAcceptanceEnvironmentShell" | "observeImplementationSelfTest">, collectionCurrent?: EvidenceAuditCurrent, workerCurrent?: EvidenceAuditCurrent, directSyntaxCheck = false): ExecutableTool {
   const name = SHELL_TOOL_NAME;
   const { observeAcceptanceEnvironmentShell: observeAcceptanceShell, observeImplementationSelfTest } = observers ?? {};
   return {
@@ -1969,6 +1971,9 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
       const split = splitCommand(command);
       if (split.argv.length === 0) return { ok: false, message: `${name}: command 为空，无命令可执行` };
       const argv = split.argv;
+      if (directSyntaxCheck && (argv.length !== 3 || argv[0] !== "node" || argv[1] !== "--check")) {
+        return { ok: false, message: "run_shell：此副本只支持 node --check <获批的 JavaScript 文件>。" };
+      }
       if (collectionCurrent && (isReadonlyGitProgram(argv) || !await collectionCurrent()))
         return { ok: false, message: "run_shell：当前取证工单没有该命令的执行权限。" };
       const cwd = shellCwd;
@@ -2151,6 +2156,7 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
         diagnostics?.record("shell.exec.readonly-git.start", { turnId, toolCallId, toolName: name });
         let facts: ReadonlyGitExecutionFacts;
         try {
+          if (workerCurrent && (!await workerCurrent() || call.signal?.aborted)) return executionWorkerDenial(name);
           facts = await readonlyGit.execute(match, { timeoutMs: execTimeoutMs, outputLimit: MAX_SHELL_OUTPUT_BYTES });
         } catch (err) {
           return { ok: false, message: `${name} 执行失败（只读 Git 固定传输）：${reasonOf(err)}` + grantNote };
@@ -2172,7 +2178,10 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
         processStarted = facts.exitCode !== undefined || facts.signal != null;
       } else {
         const selfTest = observeImplementationSelfTest && observedCall && observedArgv ? { cwd, isCurrent: currentObservation } : undefined;
-        const transport = await resolveApprovedCommandTransport(argv, buildShellEnv(process.env, extraCredentialEnvVars), undefined, selfTest);
+        const transport = directSyntaxCheck
+          ? { argv: [process.execPath, ...argv.slice(1)], env: { ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+            ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}) } }
+          : await resolveApprovedCommandTransport(argv, buildShellEnv(process.env, extraCredentialEnvVars), undefined, selfTest);
         let transportError = "error" in transport ? transport.error : undefined;
         const observedTransport = observedArgv && "argv" in transport ? describeSelfTestTransport(observedArgv, transport.argv) : undefined;
         if (retest && transportError === undefined) {
@@ -2190,6 +2199,7 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
             await reportUnstartedRetest("取证工单已失效");
             return { ok: false, message: "run_shell：取证工单已失效，未执行。" };
           }
+          if (workerCurrent && (!await workerCurrent() || call.signal?.aborted)) return executionWorkerDenial(name);
           outcome = await runShell(transport.argv, cwd, transport.env, call.signal, execTimeoutMs, lifecycle);
           if (outcome.spawnAttempted) processTransport = observedTransport;
         }
@@ -5103,12 +5113,13 @@ export const REQUEST_STABLE_WRITE_TOOL_NAME = "request_stable_write";
 export const REPORT_PLAN_ESCALATION_TOOL_NAME = "report_plan_escalation";
 export const SELECT_RUN_CHANGE_TOOL_NAME = "select_run_change";
 export const COMPLETE_TEAM_PLAN_TOOL_NAME = "complete_team_plan";
+export const SUBMIT_EXECUTION_CONTRACT_TOOL_NAME = "submit_execution_contract";
 export const ACTIVATE_ROLE_DOCUMENTS_TOOL_NAME = "activate_role_documents";
 export const CLOSE_CREATED_TASK_TOOL_NAME = "close_created_task";
 export const DECIDE_PENDING_REQUEST_TOOL_NAME = "decide_pending_request";
 const DIRECT_CAPABILITY_NAMES = new Set([
   SELECT_RUN_CHANGE_TOOL_NAME, COMPLETE_TEAM_PLAN_TOOL_NAME, ACTIVATE_ROLE_DOCUMENTS_TOOL_NAME,
-  CLOSE_CREATED_TASK_TOOL_NAME, DECIDE_PENDING_REQUEST_TOOL_NAME,
+  CLOSE_CREATED_TASK_TOOL_NAME, DECIDE_PENDING_REQUEST_TOOL_NAME, SUBMIT_EXECUTION_CONTRACT_TOOL_NAME,
 ]);
 function directHash(value: unknown): value is string {
   return typeof value === "string" && /^[a-fA-F0-9]{64}$/.test(value);
@@ -5166,6 +5177,34 @@ async function invokeDirectCapability(name: string, signal: AbortSignal | undefi
   if (signal?.aborted) return { ok: false, message: `${name}: 本轮已中止，未调用能力。` };
   try { return { value: await invoke() }; }
   catch { return directUnknownResult(name); }
+}
+
+function makeSubmitExecutionContractTool(submit: SubmitExecutionContractFn, currentTurnId: () => string | undefined): ExecutableTool {
+  const name = SUBMIT_EXECUTION_CONTRACT_TOOL_NAME;
+  return { name, async handler(call) {
+    if (Object.keys(call.args).length !== 1 || !Object.hasOwn(call.args, "contract") || !directRecord(call.args.contract)) {
+      return governanceArgumentError(name, "只接受一个 contract 对象。项目、任务、原文和批准由应用绑定。");
+    }
+    if (!currentTurnId()) return { ok: false, message: `${name}：当前 Planner 回合未运行。` };
+    // The orchestration service owns business validation and records its precise correction feedback.
+    const contract = call.args.contract as unknown as SubmitExecutionContractInput["contract"];
+    const invoked = await invokeDirectCapability(name, call.signal, () => submit({ contract }, call.signal));
+    if (!("value" in invoked)) return invoked;
+    const result = invoked.value;
+    if (!directRecord(result) || typeof result.ok !== "boolean") return directUnknownResult(name);
+    if (!result.ok) {
+      const { code, message, path } = result;
+      if (typeof code !== "string" || !code.trim() || typeof message !== "string" || !message.trim()
+        || (path !== undefined && (typeof path !== "string" || !path.trim()))) return directUnknownResult(name);
+      return { ok: false, message: `${name}: ${JSON.stringify({ ok: false, code, message, path })}` };
+    }
+    const receipt = result.value;
+    if (!directRecord(receipt)) return directUnknownResult(name);
+    const { key, state, reason } = receipt;
+    if (typeof key !== "string" || !key.trim() || (state !== "pending" && state !== "consumed" && state !== "ignored")
+      || (reason !== undefined && (typeof reason !== "string" || !reason.trim()))) return directUnknownResult(name);
+    return { ok: state !== "ignored", message: `${name}: ${JSON.stringify({ key, state, reason })}` };
+  } };
 }
 // T3 B2（MF-IR-2/3 / AC-18 / AC-24）：close_created_task / activate_role_documents 的 fixed v2 模式。
 // 共享 schema 的 `required` 只保留两模式交集（见 schema.ts）；legacy 的完整必填仍在此按模式
@@ -5251,14 +5290,19 @@ function fixedCompleteTeamPlanReceiptResult(args: Record<string, unknown>, value
   const name = COMPLETE_TEAM_PLAN_TOOL_NAME;
   if (!directRecord(value) || typeof value.ok !== "boolean") return directUnknownResult(name);
   if (!value.ok) return fixedFailureResult(name, value);
+  // A durable session can omit the assertion. Only its injected host capability supplies the workflow ID.
+  const workflowId = value.workflowId;
   const plan = value.plan;
+  const requestedPlan = args.plan;
   if (value.operationId !== args.operationId || value.flowId !== args.flowId
-    || value.workflowId !== args.workflowId
+    || typeof workflowId !== "string" || !workflowId.trim() || Array.from(workflowId).length > 200 || /[\u0000-\u001f]/.test(workflowId)
+    || (args.workflowId !== undefined && workflowId !== args.workflowId)
     || typeof value.basisId !== "string" || !value.basisId.trim()
     || typeof value.replay !== "boolean" || typeof value.stageCompleted !== "boolean"
     || !Array.isArray(value.documents)
-    || !directRecord(plan) || typeof plan.path !== "string" || !plan.path.trim()
-    || !Number.isSafeInteger(plan.version) || !directHash(plan.sha256)) return directUnknownResult(name);
+    || !directRecord(plan) || !directRecord(requestedPlan)
+    || plan.path !== requestedPlan.path || plan.version !== requestedPlan.version
+    || !directHash(plan.sha256) || (requestedPlan.sha256 !== undefined && plan.sha256 !== requestedPlan.sha256)) return directUnknownResult(name);
   return { ok: true, message: `${name}: ${JSON.stringify(value)}` };
 }
 /** fixed activate v2 回执独立校验：workflow/role 与输入一致；B17 起 rosterSha256 由应用计算（形状校验，
@@ -5278,7 +5322,7 @@ function makeDirectCapabilityTools(options: GovernedToolsOptions, decisionContex
   type DirectInvoke = (input: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
   const entries: { name: string; roles: readonly string[]; legacy?: DirectInvoke; fixed?: DirectInvoke }[] = [
     { name: SELECT_RUN_CHANGE_TOOL_NAME, roles: ["rapporteur"], ...(options.selectRunChange && { legacy: (input, signal) => options.selectRunChange!(input as unknown as SelectRunChangeInput, signal) }) },
-    // T3 B3.1（v1.3 §5.1 `complete_team_plan` v4）：fixed 形状 `{operationId,flowId,workflowId,plan}` 与
+    // T3 B3.1（v1.3 §5.1 `complete_team_plan` v4）：fixed 形状 `{operationId,flowId,workflowId?,plan}` 与
     // legacy 形状共用同一注入位；本层只按共享 schema 做形状校验并**原样透传**（不派生/不改写 workflowId，
     // 不代做 runId/baseDigest 的 fixed 拒绝——权威 workflowId 绑定与 `baseline-legacy-field-forbidden`
     // 均由应用服务/编排按实际模式执行）。legacy 输入面（required/旧字段/回执）逐字不变。
@@ -5323,10 +5367,10 @@ function makeDirectCapabilityTools(options: GovernedToolsOptions, decisionContex
         || typeof value.errorCode !== "string" || !value.errorCode.trim() || typeof value.message !== "string" || !value.message.trim()) return directUnknownResult(entry.name);
       return { ok: value.ok, message: `${entry.name}: ${JSON.stringify(value)}` };
     }
-    // B25（2026-11-11，RR22）：fixed `complete_team_plan` 与 legacy 共用注入位，按入参形状
-    // （workflowId + plan）路由到 fixed 回执校验；legacy 回执路径逐字不变。
+    // The durable host selects the fixed receipt even if the model omits workflowId.
+    // Older fixed callers still select the same receipt by providing an explicit assertion.
     if (entry.name === COMPLETE_TEAM_PLAN_TOOL_NAME
-      && typeof call.args.workflowId === "string" && directRecord(call.args.plan)) {
+      && (options.durableFixedWorkflow === true || typeof call.args.workflowId === "string")) {
       return fixedCompleteTeamPlanReceiptResult(call.args, value);
     }
     // fixed v2 回执走独立校验（legacy direct 回执形状不适用）；结果如实直出。
@@ -6094,7 +6138,11 @@ type EvidenceAuditCurrent = () => Promise<boolean>;
 type ScopedWriteAuthority = (path: string) => Promise<boolean>;
 
 function evidenceScopeDenial(tool: string): ToolResult {
-  return { ok: false, message: `${tool}：路径或操作不在当前取证或审计工单的授权范围内。` };
+  return { ok: false, message: `${tool}：路径或操作不在当前工单的授权范围内。` };
+}
+
+function executionWorkerDenial(tool: string): ToolResult {
+  return { ok: false, message: `${tool}：当前 Worker 工单的隔离工作树无法核对，未执行。` };
 }
 
 function evidencePath(path: string) {
@@ -6113,27 +6161,30 @@ function evidencePathKey(path: string): string {
 }
 
 /** Check both the literal host grant and the actual file identity, including aliases within the project. */
-function makeEvidencePathScope(projectRoot: string | undefined, literals: readonly string[] = [], current: EvidenceAuditCurrent) {
+function makeEvidencePathScope(projectRoot: string | undefined, literals: readonly string[] = [], current: EvidenceAuditCurrent, wholeWorktree = false) {
   const root = projectRoot ? pinAcceptanceDirectory(projectRoot) : undefined;
   const paths = literals.flatMap(path => {
     const literal = typeof path === "string" ? evidencePath(path) : undefined;
     return literal ? [{ path: evidencePathKey(literal), directory: /[\\/]$/.test(path) }] : [];
   });
-  const within = (path: string) => paths.some(entry => entry.directory ? path.startsWith(entry.path + "/") : path === entry.path);
-  const canList = (path: string) => paths.some(entry => !path || entry.path.startsWith(path + "/")
+  const within = (path: string) => wholeWorktree || paths.some(entry => entry.directory ? path.startsWith(entry.path + "/") : path === entry.path);
+  const canList = (path: string) => wholeWorktree || paths.some(entry => !path || entry.path.startsWith(path + "/")
     || entry.directory && (entry.path === path || path.startsWith(entry.path + "/")));
+  const scopedPath = (requested: string) => wholeWorktree && requested.replaceAll("\\", "/").replace(/^\.\//, "").split("/")[0]?.toLowerCase() === ".ans"
+    ? undefined : evidencePath(requested);
   return {
     hasPaths: paths.length > 0,
     async resolve(requested: string, kind: "file" | "directory" | "file-or-missing" | "write"): Promise<string | undefined> {
       const listedRoot = kind === "directory" && ["", "."].includes(requested);
-      const literal = listedRoot ? "" : evidencePath(requested);
+      const literal = listedRoot ? "" : scopedPath(requested);
       if (!root || literal === undefined || !await current() || !root.isCurrent()) return undefined;
       const key = evidencePathKey(literal);
       if (!(kind === "directory" ? canList(key) : within(key))) return undefined;
       const abs = resolve(root.path, literal);
       try {
         const actual = kind === "write" || kind === "file-or-missing" ? await canonicalProtectionPath(abs) : await realpath(abs);
-        if (!root.isCurrent() || evidencePathKey(actual) !== evidencePathKey(abs)) return undefined;
+        if (!root.isCurrent() || evidencePathKey(actual) !== evidencePathKey(abs)
+          || wholeWorktree && !await current()) return undefined;
         if (kind === "write") return actual;
         const entry = await lstat(actual).catch(error => {
           if (kind === "file-or-missing" && (error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
@@ -6144,7 +6195,7 @@ function makeEvidencePathScope(projectRoot: string | undefined, literals: readon
       return undefined;
     },
     allowsEntry(path: string, directory: boolean): boolean {
-      const literal = evidencePath(path);
+      const literal = scopedPath(path);
       if (!literal) return false;
       const key = evidencePathKey(literal);
       return directory ? canList(key) : within(key);
@@ -6231,17 +6282,37 @@ function makeEvidenceAuditTools(gate: WriteGate, options: GovernedToolsOptions, 
   return tools;
 }
 
-function makeOrdinaryGovernedTools(gate: WriteGate, options?: GovernedToolsOptions, lifecycle?: RuntimeToolLifecycle): ExecutableTool[] {
+function executionWorkerToolScope(options: GovernedToolsOptions) {
+  const worker = options.executionContractWorker;
+  const root = worker && pinAcceptanceDirectory(worker.binding.worktreeRoot);
+  if (!worker || !root || !options.roleId || !options.currentTurnId || options.durableFixedWorkflow !== true
+    || options.executionContractProfile !== EXECUTION_CONTRACT_GOVERNANCE_PROFILE || options.evidenceAuditAccess !== undefined
+    || ["chief", "convener", "verifier"].includes(options.roleId) || isRetiredGovernanceRoleId(options.roleId)
+    || [options.readRoot, options.writeRoot, options.shellCwd].some(path => !path || relative(root.path, path))) return undefined;
+  const current = async () => {
+    try {
+      const turn = options.currentTurnId?.();
+      return !!turn && root.isCurrent() && await worker.isCurrent() === true
+        && root.isCurrent() && options.currentTurnId?.() === turn;
+    } catch { return false; }
+  };
+  const paths = makeEvidencePathScope(root.path, worker.binding.paths, current);
+  return { current, read: makeEvidencePathScope(root.path, [], current, true),
+    write: async (path: string) => (await paths.resolve(path, "write")) !== undefined };
+}
+
+function makeOrdinaryGovernedTools(gate: WriteGate, options?: GovernedToolsOptions, lifecycle?: RuntimeToolLifecycle,
+  worker?: NonNullable<ReturnType<typeof executionWorkerToolScope>>): ExecutableTool[] {
   const readRoot = options?.readRoot ?? process.cwd();
   const writeRoot = options?.writeRoot;
   const host = fileGateHost(options);
   const protectedGitRoots = host?.protectedRoots ?? (Array.isArray(options?.protectedGitRoots) ? Object.freeze([...options.protectedGitRoots]) : options?.protectedGitRoots);
-  const tools: ExecutableTool[] = [
-    makeWriteFileTool(gate, writeRoot, options?.versionedDocAfterWrite, protectedGitRoots, host, options?.claimFileWrite),
-    makeEditFileTool(gate, writeRoot, options?.versionedDocAfterWrite, protectedGitRoots, host, options?.claimFileWrite),
-    makeReadTool(readRoot),
-    makeListDirTool(readRoot),
-  ];
+  const tools: ExecutableTool[] = [];
+  if (!worker || host && options?.claimFileWrite) tools.push(
+    makeWriteFileTool(gate, writeRoot, options?.versionedDocAfterWrite, protectedGitRoots, host, options?.claimFileWrite, worker?.write),
+    makeEditFileTool(gate, writeRoot, options?.versionedDocAfterWrite, protectedGitRoots, host, options?.claimFileWrite, worker?.write),
+  );
+  tools.push(makeReadTool(readRoot, worker?.read), worker ? makeEvidenceListTool(worker.read) : makeListDirTool(readRoot));
   const packageLock = options?.governedPackageLock;
   if (options?.durableFixedWorkflow === true && packageLock && host && writeRoot && options.claimFileWrite && options.currentTurnId
     && resolve(writeRoot) === resolve(host.projectRoot)) {
@@ -6263,12 +6334,12 @@ function makeOrdinaryGovernedTools(gate: WriteGate, options?: GovernedToolsOptio
   // 工具层负责路径/类型/大小校验与 PromptImage 转换；交付方式由注入的
   // `viewImagePolicy`（Service 按 `RUNTIME_VIEW_IMAGE_POLICY` 注入）单一决定，工具层不写引擎分支。
   const viewImage = options?.viewImage;
-  if (viewImage !== undefined) tools.push(makeViewImageTool(viewImage, readRoot, options));
+  if (viewImage !== undefined) tools.push(makeViewImageTool(viewImage, readRoot, options, worker?.read));
   // 结构性保证（设计 §7.5.1）：**未注入 ShellGate 时 run_shell 根本不存在**。
   // 「能力缺席」是最强的 fail-closed——不是「注册了再在 execute 里判空」，而是工具压根不在集合里，
   // 模型无法请求、扩展层也无需守它。这是与本模式（写类工具在 execute 内判空）刻意的不同处理。
   const shellGate = options?.shellGate;
-  if (shellGate !== undefined) {
+  if (shellGate !== undefined && (!worker || options?.shellPostAudit)) {
     const shellCwd = options?.shellCwd ?? process.cwd();
     const reviewMs =
       options?.shellReviewTimeoutMs ?? readTimeoutMs(process.env, SHELL_REVIEW_TIMEOUT_ENV, DEFAULT_SHELL_REVIEW_TIMEOUT_MS);
@@ -6278,7 +6349,8 @@ function makeOrdinaryGovernedTools(gate: WriteGate, options?: GovernedToolsOptio
       options?.shellExecTimeoutMs ?? readTimeoutMs(process.env, SHELL_EXEC_TIMEOUT_ENV, DEFAULT_SHELL_EXEC_TIMEOUT_MS);
     const fixedWorkflow = options?.durableFixedWorkflow === true;
     tools.push(makeRunShellTool(shellGate, shellCwd, reviewMs, execMs, options?.interactionGate, options?.diagnostics, options?.currentTurnId, options?.extraCredentialEnvVars, options?.shellPostAudit, lifecycle, options?.roleId, options?.readonlyGit,
-      fixedWorkflow ? { observeAcceptanceEnvironmentShell: options?.observeAcceptanceEnvironmentShell, observeImplementationSelfTest: options?.observeImplementationSelfTest } : undefined));
+      fixedWorkflow || options?.directDeliveryWorker ? { observeAcceptanceEnvironmentShell: options?.observeAcceptanceEnvironmentShell, observeImplementationSelfTest: options?.observeImplementationSelfTest } : undefined,
+      undefined, worker?.current, options?.directDeliveryWorker !== undefined));
     if (fixedWorkflow && options?.restoreAcceptanceEnvironment && options.currentTurnId && options.roleId && options.shellCwd) {
       tools.push(makeRestoreAcceptanceEnvironmentTool(
         options.restoreAcceptanceEnvironment, shellGate, shellCwd, reviewMs,
@@ -6438,8 +6510,14 @@ function makeOrdinaryGovernedTools(gate: WriteGate, options?: GovernedToolsOptio
     tools.push(makeProjectStateTool(projectState, options?.currentTurnId, { roleId: options?.roleId, runtime: options?.runtime }));
   }
   const requestWorkflowStart = options?.requestWorkflowStart;
-  if (requestWorkflowStart !== undefined && options?.roleId === "chief") {
+  if (requestWorkflowStart !== undefined && options?.roleId === "chief"
+    && (options.executionContractProfile !== EXECUTION_CONTRACT_GOVERNANCE_PROFILE
+      || options.durableFixedWorkflow === true && options.submitExecutionContract === undefined)) {
     tools.push(makeRequestWorkflowStartTool(requestWorkflowStart));
+  }
+  if (options?.durableFixedWorkflow === true && options.executionContractProfile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE
+    && options.roleId === "chief" && options.currentTurnId && options.submitExecutionContract) {
+    tools.push(makeSubmitExecutionContractTool(options.submitExecutionContract, options.currentTurnId));
   }
   // 治理权力矩阵（2026-11-05 C2）：**注入才注册**——未注入 ⇒ 工具不存在（能力缺席 = 最强 fail-closed）。
   // 角色门控在编排（C3）注入端：仅 trio 六个内置治理角色；worker/`su`/判断会话/single 不注入。
@@ -6483,6 +6561,20 @@ function makeOrdinaryGovernedTools(gate: WriteGate, options?: GovernedToolsOptio
   return tools;
 }
 
+const EXECUTION_CONTRACT_PLANNER_TOOLS = new Set([
+  "read_file", "list_dir", VIEW_IMAGE_TOOL_NAME, PROJECT_STATE_TOOL_NAME, ROLE_STATUS_TOOL_NAME, ROLE_ACTIVITY_LOG_TOOL_NAME,
+  SUBMIT_EXECUTION_CONTRACT_TOOL_NAME, REQUEST_WORKFLOW_START_TOOL_NAME,
+]);
+const EXECUTION_CONTRACT_WORKER_TOOLS = new Set([
+  "read_file", LIST_DIR_TOOL_NAME, VIEW_IMAGE_TOOL_NAME, "write_file", "edit_file", SHELL_TOOL_NAME, SUBMIT_REPORT_TOOL_NAME,
+]);
+const RETIRED_EXECUTION_CONTRACT_TOOLS = new Set([
+  REQUEST_WORKFLOW_START_TOOL_NAME, REQUEST_VERSION_DECISION_TOOL_NAME, SELECT_RUN_CHANGE_TOOL_NAME, COMPLETE_TEAM_PLAN_TOOL_NAME,
+  ACTIVATE_ROLE_DOCUMENTS_TOOL_NAME, SUBMIT_VERSION_CHANGE_TOOL_NAME, SUBMIT_REFACTOR_TOOL_NAME, REQUEST_STABLE_WRITE_TOOL_NAME,
+  REQUEST_REQUIREMENT_CHANGE_TOOL_NAME, REQUEST_DOCUMENT_REVISION_TOOL_NAME, SUBMIT_DOCUMENT_REVISION_TOOL_NAME,
+  DECIDE_PENDING_REQUEST_TOOL_NAME,
+]);
+
 export function buildGovernedTools(gate: WriteGate, options?: GovernedToolsOptions, lifecycle?: RuntimeToolLifecycle): ToolDefinition[] {
   if (lifecycle && options) {
     const original = options;
@@ -6491,15 +6583,41 @@ export function buildGovernedTools(gate: WriteGate, options?: GovernedToolsOptio
       ? observeInjectedCapabilities(original.backgroundTasks, lifecycle, currentTurnId) : undefined;
     options = observeInjectedCapabilities({ ...original, ...(backgroundTasks ? { backgroundTasks } : {}) }, lifecycle, currentTurnId);
   }
-  const tools = options?.evidenceAuditAccess === undefined
-    ? makeOrdinaryGovernedTools(gate, options, lifecycle)
-    : makeEvidenceAuditTools(gate, options, lifecycle);
+  const profile = options?.executionContractProfile;
+  const roleId = options?.roleId;
+  const direct = options?.directDeliveryWorker;
+  const directRoot = direct && options?.projectRoot;
+  const directScope = direct && directRoot && options?.readRoot === directRoot && options.writeRoot === directRoot
+    && options.shellCwd === directRoot && options.claimFileWrite && fileGateHost(options) ? (() => {
+      const current = async () => !!options.currentTurnId?.() && await direct.isCurrent() === true;
+      const paths = makeEvidencePathScope(directRoot, direct.paths, current);
+      return { current, read: makeEvidencePathScope(directRoot, [], current, true),
+        write: async (target: string) => (await paths.resolve(target, "write")) !== undefined };
+    })() : undefined;
+  if (direct && !directScope) return [];
+  const worker = directScope ?? (options?.executionContractWorker && executionWorkerToolScope(options));
+  if (options?.executionContractWorker && !worker) return [];
+  if (profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE && !worker && options?.evidenceAuditAccess === undefined
+    && !["chief", "convener", "verifier"].includes(roleId ?? "")) return [];
+  const readOnlyProject = options?.directDeliveryReadOnly === "project" && options.projectRoot;
+  const projectScope = readOnlyProject ? makeEvidencePathScope(readOnlyProject, [],
+    async () => !!options?.currentTurnId?.(), true) : undefined;
+  const activeTools = options?.directDeliveryReadOnly !== undefined
+    ? readOnlyProject && projectScope ? [makeReadTool(readOnlyProject, projectScope), makeEvidenceListTool(projectScope)] : []
+    : options?.evidenceAuditAccess === undefined
+      ? makeOrdinaryGovernedTools(gate, options, lifecycle, worker)
+      : makeEvidenceAuditTools(gate, options, lifecycle);
+  const tools = direct ? activeTools.filter(({ name }) => ["read_file", LIST_DIR_TOOL_NAME, "write_file", "edit_file", "run_shell"].includes(name))
+    : profile !== EXECUTION_CONTRACT_GOVERNANCE_PROFILE ? activeTools
+    : activeTools.filter(({ name }) => roleId !== undefined && !isRetiredGovernanceRoleId(roleId)
+      && (worker ? EXECUTION_CONTRACT_WORKER_TOOLS.has(name)
+        : roleId === "chief" ? EXECUTION_CONTRACT_PLANNER_TOOLS.has(name) : !RETIRED_EXECUTION_CONTRACT_TOOLS.has(name)));
   // Observe customer waits without storing titles, previews or selected values.
   // 中止兜底文案需要知道 view_image 的交付方式（tool-result 不得声称排队/下一轮附件）。
   const viewImageDelivery = (options?.viewImagePolicy ?? VIEW_IMAGE_DEFAULT_POLICY).delivery;
   const taskGitAvailable = options?.taskGitAvailable === true && !!options.shellGate && !!options.readonlyGit;
   return tools.map((tool) => {
-    const { parameters, ...description } = describeTool(tool.name, options?.durableFixedWorkflow === true, taskGitAvailable, options?.evidenceAuditAccess);
+    const { parameters, ...description } = describeTool(tool.name, options?.durableFixedWorkflow === true, taskGitAvailable, options?.evidenceAuditAccess, profile);
     // B17（2026-11-11，RR15 实测）：fixed activate 的 **MCP 可见 inputSchema** 也必须允许 path-only；
     // 否则模型按提示只传 path 时会在 MCP 输入校验层被 `sha256 expected string` 拒绝（工具 handler
     // 的 modeShapeSchema 放宽不足以覆盖 schema 暴露面）。legacy 注入面仍用共享 schema。
@@ -6508,6 +6626,7 @@ export function buildGovernedTools(gate: WriteGate, options?: GovernedToolsOptio
       : parameters;
     const defined: ToolDefinition = { ...tool, ...description, displayInputRule: ["read_file","write_file","edit_file",VIEW_IMAGE_TOOL_NAME].includes(tool.name) ? "core-path-v1" : tool.name === "run_shell" || tool.name === START_BACKGROUND_TASK_TOOL_NAME ? "core-command-v1" : "none", inputSchema, async handler(call) {
       if (call.signal?.aborted) return abortedToolResult(tool.name, viewImageDelivery);
+      if (worker && (!await worker.current() || call.signal?.aborted)) return executionWorkerDenial(tool.name);
       const result = await tool.handler(call);
       // 后台任务成功结果带结构化事实（任务已启动/已停止是已发生的真实事件）：即使信号在 handler 返回前
       // 恰好中止，也不能把它改写成「未启动/未停止」的谎言（B4 诚实面）。

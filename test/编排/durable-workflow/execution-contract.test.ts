@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { parseBoundarySection1 } from '../../../src/common/门禁引擎/boundary-parse.ts';
+import { parseBoundaryYaml } from '../../../src/common/门禁引擎/boundary-yaml.ts';
+import { DURABLE_EVIDENCE_AUDIT_CAPABILITIES } from '../../../src/model/durable-workflow.ts';
+import { digest, stableJson } from '../../../src/provider/durable-workflow/public.ts';
+import { deriveExecutionContract, parseExecutionContract, type ExecutionContractIssue,
+  type ExecutionContractValidationContext } from '../../../src/service/durable-workflow/execution-contract.ts';
+
+const root = 'docs/verification/project-work/';
+const fixture = () => ({
+  schemaVersion: 1,
+  objectives: ['生成按条目核对的本地报表。'],
+  outOfScope: ['不做远端发布。'],
+  roles: [
+    { id: 'report-core', duty: '维护报表转换器。', writePaths: ['src/core/'] },
+    { id: 'report-format', duty: '<固定格式>输出。', writePaths: ['src/output.ts'] },
+  ],
+  workItems: [
+    { id: 'convert-report', roleId: 'report-core', paths: ['src/core/convert.ts'], dependsOn: [] as string[] },
+    { id: 'format-report', roleId: 'report-format', paths: ['src/output.ts'], dependsOn: [] as string[] },
+  ],
+  acceptance: [
+    { id: 'AC-1', behavior: '同一输入得到相同转换结果。', stage: 'A11', capability: 'module-shell',
+      source: 'task-command', evidence: ['command-receipt'], workItemId: 'convert-report' },
+    { id: 'AC-2', behavior: '候选中的格式公开入口包含输出约定。', stage: 'A12b', capability: 'module-inspection',
+      source: 'candidate-file', evidence: ['file'], paths: ['src/output.ts'] },
+  ],
+});
+const context: ExecutionContractValidationContext = {
+  capabilities: { stage: 'A12a', status: DURABLE_EVIDENCE_AUDIT_CAPABILITIES.map(capability => capability === 'approved-build'
+    ? { capability, status: 'unavailable', reason: '当前入口无实际构建取证能力' } : { capability, status: 'available' }) },
+  pathAllowed(path) { return !path.startsWith('src/link/'); },
+  evidenceWriteRoot: root,
+  reservedRoleIds: new Set(['reserved-worker']),
+};
+function rejected(value: unknown, code: ExecutionContractIssue['code'], field: string, options = context) {
+  const result = parseExecutionContract(value, options);
+  assert.equal(result.ok, false, JSON.stringify(result));
+  if (result.ok) throw new Error('Invalid execution contract was accepted');
+  assert.equal(result.issues[0]?.code, code);
+  assert.equal(result.issues[0]?.field, field);
+}
+
+test('execution contract derives exact file/directory grants in both real boundary readers', () => {
+  const payload = fixture();
+  const result = parseExecutionContract(payload, context);
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.equal(result.sha256, digest(stableJson(payload)));
+  const changedKeyOrder = Object.fromEntries(Object.entries(payload).reverse());
+  assert.deepEqual(parseExecutionContract(changedKeyOrder, context), result);
+  const rerun = parseExecutionContract(JSON.parse(JSON.stringify(payload)), context);
+  assert.ok(rerun.ok);
+  const generated = deriveExecutionContract(result.contract);
+  assert.deepEqual(deriveExecutionContract(rerun.contract), generated);
+  assert.equal(generated.contractSha256, result.sha256);
+  assert.deepEqual(generated.roster, [
+    { roleId: 'report-core', moduleIds: ['convert-report'], mode: 'implementation' },
+    { roleId: 'report-format', moduleIds: ['format-report'], mode: 'implementation' },
+  ]);
+  assert.deepEqual(generated.workItems.map(row => [row.id, row.moduleId, row.roleId, row.paths, row.dependsOn]),
+    [['convert-report', 'convert-report', 'report-core', ['src/core/convert.ts'], []],
+      ['format-report', 'format-report', 'report-format', ['src/output.ts'], []]]);
+  assert.deepEqual(generated.writeSets, [{ roleId: 'report-core', paths: ['src/core/'] }, { roleId: 'report-format', paths: ['src/output.ts'] }]);
+  for (const role of generated.roles) {
+    assert.deepEqual(role.documents.map(doc => doc.path), ['role-card.md', 'boundary.md', 'boundary.yaml'].map(name => '角色卡/' + role.roleId + '/' + name));
+    const [card, markdown, yaml] = role.documents;
+    for (const item of role.documents) assert.equal(item.sha256, digest(item.content));
+    assert.match(card!.content, /当前应用签发工单交集/);
+    const fromMarkdown = parseBoundarySection1(markdown!.content, 'project');
+    assert.deepEqual(fromMarkdown, parseBoundaryYaml(yaml!.content));
+    assert.equal(fromMarkdown[0]?.kind, role.roleId === 'report-core' ? 'directory' : 'file');
+    assert.equal(fromMarkdown[0]?.path, role.roleId === 'report-core' ? 'src/core' : 'src/output.ts');
+  }
+  assert.match(generated.roles[1]!.documents[0]!.content, /&lt;固定格式&gt;/);
+  payload.roles[0]!.duty = '修改后的职责。';
+  assert.equal(result.contract.roles[0]?.duty, '维护报表转换器。');
+  const changed = parseExecutionContract(payload, context);
+  assert.ok(changed.ok);
+  assert.notEqual(changed.sha256, result.sha256);
+  assert.notEqual(deriveExecutionContract(changed.contract).roles[0]?.documents[0]?.sha256, generated.roles[0]?.documents[0]?.sha256);
+});
+
+test('execution contract denies reserved roles, forged authority and unowned work', () => {
+  rejected({ ...fixture(), schemaVersion: 2 }, 'shape', 'schemaVersion');
+  rejected({ ...fixture(), approval: { source: 'customer' } }, 'permission', 'approval');
+  for (const roleId of ['chief', 'planner', 'convener', 'orchestrator', 'verifier', 'su', 'liaison', 'product', 'rapporteur', 'nominator',
+    'host', 'application', 'customer', 'delegated-chief', 'system', 'reserved-worker']) {
+    const draft = fixture();
+    draft.roles[0]!.id = roleId;
+    rejected(draft, 'permission', 'roles[0].id');
+  }
+  const draft = fixture();
+  draft.roles[1]!.id = draft.roles[0]!.id;
+  rejected(draft, 'conflict', 'roles[1].id');
+  const missing = fixture();
+  missing.workItems[0]!.roleId = 'unknown-worker';
+  rejected(missing, 'permission', 'workItems[0].roleId');
+  const overwrite = fixture();
+  overwrite.workItems[0]!.paths = ['src/output.ts'];
+  rejected(overwrite, 'permission', 'workItems[0].paths[0]');
+  const fileOnly = fixture();
+  fileOnly.workItems[1]!.paths = ['src/output.ts/other'];
+  rejected(fileOnly, 'permission', 'workItems[1].paths[0]');
+  const unused = fixture();
+  unused.roles[0]!.writePaths.push('src/unused-file.ts');
+  rejected(unused, 'permission', 'roles[0].writePaths');
+});
+
+test('execution contract denies Windows aliases, escaping bytes and ancestor grants over governance', () => {
+  for (const path of ['/absolute.ts', 'C:/absolute.ts', 'src\\different.ts', 'src/../outside.ts', 'src//duplicate.ts', 'src/*',
+    'src/zero. ', 'src/LPT1.ts', 'src/a(b).ts', 'src/a or b.ts', 'src/link/escape.ts', 'docs/', 'docs/quality/review.md', 'src/.Git/config',
+    '.gitignore', '角色卡/worker/boundary.md']) {
+    const draft = fixture();
+    draft.roles[0]!.writePaths = [path];
+    rejected(draft, 'permission', 'roles[0].writePaths[0]');
+  }
+  const overlap = fixture();
+  overlap.roles[1]!.writePaths = ['src/CORE/convert.ts'];
+  rejected(overlap, 'conflict', 'roles[1].writePaths');
+});
+
+test('execution contract separates parallel scopes and recognizes transitive ordered work', () => {
+  const draft = fixture();
+  const first = draft.workItems[0]!;
+  const second = { id: 'format-converted', roleId: first.roleId, paths: [first.paths[0]!], dependsOn: [] as string[] };
+  draft.workItems.push(second);
+  rejected(draft, 'conflict', 'workItems[2].paths');
+  draft.workItems[1]!.dependsOn.push(first.id);
+  second.dependsOn.push(draft.workItems[1]!.id);
+  assert.ok(parseExecutionContract(draft, context).ok);
+  first.dependsOn.push(second.id);
+  rejected(draft, 'dependency', 'workItems[0].dependsOn');
+  first.dependsOn.splice(0, 1, 'unlisted-item');
+  rejected(draft, 'dependency', 'workItems[0].dependsOn');
+});
+
+test('execution contract ties every evidence claim to a registered capable source and never embeds shell argv', () => {
+  const draft = fixture();
+  const independent = draft.acceptance[1]!;
+  const withAcceptance = (change: Record<string, unknown>) => ({ ...draft, acceptance: [draft.acceptance[0], { ...independent, ...change }] });
+  rejected(withAcceptance({ command: ['node', '--test', 'src/exec.mjs'] }), 'permission', 'acceptance[1].command');
+  rejected(withAcceptance({ capability: 'workspace-browser' }), 'availability', 'acceptance[1].capability');
+  rejected(withAcceptance({ capability: 'approved-build', source: 'task-command', evidence: ['file', 'command-receipt'] }), 'availability', 'acceptance[1].capability');
+  rejected(withAcceptance({ source: 'external-session' }), 'shape', 'acceptance[1].evidence');
+  rejected(withAcceptance({ evidence: ['git-commit'] }), 'shape', 'acceptance[1].evidence');
+  rejected(withAcceptance({ workItemId: 'convert-report' }), 'permission', 'acceptance[1].paths');
+  assert.ok(parseExecutionContract(withAcceptance({ workItemId: 'format-report' }), context).ok);
+  rejected(withAcceptance({ paths: ['src/'] }), 'permission', 'acceptance[1].paths[0]');
+  rejected(withAcceptance({ behavior: '长'.repeat(257) }), 'shape', 'acceptance[1]');
+  rejected({ ...draft, acceptance: [{ ...draft.acceptance[0], paths: ['src/core/convert.ts'] }, independent] }, 'shape', 'acceptance[0].paths');
+  rejected({ ...draft, acceptance: [draft.acceptance[0], independent, { ...independent }] }, 'conflict', 'acceptance[2]');
+  const differentBehavior = { ...independent, behavior: '同编号的另一项独立核对。' };
+  assert.ok(parseExecutionContract({ ...draft, acceptance: [draft.acceptance[0], independent, differentBehavior] }, context).ok);
+  rejected({ ...draft, acceptance: [draft.acceptance[0]] }, 'shape', 'acceptance');
+});
+
+test('execution contract allows a declared non-Git evidence Worker only within the host isolation root', () => {
+  const draft = fixture();
+  const role = { id: 'acceptance-evidence-collector', duty: '在获批写域存放取证产物。', writePaths: [root] };
+  draft.roles.push(role);
+  const checked = parseExecutionContract(draft, context);
+  assert.ok(checked.ok, JSON.stringify(checked));
+  const derived = deriveExecutionContract(checked.contract);
+  assert.deepEqual(derived.roster.at(-1), { roleId: role.id, moduleIds: [], mode: 'evidence' });
+  assert.deepEqual(derived.writeSets.at(-1), { roleId: role.id, paths: [root] });
+  assert.deepEqual(parseBoundaryYaml(derived.roles.at(-1)!.documents[2]!.content),
+    [{ root: 'project', kind: 'directory', path: root.slice(0, -1), purpose: '获批取证写域' }]);
+  draft.workItems[0]!.roleId = role.id;
+  rejected(draft, 'permission', 'workItems[0].roleId');
+  draft.workItems[0]!.roleId = draft.roles[0]!.id;
+  rejected(draft, 'permission', 'roles[2].writePaths[0]', { ...context, evidenceWriteRoot: 'docs/verification/other-flow/' });
+  role.writePaths[0] = 'docs/verification/';
+  rejected(draft, 'permission', 'roles[2].writePaths[0]');
+});

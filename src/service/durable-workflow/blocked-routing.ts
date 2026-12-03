@@ -127,7 +127,7 @@ export function revisionBehaviorLengthMessage(issues: readonly DurableRevisionBe
 
 export function readVerificationPlan(document: DurableEvidenceRef, bytes: Buffer, flowId: string,
   capabilities: DurableVerificationCapabilitySnapshot, items?: readonly DurableImplementationItem[], evidenceAudit = false,
-  mode: 'signed-history' | 'issue' = 'signed-history'): DurableResult<DurableVerificationPlan> {
+  mode: 'signed-history' | 'issue' = 'signed-history', executionContract = false): DurableResult<DurableVerificationPlan> {
   const invalid = (reason: string) => fail('verification-plan-invalid', reason);
   const known = evidenceAudit ? DURABLE_EVIDENCE_AUDIT_CAPABILITIES : DURABLE_VERIFICATION_CAPABILITIES;
   if (!verificationCapabilitiesValid(capabilities, evidenceAudit) || digest(bytes) !== document.sha256) return invalid('当前验收能力快照或标准摘要无效。');
@@ -165,6 +165,10 @@ export function readVerificationPlan(document: DurableEvidenceRef, bytes: Buffer
       ...(evidenceAudit ? ['behavior', 'source', 'paths'] : row.stage === 'A11' ? ['behavior'] : [])].includes(key))
       || (row.stage !== 'A11' && row.stage !== 'A12b') || !known.some(item => item === row.capability)) return invalid('标准缺少有效的阶段与能力，新合同不得引用退役工作区执行。');
     const capability: DurableVerificationCapability = row.capability;
+    const linkedIndependentFile = evidenceAudit && executionContract && row.stage === 'A12b' && capability === 'module-inspection'
+      && validKey(row.workItemId) && Array.isArray(row.paths) && row.paths.length > 0 && (items === undefined || items.some(item =>
+        item.id === row.workItemId && row.paths.every((path: unknown) => typeof path === 'string'
+          && item.paths.some(root => path === root || root.endsWith('/') && path.startsWith(root)))));
     if (mode === 'issue' && Object.hasOwn(row, 'command')) {
       const criterion = criteria.doc.criteria.find(item => item.id === row.id);
       return invalid(`verificationRequirements 中${criterion ? ' ' + criterion.id : ''} ${row.stage} 含旧 command 字段。请改为实际行为和证据要求，由执行角色选择命令。`);
@@ -180,7 +184,7 @@ export function readVerificationPlan(document: DurableEvidenceRef, bytes: Buffer
       || !equal([...row.evidence].sort(), [...requiredEvidence[capability]].sort())
       || (row.stage === 'A11' ? deferred(row.capability) || typeof row.workItemId !== 'string' || !validKey(row.workItemId)
         || items !== undefined && !items.some(item => item.id === row.workItemId)
-        : row.workItemId !== undefined || !evidenceAudit && (row.capability === 'module-shell' || row.capability === 'governed-commit'))) {
+        : row.workItemId !== undefined && !linkedIndependentFile || !evidenceAudit && (row.capability === 'module-shell' || row.capability === 'governed-commit'))) {
       return invalid('标准条目的阶段、能力、证据类型或实施归属不匹配。');
     }
     const currentImplementation = evidenceAudit && row.stage === 'A11' && !legacyCommands;
@@ -232,7 +236,8 @@ export function currentVerificationPlan(ledger: DurableLedger, value: StoredInst
   const bytes = document && ledger.evidence(value.ref.instanceId, document.sha256);
   if (!standard?.verificationCapabilities || !document || !bytes) return;
   const audit = value.definition.schema === 2 && !!value.definition.evidenceAudit;
-  const parsed = readVerificationPlan(document, bytes, standard.flowId, standard.verificationCapabilities, undefined, audit);
+  const parsed = readVerificationPlan(document, bytes, standard.flowId, standard.verificationCapabilities, undefined, audit, 'signed-history',
+    value.definition.schema === 2 && !!value.definition.executionContract);
   return parsed.ok && (audit || !unavailableVerification(parsed.value)) ? parsed.value : undefined;
 }
 
@@ -471,6 +476,7 @@ export function cleanRetestObservation(disposition: Pick<DurableA11Disposition, 
 function activeBlockedScope(ledger: DurableLedger, value: StoredInstance): DurableBlockedRoutingProjection | undefined {
   if (value.status !== 'waiting') return;
   const rows = ledger.facts(value.ref.instanceId).flatMap(row => row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event'
+    && (!['evidence-revision-limit-exhausted', 'customer-missing-evidence-accepted'].includes(row.fact.event.input.kind) || row.receipt.state === 'consumed')
     && row.fact.event.stepId === value.stepId && row.fact.event.attempt === value.attempt ? [row.fact.event.input] : []);
   const assessment = assessmentDispositionEnabled(value) && rows.findLast(row => row.kind === 'assessment-disposition-recorded');
   if (assessment && assessment.kind === 'assessment-disposition-recorded' && assessment.disposition.kind === 'scope'
@@ -483,7 +489,7 @@ function activeBlockedScope(ledger: DurableLedger, value: StoredInstance): Durab
     return { ...scope, ...(decision?.kind === 'blocked-scope-decided' ? { decision: decision.decision } : {}) };
   }
   const audit = rows.findLast(row => row.kind === 'evidence-audit-blocked' && row.scope.origin.entry === value.entry);
-  const scope = audit?.kind === 'evidence-audit-blocked' ? revalidatedEvidenceScope(rows, audit.scope) : undefined;
+  const scope = audit?.kind === 'evidence-audit-blocked' ? currentEvidenceAuditScope(rows, audit.scope) : undefined;
   const resumedEvidence = scope && rows.find(row => row.kind === 'blocked-scope-resumed' && row.requestId === scope.binding.requestId && row.evidenceAction);
   if (audit?.kind === 'evidence-audit-blocked' && !scope
     || resumedEvidence?.kind === 'blocked-scope-resumed' && resumedEvidence.evidenceAction !== 'rework') return;
@@ -603,6 +609,13 @@ function blockedScopeReplyAddress(value: StoredInstance, scope: DurableBlockedRo
 
 function recoveryDispositionKey(ledger: DurableLedger, value: StoredInstance, scope: DurableBlockedRoutingProjection,
   target: DurableTaskBinding): string | undefined {
+  if (scope.revisionLimitExhausted && sameTask(scope.origin.task, target)) {
+    const fact = ledger.fact(value.ref.instanceId, scope.revisionLimitExhausted.key);
+    if (fact?.receipt.state === 'consumed' && fact.fact.kind === 'capability-event' && fact.fact.event.input.kind === 'evidence-revision-limit-exhausted'
+      && sameTask(fact.fact.event.input.task, target) && equal(fact.fact.event.input.scope.revisionLimitExhausted, scope.revisionLimitExhausted)
+      && sameScopeMaterial(fact.fact.event.input.basis, scope) && fact.fact.event.input.scope.origin.entry === value.entry
+      && fact.fact.stepId === value.stepId && fact.fact.attempt === value.attempt) return fact.fact.key;
+  }
   const recovery = value.recovery;
   if (!recovery || value.status !== 'waiting' || !scope.evidenceAuditKey || activeAction(value) !== 'operations-implementation'
     || recovery.target.stepId !== value.stepId || recovery.target.attempt !== value.attempt || recovery.target.entry !== value.entry
@@ -661,6 +674,21 @@ export function revalidatedEvidenceScope(rows: readonly DurableCapabilityEvent['
   return latest?.kind === 'evidence-collection-revalidated' && latest.replacement ? latest.replacement.scope : scope;
 }
 
+function sameScopeMaterial(basis: DurableEvidenceAuditBasis, scope: DurableBlockedRoutingProjection): boolean {
+  return basis.candidateOid === scope.candidateOid && basis.approvalDigest === scope.governanceDigest && equal(basis.standard, scope.document);
+}
+
+export function currentEvidenceAuditScope(rows: readonly DurableCapabilityEvent['input'][], original: DurableBlockedRoutingProjection): DurableBlockedRoutingProjection | undefined {
+  let scope: DurableBlockedRoutingProjection | undefined = original;
+  for (const row of rows) {
+    if (!scope) return;
+    if (row.kind === 'evidence-collection-revalidated' && row.replacement?.scopeKey === scope.evidenceAuditKey) scope = row.replacement?.scope;
+    else if (row.kind === 'evidence-revision-limit-exhausted' && equal(row.replaces ?? row.previous, scope.binding) && sameScopeMaterial(row.basis, scope)) scope = row.scope;
+    else if (row.kind === 'customer-missing-evidence-accepted' && equal(row.decision.scopeBinding, scope.binding) && sameScopeMaterial(row.basis, scope)) scope = row.replacement;
+  }
+  return scope;
+}
+
 export function replaceableEvidenceScope(value: StoredInstance, scope: DurableBlockedRoutingProjection | undefined, basis: DurableEvidenceAuditBasis,
   parent: DurableTaskBinding | undefined): (DurableBlockedRoutingProjection & { evidenceAuditKey: string }) | undefined {
   if (scope?.evidenceAuditKey && parent && sameTask(scope.origin.task, parent) && scope.origin.entry === value.entry
@@ -696,7 +724,9 @@ export function newBlockedScopeReply(ledger: DurableLedger, value: StoredInstanc
     '依据：' + scope.document.path + '（SHA-256 ' + scope.document.sha256 + '），候选 ' + scope.candidateOid,
     ...(workOrder ? ['原工单范围：' + workOrder.paths.join('、') + '（工单摘要 ' + workOrder.digest + '）'] : []),
     ...(scope.decision?.option === 'wait' ? ['原处置：保留原标准并等待。'] : []),
-    ...(recoveryKey ? [
+    ...(recoveryKey && scope.revisionLimitExhausted ? [
+      '本回合只读核对原证据和未解决事项。修订额度已用尽。禁止运行命令、重跑测试、追加取证、改标准、派工或停止。',
+    ] : recoveryKey ? [
       '本回合只核对已保留的原取证回执，按现有入口处置缺项或申请修订。请使用只读查阅；本回合禁止执行任何命令、重跑测试或追加取证。',
       '原执行回执：' + value.recovery!.handback.executionKeys.join('、'),
     ] : []),
@@ -733,20 +763,21 @@ export function blockedScopeEvent(input: DurableCapabilityEvent['input']): boole
   return ['blocked-scope-prepared', 'blocked-scope-decided', 'blocked-scope-replied', 'blocked-scope-resumed',
     'a11-disposition-updated', 'a11-disposition-resumed', 'a11-retest-observed', 'acceptance-preparation-observed',
     'evidence-collection-dispatched', 'evidence-collection-recorded', 'evidence-collection-revalidated', 'evidence-collection-closed', 'evidence-execution-recorded',
-    'evidence-audit-blocked', 'assessment-disposition-recorded', 'assessment-disposition-notified',
+    'evidence-audit-blocked', 'customer-missing-evidence-accepted', 'document-revision-limit-refused', 'evidence-revision-limit-exhausted', 'assessment-disposition-recorded', 'assessment-disposition-notified',
     'b2-evidence-scope-prepared', 'b2-evidence-scope-decided'].includes(input.kind);
 }
 
 export function newEvidenceAuditScope(value: StoredInstance, task: DurableTaskBinding, basis: import('../../model/durable-workflow.ts').DurableEvidenceAuditBasis,
   reason: string, actions: Pick<DurableBlockedRoutingProjection, 'evidenceRoute' | 'evidenceCompromise' | 'evidenceRework'> = {},
-  evidenceReverificationKey?: string): DurableBlockedRoutingProjection {
+  evidenceReverificationKey?: string, revisionLimitExhausted?: DurableBlockedRoutingProjection['revisionLimitExhausted'], customerAcceptanceKey?: string): DurableBlockedRoutingProjection {
   const original = newBlockedScope(value, task, basis.standard, reason, basis.candidateOid, undefined, false);
   const step = value.definition.steps[value.stepId];
   const stopId = step && 'action' in step ? step.on?.blocked ?? ('onFailure' in step ? step.onFailure : undefined) : undefined;
   const target = stopId ? value.definition.steps[stopId] : undefined;
   const retryEvidence = assessmentDispositionEnabled(value) && !!value.graph?.proofs['assessment-disposition'];
-  const options = retryEvidence && !actions.evidenceCompromise && !actions.evidenceRework ? []
-    : original.options.filter(option => (option.id !== 'wait' || !evidenceReverificationKey && !actions.evidenceCompromise?.reviewOnly && !actions.evidenceRework)
+  if (revisionLimitExhausted) actions = { evidenceRoute: actions.evidenceRoute, evidenceRework: actions.evidenceRework };
+  const options = retryEvidence && !revisionLimitExhausted && !customerAcceptanceKey && !actions.evidenceCompromise && !actions.evidenceRework ? []
+    : original.options.filter(option => (option.id !== 'wait' || !customerAcceptanceKey && !revisionLimitExhausted && !evidenceReverificationKey && !actions.evidenceCompromise?.reviewOnly && !actions.evidenceRework)
       && (option.id !== 'stop' || target && 'terminal' in target && ['blocked', 'stopped'].includes(target.terminal)));
   if (actions.evidenceRoute && (!retryEvidence || activeAction(value) === 'operations-implementation')) options.unshift({ id: 'route', label: '换用已核实的取证来源', impact: '在同一候选和签发标准下，由原授权属主核对并提交已有证据。来源：'
     + actions.evidenceRoute.artifacts.map(artifact => artifact.path || artifact.receiptId).join('、') });
@@ -758,9 +789,11 @@ export function newEvidenceAuditScope(value: StoredInstance, task: DurableTaskBi
     ? '请原运营发起原签发标准的正式审查，由原签发属主说明各缺项拟调整的来源、范围和影响，再经原文件批准。现有签发条件及缺项继续有效。'
     : '原条目 ' + compromise.requirementIds.join('、') + ' 改用可核候选文件时，当前无法实证的行为仍缺原执行证明。提议参考 '
       + compromise.paths.join('、') + '，需经原文件修订审批并重新审计。' });
-  const evidenceAuditKey = digest(stableJson([value.ref, original.origin, basis, reason, options, actions, ...(evidenceReverificationKey ? [evidenceReverificationKey] : [])]));
+  const evidenceAuditKey = digest(stableJson([value.ref, original.origin, basis, reason, options, actions, ...(evidenceReverificationKey ? [evidenceReverificationKey] : []),
+    ...(revisionLimitExhausted ? [revisionLimitExhausted] : []), ...(customerAcceptanceKey ? [customerAcceptanceKey] : [])]));
   return { ...original, ...actions, options, evidenceAuditKey,
     ...(evidenceReverificationKey ? { evidenceReverificationKey } : {}),
+    ...(revisionLimitExhausted ? { revisionLimitExhausted } : {}),
     binding: { requestId: 'workflow-blocked-scope:' + evidenceAuditKey, digest: evidenceAuditKey, generation: basis.generation } };
 }
 
@@ -917,6 +950,8 @@ export function scopeGovernanceDigest(value: StoredInstance): string {
   const proofs = value.graph?.proofs;
   return digest(stableJson([value.ref, value.baseline, value.graph?.approvedProposalRequestId, proofs?.['intent-approved'],
     proofs?.['proposal-approved'], proofs?.appointed, proofs?.['team-plan'], proofs?.['standard-open'],
+    ...(value.definition.schema === 2 && value.definition.executionContract
+      ? [proofs?.['execution-contract-submitted'], proofs?.['execution-contract-approved']] : []),
     ...(value.scope?.evidenceRequirements?.length ? [value.scope.key, value.scope.evidenceRequirements, value.scope.evidenceAuthorization] : [])]));
 }
 

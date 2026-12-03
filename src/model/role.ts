@@ -29,6 +29,17 @@ export type RoleKind = "project" | "built-in-governance";
  */
 export type GovernanceModel = "single" | "trio";
 
+/** Selected by the host together with the execution-contract workflow definition. */
+export const EXECUTION_CONTRACT_GOVERNANCE_PROFILE = "execution-contract/v1";
+export type GovernanceRoleProfile = typeof EXECUTION_CONTRACT_GOVERNANCE_PROFILE;
+
+/** Historical identifiers stay reserved even when role folders exist in a project. */
+export function isRetiredGovernanceRoleId(id: string): boolean {
+  const normalized = id.toLowerCase();
+  return normalized === "product" || normalized === "rapporteur" || normalized === "nominator"
+    || normalized === "liaison" || normalized === "su";
+}
+
 /**
  * 内置治理角色的治理职能（2026-10-28 方案 v9.2「幕僚 + 最小系统」）：
  * 幕僚 `chief` / 产品 `product` / 提案 `proposal` / 提名 `nomination` / 编排 `schedule` /
@@ -89,6 +100,8 @@ export interface ProjectConfig {
    *  由共享载入器 `readGovernanceModel`（PM 属主）与 `listProject().governanceModel` 填充；
    *  门禁引擎只读消费，不写 `.ans`。 */
   governanceModel?: GovernanceModel;
+  /** Trusted host selection of the role registry for an execution-contract workflow. */
+  governanceRoleProfile?: GovernanceRoleProfile;
   /** 工作流模式默认/强制值（T3「两条固定工作流路径」v1.3 §4.1；**缺省＝不声明**，按 per-flow 自动判定）：
    *  - `"legacy/v1"`：该项目所有 flow 强制 legacy（兼容项目；显式）；
    *  - `"two-fixed-paths/v1"`：新 flow 默认 fixed。
@@ -234,6 +247,7 @@ export interface RolePolicyReason {
 export interface TrustedToolPolicyInput {
   /** 治理模型（宿主从项目配置读取；`single` 时不装配 trio 角色工具）。 */
   readonly governanceModel: GovernanceModel;
+  readonly governanceRoleProfile?: GovernanceRoleProfile;
 }
 
 /**
@@ -264,7 +278,8 @@ export type RoleToolId =
   | "submitRefactor"
   | "requestStableWrite"
   | "decidePendingRequest"
-  | "requestWorkflowStart";
+  | "requestWorkflowStart"
+  | "submitExecutionContract";
 
 /**
  * `RoleToolId` 对应的运行时注册工具名（snake_case；E0.2 §3.1 与幕僚启动方案 v1.1）。
@@ -287,7 +302,8 @@ export type RoleToolName =
   | "submit_refactor"
   | "request_stable_write"
   | "decide_pending_request"
-  | "request_workflow_start";
+  | "request_workflow_start"
+  | "submit_execution_contract";
 
 /** `tools()` 的输出：可用能力位 + 额外注入工具稳定 id + 结构化原因（纯数据）。 */
 export interface RoleToolPolicy {
@@ -325,6 +341,7 @@ export type RoleDispatchPurpose = "production" | "stage-request" | "review" | "p
 
 /** `dispatch()` 的输入：派发来源/目标的**宿主可信事实**（不做 I/O、不猜测、不补造）。 */
 export interface RoleDispatchPolicyInput {
+  readonly governanceRoleProfile?: GovernanceRoleProfile;
   /** 派发来源角色 id（真实发起者；未知时缺席 ⇒ fail-closed）。 */
   readonly sourceRoleId?: string;
   /** 拟派发目标角色 id（真实 id）。 */
@@ -406,6 +423,7 @@ export interface RoleContextSection {
 /** `context()` 的输入：治理模型 + 宿主注入的只读事实（不携带权限）。 */
 export interface RoleContextInput {
   readonly governanceModel: GovernanceModel;
+  readonly governanceRoleProfile?: GovernanceRoleProfile;
   /**
    * 宿主注入的只读事实（E0 D4）：只允许读取该角色 `api-spec.md` 登记的键；缺键/未知键/类型不符
    * 按 fail-closed 处理（不得静默当作空值）。角色模块不得复制 Service 校验或携带权限。

@@ -4,8 +4,10 @@ import type {
   DurableEvidenceAuditBasis, DurableEvidenceAuditProjection, DurableEvidenceAuditRecord, DurableEvidenceCollectionMissing,
   DurableEvidenceCollectionHandback, DurableEvidenceCollectionHandbackBinding, DurableRejectEvidenceCollectionReportInput,
   DurableEffectIntent, DurableEvidenceCollectionReverification, DurableEvidenceFormalRecovery, DurableEvidenceFormalRecoveryBinding,
-  DurableVerificationRequirement,
-  DurableInstanceRef, DurablePendingTask, DurableResult, DurableStandardRework, DurableTaskBinding,
+  DurableVerificationRequirement, DurableAcceptedMissingEvidenceRow, DurableAcceptMissingEvidenceInput, DurableMissingEvidenceDecisionCard, DurableMissingEvidenceRow,
+  DurableExecutionContractBaselinePermit, DurableExecutionContractIntegrationRequest, DurableExecutionContractProjection, DurableExecutionContractReferral,
+  DurableExecutionContractWorkerRequest, DurableInstanceRef, DurablePendingTask,
+  DurableResult, DurableStandardRework, DurableTaskBinding,
 } from '../../model/durable-workflow.ts';
 import type { RuntimeReportSnapshotV1 } from '../../model/runtime.ts';
 import { evidenceFormalRecoveryModelKey, evidenceHandbackModelKey } from '../../model/durable-workflow.ts';
@@ -21,13 +23,15 @@ import { a11DispositionProjection, a11IsolatedRetestAvailable, a11OperationsWake
   blockedScopeReplyFactKey, blockedScopeReplyModelPrefix, citesImplementationTest, currentVerificationPlan, implementationTestMatches,
   claimsHistoricalNodeTestScope, collectHistoricalNodeTestScope, commandCaseSourcesOverlap, commandEvidenceClaim, historicalBundledNodeMajor, historicalNodeTestScope,
   implementationCoverage, implementationTestRulesText, implementationWorkOrder, missingImplementationTests, newBlockedScopeReply,
-  newEvidenceAuditScope, observedCommandCase, readCommandObservation, replaceableEvidenceScope, revalidatedEvidenceScope, verificationBehaviorGroups,
+  currentEvidenceAuditScope, newEvidenceAuditScope, observedCommandCase, readCommandObservation, replaceableEvidenceScope, verificationBehaviorGroups,
   scopeGovernanceDigest, verificationCapabilitiesValid, workOrderText } from './blocked-routing.ts';
 import { requiresEffectResolution } from './effects.ts';
 import { b2EvidenceDecisionProjection, currentProposalDecision, proposalDecisionTaskText, storedFact } from './facts.ts';
-import { currentDocumentRevision, effectiveRevisionEvidence, revisionParksNode } from './document-revision.ts';
+import { currentDocumentRevision, documentRevisionLimitReached, effectiveRevisionEvidence, revisionParksNode } from './document-revision.ts';
 import { activeAction, applyStep, assessmentDispositionEnabled, changeStep, decisionProvenanceMatches, engineExecutionId, equal, evidenceAuditConfiguration, fail, hashValid, liveEffect, oidValid, ok, proposalQuestionGroupsEnabled, safePath, sameInstance, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 import type { ActivityInput, ActivityOutcome } from './rules.ts';
+import { readExecutionContractRequirement } from './activation.ts';
+import { deriveExecutionContract } from './execution-contract.ts';
 
 const preparations = ['product-prepare', 'planning-prepare', 'personnel-prepare'] as const;
 const legacyActions = new Set<DurableCapability>([
@@ -37,6 +41,198 @@ const legacyActions = new Set<DurableCapability>([
 const cardKinds = { 'confirm-intent': 'intent-confirm', 'confirm-proposal': 'proposal', 'confirm-appointment': 'appointment' } as const;
 const evidencePath = (ref: DurableEvidenceRef) => hashValid(ref.sha256) && (safePath(ref.path)
   || /^角色卡\/[a-z0-9][a-z0-9-]*\/(?:role-card\.md|boundary\.(?:yaml|md))$/.test(ref.path));
+
+export function executionContractRoleEffectKey(approvalKey: string, roleId: string): string {
+  return 'execution-contract-role:' + digest(stableJson([approvalKey, roleId]));
+}
+
+export function executionContractPlannerTurn(ledger: DurableLedger, value: StoredInstance, task: DurableTaskBinding, originId: string): boolean {
+  const assigned = value.graph?.tasks.find(row => row.stepId === value.stepId && row.attempt === value.attempt
+    && row.capability === 'author-execution-contract' && sameTask(row.task, task));
+  const delivery = ledger.effect(value.ref.instanceId, 'model:' + task.taskId);
+  return value.definition.schema === 2 && !!value.definition.executionContract && value.status === 'waiting' && value.engine === 'healthy'
+    && activeAction(value) === 'author-execution-contract' && task.roleId === 'chief' && assigned?.state === 'pending' && !assigned.outcome
+    && validKey(originId) && delivery?.state === 'succeeded' && delivery.intent.kind === 'model-send'
+    && delivery.intent.stepId === value.stepId && delivery.intent.attempt === value.attempt
+    && sameTask(delivery.intent.task, task) && delivery.intent.expected?.roleId === 'chief'
+    && delivery.intent.expected.runtime === value.metadata.runtime && delivery.result?.result?.turnId === originId
+    && (delivery.executionId ?? value.ref.instanceId) === engineExecutionId(value);
+}
+
+export function executionContractAuthorRejectionKey(task: DurableTaskBinding, retryable: boolean): string {
+  return 'execution-contract-author-rejected:' + task.taskId + (retryable ? ':format' : ':blocked');
+}
+
+export function executionContractAuthorRejection(ledger: DurableLedger, value: StoredInstance, task: DurableTaskBinding, turnId: string) {
+  for (const retryable of [false, true]) {
+    const key = executionContractAuthorRejectionKey(task, retryable);
+    const row = ledger.fact(value.ref.instanceId, key);
+    const event = row?.receipt.state !== 'ignored' && row?.fact.kind === 'capability-event' ? row.fact.event : undefined;
+    if (event?.input.kind === 'execution-contract-author-rejected' && sameTask(event.input.task, task)
+      && event.source.roleId === 'chief' && event.source.originId === turnId && event.source.parentTaskId === value.ref.instanceId
+      && event.stepId === value.stepId && event.attempt === value.attempt && event.flowId === value.graph?.flowId) {
+      return { key, diagnostic: event.input.diagnostic };
+    }
+  }
+}
+
+function executionContractReferral(ledger: DurableLedger, value: StoredInstance): DurableExecutionContractReferral | undefined {
+  const id = value.ref.instanceId;
+  const previous = (proof: string) => {
+    const key = value.graph?.proofs[proof];
+    const row = key ? ledger.fact(id, key) : undefined;
+    return row?.receipt.state === 'consumed' && row.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
+  };
+  const original = previous('execution-contract-prior-submission');
+  const approval = previous('execution-contract-prior-approval');
+  const record = previous('execution-contract-referral');
+  if (original?.kind !== 'execution-contract-submitted' || approval?.kind !== 'execution-contract-decided' || approval.decision !== 'approve'
+    || record?.kind !== 'assessment-disposition-recorded' || record.disposition.kind !== 'scope' || !record.disposition.requirements?.length) return;
+  const { artifact, contractSha256 } = original;
+  const { basis, reportDocument, requirements, reason } = record.disposition;
+  const originalBytes = ledger.evidence(id, artifact.sha256);
+  const reportBytes = ledger.evidence(id, reportDocument.sha256);
+  if (!originalBytes || digest(originalBytes) !== contractSha256 || artifact.sha256 !== contractSha256
+    || !reportBytes || digest(reportBytes) !== reportDocument.sha256 || basis.candidateOid !== value.graph?.proofs.implementationTip
+    || !requirements.every(requirement => original.contract.acceptance.some(row => row.id === requirement))) return;
+  return { previousArtifact: artifact, previousContractSha256: contractSha256, previousApprovalDigest: approval.digest,
+    candidateOid: basis.candidateOid, reportDocument, requirements, reason };
+}
+
+export function executionContractProjection(ledger: DurableLedger, value: StoredInstance): DurableExecutionContractProjection | undefined {
+  if (value.definition.schema !== 2 || !value.definition.executionContract || !value.graph) return;
+  const requirement = readExecutionContractRequirement(value.metadata);
+  if (!requirement) return;
+  const id = value.ref.instanceId;
+  const graph = value.graph;
+  const submissionKey = graph.proofs['execution-contract-submitted'];
+  const source = submissionKey ? ledger.fact(id, submissionKey) : undefined;
+  const submission = source?.receipt.state === 'consumed' && source.fact.kind === 'capability-event' ? source.fact.event : undefined;
+  const draft = submission?.input.kind === 'execution-contract-submitted' && submission.input;
+  const artifact = draft && ledger.evidence(id, draft.artifact.sha256);
+  const currentDraft = draft && artifact && draft.inputDigest === requirement.digest && digest(artifact) === draft.artifact.sha256
+    && draft.artifact.sha256 === draft.contractSha256 && artifact.toString('utf8') === stableJson(draft.contract) ? draft : undefined;
+  const referral = executionContractReferral(ledger, value);
+  const review = currentDraft && submission ? {
+    requestId: 'execution-contract-card:' + digest(stableJson([value.ref, submission.key])),
+    generation: submission.attempt,
+    digest: digest(stableJson([value.ref, value.projectRoot, requirement.inputId, requirement.digest,
+      submission.key, submission.attempt, currentDraft.contractSha256, currentDraft.capabilities, ...(referral ? [referral] : [])])),
+    artifact: currentDraft.artifact, contract: currentDraft.contract, contractSha256: currentDraft.contractSha256,
+    generated: deriveExecutionContract(currentDraft.contract),
+  } : undefined;
+  const approvalKey = graph.proofs['execution-contract-approved'];
+  const approval = approvalKey ? ledger.fact(id, approvalKey) : undefined;
+  const decided = approval?.receipt.state === 'consumed' && approval.fact.kind === 'capability-event' && approval.fact.event.input.kind === 'execution-contract-decided'
+    && approval.fact.event.input.decision === 'approve' && approval.fact.event.input.digest === review?.digest;
+  const preparation = decided && graph.proofs['roles-active'] ? ledger.fact(id, graph.proofs['roles-active']) : undefined;
+  const roles = preparation?.receipt.state === 'consumed' && preparation.fact.kind === 'capability-event'
+    && preparation.fact.event.input.kind === 'execution-contract-roles-prepared' && preparation.fact.event.input.approvalKey === approvalKey
+    ? preparation.fact.event.input.roles : undefined;
+  const action = activeAction(value);
+  const state = value.status === 'blocked' ? 'blocked' : value.status === 'stopped' ? 'rejected' : roles ? 'ready'
+    : decided ? action === 'provision-execution-contract-roles' ? 'provisioning' : 'approved'
+    : review && action === 'confirm-execution-contract' ? 'awaiting-approval' : 'planning';
+  const plannerTask = action === 'author-execution-contract' ? graph.tasks.find(task => task.capability === action
+    && task.stepId === value.stepId && task.attempt === value.attempt)?.task : undefined;
+  const retryKey = graph.proofs['execution-contract-format-retry'];
+  const retry = action === 'author-execution-contract' && retryKey ? ledger.fact(id, retryKey) : undefined;
+  const diagnostic = retry?.receipt.state === 'consumed' && retry.fact.kind === 'capability-event'
+    && retry.fact.event.input.kind === 'execution-contract-author-rejected' ? retry.fact.event.input.diagnostic : undefined;
+  const retryBytes = diagnostic?.draft && ledger.evidence(id, diagnostic.draft.sha256);
+  return { profile: 'execution-contract/v1', state, requirement, ...(plannerTask ? { plannerTask } : {}),
+    ...(diagnostic?.draft && retryBytes && digest(retryBytes) === diagnostic.draft.sha256
+      ? { formatRetry: { ...diagnostic, draft: diagnostic.draft } } : {}),
+    ...(review ? { review, capabilities: currentDraft!.capabilities } : {}), ...(roles ? { preparedRoles: roles } : {}),
+    ...(referral ? { referral } : {}) };
+}
+
+export function executionContractBaselinePlan(ledger: DurableLedger, value: StoredInstance): DurableExecutionContractBaselinePermit | undefined {
+  if (value.status !== 'waiting' || value.engine !== 'healthy' || activeAction(value) !== 'establish-execution-contract-baseline') return;
+  const execution = executionContractProjection(ledger, value);
+  const review = execution?.review;
+  if (execution?.state !== 'ready' || !review || !execution.preparedRoles?.length) return;
+  return { key: 'git:execution-contract-baseline:' + digest(stableJson([value.ref, review.digest])),
+    stepId: value.stepId, attempt: value.attempt, entry: value.entry, approvalDigest: review.digest, contractSha256: review.contractSha256,
+    documents: execution.preparedRoles.flatMap(role => role.documents), branch: 'ans/task/' + value.ref.instanceId };
+}
+
+export function executionContractWorktreeKey(task: DurableTaskBinding): string {
+  return 'git:execution-contract-worktree:' + task.taskId;
+}
+
+export function executionContractEvidenceKey(basis: DurableEvidenceAuditBasis): string {
+  return 'execution-contract-evidence:' + digest(stableJson(basis));
+}
+
+export function executionContractHasCollector(ledger: DurableLedger, value: StoredInstance): boolean {
+  return executionContractProjection(ledger, value)?.review?.generated.roster.some(role => role.mode === 'evidence') === true;
+}
+
+export function executionContractOrchestratorTurn(ledger: DurableLedger, value: StoredInstance, parentTask: DurableTaskBinding, originId: string): boolean {
+  const parent = value.graph?.tasks.find(row => row.capability === 'operations-implementation' && row.stepId === value.stepId
+    && row.attempt === value.attempt && !row.workItemId && !row.report && !row.outcome && sameTask(row.task, parentTask));
+  const id = value.ref.instanceId;
+  return value.definition.schema === 2 && !!value.definition.executionContract && value.status === 'waiting' && value.engine === 'healthy'
+    && activeAction(value) === 'operations-implementation' && parent?.roleId === 'convener' && parent.state === 'pending'
+    && validKey(originId) && ledger.effects(id).some(effect => effect.intent.kind === 'model-send' && effect.state === 'succeeded'
+      && effect.intent.stepId === value.stepId && effect.intent.attempt === value.attempt && sameTask(effect.intent.task, parentTask)
+      && effect.intent.expected?.roleId === parentTask.roleId && effect.intent.expected.runtime === value.metadata.runtime
+      && effect.result?.result?.turnId === originId && (effect.executionId ?? id) === engineExecutionId(value));
+}
+
+export function executionContractWorkerPlan(ledger: DurableLedger, value: StoredInstance, input: DurableExecutionContractWorkerRequest) {
+  const execution = executionContractProjection(ledger, value);
+  const approved = execution?.review?.generated.workItems.find(entry => entry.id === input.workItemId);
+  const target = implementationDispatchItems(ledger, value).find(entry => entry.id === input.workItemId);
+  const item = approved && target && { ...approved, paths: target.paths };
+  const baseOid = value.graph?.proofs.implementationTip ?? value.baseline?.oid;
+  const denied = () => fail('execution-contract-work-item-invalid', '实施工单须匹配当前调度官、实际基线和已签工作项写域。');
+  if (execution?.state !== 'ready' || !execution.review || !item || !value.commonDir || !baseOid || !oidValid(baseOid)
+    || !executionContractOrchestratorTurn(ledger, value, input.parentTask, input.originId) || input.roleId !== item.roleId
+    || !Array.isArray(input.paths) || !equal([...input.paths].sort(), [...item.paths].sort())) return denied();
+  const children = implementationChildren(value);
+  if (item.dependsOn.some(dependency => !value.graph?.tasks.some(child => child.workItemId === dependency && child.outcome === 'accepted'
+      && child.commitOid && value.graph?.proofs['execution-contract-integrated:' + dependency] === child.commitOid))) {
+    return fail('execution-contract-dependency-pending', '工作项依赖须先正式收口并纳入当前候选。');
+  }
+  const prior = children.findLast(child => child.workItemId === item.id);
+  const confirmed = prior && prior.outcome !== 'rework';
+  const repair = implementationPreparationRepair(ledger, value);
+  if (confirmed && Boolean(input.rework) !== (!!repair || prior.task.executionAttempt > 1) || !confirmed && !!input.rework !== (!!prior || !!repair)
+    || !confirmed && (prior?.task.executionAttempt ?? 0) >= 3 || prior?.outcome === 'rejected') {
+    return fail('execution-contract-work-item-rework-invalid', '返工须对应原工作项、原属主和剩余额度。');
+  }
+  const executionAttempt = confirmed ? prior.task.executionAttempt : (prior?.task.executionAttempt ?? 0) + 1;
+  const task: DurableTaskBinding = { stage: 'A11', stageAttempt: value.attempt, executionAttempt, parentTaskId: input.parentTask.taskId,
+    taskId: graphTaskId(value.ref, item.roleId, value.stepId + ':' + item.id + ':' + executionAttempt, value.attempt), roleId: item.roleId };
+  return ok({ task, item, baseOid: confirmed ? prior.baseOid ?? baseOid : baseOid, contractSha256: execution.review.contractSha256 });
+}
+
+export function executionContractIntegrationPlan(ledger: DurableLedger, value: StoredInstance, request: DurableExecutionContractIntegrationRequest) {
+  const execution = executionContractProjection(ledger, value);
+  const review = execution?.review;
+  const baseOid = implementationHead(value);
+  if (execution?.state !== 'ready' || !review || !baseOid || !oidValid(baseOid)
+    || !executionContractOrchestratorTurn(ledger, value, request.parentTask, request.originId)) return;
+  const children = implementationChildren(value);
+  const active = children.filter(child => child.contractWorktree && child.baseOid === baseOid
+    && (!child.commitOid || value.graph?.proofs['execution-contract-integrated:' + child.workItemId] !== child.commitOid));
+  if (!active.length || active.some(child => !child.outcome)) return;
+  const facts = ledger.facts(value.ref.instanceId);
+  if (active.some(child => child.outcome === 'accepted' && (!child.report || !facts.some(row => row.receipt.state === 'consumed'
+    && row.fact.kind === 'capability-event' && row.fact.stepId === value.stepId && row.fact.attempt === value.attempt
+    && row.fact.event.input.kind === 'task-closed' && sameTask(row.fact.event.input.task, child.task)
+    && row.fact.event.input.outcome === 'accepted' && row.fact.event.input.tipOid === child.commitOid
+    && row.fact.event.input.reportKey === child.report!.key)))) return;
+  const commits = active.flatMap(child => child.outcome === 'accepted' && child.commitOid && child.contractWorktree
+    && child.report && child.contractWorktree.contractSha256 === review.contractSha256
+    ? [{ binding: child.contractWorktree, commitOid: child.commitOid }] : []).sort((a, b) => a.binding.workItemId.localeCompare(b.binding.workItemId));
+  if (!commits.length) return;
+  const operationKey = 'git:execution-contract-integration:' + digest(stableJson([value.ref, value.entry, review.digest, baseOid,
+    request.parentTask, commits.map(commit => [commit.binding.taskId, commit.commitOid])]));
+  return { operationKey, baseOid, commits, contractSha256: review.contractSha256, approvalDigest: review.digest };
+}
 
 export function graphCardDigest(ref: DurableInstanceRef, input: Pick<DurableGraphCard, 'cardKind' | 'documents' | 'options' | 'payload' | 'decisionFields' | 'decisionProblem' | 'proposalDecisionMode'> &
   { stepId: string; attempt: number }): string {
@@ -254,7 +450,11 @@ export function graphTaskId(ref: DurableInstanceRef, roleId: string, stepId: str
   return 'dw-' + digest(stableJson([ref.projectId, ref.instanceId, roleId, stepId, attempt])).slice(0, 32);
 }
 
-export function implementationItems(value: StoredInstance): DurableImplementationItem[] {
+export function implementationItems(value: StoredInstance, ledger?: DurableLedger): DurableImplementationItem[] {
+  if (value.definition.schema === 2 && value.definition.executionContract) {
+    const execution = ledger && executionContractProjection(ledger, value);
+    return execution?.state === 'ready' ? execution.review?.generated.workItems.map(({ id, roleId, paths }) => ({ id, roleId, paths })) ?? [] : [];
+  }
   const graph = value.graph;
   const reviewer = graph?.tasks.findLast(task => task.capability === 'independent-standard' && task.outcome === 'accepted'
     && task.baselineOid === value.baseline?.oid)?.roleId;
@@ -270,6 +470,7 @@ export function implementationChildren(value: StoredInstance): DurablePendingTas
 }
 
 export function implementationHead(value: StoredInstance): string | undefined {
+  if (value.definition.schema === 2 && value.definition.executionContract) return value.graph?.proofs.implementationTip ?? value.baseline?.oid;
   return implementationChildren(value).findLast(task => task.commitOid)?.commitOid
     ?? value.graph?.proofs.implementationTip ?? value.baseline?.oid;
 }
@@ -325,6 +526,7 @@ export function implementationPreparationRepair(ledger: DurableLedger, value: St
     && evidence.fact.stepId === value.stepId && evidence.fact.attempt + 1 === value.attempt) {
     const input = evidence.fact.event.input;
     if (input.kind === 'evidence-audit-blocked') return input.scope.evidenceRework;
+    if (input.kind === 'evidence-revision-limit-exhausted') return input.scope.evidenceRework;
     if (input.kind === 'evidence-collection-revalidated') return input.replacement?.scope?.evidenceRework;
   }
   const assessment = activeAssessmentRetry(ledger, value);
@@ -341,7 +543,7 @@ export function implementationPreparationRepair(ledger: DurableLedger, value: St
 export function implementationDispatchItems(ledger: DurableLedger, value: StoredInstance): DurableImplementationItem[] {
   const assessment = activeAssessmentRetry(ledger, value);
   if (assessment?.kind === 'evidence' || assessment?.kind === 'scope') return [];
-  const items = implementationItems(value);
+  const items = implementationItems(value, ledger);
   const repair = implementationPreparationRepair(ledger, value);
   return repair ? items.filter(item => item.id === repair.workItemId && item.roleId === repair.ownerTask.roleId)
     .map(item => ({ ...item, paths: repair.paths })) : items;
@@ -349,7 +551,7 @@ export function implementationDispatchItems(ledger: DurableLedger, value: Stored
 
 export function implementationAggregate(ledger: DurableLedger, value: StoredInstance): DurableImplementationAggregate | undefined {
   const children = implementationChildren(value);
-  const items = implementationItems(value);
+  const items = implementationItems(value, ledger);
   const repair = implementationPreparationRepair(ledger, value);
   const tipOid = implementationHead(value);
   if (!items.length || !tipOid || children.some(task => !task.outcome || task.outcome === 'rejected')) return undefined;
@@ -357,7 +559,8 @@ export function implementationAggregate(ledger: DurableLedger, value: StoredInst
   const inherited = assessment?.kind === 'evidence' || assessment?.kind === 'scope' ? assessment.inherited : repair?.inherited;
   const entries = items.flatMap(item => {
     const task = children.find(child => child.workItemId === item.id && child.outcome === 'accepted');
-    if (task?.commitOid && task.report) return [{ workItemId: item.id, taskId: task.taskId, reportKey: task.report.key, commitOid: task.commitOid }];
+    if (task?.commitOid && task.report && (!task.contractWorktree || value.graph?.proofs['execution-contract-integrated:' + item.id] === task.commitOid))
+      return [{ workItemId: item.id, taskId: task.taskId, reportKey: task.report.key, commitOid: task.commitOid }];
     return inherited?.filter(entry => entry.workItemId === item.id) ?? [];
   });
   return entries.length === items.length ? { tipOid, entries } : undefined;
@@ -366,6 +569,75 @@ export function implementationAggregate(ledger: DurableLedger, value: StoredInst
 export function sameAuditBasis(first: DurableEvidenceAuditBasis, second: DurableEvidenceAuditBasis): boolean {
   return first.candidateOid === second.candidateOid && first.branch === second.branch
     && first.approvalDigest === second.approvalDigest && equal(first.standard, second.standard);
+}
+
+function revisionLimitRoute(ledger: DurableLedger, value: StoredInstance, audit: DurableEvidenceAuditProjection,
+  scope: DurableBlockedRoutingProjection) {
+  if (scope.decision) return { binding: scope.binding, decision: scope.decision };
+  if (scope.reply || scope.resumePending || !scope.evidenceAuditKey) return;
+  const events = ledger.facts(value.ref.instanceId).flatMap(row => row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event'
+    && row.fact.stepId === value.stepId && row.fact.attempt === value.attempt && row.fact.event.flowId === value.graph?.flowId ? [row.fact.event] : []);
+  const cardIndex = events.findLastIndex(event => event.key === 'evidence-audit-blocked:' + scope.evidenceAuditKey
+    && event.input.kind === 'evidence-audit-blocked' && !event.input.legacy && equal(event.input.scope.binding, scope.binding));
+  const refreshed = events[cardIndex];
+  if (refreshed?.input.kind !== 'evidence-audit-blocked' || refreshed.input.observation || !equal(refreshed.input.basis, audit.basis)
+    || !equal(refreshed.input.missing, audit.missing) || refreshed.source.roleId !== scope.origin.task.roleId
+    || refreshed.source.parentTaskId !== scope.origin.task.taskId) return;
+  const newestDecision = events.findLast(event => event.input.kind === 'blocked-scope-decided');
+  const choice = newestDecision?.input.kind === 'blocked-scope-decided' ? newestDecision.input.decision : undefined;
+  if (!choice || !newestDecision || events.indexOf(newestDecision) >= cardIndex) return;
+  const original = events.slice(0, cardIndex).findLast(event => event.input.kind === 'evidence-audit-blocked' && !event.input.legacy
+    || event.input.kind === 'evidence-collection-revalidated' && event.input.replacement?.scope);
+  const source = original?.input;
+  const prior = source?.kind === 'evidence-audit-blocked' ? source.scope
+    : source?.kind === 'evidence-collection-revalidated' ? source.replacement?.scope : undefined;
+  if (!prior || !source || !('basis' in source) || !('missing' in source) || !equal(source.basis, audit.basis) || !equal(source.missing, audit.missing)
+    || !equal(prior.origin, scope.origin) || prior.binding.requestId !== choice.requestId || prior.binding.digest !== choice.digest
+    || prior.binding.generation !== choice.generation) return;
+  return { binding: prior.binding, decision: choice, replaces: scope.binding, refreshTurnId: refreshed.source.originId };
+}
+
+export function revisionLimitContext(ledger: DurableLedger, value: StoredInstance, audit: DurableEvidenceAuditProjection | undefined,
+  scope: DurableBlockedRoutingProjection | undefined) {
+  if (value.status !== 'waiting' || value.engine !== 'healthy' || activeAction(value) !== 'operations-implementation'
+    || !workflowOwnsDispatch(value) || !documentRevisionLimitReached(value) || revisionParksNode(value) || a11DispositionProjection(ledger, value)?.state === 'parked'
+    || !audit?.missing.length || audit.state !== 'blocked' || audit.legacy || !scope?.evidenceAuditKey || scope.revisionLimitExhausted || scope.retiredRevisionId
+    || !replaceableEvidenceScope(value, scope, audit.basis, scope.origin.task)) return;
+  const route = revisionLimitRoute(ledger, value, audit, scope);
+  if (!route || route.decision.option !== 'revise' && route.decision.option !== 'compromise') return;
+  const parent = value.graph?.tasks.find(task => sameTask(task.task, scope.origin.task) && task.capability === 'operations-implementation'
+    && task.task.stage === 'A11' && task.roleId === 'convener' && task.flowId === value.graph?.flowId
+    && task.stepId === value.stepId && task.attempt === value.attempt && !task.outcome && !task.workItemId && !task.evidenceWorkOrder);
+  if (!parent) return;
+  const id = value.ref.instanceId;
+  const saved = ledger.fact(id, 'blocked-scope-decided:' + route.binding.requestId);
+  const selected = saved?.receipt.state !== 'ignored' && saved?.fact.kind === 'capability-event' ? saved.fact.event : undefined;
+  const effectKey = 'model:a11-scope-revise:' + route.binding.requestId;
+  const effect = ledger.effect(id, effectKey);
+  const turnId = effect?.result?.result?.turnId;
+  const runtime = effect?.intent.expected?.runtime;
+  const executionId = engineExecutionId(value);
+  if (selected?.input.kind !== 'blocked-scope-decided' || !equal(selected.input.decision, route.decision)
+    || selected.stepId !== value.stepId || selected.attempt !== value.attempt || selected.flowId !== parent.flowId
+    || effect?.state !== 'succeeded' || effect.intent.kind !== 'model-send' || !sameTask(effect.intent.task, parent.task)
+    || effect.intent.stepId !== value.stepId || effect.intent.attempt !== value.attempt || (effect.executionId ?? id) !== executionId
+    || effect.intent.expected?.roleId !== parent.roleId || typeof runtime !== 'string' || runtime !== value.metadata.runtime
+    || typeof turnId !== 'string' || !validKey(turnId) || route.refreshTurnId !== undefined && route.refreshTurnId !== turnId
+    || value.graph?.documentRevisions?.some(revision => revision.origin.entry === value.entry && revision.origin.taskId === parent.taskId
+      && revision.requestedBy.originId === turnId)
+    || ledger.effects(id).some(row => liveEffect(row.state) && row.intent.stepId === value.stepId && row.intent.attempt === value.attempt)) return;
+  const proof = { task: parent.task, basis: audit.basis, previous: route.binding, effectKey, turnId, runtime, executionId };
+  const identity = digest(stableJson([value.ref, value.entry, proof]));
+  return { proof, replaces: route.replaces, refusedKey: 'document-revision-limit-refused:' + identity, key: 'evidence-revision-limit-exhausted:' + identity };
+}
+
+export function currentEvidenceRevisionLimit(ledger: DurableLedger, value: StoredInstance, basis: DurableEvidenceAuditBasis) {
+  if (!documentRevisionLimitReached(value) || activeAction(value) !== 'operations-implementation') return;
+  const row = ledger.facts(value.ref.instanceId).findLast(row => row.receipt.state === 'consumed' && row.fact.kind === 'capability-event'
+    && row.fact.event.input.kind === 'evidence-revision-limit-exhausted' && sameAuditBasis(row.fact.event.input.basis, basis)
+    && row.fact.event.input.scope.origin.entry === value.entry && row.fact.stepId === value.stepId && row.fact.attempt === value.attempt);
+  return row?.fact.kind === 'capability-event' && row.fact.event.input.kind === 'evidence-revision-limit-exhausted'
+    ? row.fact.event.input.scope.revisionLimitExhausted : undefined;
 }
 
 export function evidenceHandbackKey(task: DurableTaskBinding, generation: number): string {
@@ -790,30 +1062,148 @@ export function validAuditCommandRecords(records: readonly DurableEvidenceAuditR
       && (record.sourceId === other.sourceId || commandCaseSourcesOverlap(record.commandReceipt!.argv, other.commandReceipt!.argv))));
 }
 
-export function missingAuditEvidence(requirements: readonly DurableVerificationRequirement[], records: readonly DurableEvidenceAuditRecord[]): DurableEvidenceCollectionMissing[] {
-  const missing = new Map<string, Set<string>>();
+const verificationRowId = (requirement: DurableVerificationRequirement) => digest(stableJson(requirement));
+
+function evidenceForRequirement(requirement: DurableVerificationRequirement, records: readonly DurableEvidenceAuditRecord[]) {
+  return records.filter(row => row.requirementId === requirement.id && row.source === requirement.source
+    && (row.source !== 'task-command' || row.outcome === 'executed' && requirement.behavior === row.behavior)
+    && (!requirement.paths?.length || !!row.artifact && requirement.paths.includes(row.artifact.path)));
+}
+
+function actualMissingEvidence(requirements: readonly DurableVerificationRequirement[], records: readonly DurableEvidenceAuditRecord[]) {
   const usable = validAuditCommandRecords(records);
-  for (const requirement of verificationBehaviorGroups(requirements)) {
-    const rows = usable.filter(row => row.requirementId === requirement.id && row.source === requirement.source
-      && (row.source !== 'task-command' || row.outcome === 'executed' && requirement.behavior === row.behavior));
+  return verificationBehaviorGroups(requirements).flatMap(requirement => {
+    const rows = evidenceForRequirement(requirement, usable);
     const artifact = !requirement.paths?.length || requirement.paths.every(path => rows.some(row => row.artifact?.path === path));
-    if (rows.length && artifact) continue;
+    if (rows.length && artifact) return [];
     const reason = requirement.source === 'external-session' ? '当前批准执行通道没有可核实的同候选外部会话来源。'
       : requirement.capability === 'approved-build' ? '当前构建通道缺同一次批准进程所产生的前后原件摘要及获批产物绑定。'
       : requirement.source === 'task-command' ? `缺少已签发行为「${requirement.behavior ?? requirement.id}」的实际通过用例及对应回执。`
       : '缺少当前签发项所需的可核验证据。';
-    const reasons = missing.get(requirement.id) ?? new Set<string>();
-    reasons.add(reason);
-    missing.set(requirement.id, reasons);
+    return [{ requirement, reason, existingEvidenceIds: rows.map(row => row.id).sort() }];
+  });
+}
+
+function groupMissingEvidence(rows: readonly { requirementId: string; reason: string }[]): DurableEvidenceCollectionMissing[] {
+  const missing = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const reasons = missing.get(row.requirementId) ?? new Set<string>();
+    reasons.add(row.reason);
+    missing.set(row.requirementId, reasons);
   }
   return [...missing].map(([requirementId, reasons]) => ({ requirementId, reason: [...reasons].join(' ') }));
+}
+
+export function missingAuditEvidence(requirements: readonly DurableVerificationRequirement[], records: readonly DurableEvidenceAuditRecord[]): DurableEvidenceCollectionMissing[] {
+  return groupMissingEvidence(actualMissingEvidence(requirements, records).map(({ requirement, reason }) => ({ requirementId: requirement.id, reason })));
+}
+
+function selectableMissingRows(ledger: DurableLedger, value: StoredInstance, basis: DurableEvidenceAuditBasis,
+  missing: ReturnType<typeof actualMissingEvidence>, records: readonly DurableEvidenceAuditRecord[]): DurableMissingEvidenceRow[] {
+  const observedFailures = ledger.facts(value.ref.instanceId).flatMap(row => {
+    const input = row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
+    return input?.kind === 'evidence-execution-recorded' && input.exitCode !== 0 && sameAuditBasis(input.basis, basis)
+      && input.basis.generation <= basis.generation ? [input.argv] : [];
+  });
+  return missing.flatMap(({ requirement, reason, existingEvidenceIds }) => {
+    if (!requirement.source || ['workspace-browser', 'workspace-build', 'workspace-preview'].includes(requirement.capability)
+      || records.some(record => record.outcome === 'failed' && record.requirementId === requirement.id
+      && record.source === requirement.source && record.behavior === requirement.behavior)
+      || requirement.source === 'task-command' && observedFailures.some(argv => !requirement.command || equal(argv, requirement.command))) return [];
+    return [{ rowId: verificationRowId(requirement), requirementId: requirement.id, source: requirement.source,
+      ...(requirement.behavior === undefined ? {} : { behavior: requirement.behavior }), paths: requirement.paths ?? [], reason, existingEvidenceIds,
+      impact: '独立审计将把本项按客户接受未验证记载，保留当前签发要求和缺证。' }];
+  });
+}
+
+type MissingEvidenceFact = Extract<DurableCapabilityEvent['input'], { kind: 'customer-missing-evidence-accepted' }>;
+
+export function pendingMissingEvidenceDecision(ledger: DurableLedger, value: StoredInstance, scope: DurableBlockedRoutingProjection | undefined): boolean {
+  return !!scope && ledger.facts(value.ref.instanceId, true).some(row => row.fact.kind === 'capability-event'
+    && row.fact.stepId === value.stepId && row.fact.attempt === value.attempt && row.fact.event.input.kind === 'customer-missing-evidence-accepted'
+    && equal(row.fact.event.input.decision.scopeBinding, scope.binding));
+}
+
+function acceptedMissingRows(ledger: DurableLedger, value: StoredInstance, basis: DurableEvidenceAuditBasis,
+  collector: DurablePendingTask | undefined, eligible: readonly DurableMissingEvidenceRow[]): DurableAcceptedMissingEvidenceRow[] {
+  if (!collector?.evidenceWorkOrder || collector.task.stage !== 'A11') return [];
+  const chosen = new Map<string, DurableAcceptedMissingEvidenceRow>();
+  for (const row of ledger.facts(value.ref.instanceId)) {
+    if (row.receipt.state !== 'consumed' || row.fact.kind !== 'capability-event') continue;
+    const input = row.fact.event.input;
+    if (input.kind !== 'customer-missing-evidence-accepted' || input.executionId !== engineExecutionId(value)
+      || row.fact.event.flowId !== collector.flowId || row.fact.stepId !== collector.stepId || row.fact.attempt !== collector.attempt
+      || !sameTask(input.task, collector.evidenceWorkOrder.parentTask) || !sameAuditBasis(input.basis, basis)
+      || input.basis.generation > basis.generation || input.decision.provenance?.source !== 'customer'
+      || row.fact.key !== 'customer-missing-evidence-accepted:' + input.decision.digest
+      || digest(stableJson(row.fact)) !== row.fingerprint) continue;
+    for (const selected of input.rows) {
+      if (eligible.some(current => equal(current, selected))) chosen.set(selected.rowId, { ...selected, decisionKey: row.fact.key });
+    }
+  }
+  return [...chosen.values()].sort((a, b) => a.rowId.localeCompare(b.rowId));
+}
+
+function evidenceDecisionRegistration(ledger: DurableLedger, value: StoredInstance, collector: DurablePendingTask | undefined,
+  basis: DurableEvidenceAuditBasis): StoredFact | undefined {
+  if (!collector?.report || !collector.evidenceWorkOrder || !sameAuditBasis(collector.evidenceWorkOrder.basis, basis)) return;
+  const row = ledger.fact(value.ref.instanceId, 'evidence-collection-recorded:' + collector.taskId + ':' + collector.report.key);
+  const event = row?.receipt.state !== 'ignored' && row?.fact.kind === 'capability-event' ? row.fact.event : undefined;
+  const input = event?.input;
+  if (!event || input?.kind !== 'evidence-collection-recorded' || event.flowId !== collector.flowId || event.stepId !== collector.stepId || event.attempt !== collector.attempt
+    || event.source.roleId !== 'host' || event.source.originId !== value.ref.instanceId || event.source.parentTaskId !== value.ref.instanceId
+    || !sameTask(input.task, collector.task) || input.reportKey !== collector.report.key
+    || !sameAuditBasis(input.basis, basis) || input.basis.generation <= collector.evidenceWorkOrder.basis.generation || input.basis.generation > basis.generation) return;
+  const formal = evidenceFormalRecoveryGrant(ledger, value, collector);
+  const handback = evidenceHandbackFor(ledger, value, collector);
+  const report = evidenceCollectionReportSource(ledger, value, collector, collector.report.evidence, formal?.key ?? handback?.key);
+  if (report && 'report:' + report.reportId === collector.report.key) return row;
+}
+
+function missingEvidenceCard(ledger: DurableLedger, value: StoredInstance, scope: DurableBlockedRoutingProjection | undefined,
+  basis: DurableEvidenceAuditBasis, collector: DurablePendingTask | undefined, rows: readonly DurableMissingEvidenceRow[]): DurableMissingEvidenceDecisionCard | undefined {
+  if (!scope || scope.decision && scope.decision.option !== 'wait' || scope.resumePending || !rows.length
+    || !collector?.evidenceWorkOrder || collector.state !== 'reported' || !collector.report || value.engine !== 'healthy' || revisionParksNode(value)
+    || !evidenceDecisionRegistration(ledger, value, collector, basis)
+    || !replaceableEvidenceScope(value, scope, basis, collector.evidenceWorkOrder.parentTask)) return;
+  const previousReply = ledger.facts(value.ref.instanceId).findLast(row => row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event'
+    && row.fact.event.input.kind === 'blocked-scope-replied' && equal(row.fact.event.input.reply.card, scope.binding));
+  if (previousReply?.fact.kind === 'capability-event' && previousReply.fact.event.input.kind === 'blocked-scope-replied'
+    && ledger.effect(value.ref.instanceId, previousReply.fact.event.input.reply.effectKey)?.state !== 'succeeded') return;
+  const identity = digest(stableJson([value.ref, engineExecutionId(value), scope.origin, scope.binding, basis, rows]));
+  return { requestId: 'workflow-missing-evidence:' + identity, digest: identity, generation: basis.generation, scopeBinding: scope.binding, basis, rows };
+}
+
+export function chosenMissingEvidenceRows(card: DurableMissingEvidenceDecisionCard | undefined,
+  input: DurableAcceptMissingEvidenceInput): DurableMissingEvidenceRow[] | undefined {
+  if (!card || input.provenance?.source !== 'customer' || card.requestId !== input.requestId || card.digest !== input.digest || card.generation !== input.generation
+    || !equal(card.scopeBinding, input.scopeBinding) || !Array.isArray(input.rowIds) || !input.rowIds.length || new Set(input.rowIds).size !== input.rowIds.length) return;
+  const rows = card.rows.filter(row => input.rowIds.includes(row.rowId));
+  return rows.length === input.rowIds.length ? rows : undefined;
+}
+
+export function missingEvidenceAfterChoice(audit: DurableEvidenceAuditProjection, rows: readonly DurableMissingEvidenceRow[]): DurableEvidenceCollectionMissing[] {
+  return groupMissingEvidence(unverifiedRequirements(audit, rows));
+}
+
+export function unverifiedRequirements(audit: DurableEvidenceAuditProjection, rows: readonly DurableMissingEvidenceRow[] = []) {
+  const covered = new Set([...rows, ...(audit.acceptedMissingEvidence ?? [])].map(row => row.rowId));
+  return actualMissingEvidence(audit.requirements, audit.records)
+    .filter(({ requirement }) => !covered.has(verificationRowId(requirement)))
+    .map(({ requirement, reason }) => ({ requirementId: requirement.id, requirement, reason }));
+}
+
+export function customerMissingEvidenceCloseKey(key: string): boolean {
+  return key.startsWith('model:a11-wake:') && key.includes(':accepted-missing:');
 }
 
 export function evidenceAuditProjection(ledger: DurableLedger, value: StoredInstance): DurableEvidenceAuditProjection | undefined {
   const configuration = evidenceAuditConfiguration(value);
   const action = activeAction(value);
   const id = value.ref.instanceId;
-  const facts = ledger.facts(id).flatMap(row => row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event' ? [row.fact.event.input] : []);
+  const facts = ledger.facts(id).flatMap(row => row.receipt.state !== 'ignored' && row.fact.kind === 'capability-event'
+    && (!['evidence-revision-limit-exhausted', 'customer-missing-evidence-accepted', 'execution-contract-evidence-recorded'].includes(row.fact.event.input.kind)
+      || row.receipt.state === 'consumed') ? [row.fact.event.input] : []);
   const legacy = facts.findLast(event => event.kind === 'evidence-audit-blocked' && event.legacy && event.scope.origin.entry === value.entry);
   if (!configuration) {
     const original = value.task ?? value.implementation?.task;
@@ -913,7 +1303,7 @@ function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, ba
   collectorRoleId: string, facts: readonly DurableCapabilityEvent['input'][], completedLegacyB3: boolean): DurableEvidenceAuditProjection {
   const opened = facts.findLast(event => event.kind === 'evidence-audit-blocked' && !event.legacy
     && event.scope.origin.entry === value.entry && sameAuditBasis(event.basis, basis));
-  const scope = opened?.kind === 'evidence-audit-blocked' ? revalidatedEvidenceScope(facts, opened.scope) : undefined;
+  const scope = opened?.kind === 'evidence-audit-blocked' ? currentEvidenceAuditScope(facts, opened.scope) : undefined;
   const inA11 = activeAction(value) === 'operations-implementation';
   const route = scope && ledger.fact(value.ref.instanceId, 'blocked-scope-resumed:' + scope.binding.requestId);
   const resumed = (inA11 ? consumedEvidenceRoute(ledger, value, basis, scope, collectorRoleId)
@@ -938,7 +1328,10 @@ function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, ba
   const generation = Math.max(latest?.basis.generation ?? collector?.evidenceWorkOrder?.basis.generation ?? previousGeneration + 1,
     minimumGeneration, opened?.kind === 'evidence-audit-blocked' ? opened.basis.generation : 1);
   const predecessor = !latest && inA11 && resumed ? routedEvidencePredecessor(ledger, value, basis, resumed, collectorRoleId, collector) : undefined;
-  const records = (latest?.records ?? predecessor?.records ?? []).flatMap(({ commandReceipt: _recorded, ...record }) => {
+  const direct = !collector && value.definition.schema === 2 && value.definition.executionContract && facts.findLast(event =>
+    event.kind === 'execution-contract-evidence-recorded' && sameAuditBasis(event.basis, basis) && event.basis.generation === generation);
+  const records = (latest?.records ?? predecessor?.records ?? (direct && direct.kind === 'execution-contract-evidence-recorded' ? direct.records : []))
+    .flatMap(({ commandReceipt: _recorded, ...record }) => {
     const commandReceipt = auditCommandReceipt(ledger, value, { ...basis, generation }, record);
     if (predecessor) {
       if (!requirements.some(requirement => requirement.id === record.requirementId && requirement.source === record.source
@@ -960,8 +1353,29 @@ function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, ba
   const hasHistoricalCommands = records.some(record => record.source === 'task-command' && !record.case);
   const historicalCompletion = latest && collector?.outcome === 'accepted' && hasHistoricalCommands
     && historicalAuditCompletion(ledger, value, { ...basis, generation }, requirements, records, auditor);
-  const missing = historicalCompletion ? [] : missingAuditEvidence(requirements, records);
-  const ready = collector?.outcome === 'accepted' && !missing.length && !!latest;
+  const currentBasis = { ...basis, generation };
+  const raw = historicalCompletion ? [] : actualMissingEvidence(requirements, records);
+  const selectable = collector?.task.stage === 'A11' && raw.length ? selectableMissingRows(ledger, value, currentBasis, raw, records) : [];
+  const accepted = selectable.length ? acceptedMissingRows(ledger, value, currentBasis, collector, selectable) : [];
+  const verifiedEvidenceRows = accepted.length ? verificationBehaviorGroups(requirements).flatMap(requirement => {
+    if (!requirement.source || raw.some(row => verificationRowId(row.requirement) === verificationRowId(requirement))) return [];
+    return [{ rowId: verificationRowId(requirement), requirementId: requirement.id, source: requirement.source,
+      behavior: requirement.behavior, paths: requirement.paths ?? [], evidenceIds: evidenceForRequirement(requirement, validAuditCommandRecords(records)).map(record => record.id) }];
+  }) : undefined;
+  const remaining = raw.filter(({ requirement }) => !accepted.some(row => row.rowId === verificationRowId(requirement)));
+  const missing = groupMissingEvidence(remaining.map(({ requirement, reason }) => ({ requirementId: requirement.id, reason })));
+  const decided = scope && facts.findLast(event => event.kind === 'blocked-scope-decided' && event.decision.requestId === scope.binding.requestId);
+  const cardScope = scope && decided?.kind === 'blocked-scope-decided' ? { ...scope, decision: decided.decision } : scope;
+  const missingEvidenceDecision = inA11 && blocker ? missingEvidenceCard(ledger, value, cardScope, currentBasis, collector,
+    selectable.filter(row => !accepted.some(chosen => chosen.rowId === row.rowId))) : undefined;
+  const parentTask = collector?.evidenceWorkOrder?.parentTask;
+  const missingEvidenceClose = inA11 && !scope && parentTask && collector?.report && accepted.length && !missing.length
+    && (collector.state === 'reported' || collector.state === 'accepted')
+    && evidenceDecisionRegistration(ledger, value, collector, currentBasis)?.receipt.state === 'consumed' ? {
+      key: a11OperationsWakeModelKey(collector).slice('model:'.length) + ':accepted-missing:' + digest(stableJson([currentBasis, accepted])),
+      reportKey: collector.report.key, parentTask,
+    } : undefined;
+  const ready = !missing.length && (collector?.outcome === 'accepted' && !!latest || !!direct);
   const completed = ready && (auditor?.outcome === 'accepted' || completedLegacyB3);
   const handback = collector && evidenceHandbackFor(ledger, value, collector);
   return { basis: { ...basis, generation }, requirements, collectorRoleId,
@@ -970,6 +1384,9 @@ function projectAuditCollection(ledger: DurableLedger, value: StoredInstance, ba
     ...(!collector && resumed?.evidenceRoute ? { route: { ...resumed.evidenceRoute,
       requestId: resumed.binding.requestId, parentTask: resumed.origin.task } } : {}),
     collector: collector?.task, auditTask: auditor?.task, records, missing, writePaths: collector?.evidenceWorkOrder?.writePaths ?? [],
+    ...(accepted.length ? { acceptedMissingEvidence: accepted, verifiedEvidenceRows,
+      actualMissing: groupMissingEvidence(raw.map(({ requirement, reason }) => ({ requirementId: requirement.id, reason }))) } : {}),
+    ...(missingEvidenceDecision ? { missingEvidenceDecision } : {}), ...(missingEvidenceClose ? { missingEvidenceClose } : {}),
     ...(value.recovery || collector?.evidenceWorkOrder?.approvedArtifacts || inA11 && resumed?.evidenceRoute ? { reuseOnly: true as const } : {}),
     ...(handback ? { handback } : {}) };
 }
@@ -1010,9 +1427,10 @@ export function evidenceAuditDeliveryPermit(ledger: DurableLedger, value: Stored
     ? ok({ generation: audit.basis.generation }) : fail('evidence-audit-dispatch-held', '审计派发等待当前候选的正式取证及运营收口。');
 }
 
-function auditReportCovers(report: RuntimeReportSnapshotV1, audit: Pick<DurableEvidenceAuditProjection, 'requirements' | 'records'>): boolean {
+export function auditReportCovers(report: RuntimeReportSnapshotV1, audit: Pick<DurableEvidenceAuditProjection, 'requirements' | 'records' | 'acceptedMissingEvidence' | 'verifiedEvidenceRows'>): boolean {
   if (report.status !== 'completed') return true;
   if (audit.records.some(record => record.outcome === 'failed')) return false;
+  if (audit.acceptedMissingEvidence?.length) return auditReportDistinguishesMissingEvidence(report, audit);
   const expected = [...new Set(audit.requirements.map(req => req.id))].sort();
   const rows = new Map<string, readonly string[]>();
   for (const evidence of report.evidence ?? []) {
@@ -1028,9 +1446,40 @@ function auditReportCovers(report: RuntimeReportSnapshotV1, audit: Pick<DurableE
     equal([...(rows.get(id) ?? [])].sort(), audit.records.filter(row => row.requirementId === id).map(row => row.id).sort()));
 }
 
+function auditReportDistinguishesMissingEvidence(report: RuntimeReportSnapshotV1,
+  audit: Pick<DurableEvidenceAuditProjection, 'records' | 'acceptedMissingEvidence' | 'verifiedEvidenceRows'>): boolean {
+  const accepted = audit.acceptedMissingEvidence ?? [];
+  const acceptedIds = new Set(accepted.map(row => row.requirementId));
+  const expected = new Map<string, readonly string[]>();
+  for (const row of audit.verifiedEvidenceRows ?? []) {
+    const key = acceptedIds.has(row.requirementId) ? row.rowId : row.requirementId;
+    expected.set(key, [...new Set([...(expected.get(key) ?? []), ...row.evidenceIds])].sort());
+  }
+  const seen = new Set<string>();
+  for (const item of report.evidence ?? []) {
+    let row: { requirementId?: string; rowId?: string; decisionKey?: string; disposition?: string; evidenceIds?: string[] };
+    try { row = JSON.parse(item.text); } catch { continue; }
+    if (!row || typeof row.requirementId !== 'string') continue;
+    const exception = row.disposition !== undefined || row.decisionKey !== undefined;
+    if (exception) {
+      if (row.disposition !== 'customer-accepted-unverified' || row.evidenceIds !== undefined || !row.rowId
+        || seen.has(row.rowId) || !accepted.some(item => item.rowId === row.rowId && item.requirementId === row.requirementId && item.decisionKey === row.decisionKey)) return false;
+      seen.add(row.rowId);
+    } else {
+      const mixed = acceptedIds.has(row.requirementId);
+      const key = mixed ? row.rowId : row.requirementId;
+      if (!key || seen.has(key) || !Array.isArray(row.evidenceIds) || !row.evidenceIds.length
+        || mixed && !audit.verifiedEvidenceRows?.some(item => item.rowId === key && item.requirementId === row.requirementId)
+        || !equal([...row.evidenceIds].sort(), expected.get(key))) return false;
+      seen.add(key);
+    }
+  }
+  return accepted.every(row => seen.has(row.rowId)) && [...expected.keys()].every(key => seen.has(key));
+}
+
 export function admitCapability(ledger: DurableLedger, instance: StoredInstance, event: DurableCapabilityEvent,
   trustedLiveSource = false, trustedEnvironment = false, trustedBlockedRouting = false,
-  receiptCheckOnly = false): DurableResult<DurableFactReceipt> {
+  receiptCheckOnly = false, trustedExecutionContract = false): DurableResult<DurableFactReceipt> {
   const state = instance.graph;
   const definition = instance.definition;
   const id = instance.ref.instanceId;
@@ -1044,6 +1493,8 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
   const descriptor = capabilities[step.action];
   const binding = 'task' in input ? state.tasks.find(item => sameTask(item.task, input.task)
     && item.stepId === stepId && item.attempt === attempt && item.flowId === flowId) : undefined;
+  if (binding?.capability === 'author-execution-contract' && (input.kind === 'task-report' || input.kind === 'task-closed'))
+    return fail('execution-contract-source-invalid', 'Planner 使用专用执行契约提交入口。');
   if (binding?.capability === 'independent-assessment' && acceptancePreparationEnabled(instance)
     && ['task-report', 'task-closed', 'task-dispatch-failed'].includes(input.kind)) {
     const permit = acceptancePreparationPermit(ledger, instance, binding.task);
@@ -1083,6 +1534,11 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
   };
   const retiredParentReport = currentResume?.parentReport && runtimeReportFromEvidence(ledger, instance, currentResume.parentReport.evidence);
   const resumedParentOperation = (operation: string) => {
+    if (customerMissingEvidenceCloseKey(operation)) {
+      const wake = evidenceAuditProjection(ledger, instance)?.missingEvidenceClose;
+      return input.kind === 'evidence-collection-closed' && input.outcome === 'accepted' && !!wake && operation === 'model:' + wake.key
+        && sameTask(wake.parentTask, input.parentTask) && wake.reportKey === input.reportKey;
+    }
     if (isEvidenceReverifiedOperationsWake(operation)) return input.kind === 'evidence-collection-closed' && input.outcome === 'accepted'
       && operation === evidenceReverifiedOperationsWake(ledger, instance, implementationParent)?.key;
     if (!currentResume) return true;
@@ -1129,6 +1585,110 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
     || parentEffect()?.state !== 'succeeded'))
     return fail('capability-close-invalid', '回执预核仅支持当前正式接受请求。');
   switch (input.kind) {
+    case 'execution-contract-author-rejected': {
+      const { diagnostic } = input;
+      if (!trustedExecutionContract || !trustedLiveSource || !binding || roleId !== 'chief' || parentTaskId !== id
+        || !executionContractPlannerTurn(ledger, instance, input.task, originId)
+        || key !== executionContractAuthorRejectionKey(input.task, !!diagnostic.draft)
+        || !diagnostic.field || !diagnostic.message || diagnostic.draft
+          && (diagnostic.draft.path !== 'ans-evidence/' + diagnostic.draft.sha256 || !hashValid(diagnostic.draft.sha256))) {
+        return fail('execution-contract-source-invalid', '契约校验退回须来自当前应用实际派发的 Planner 回合。');
+      }
+      break;
+    }
+    case 'execution-contract-author-ended': {
+      const rejected = executionContractAuthorRejection(ledger, instance, input.task, input.turnId);
+      if (!trustedExecutionContract || !trustedLiveSource || !host || !binding || originId !== input.turnId
+        || !executionContractPlannerTurn(ledger, instance, input.task, input.turnId)
+        || rejected?.key !== input.rejectionKey || key !== 'execution-contract-author-ended:' + input.task.taskId
+        || input.report.path !== 'ans-evidence/' + input.report.sha256 || !hashValid(input.report.sha256)) {
+        return fail('execution-contract-source-invalid', '契约退回须绑定同一已确认回合的校验事实和实际结束回执。');
+      }
+      binding.state = binding.outcome = 'rejected';
+      break;
+    }
+    case 'execution-contract-submitted': {
+      const start = readExecutionContractRequirement(instance.metadata);
+      if (!trustedExecutionContract || !trustedLiveSource || !binding || roleId !== 'chief' || parentTaskId !== id
+        || !executionContractPlannerTurn(ledger, instance, input.task, originId) || !start || input.inputDigest !== start.digest
+        || key !== 'execution-contract-submitted:' + binding.taskId || input.artifact.path !== 'ans-evidence/' + input.contractSha256
+        || input.artifact.sha256 !== input.contractSha256 || digest(stableJson(input.contract)) !== input.contractSha256
+        || !verificationCapabilitiesValid(input.capabilities, true) || input.capabilities.stage !== 'A12a')
+        return fail('execution-contract-source-invalid', '执行契约须由实际 Planner 通过同一受派回合提交。');
+      binding.state = binding.outcome = 'accepted';
+      break;
+    }
+    case 'execution-contract-decided': {
+      const projected = executionContractProjection(ledger, instance);
+      const review = projected?.review;
+      if (!trustedExecutionContract || !trustedLiveSource || !host || !review || projected.state !== 'awaiting-approval'
+        || review.requestId !== input.requestId || review.digest !== input.digest || review.generation !== input.generation
+        || key !== 'execution-contract-decided:' + input.requestId || originId !== input.requestId
+        || !['approve', 'revise', 'reject'].includes(input.decision) || !input.provenance
+        || !decisionProvenanceMatches(input.authority, input.provenance, review)
+        || (input.decision === 'revise' ? !validKey(input.feedback ?? '') : input.feedback !== undefined))
+        return fail('execution-contract-review-stale', '决定须属于当前主窗口客户或当期有效的业务代决定。');
+      break;
+    }
+    case 'execution-contract-roles-blocked':
+    case 'execution-contract-roles-prepared': {
+      const projected = executionContractProjection(ledger, instance);
+      if (!trustedExecutionContract || !trustedLiveSource || !host || originId !== id || projected?.state !== 'provisioning'
+        || instance.engine !== 'healthy' || activeAction(instance) !== 'provision-execution-contract-roles'
+        || input.approvalKey !== state.proofs['execution-contract-approved']
+        || key !== input.kind + ':' + digest(input.approvalKey))
+        return fail('execution-contract-provision-stale', '角色资料须由同一次已签契约的实际应用准备。');
+      if (input.kind === 'execution-contract-roles-prepared' && !equal(input.roles,
+        projected.review?.generated.roles.map(role => ({
+          roleId: role.roleId, effectKey: executionContractRoleEffectKey(input.approvalKey, role.roleId),
+          documents: role.documents.map(({ path, sha256 }) => ({ path, sha256 })),
+        })))) return fail('execution-contract-provision-stale', '角色资料与当前批准对象不同。');
+      if (input.kind === 'execution-contract-roles-prepared' && !input.roles.every(role => {
+        const effect = ledger.effect(id, role.effectKey);
+        return effect?.state === 'succeeded' && effect.intent.kind === 'role-activation'
+          && effect.intent.stepId === stepId && effect.intent.attempt === attempt && (effect.executionId ?? id) === engineExecutionId(instance)
+          && equal(effect.result?.result, { approvalKey: input.approvalKey, roleId: role.roleId, documents: role.documents.map(doc => doc.sha256) });
+      })) return fail('execution-contract-provision-stale', '角色资料缺实际准备和读回回执。');
+      break;
+    }
+    case 'execution-contract-baseline-verified': {
+      const expected = executionContractBaselinePlan(ledger, instance);
+      const effect = expected && ledger.effect(id, expected.key);
+      if (!trustedExecutionContract || !trustedLiveSource || !host || originId !== id || !expected || !equal(input.permit, expected)
+        || key !== 'baseline-verified:' + expected.key || !instance.commonDir || !oidValid(input.oid) || !hashValid(input.configSha256)
+        || effect?.state !== 'succeeded' || effect.intent.kind !== 'baseline' || (effect.executionId ?? id) !== engineExecutionId(instance)
+        || effect.result?.result?.oid !== input.oid || effect.result?.result?.branch !== expected.branch
+        || effect.result?.result?.configSha256 !== input.configSha256
+        || !equal(instance.baseline, { branch: expected.branch, oid: input.oid }))
+        return fail('execution-contract-baseline-stale', '基线须绑定当前签发、已读回的角色资料和实际 Git 回执。');
+      break;
+    }
+    case 'execution-contract-integrated': {
+      const expected = executionContractIntegrationPlan(ledger, instance, { parentTask: input.parentTask, originId });
+      const effect = expected && ledger.effect(id, expected.operationKey);
+      if (!trustedExecutionContract || !trustedLiveSource || !expected || !effect || roleId !== 'convener'
+        || parentTaskId !== input.parentTask.taskId || input.operationKey !== expected.operationKey
+        || key !== 'execution-contract-integrated:' + digest(expected.operationKey) || input.contractSha256 !== expected.contractSha256
+        || input.proof.baseOid !== expected.baseOid || input.proof.branch !== instance.baseline?.branch || !oidValid(input.proof.candidateOid)
+        || effect?.state !== 'succeeded' || effect.intent.kind !== 'execution-contract-integration' || (effect.executionId ?? id) !== engineExecutionId(instance)
+        || effect.result?.result?.candidateOid !== input.proof.candidateOid
+        || !equal(effect.result?.result?.commits, expected.commits.map(commit => commit.binding.taskId + ':' + commit.commitOid)))
+        return fail('execution-contract-integration-stale', '整合完成须保存实际候选、提交回执和原调度官的核验身份。');
+      break;
+    }
+    case 'execution-contract-evidence-recorded': {
+      const audit = evidenceAuditProjection(ledger, instance);
+      if (!trustedExecutionContract || !trustedLiveSource || !host || !definition.executionContract || originId !== id
+        || !audit || audit.state !== 'collecting' || audit.collector || executionContractHasCollector(ledger, instance)
+        || key !== executionContractEvidenceKey(audit.basis) || !equal(input.basis, audit.basis)
+        || input.records.some(record => record.outcome !== 'recorded' || !audit.requirements.some(requirement =>
+          requirement.id === record.requirementId && requirement.source === record.source && (record.source === 'candidate-commit'
+            ? record.sourceId === audit.basis.candidateOid : record.source === 'candidate-file' && !!record.artifact
+              && evidencePath(record.artifact) && requirement.paths?.includes(record.artifact.path)
+              && record.sourceId === audit.basis.candidateOid + ':' + record.artifact.path))))
+        return fail('execution-contract-evidence-stale', '只有当前签发候选的实际 Git 原件可直接用于独立验收。');
+      break;
+    }
     case 'blocked-workflow-recovered':
       return fail('workflow-recovery-host-required', '恢复检查点须由已核对原引擎终态的应用入口登记。');
     case 'assessment-disposition-recorded': {
@@ -1277,7 +1837,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         || scope && previous && !equal(scope, newEvidenceAuditScope(instance, previous.origin.task, input.basis, scope.reason,
           { ...(scope.evidenceRoute ? { evidenceRoute: scope.evidenceRoute } : {}),
             ...(scope.evidenceRework ? { evidenceRework: scope.evidenceRework } : {}),
-            ...(scope.evidenceCompromise ? { evidenceCompromise: scope.evidenceCompromise } : {}) }, key))
+            ...(scope.evidenceCompromise ? { evidenceCompromise: scope.evidenceCompromise } : {}) }, key, currentEvidenceRevisionLimit(ledger, instance, input.basis)))
         || input.records.some(record => record.reusedCollection && !auditCommandReceipt(ledger, instance, input.basis, record))) {
         return fail('evidence-collection-reverification-stale', '复核须绑定同候选的当前取证回交和原已核执行。');
       }
@@ -1285,7 +1845,10 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
     }
     case 'evidence-collection-closed': {
       const audit = evidenceAuditProjection(ledger, instance);
-      const collected = facts().some(row => row.fact.kind === 'capability-event'
+      const exceptionClose = audit?.missingEvidenceClose && input.outcome === 'accepted'
+        && sameTask(audit.missingEvidenceClose.parentTask, input.parentTask) && audit.missingEvidenceClose.reportKey === input.reportKey
+        && evidenceDecisionRegistration(ledger, instance, binding, input.basis)?.receipt.state === 'consumed';
+      const collected = exceptionClose || facts().some(row => row.fact.kind === 'capability-event'
         && row.fact.event.input.kind === 'evidence-collection-recorded'
         && sameTask(row.fact.event.input.task, input.task) && row.fact.event.input.reportKey === input.reportKey
         && equal(row.fact.event.input.basis, input.basis));
@@ -1299,9 +1862,57 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       binding.state = binding.outcome = input.outcome;
       break;
     }
+    case 'customer-missing-evidence-accepted': {
+      const audit = evidenceAuditProjection(ledger, instance);
+      const scope = blockedRoutingProjection(ledger, instance);
+      const rows = chosenMissingEvidenceRows(audit?.missingEvidenceDecision, input.decision);
+      if (!trustedBlockedRouting || !host || !audit || !scope || !rows || !equal(rows, input.rows) || !equal(input.basis, audit.basis)
+        || !equal(scope.binding, input.decision.scopeBinding) || !sameTask(input.task, scope.origin.task) || input.entry !== instance.entry
+        || input.executionId !== engineExecutionId(instance) || key !== 'customer-missing-evidence-accepted:' + input.decision.digest
+        || !Number.isFinite(Date.parse(input.acceptedAt)) || ledger.effects(id).some(effect => liveEffect(effect.state)
+          && effect.intent.stepId === stepId && effect.intent.attempt === attempt)) {
+        return fail('customer-missing-evidence-stale', '本人选择的缺证、当前取证回交或批准依据已经变化。');
+      }
+      const remaining = missingEvidenceAfterChoice(audit, rows);
+      const replacement = input.replacement;
+      if (!!replacement !== (remaining.length > 0) || replacement && !equal(replacement,
+        newEvidenceAuditScope(instance, input.task, input.basis, replacement.reason, {
+          evidenceRoute: replacement.evidenceRoute, evidenceRework: replacement.evidenceRework, evidenceCompromise: replacement.evidenceCompromise,
+        }, undefined, currentEvidenceRevisionLimit(ledger, instance, input.basis), key))) {
+        return fail('customer-missing-evidence-stale', '选择后的剩余缺证与当前处置不匹配。');
+      }
+      break;
+    }
+    case 'document-revision-limit-refused':
+    case 'evidence-revision-limit-exhausted': {
+      const audit = evidenceAuditProjection(ledger, instance);
+      const previous = blockedRoutingProjection(ledger, instance);
+      const context = revisionLimitContext(ledger, instance, audit, previous);
+      const { task, basis, previous: binding, effectKey, turnId, runtime, executionId } = input;
+      if (!trustedBlockedRouting || !host || !context || !audit || !equal(context.proof, { task, basis, previous: binding, effectKey, turnId, runtime, executionId })
+        || key !== (input.kind === 'document-revision-limit-refused' ? context.refusedKey : context.key)) {
+        return fail('workflow-revision-limit-stale', '修订额度及对应的实际处置、回合或审计依据已失配。');
+      }
+      if (input.kind === 'evidence-revision-limit-exhausted') {
+        const info = { key, previousRequestId: binding.requestId, limit: 16 as const };
+        const allowed = { evidenceRoute: input.scope.evidenceRoute, evidenceRework: input.scope.evidenceRework };
+        if (!equal(input.replaces, context.replaces) || !evidencePath(input.report) || input.report.path !== 'ans-evidence/' + input.report.sha256 || !equal(input.missing, audit.missing)
+          || !['request-limit', 'historical-limit'].includes(input.source)
+          || !equal(input.scope, newEvidenceAuditScope(instance, task, basis, input.scope.reason, allowed, undefined, info))) {
+          return fail('workflow-revision-limit-stale', '额度用尽的处置缺实际受阻报告或已核可行出口。');
+        }
+      }
+      break;
+    }
     case 'evidence-audit-blocked': {
       const audit = evidenceAuditProjection(ledger, instance);
       const previous = blockedRoutingProjection(ledger, instance);
+      if (pendingMissingEvidenceDecision(ledger, instance, previous)) return fail('customer-missing-evidence-pending', '本人决定已登记，等待原工作流消费。');
+      const limit = !input.legacy && revisionLimitContext(ledger, instance, audit, previous);
+      if (limit && ledger.fact(id, limit.key)?.receipt.state === 'pending'
+        && (input.observation || originId === limit.proof.turnId && sameTask(input.scope.origin.task, limit.proof.task))) {
+        return fail('workflow-revision-limit-pending', '原修订超限处置已保存，等候当前执行结算。');
+      }
       const assessment = input.assessmentDispositionKey && activeAssessmentRetry(ledger, instance);
       const scopeFromReport = assessment && assessment.kind === 'scope' && assessment.key === input.assessmentDispositionKey
         && !!assessment.scopeRevision && equal(assessment.scopeRevision, input.scope.evidenceCompromise)
@@ -1376,8 +1987,10 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         || !input.modulePaths?.length)) return fail('capability-write-set-invalid', '实施派发不在任命及计划写集中。');
       state.flowId ??= flowId;
       const configuration = evidenceAuditConfiguration(instance);
-      const verification = (blockedRoutingEnabled(instance) || !!configuration) && step.action === 'independent-standard';
-      if (verification ? !host || !trustedBlockedRouting || !verificationCapabilitiesValid(input.verificationCapabilities, !!configuration) || input.verificationCapabilities.stage !== 'A12a'
+      const executionContract = !!definition.executionContract;
+      const verification = (blockedRoutingEnabled(instance) || !!configuration || executionContract) && step.action === 'independent-standard';
+      if (verification ? !host || !trustedBlockedRouting || !verificationCapabilitiesValid(input.verificationCapabilities, !!configuration || executionContract)
+        || input.verificationCapabilities.stage !== 'A12a'
         : input.verificationCapabilities !== undefined) return fail('verification-capabilities-invalid', '验收能力须由当前应用实际核对。');
       const bound: DurablePendingTask = { ...recordBinding(event, step.action, input.task), bindingKey: event.key, baselineOid: instance.baseline?.oid };
       if (step.action === 'author-proposal') {
@@ -1405,8 +2018,10 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         if (!audit || audit.state !== 'ready') return fail('evidence-audit-dispatch-held', '独立审计需已收口的同候选实际证据。');
         bound.evidenceAuditGeneration = audit.basis.generation;
         bound.dispatch = { ...bound.dispatch, text: bound.dispatch.text + '\n完成只读审计。以下证据是已登记的当期候选、代次和签发内容。'
-          + JSON.stringify({ basis: audit.basis, requirements: audit.requirements, records: audit.records })
+          + JSON.stringify({ basis: audit.basis, requirements: audit.requirements, records: audit.records,
+            ...(audit.acceptedMissingEvidence?.length ? { acceptedMissingEvidence: audit.acceptedMissingEvidence, verifiedEvidenceRows: audit.verifiedEvidenceRows } : {}) })
           + '\n按每项实际来源和限制出具结论。规范报告写 verifiedCriteria；submit_report 的 evidence 逐条列 JSON {"requirementId":"AC-1","evidenceIds":["实际证据 ID"]}。运行、预览和取证写入不属于该任务。'
+          + (audit.acceptedMissingEvidence?.length ? '\nverifiedCriteria 只列全部义务经实际证据核验的编号。同编号含客户接受未验证时，已核验行单列 rowId 和 evidenceIds。接受条目单列 requirementId、rowId、decisionKey 和 disposition="customer-accepted-unverified"，不附 evidenceIds。正文每项写「- 客户接受未验证 | <rowId> | <decisionKey> | <requirementId>」。' : '')
           + (assessmentDispositionEnabled(instance)
             ? '\n命令记录的 commandReceipt 是应用从原始回执核验的 argv、exitCode、候选、代次和测试摘要。核对逐项 case、签发 behavior、正式回交与原始执行。来源任务的 A11 标签保留实际取证时点；它与签发项所需的 A12b 独立审计职责不同。按记录的 requirements 和实际回执判断。'
               + '\n受阻报告写当期 candidateOid、outcome: blocked，并在 YAML 前置区写 disposition。缺证据使用 {kind: evidence, requirements: [签发项 ID]}。确认发现候选缺陷时使用 {kind: rework, paths: [已核定的候选路径]}，正文写实际证据及复现。确需改变已批准的标准或范围时使用 {kind: scope, requirements: [受影响的签发项 ID]}，写明原因、提议及影响。未核实类别时保持报告，等待幕僚复核。'
@@ -1525,10 +2140,25 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       break;
     }
     case 'implementation-dispatch': {
+      const isolated = input.contractWorktree;
+      const modern = !!definition.executionContract;
       if (!parentTool() || !implementationParent || !/^[a-zA-Z0-9_.:-]{1,100}$/.test(input.requestId)
         || key !== 'a11-dispatch:' + implementationParent.taskId + ':' + input.requestId
         || typeof input.text !== 'string' || !input.text.trim() || input.text.length > 6000) {
         return fail('workflow-implementation-source-invalid', '实施派发须绑定当前运营父任务和实际回合。');
+      }
+      if (modern !== !!isolated) return fail('execution-contract-worktree-invalid', '当前派发须使用本工作流的真实 Git 隔离方式。');
+      if (isolated) {
+        const expected = executionContractWorkerPlan(ledger, instance, { parentTask: implementationParent.task, originId,
+          workItemId: input.workItemId, roleId: input.roleId, paths: input.modulePaths ?? [], rework: input.rework });
+        const effect = expected.ok && ledger.effect(id, executionContractWorktreeKey(expected.value.task));
+        if (!trustedExecutionContract || !expected.ok || !effect || effect.state !== 'succeeded' || effect.intent.kind !== 'execution-contract-worktree'
+          || (effect.executionId ?? id) !== engineExecutionId(instance) || isolated.taskId !== expected.value.task.taskId
+          || isolated.baseOid !== expected.value.baseOid || isolated.contractSha256 !== expected.value.contractSha256
+          || isolated.workflowId !== id || isolated.parentTaskId !== implementationParent.taskId || isolated.workItemId !== input.workItemId
+          || input.requestId !== isolated.taskId || input.requestedRoleId !== undefined
+          || !equal(effect.result?.result, { branch: isolated.branch, indexPath: isolated.indexPath, worktreeRoot: isolated.worktreeRoot,
+            commonDir: isolated.commonDir })) return fail('execution-contract-worktree-invalid', '实施派发缺当期实际隔离工作树回执。');
       }
       const routing = blockedRoutingEnabled(instance) || !!evidenceAuditConfiguration(instance);
       const repair = implementationPreparationRepair(ledger, instance);
@@ -1543,7 +2173,8 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       }
       const children = implementationChildren(instance);
       const previous = children.findLast(task => task.workItemId === item.id);
-      if (children.some(task => !task.outcome || task.outcome === 'rejected') || ledger.effects(id).some(effect =>
+      if ((!isolated ? children.some(task => !task.outcome || task.outcome === 'rejected')
+        : children.some(task => task.roleId === item.roleId && !task.outcome)) || !isolated && ledger.effects(id).some(effect =>
         effect.intent.stepId === stepId && effect.intent.attempt === attempt && requiresEffectResolution(ledger, instance, effect)
         && (effect.state === 'unknown' || !sameTask(effect.intent.task, implementationParent.task)))) {
         return fail('workflow-implementation-busy', '上一写入任务或作用仍待核对。');
@@ -1552,7 +2183,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       if (!validRequest || (previous?.task.executionAttempt ?? 0) >= 3) {
         return fail('workflow-implementation-rework-invalid', '新派发或返工与同工作项的实际状态及剩余额度不符。');
       }
-      const baseOid = implementationHead(instance);
+      const baseOid = isolated?.baseOid ?? implementationHead(instance);
       if (!baseOid || !oidValid(baseOid)) return fail('workflow-implementation-baseline-invalid', '工作项缺已核验的任务分支基线。');
       const executionAttempt = (previous?.task.executionAttempt ?? 0) + 1;
       const taskId = graphTaskId(instance.ref, item.roleId, stepId + ':' + item.id + ':' + executionAttempt, attempt);
@@ -1564,6 +2195,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       const workOrder = verificationPlan ? implementationWorkOrder(instance, item, task, verificationPlan) : undefined;
       state.tasks.push({ ...{ task, stepId, attempt, flowId, taskId, roleId: item.roleId, baseOid },
         capability: step.action, state: 'pending', bindingKey: key, workItemId: item.id,
+        ...(isolated ? { contractWorktree: isolated } : {}),
         ...(workOrder ? { workOrder } : {}),
         modulePaths: item.paths, dispatch: { actor: 'application', flowId, runtime: instance.metadata.runtime,
           text: (workOrder ? workOrderText(workOrder) : input.text) + (approved ? proposalDecisionTaskText(approved, 'A11') : '') } });
@@ -1616,6 +2248,8 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       const preparing = preparation && acceptancePreparationEffectIdentity(ledger.effect(id, preparation.prepareKey));
       const afterReply = scope?.reply && equal(scope.reply.card, scope.binding) ? scope.reply.requestId : undefined;
       if (!trustedBlockedRouting || !host || !scope || scope.decision || scope.governanceDigest !== scopeGovernanceDigest(instance)
+        || pendingMissingEvidenceDecision(ledger, instance, scope)
+        || scope.revisionLimitExhausted && decision.option === 'stop' && decision.provenance.source !== 'customer'
         || decision.afterReply !== afterReply || afterReply !== undefined && decision.provenance.source !== 'customer'
         || scope.a11DispositionKey && (recovery?.state === 'claimed' || recovery?.state === 'succeeded'
           && disposition?.observation.indexDigest === recovery.intent.expected?.beforeIndex)
@@ -1671,6 +2305,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
       const { reply } = input;
       const current = scope && newBlockedScopeReply(ledger, instance, scope, reply);
       if (!trustedBlockedRouting || !trustedLiveSource || !host || originId !== id || !scope || !current
+        || pendingMissingEvidenceDecision(ledger, instance, scope)
         || !blockedScopeAuditBasisCurrent(ledger, instance, scope)
         || key !== blockedScopeReplyFactKey(reply.requestId) || !equal(current, reply)) {
         return fail('workflow-blocked-scope-stale', '直接回复未匹配当前普通卡、真实来源、卡点及接收任务。');
@@ -2157,6 +2792,7 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         && task.baselineOid === instance.baseline?.oid && task.documents?.some(document => equal(document, input.criteria)));
       const assessment = state.tasks.find(task => task.capability === 'independent-assessment' && task.outcome === 'accepted'
         && task.attempt === attempt && task.documents?.some(document => equal(document, input.report)));
+      const audit = evidenceAuditProjection(ledger, instance);
       if (step.action !== 'archive-acceptance' || roleId !== 'host' || effect?.intent.kind !== 'acceptance-archive'
         || effect.state !== 'succeeded' || !oidValid(input.tipOid)
         || !standard || !assessment || standard.roleId !== assessment.roleId
@@ -2164,7 +2800,8 @@ export function admitCapability(ledger: DurableLedger, instance: StoredInstance,
         || effect.intent.expected?.reportSha256 !== input.report.sha256 || effect.intent.expected?.reportPath !== input.report.path
         || effect.result?.result?.archivePath !== input.archive.path || effect.result.result.archiveSha256 !== input.archive.sha256
         || effect.result.result.tipOid !== input.tipOid
-        || input.tipOid !== (state.proofs.implementationTip ?? state.proofs.acceptedTip)) {
+        || input.tipOid !== (state.proofs.implementationTip ?? state.proofs.acceptedTip)
+        || !equal(input.acceptedMissingEvidence ?? [], audit?.acceptedMissingEvidence ?? [])) {
         return fail('capability-archive-invalid', '归档未绑定本次标准、报告和已接受候选。');
       }
       break;
@@ -2221,6 +2858,7 @@ function settleBlockedRouteRegistration(ledger: DurableLedger, value: StoredInst
   const scope = ledger.facts(id).flatMap(row => {
     const input = row.receipt.state === 'consumed' && row.fact.kind === 'capability-event' ? row.fact.event.input : undefined;
     if (input?.kind === 'evidence-audit-blocked' && !input.legacy && sameAuditBasis(input.basis, audit.basis)) return [input.scope];
+    if (input?.kind === 'evidence-revision-limit-exhausted' && sameAuditBasis(input.basis, audit.basis)) return [input.scope];
     if (input?.kind === 'evidence-collection-revalidated' && input.replacement?.scope && sameAuditBasis(input.basis, audit.basis)) return [input.replacement.scope];
     return [];
   }).findLast(item => item.binding.requestId === requestId);
@@ -2228,6 +2866,37 @@ function settleBlockedRouteRegistration(ledger: DurableLedger, value: StoredInst
     || !equal(scope.evidenceRoute?.artifacts, order.approvedArtifacts) || !consumedEvidenceRoute(ledger, value, audit.basis, scope, child.roleId)) return;
   if (dispatch.receipt.state === 'pending') consume(ledger, id, dispatch);
   if (registration.receipt.state === 'pending') consume(ledger, id, registration);
+}
+
+function settleRevisionLimit(ledger: DurableLedger, value: StoredInstance, scope: DurableBlockedRoutingProjection, item: StoredFact): void {
+  const input = item.fact.kind === 'capability-event' ? item.fact.event.input : undefined;
+  if (input?.kind !== 'document-revision-limit-refused' && input?.kind !== 'evidence-revision-limit-exhausted') return;
+  const context = revisionLimitContext(ledger, value, evidenceAuditProjection(ledger, value), scope);
+  const { task, basis, previous, effectKey, turnId, runtime, executionId } = input;
+  if (!context || !equal(context.proof, { task, basis, previous, effectKey, turnId, runtime, executionId })) return;
+  const id = value.ref.instanceId;
+  if (input.kind === 'document-revision-limit-refused') {
+    if (item.fact.key === context.refusedKey) consume(ledger, id, item);
+    return;
+  }
+  if (item.fact.key !== context.key || !equal(input.replaces, context.replaces)) return;
+  const report = runtimeReportFromEvidence(ledger, value, input.report);
+  if (report?.origin === 'submitted-report' && report.status === 'blocked' && report.taskId === task.taskId
+    && report.source.roleId === task.roleId && report.source.runtime === runtime && report.source.turnId === turnId) consume(ledger, id, item);
+}
+
+function settleMissingEvidenceDecision(ledger: DurableLedger, value: StoredInstance, item: StoredFact, decision: MissingEvidenceFact): void {
+  const audit = evidenceAuditProjection(ledger, value);
+  const selected = chosenMissingEvidenceRows(audit?.missingEvidenceDecision, decision.decision);
+  if (!audit || !selected || !equal(selected, decision.rows) || !equal(audit.basis, decision.basis)
+    || item.fact.key !== 'customer-missing-evidence-accepted:' + decision.decision.digest || decision.entry !== value.entry
+    || decision.executionId !== engineExecutionId(value)) return;
+  const task = audit.collector;
+  const collector = value.graph?.tasks.find(row => task && sameTask(row.task, task));
+  const registration = evidenceDecisionRegistration(ledger, value, collector, audit.basis);
+  if (!registration || !collector?.evidenceWorkOrder || !sameTask(decision.task, collector.evidenceWorkOrder.parentTask)) return;
+  if (registration.receipt.state === 'pending') consume(ledger, value.ref.instanceId, registration);
+  consume(ledger, value.ref.instanceId, item);
 }
 
 function relayExistingRequest(ledger: DurableLedger, instance: StoredInstance): void {
@@ -2240,7 +2909,7 @@ function relayExistingRequest(ledger: DurableLedger, instance: StoredInstance): 
   ledger.saveFact(instance.ref.instanceId, storedFact(fact, { key, state: 'pending' }));
 }
 
-export function applyGraph(ledger: DurableLedger, instance: StoredInstance, input: ActivityInput): ActivityOutcome {
+export function applyGraph(ledger: DurableLedger, instance: StoredInstance, input: ActivityInput, verifiedMissingEvidence?: string): ActivityOutcome {
   const graph = instance.graph;
   const action = activeAction(instance);
   const id = instance.ref.instanceId;
@@ -2281,6 +2950,23 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
       || graph.tasks.some(task => task.capability === 'independent-standard' && task.stepId === item.fact.stepId
         && task.attempt === item.fact.attempt && task.baselineOid === instance.baseline?.oid)));
   const here = events.filter(item => item.fact.stepId === instance.stepId);
+  if (action === 'operations-implementation' && instance.definition.schema === 2 && instance.definition.executionContract) {
+    for (const item of here) {
+      const integrated = item.fact.event.input;
+      if (integrated.kind === 'task-closed') {
+        const worker = implementationChildren(instance).find(child => !!child.contractWorktree && sameTask(child.task, integrated.task));
+        const report = worker?.report?.key === integrated.reportKey && ledger.fact(id, integrated.reportKey);
+        if (report && report.receipt.state === 'pending') consume(ledger, id, report);
+      }
+      if (integrated.kind !== 'execution-contract-integrated' || integrated.proof.baseOid !== implementationHead(instance)) continue;
+      const effect = ledger.effect(id, integrated.operationKey);
+      if (effect?.state !== 'succeeded' || effect.intent.kind !== 'execution-contract-integration'
+        || effect.result?.result?.candidateOid !== integrated.proof.candidateOid) continue;
+      graph.proofs.implementationTip = integrated.proof.candidateOid;
+      for (const child of integrated.proof.commits) graph.proofs['execution-contract-integrated:' + child.workItemId] = child.commitOid;
+      consume(ledger, id, item);
+    }
+  }
   const find = (kind: DurableCapabilityEvent['input']['kind']) => here.find(item => item.fact.event.input.kind === kind);
   const closed = find('task-closed');
   const close = closed?.fact.event.input;
@@ -2320,6 +3006,13 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
   const returnedStandard = find('standard-rework-recorded');
   const environmentMissing = find('environment-missing');
   const blocked = blockedRoutingProjection(ledger, instance);
+  const contractReferral = step.on?.['contract-change'] && assessmentDisposition?.kind === 'scope' && assessmentDisposition.requirements?.length
+    && assessmentDisposition.notified && assigned && sameTask(assigned.task, assessmentDisposition.task) && !busy()
+    && !ledger.effects(id).some(effect => liveEffect(effect.state) && requiresEffectResolution(ledger, instance, effect))
+    && executionContractProjection(ledger, instance)?.state === 'ready' && graph.proofs['execution-contract-approved']
+    && graph.proofs['execution-contract-submitted'] && graph.proofs.implementationTip === assessmentDisposition.basis.candidateOid
+    && (!blocked?.decision || blocked.decision.option === 'wait')
+    ? ledger.fact(id, 'assessment-disposition-recorded:' + assessmentDisposition.key) : undefined;
   const handbackFailed = find('evidence-collection-handback-failed');
   if (!handbackFailed && !blocked && action === 'operations-implementation' && a11DispositionProjection(ledger, instance)?.state === 'parked') {
     for (const item of pending) {
@@ -2328,7 +3021,77 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
     }
     return { entry: instance.entry };
   }
-  if (handbackFailed?.fact.event.input.kind === 'evidence-collection-handback-failed') {
+  if (action === 'author-execution-contract') {
+    source = find('execution-contract-submitted') ?? sendFailed;
+    if (source) outcome = source === sendFailed ? 'blocked' : 'submitted';
+    const ended = find('execution-contract-author-ended');
+    if (!source && ended?.fact.event.input.kind === 'execution-contract-author-ended') {
+      const input = ended.fact.event.input;
+      const rejected = executionContractAuthorRejection(ledger, instance, input.task, input.turnId);
+      const report = runtimeReportFromEvidence(ledger, instance, input.report);
+      if (rejected?.key === input.rejectionKey && report?.origin === 'terminal-fallback' && report.taskId === input.task.taskId
+        && report.source.roleId === 'chief' && report.source.runtime === instance.metadata.runtime && report.source.turnId === input.turnId) {
+        source = ended;
+        const { field, message, draft } = rejected.diagnostic;
+        if (draft && step.on?.retryable) {
+          outcome = 'retryable';
+          graph.proofs['execution-contract-format-retry'] = rejected.key;
+        } else {
+          outcome = 'blocked';
+          instance.businessReason = `执行契约未通过校验（${field}）。${message}`;
+        }
+      }
+    }
+  } else if (action === 'confirm-execution-contract') {
+    const answer = find('execution-contract-decided');
+    if (answer?.fact.event.input.kind === 'execution-contract-decided') {
+      source = answer;
+      const decision = answer.fact.event.input.decision;
+      outcome = decision === 'approve' ? 'approved' : decision === 'reject' ? 'rejected' : 'revise';
+      if (decision === 'revise') {
+        graph.proofs['execution-contract-feedback'] = answer.fact.key;
+        delete graph.proofs['execution-contract-format-retry'];
+      } else if (graph.proofs['execution-contract-referral'] && step.on?.['defer-amendment']) {
+        outcome = 'defer-amendment';
+        graph.proofs['execution-contract-amendment-decision'] = answer.fact.key;
+        instance.businessReason = decision === 'approve'
+          ? '新版契约的签发决定已记录。启用前须核验新角色边界和原候选。当前保持原签发与候选。'
+          : '客户已拒绝新版契约。当前保持原签发与候选，原验收问题仍待处理。';
+      }
+    }
+  } else if (action === 'establish-execution-contract-baseline') {
+    const checked = find('execution-contract-baseline-verified');
+    if (checked?.fact.event.input.kind === 'execution-contract-baseline-verified' && instance.baseline && instance.commonDir && !busy()) {
+      source = checked;
+      outcome = 'done';
+    }
+  } else if (action === 'provision-execution-contract-roles') {
+    const blocked = find('execution-contract-roles-blocked');
+    const ready = find('execution-contract-roles-prepared');
+    if (blocked?.fact.event.input.kind === 'execution-contract-roles-blocked') {
+      source = blocked;
+      instance.businessReason = blocked.fact.event.input.reason;
+      outcome = 'blocked';
+    } else if (ready?.fact.event.input.kind === 'execution-contract-roles-prepared' && !busy()) {
+      source = ready;
+      graph.expectedRoles = ready.fact.event.input.roles.map(role => role.roleId);
+      graph.activatedRoles = [...graph.expectedRoles];
+      graph.roleDocumentPaths = ready.fact.event.input.roles.flatMap(role => role.documents.map(doc => doc.path));
+      graph.writeSets = executionContractProjection(ledger, instance)?.review?.generated.writeSets.map(row => ({ ...row })) ?? [];
+      outcome = 'ready';
+    }
+  } else if (contractReferral && contractReferral.receipt.state !== 'ignored' && assessmentDisposition && assigned) {
+    source = contractReferral;
+    outcome = 'contract-change';
+    assigned.state = assigned.outcome = 'rework';
+    graph.proofs['execution-contract-referral'] = contractReferral.fact.key;
+    graph.proofs['execution-contract-prior-approval'] = graph.proofs['execution-contract-approved']!;
+    graph.proofs['execution-contract-prior-submission'] = graph.proofs['execution-contract-submitted']!;
+    delete graph.proofs['execution-contract-format-retry'];
+    delete graph.proofs['execution-contract-feedback'];
+    const report = here.find(row => row.fact.key === assessmentDisposition.reportKey);
+    if (report?.receipt.state === 'pending') consume(ledger, id, report);
+  } else if (handbackFailed?.fact.event.input.kind === 'evidence-collection-handback-failed') {
     const { failure } = handbackFailed.fact.event.input;
     source = handbackFailed;
     instance.businessReason = '取证补交受阻：' + failure.reason + ' 后续由 ' + failure.responsibleRoleId + ' 核对。';
@@ -2368,7 +3131,9 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
     if (renewed && !busy()) {
       if (renewed.fact.event.input.kind === 'blocked-scope-resumed' && renewed.fact.event.input.evidenceAction === 'rework'
         && blocked.evidenceRework && blocked.evidenceAuditKey) {
-        graph.proofs['evidence-file-rework'] = blocked.evidenceReverificationKey ?? 'evidence-audit-blocked:' + blocked.evidenceAuditKey;
+        graph.proofs['evidence-file-rework'] = blocked.evidenceReverificationKey
+          ?? (blocked.revisionLimitExhausted && ledger.fact(id, 'evidence-audit-blocked:' + blocked.evidenceAuditKey) === undefined
+            ? blocked.revisionLimitExhausted.key : 'evidence-audit-blocked:' + blocked.evidenceAuditKey);
         graph.proofs.implementationTip = blocked.evidenceRework.sourceCandidateOid;
         const routed = ledger.fact(id, graph.proofs['evidence-file-rework']);
         if (routed?.receipt.state === 'pending') consume(ledger, id, routed);
@@ -2379,7 +3144,14 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
       return { next: instance.stepId, entry: instance.entry };
     }
     if (blocked.decision?.option !== 'stop' || busy(blocked.a11DispositionKey ? 'a11-index-recovery' : undefined)) {
-      for (const item of here) if (item.fact.event.input.kind === 'evidence-collection-revalidated') consume(ledger, id, item);
+      for (const item of here) {
+        if (item.fact.event.input.kind === 'evidence-collection-revalidated') consume(ledger, id, item);
+        if (item.fact.event.input.kind === 'customer-missing-evidence-accepted' && item.fingerprint === verifiedMissingEvidence
+          && item.fingerprint === digest(stableJson(item.fact))) settleMissingEvidenceDecision(ledger, instance, item, item.fact.event.input);
+        if (item.fact.event.input.kind === 'document-revision-limit-refused' || item.fact.event.input.kind === 'evidence-revision-limit-exhausted') {
+          settleRevisionLimit(ledger, instance, blocked, item);
+        }
+      }
       if (here.some(item => item.fact.event.input.kind === 'evidence-collection-recorded'
         || item.fact.event.input.kind === 'evidence-collection-dispatched')) settleBlockedRouteRegistration(ledger, instance, blocked);
       if (blocked.a11DispositionKey) {
@@ -2508,7 +3280,9 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
     if (!busy() && (rejected || assigned?.report)) {
       const aggregate = assigned?.aggregate;
       const retry = activeAssessmentRetry(ledger, instance);
-      const lastAccepted = children.findLast(task => task.commitOid === aggregate?.tipOid && task.outcome === 'accepted')
+      const lastAccepted = children.findLast(task => task.outcome === 'accepted' && (task.contractWorktree
+        ? aggregate?.entries.some(entry => entry.taskId === task.taskId && entry.commitOid === task.commitOid && entry.reportKey === task.report?.key)
+        : task.commitOid === aggregate?.tipOid))
         ?? (retry?.kind === 'evidence' || retry?.kind === 'scope' ? graph.tasks.findLast(task => task.attempt < instance.attempt && task.workItemId
           && task.commitOid === aggregate?.tipOid && task.outcome === 'accepted') : undefined);
       if (assigned?.report && aggregate && lastAccepted && !rejected) {
@@ -2633,8 +3407,15 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
     }
   } else if (step.maxVisits && !busy()) {
     const visited = instance.visits[instance.stepId] ?? 0;
-    if (visited >= step.maxVisits) outcome = 'limit';
-    else {
+    if (visited >= step.maxVisits) {
+      outcome = 'limit';
+      const formatKey = graph.proofs['execution-contract-format-retry'];
+      const rejected = action === 'retry-execution-contract' && formatKey ? ledger.fact(id, formatKey)?.fact : undefined;
+      if (rejected?.kind === 'capability-event' && rejected.event.input.kind === 'execution-contract-author-rejected') {
+        const { field, message } = rejected.event.input.diagnostic;
+        instance.businessReason = `执行契约已用尽 ${step.maxVisits} 次更正额度（${field}）。${message} 请从客户入口核对需求后重新发起。`;
+      }
+    } else {
       instance.visits[instance.stepId] = visited + 1;
       instance.attempt++;
       outcome = 'done';
@@ -2653,6 +3434,7 @@ export function applyGraph(ledger: DurableLedger, instance: StoredInstance, inpu
         'implementation-self-test', 'blocked-scope-prepared', 'blocked-scope-decided', 'blocked-scope-resumed', 'acceptance-preparation-observed',
         'evidence-collection-dispatched', 'evidence-collection-handback-rejected',
         'evidence-collection-recorded', 'evidence-collection-revalidated', 'evidence-collection-closed', 'evidence-execution-recorded', 'evidence-audit-blocked',
+        'execution-contract-evidence-recorded', 'execution-contract-author-rejected',
         'assessment-disposition-recorded', 'assessment-disposition-notified',
         'a11-disposition-updated', 'a11-disposition-resumed', 'a11-retest-observed',
         'product-intake-recovery', 'product-intent-recovery', 'card-prepared', 'role-activated'].includes(item.fact.event.input.kind)

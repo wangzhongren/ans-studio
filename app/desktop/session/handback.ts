@@ -32,10 +32,9 @@ import type { RuntimeLiveReportViewV1, RuntimeReportSnapshotV1, TaskStateEvent }
 import type { GovernanceModel } from "../../../src/model/role.ts";
 import { mainT } from "../i18n.ts";
 import roleText from "../durable-workflow-role-text.json" with { type: "json" };
-import { a11ResumeKey, evidenceOperatorBinding, isOperationsParentEffect, operationsTasks, operationsWakeKey, parkDesktopA11Disposition, workflowTaskBindingMatches, workflowTaskEffectMatches, workflowWrittenReviewEvidence } from "../durable-workflow-a.ts";
+import { a11ResumeKey, evidenceOperatorBinding, executionContractPlannerTask, isOperationsParentEffect, operationsTasks, operationsWakeKey, parkDesktopA11Disposition, verifyDesktopWorkerCommit, workflowTaskBindingMatches, workflowTaskEffectMatches, workflowWrittenReviewEvidence } from "../durable-workflow-a.ts";
 import { recordAcceptanceEnvironmentReport, recoveryWakeKey } from "../durable-acceptance-environment.ts";
 import { diagnoseCollectionEvidence } from "../durable-acceptance-workspace.ts";
-import { verifyDurableTaskCommit } from "../workflow-git.ts";
 import type { SessionManagerDeps } from "./contracts/deps.ts";
 import { evidenceFormalRecoveryModelKey, evidenceHandbackModelKey, type DurableEvidenceRef, type DurableFact, type DurablePendingTask, type DurableProjection } from "../../../src/model/durable-workflow.ts";
 import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableTaskId, isDirectProductCapability, recordWorkflowNotice } from "../durable-workflow.ts";
@@ -567,6 +566,29 @@ export class Handback {
     const durable = this.deps.durableWorkflow!;
     const store = await durable.store();
     const { ref, projectRoot } = view;
+    if (view.action === "author-execution-contract") {
+      const planner = executionContractPlannerTask(view, report.source.roleId, report.taskId ?? undefined);
+      const selected = () => this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId;
+      const registration = selected();
+      const { runtime, turnId } = report.source;
+      if (!planner || !pending || !workflowTaskBindingMatches(pending.task, planner.task) || !registration
+        || report.origin !== "terminal-fallback" || report.status === "completed" || runtime !== view.executionContract?.requirement.runtime) return false;
+      const current = () => {
+        const live = store.lookup(ref);
+        const assigned = executionContractPlannerTask(live, planner.roleId, planner.taskId);
+        return selected() === registration && live?.projectRoot === projectRoot && live.stepId === view.stepId && live.attempt === view.attempt
+          && live.executionContract?.requirement.digest === view.executionContract?.requirement.digest
+          && assigned && workflowTaskBindingMatches(assigned.task, planner.task)
+          && store.listEffects(ref, "model-send").some(effect => effect.intent.key === `model:${planner.taskId}` && effect.state === "succeeded"
+            && workflowTaskEffectMatches(effect, planner) && effect.intent.expected?.roleId === planner.roleId
+            && effect.intent.expected.runtime === runtime && effect.result?.result?.turnId === turnId);
+      };
+      if (!current()) return false;
+      const ended = await store.settleExecutionContractAuthor(ref, { task: planner.task, turnId }, () => current() === true);
+      if (!ended.ok || !ended.value || ended.value.state === "ignored") return false;
+      durable.activate();
+      return true;
+    }
     const operator = pending ? undefined : this.graphOperatorBinding(view, report);
     const bound = pending ?? operator;
     const taskId = report.taskId;
@@ -729,7 +751,7 @@ export class Handback {
         ...(formalRecovery || handbackRepair ? { evidenceHandbackKey: (formalRecovery ?? handbackRepair)!.key } : {}) }
         : { kind: "operator-report", parentTaskId: taskId, evidence: evidence.value },
     }, resumedOwnerCurrent || (order || auditGeneration !== undefined ? currentEvidenceTurn : undefined));
-    if (operationsParent && report.status === "blocked" && view.blockedRoutingEnabled) {
+    if (operationsParent && report.status === "blocked" && view.blockedRoutingEnabled && !view.executionContract) {
       const reported = operationsTasks(view).children.filter(child => child.state === "reported");
       if (reported.length === 1) {
         await parkDesktopA11Disposition(durable, view, reported[0]!, () => {
@@ -756,7 +778,7 @@ export class Handback {
     if (view.workflowOwnedDispatch && !directProduct && !operations?.workItemId && !recovery && !assessmentDisposition && report.status !== "completed") {
       const chief = this.chiefTaskRoleIdOf(projectRoot);
       if (chief) {
-        const summary = `${bound.task.stage} 工作流回交需要幕僚处理（工作流 ${ref.instanceId}，#${taskId}）。${handback.summary}`;
+        const summary = `${bound.task.stage} 工作流回交需要${view.executionContract ? " Planner " : "幕僚"}处理（工作流 ${ref.instanceId}，#${taskId}）。${handback.summary}`;
         const notice = await recordWorkflowNotice(projectRoot, chief, { ref: report.reportId, summary, taskId });
         if (notice === "failed") {
           store.block(ref, "workflow-notice-unavailable", summary);
@@ -904,6 +926,22 @@ export class Handback {
     if (!read || status !== "waiting") return;
     const store = await durable.store();
     const registration = this.deps.getRegisteredProjectLifecycle?.(projectRoot);
+    if (projection.action === "author-execution-contract") {
+      const planned = executionContractPlannerTask(projection, "chief", projection.executionContract?.plannerTask?.taskId);
+      if (!registration || !planned) return;
+      const effect = store.listEffects(ref, "model-send").find(effect => effect.intent.key === `model:${planned.taskId}`
+        && effect.state === "succeeded" && workflowTaskEffectMatches(effect, planned) && effect.intent.expected?.roleId === planned.roleId);
+      const runtime = effect?.intent.expected?.runtime;
+      const turnId = effect?.result?.result?.turnId;
+      if (!effect || !isRuntimeKind(runtime) || runtime !== projection.executionContract?.requirement.runtime
+        || typeof turnId !== "string" || roleBusy(planned.roleId, runtime)) return;
+      const reports = (await read({ projectRoot, roleId: planned.roleId, runtime }).catch(() => [])).filter(report => report.taskId === planned.taskId
+        && report.source.roleId === planned.roleId && report.source.runtime === runtime && report.source.turnId === turnId
+        && report.origin === "terminal-fallback" && report.status !== "completed");
+      if (reports.length === 1 && !roleBusy(planned.roleId, runtime)
+        && this.deps.getRegisteredProjectLifecycle?.(projectRoot)?.selectionId === registration.selectionId) await this.commitGraphReport(projection, planned, reports[0]!);
+      return;
+    }
     if (projection.schema === 2) {
       const revision = projection.documentRevision;
       if (revision && revision.status !== "resumed") {
@@ -1095,7 +1133,7 @@ export class Handback {
         if (item.capability === "operations-implementation" && item.workItemId) {
           for (const effect of store.listEffects(ref, "task-commit")) {
             if ((effect.state !== "claimed" && effect.state !== "unknown") || !effect.intent.expected || !workflowTaskEffectMatches(effect, item)) continue;
-            const proven = await verifyDurableTaskCommit(projectRoot, effect.intent.expected);
+            const proven = await verifyDesktopWorkerCommit(projection, item, effect);
             if (proven) await store.settleEffect(ref, { key: effect.intent.key, token: effect.token, outcome: "succeeded",
               evidence: "Recovered the original A11 commit by its branch, parent, diff and marker.", result: proven });
           }

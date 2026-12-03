@@ -13,6 +13,7 @@ import { EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX } from "../../../../src/model/dur
 import type { SessionEvent, RuntimeTurnOutcome, RuntimePersistenceChangeV1, ReportSaveResultV1, ReportSaveStateV1, DeliverySaveResultV1, DeliveryReceiptQueryV1, RuntimeDeliveryReceiptV1, RuntimeReportSnapshotV1, RuntimeLiveReportViewV1, RuntimeInputProvenanceV1, RuntimeLiveHandbackPresentationV1, GovernanceJudgeContext, BackgroundTaskSnapshot, BackgroundTaskReadOptions, BackgroundTaskReadResult, BackgroundTaskStopOptions, BackgroundTaskStopResult, NetworkGate, NetworkState, DocFormatFn, DocFormatInput } from "../../../../src/model/runtime.ts";
 import type { Acceptance } from "../../../../src/model/boundary.ts";
 import type { ProjectConfig, RoleDispatchPurpose } from "../../../../src/model/role.ts";
+import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE, isRetiredGovernanceRoleId } from "../../../../src/model/role.ts";
 import { governanceRoleOf, isBuiltInGovernanceRoleId, trioGovernanceSource } from "../../../../src/service/boundary/resolve-boundary.ts";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -30,7 +31,7 @@ import type {
   DownloadRequestRuntime,
 } from "../../../../src/pipeline/orchestration/download-request.ts";
 import { buildDownloadCardRequest, createRequestDownloadCapability, toDownloadApprovalOutcome } from "../../download-request.ts";
-import { evidenceOperatorBinding, graphTurn, authorizeA11PackageLock, graphRolePorts, isA11PackageLockWorker, preflightDesktopEnvironmentOwner, recoveryDispositionShellDenial } from "../../durable-workflow-a.ts";
+import { evidenceOperatorBinding, graphTurn, authorizeA11PackageLock, executionContractCapabilitySnapshot, executionContractPlannerTask, executionContractReviewerSession, graphRolePorts, isA11PackageLockWorker, preflightDesktopEnvironmentOwner, recoveryDispositionShellDenial } from "../../durable-workflow-a.ts";
 import { acceptanceCommandObserver, acceptanceEnvironmentRestore, acceptanceEnvironmentTask, closeAcceptanceEnvironmentChild } from "../../durable-acceptance-environment.ts";
 import { desktopEvidenceCollectionCommandGuard, desktopEvidenceFormalReportValidator, desktopImplementationRetestGuard, observeEvidenceCollectionExecution, observeImplementationSelfTest } from "../../durable-blocked-routing.ts";
 import { documentRevisionPorts, isDocumentRevisionTurn } from "../../durable-document-revision.ts";
@@ -274,11 +275,14 @@ export class LifecycleOpen {
     // 「在飞 legacy run + fixed workflow」时聊天解析为 legacy；RR3 实测 convener 会话以 legacy 打开并
     // 收到 `request_stable_write`）。强制只在 trio 生效（固定路径为 trio 产品流程）；未携带时下面
     // task/chat 逻辑逐字不变。
-    const listingGovernanceModel = this.deps.getListing(req.projectRoot)?.governanceModel ?? "single";
+    const listing = this.deps.getListing(req.projectRoot);
+    const productProfile = listing?.governanceRoleProfile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE;
+    if (productProfile && isRetiredGovernanceRoleId(req.roleId)) return { ok: false, error: `角色 ${req.roleId} 已退役；原历史可查询。` };
+    const listingGovernanceModel = listing?.governanceModel ?? "single";
     const durable = this.deps.durableWorkflow;
     const durableOwned = durable ? await durable.owns(req.projectRoot) : false;
     const forcedSessionWorkflowMode: WorkflowMode | undefined =
-      (req.forcedWorkflowMode === "fixed" || durableOwned) && listingGovernanceModel === "trio" ? "fixed" : undefined;
+      ((req.forcedWorkflowMode === "fixed" || durableOwned) && listingGovernanceModel === "trio" || productProfile) ? "fixed" : undefined;
     const requestedSessionMode: WorkflowMode =
       forcedSessionWorkflowMode ??
       (listingGovernanceModel === "trio"
@@ -1007,7 +1011,10 @@ export class LifecycleOpen {
         return live?.handle === gitBinding.handle ? live : undefined;
       });
       const durableProjection = durableOwned ? await durable?.find(req.projectRoot) : undefined;
-      const durableFixedWorkflow = requestWorkflowStart !== undefined || durableProjection?.workflowOwnedDispatch === true;
+      if (durableProjection?.retiredLegacyPathA) return { ok: false, error: "旧路径 A 仅供历史核对，无法开启执行会话。" };
+      const executionContractProfile = durableProjection?.executionContract?.profile ?? (!durableProjection ? project.governanceRoleProfile : undefined);
+      const executionContractPlanner = executionContractPlannerTask(durableProjection, req.roleId, req.taskId);
+      const durableFixedWorkflow = executionContractProfile !== undefined || requestWorkflowStart !== undefined || durableProjection?.workflowOwnedDispatch === true;
       const durableImplementationController = durableProjection?.workflowOwnedDispatch === true
         && durableProjection.action === "operations-implementation" && req.roleId === "convener" && !!req.taskId
         && durableProjection.pendingTasks?.some(task => task.capability === "operations-implementation" && !task.workItemId
@@ -1026,11 +1033,18 @@ export class LifecycleOpen {
       const selectionId = () => this.deps.getRegisteredProjectLifecycle?.(req.projectRoot)?.selectionId;
       const registration = selectionId();
       const isRegistered = () => !!registration && selectionId() === registration;
+      const reviewer = durable && durableProjection ? await executionContractReviewerSession(durable, durableProjection, req.roleId, req.taskId, isRegistered) : undefined;
+      if (reviewer && !reviewer.ok) return { ok: false, error: `${reviewer.code}：${reviewer.message}` };
+      const usesWorkerWorktree = durableProjection?.executionContract?.review?.generated.roster.some(row => row.roleId === req.roleId && row.mode === "implementation");
+      const executionContractWorker = usesWorkerWorktree && durable && durableProjection
+        ? await durable.executionContractWorkerSession(durableProjection, req.roleId, req.taskId, isRegistered) : undefined;
+      if (usesWorkerWorktree && !executionContractWorker) return { ok: false, error: "当前 Worker 尚无已验证的实际隔离工单。" };
       const graph = durable && durableProjection?.schema === 2 && !revisionTask ? graphRolePorts({
         durable, customer: customerInput,
         executeDecision: durableChiefDecisionExecutor(this.deps, this.host, req.projectRoot, durableProjection.metadata.runtime),
         isRegistered,
         session: getGraphSession,
+        ...(executionContractPlanner ? { executionContractCapabilities: () => executionContractCapabilitySnapshot(this.deps, req.projectRoot, req.runtime) } : {}),
       }) : undefined;
       const effectClaims = durableOwned && !revisionTask ? durable?.taskEffectClaims(req, () => {
         const entry = getGraphSession();
@@ -1038,8 +1052,8 @@ export class LifecycleOpen {
         if (!entry || !origin || origin.settled
           || entry.interactionState.turn.signal.aborted || entry.interactionState.lifetime.signal.aborted) return undefined;
         return origin.clientMessageId;
-      }) : undefined;
-      const governedPackageLock = durable && durableProjection && effectClaims && req.taskId
+      }, executionContractWorker) : undefined;
+      const governedPackageLock = !executionContractProfile && durable && durableProjection && effectClaims && req.taskId
         && isA11PackageLockWorker(durableProjection, req.roleId, req.taskId)
         ? { authorize: authorizeA11PackageLock(durable, getGraphSession), generate: generateDesktopPackageLock } : undefined;
       const recoveryParent = durableProjection && req.taskId
@@ -1055,8 +1069,8 @@ export class LifecycleOpen {
       const observeSelfTest = durable && durableProjection?.blockedRoutingEnabled && req.taskId !== undefined
         && durableProjection.pendingTasks?.some(task => task.capability === "operations-implementation" && task.workOrder && task.state === "pending"
           && task.taskId === req.taskId && task.roleId === req.roleId && task.stepId === durableProjection.stepId && task.attempt === durableProjection.attempt)
-        ? observeImplementationSelfTest(durable, getGraphSession, selectionId) : undefined;
-      const implementationRetest = observeSelfTest && durable && req.taskId
+        ? observeImplementationSelfTest(durable, getGraphSession, selectionId, executionContractWorker) : undefined;
+      const implementationRetest = !executionContractWorker && observeSelfTest && durable && req.taskId
         ? desktopImplementationRetestGuard(durable, getGraphSession, req.projectRoot, req.taskId, selectionId)
         : undefined;
       const evidenceTask = durableProjection?.pendingTasks?.find(task => task.taskId === req.taskId && task.roleId === req.roleId && task.state === "pending");
@@ -1096,7 +1110,8 @@ export class LifecycleOpen {
         ? desktopEvidenceHandbackReportValidator(durable, getGraphSession, evidenceTask, selectionId) : undefined;
       const validateFormal = evidenceAuditAccess === "collect" && durable && evidenceTask
         ? desktopEvidenceFormalReportValidator(durable, getGraphSession, evidenceTask, selectionId) : undefined;
-      const validateTaskReport: typeof validateCorrection = validateCorrection && validateFormal
+      const validateTaskReport: typeof validateCorrection = executionContractProfile && durableImplementationController && graph
+        ? graph.validateExecutionContractOperationsReport : validateCorrection && validateFormal
         ? async (report, metadata) => await validateFormal(report, metadata) ?? validateCorrection(report, metadata) : undefined;
       const observeCollection = evidenceAuditAccess === "collect" && durable
         ? observeEvidenceCollectionExecution(durable, getGraphSession, selectionId) : undefined;
@@ -1118,6 +1133,10 @@ export class LifecycleOpen {
           // 旧注入面逐字不变（常量 legacy 会吞掉混合项目的 per-flow 判定，故不做无条件传入）。
           ...(sessionWorkflowMode === "fixed" ? { workflowMode: sessionWorkflowMode } : {}),
           ...(durableFixedWorkflow ? { durableFixedWorkflow: true } : {}),
+          ...(executionContractProfile ? { executionContractProfile } : {}),
+          ...(reviewer?.ok ? { executionContractReviewer: reviewer.value } : {}),
+          ...(executionContractWorker ? { executionContractWorker } : {}),
+          ...(executionContractPlanner && graph ? { submitExecutionContract: graph.submitExecutionContract } : {}),
           ...(durableProjection?.evidenceCollectorRoleId ? { evidenceCollectorRoleId: durableProjection.evidenceCollectorRoleId } : {}),
           ...(durableImplementationController ? { durableImplementationController: true } : {}),
           ...(durableB3EvidenceController ? { durableB3EvidenceController: true } : {}),
@@ -1132,7 +1151,7 @@ export class LifecycleOpen {
           // 与 B3 发布合并共用同一把项目级锁（`acquireProjectGitCriticalSection` 同一实现）。
           ...(sessionWorkflowMode === "fixed" && req.taskId !== undefined && !revisionTask && !evidenceAuditAccess
             ? { taskGit: {
-              ...buildFixedTaskGitSurface(req.projectRoot, effectClaims?.claimTaskGit),
+              ...buildFixedTaskGitSurface(executionContractWorker?.binding.worktreeRoot ?? req.projectRoot, effectClaims?.claimTaskGit),
               ...(durableOwned && durable ? {
                 durableScope: async ({ taskId, roleId }: { taskId: string; roleId: string }) => {
                   const projection = await durable.find(req.projectRoot);

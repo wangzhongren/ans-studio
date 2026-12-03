@@ -740,7 +740,20 @@ export function evidenceAuditInstructions(view: DurableProjection): string {
   const audit = view.evidenceAudit;
   if (!audit || audit.state !== "ready" || audit.legacy) return "";
   const records = audit.records.map(row => JSON.stringify(row)).join("\n");
-  return `${roleText.workspace.auditInstructions[0]}${audit.basis.candidateOid}${roleText.workspace.auditInstructions[1]}${audit.basis.generation}${roleText.workspace.auditInstructions[2]}${records}${roleText.workspace.auditInstructions[3]}`;
+  if (!audit.acceptedMissingEvidence?.length) return `${roleText.workspace.auditInstructions[0]}${audit.basis.candidateOid}${roleText.workspace.auditInstructions[1]}${audit.basis.generation}${roleText.workspace.auditInstructions[2]}${records}${roleText.workspace.auditInstructions[3]}`;
+  const exceptions = audit.acceptedMissingEvidence.map(row => ({ requirementId: row.requirementId, rowId: row.rowId,
+    decisionKey: row.decisionKey, disposition: "customer-accepted-unverified" }));
+  return ["",
+    `按原签发标准只读审计候选 ${audit.basis.candidateOid}，证据代次 ${audit.basis.generation}。禁止执行命令或追加取证，只能写本工单指定的原正式报告文件。`,
+    "已登记的实际证据", records,
+    "正式复核 Markdown 报告须单列「客户接受未验证」。逐字写入以下标识行，另行解释未验证范围。禁止将这些项列为实证通过或补造证据。",
+    ...exceptions.map(row => `- 客户接受未验证 | ${row.rowId} | ${row.decisionKey} | ${row.requirementId}`),
+    JSON.stringify(audit.acceptedMissingEvidence),
+    "submit_report 的 evidence 中逐条加入以下 JSON 对象（每个对象一条）。对同编号的其它签发行继续逐项实审，提交实际 evidenceIds 及相应的 rowId。",
+    ...exceptions.map(row => JSON.stringify(row)),
+    "实际证据的签发行与证据索引（未确认其真实性时不得完成审计）",
+    JSON.stringify(audit.verifiedEvidenceRows ?? []),
+  ].join("\n");
 }
 
 export async function refreshDesktopPreparationBlock(durable: DesktopDurableWorkflow, view: DurableProjection, _deps: SessionManagerDeps): Promise<DurableProjection> {

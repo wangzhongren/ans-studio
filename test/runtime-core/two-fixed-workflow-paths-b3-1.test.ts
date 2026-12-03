@@ -115,6 +115,9 @@ test("B25 fixed complete_team_plan：成功回执形状不符/身份不一致 �
     ["缺 basisId", { ...base, basisId: "" }],
     ["workflowId 不一致", { ...base, workflowId: "wf-other" }],
     ["flowId 不一致", { ...base, flowId: "other" }],
+    ["plan 路径不一致", { ...base, plan: { ...base.plan, path: "docs/scheduling/other-team-v1.md" } }],
+    ["plan 版本不一致", { ...base, plan: { ...base.plan, version: 2 } }],
+    ["plan 声明 sha256 不一致", { ...base, plan: { ...base.plan, sha256: D2 } }],
     ["plan sha256 非法", { ...base, plan: { ...base.plan, sha256: "x" } }],
     ["documents 非数组", { ...base, documents: "nope" }],
     ["stageCompleted 非布尔", { ...base, stageCompleted: "yes" }],
@@ -134,7 +137,7 @@ test("B25 fixed complete_team_plan：成功回执形状不符/身份不一致 �
 const serviceSuccess: Extract<CompleteTeamPlanFixedResult, { ok: true }> = {
   ok: true, operationId: "op-plan-1", flowId: "snake", workflowId: WF,
   basisId: "bas-0123456789abcdef01234567",
-  plan: { path: "docs/scheduling/snake-team-v1.md", version: 3, sha256: D },
+  plan: { ...fixedPlanArgs.plan },
   git: { state: "initialized", branch: `ans/${WF}`, headOid: { objectFormat: "sha1", hex: "c".repeat(40) },
     mainUnborn: false, gitignoreSha256: D2, gitignoreChanged: true, gitignoreCommitted: true, branchReused: false,
     identityDefaultsApplied: true },
@@ -142,6 +145,38 @@ const serviceSuccess: Extract<CompleteTeamPlanFixedResult, { ok: true }> = {
   replay: false,
   stageCompleted: true,
 };
+
+test("durable A9 省略 workflowId 时原样返回具体修正错误", async () => {
+  const failure: WorkflowServiceFailure = {
+    ok: false,
+    code: "baseline-team-plan-invalid",
+    message: 'builder 写集超出批准范围 "bin/"，获批写域为 "bin/mm2hhmm.js"。',
+  };
+  const result = await run({ roleId: "convener", durableFixedWorkflow: true, completeTeamPlan: async input => {
+    assert.deepEqual(input, legacyPlanArgs);
+    return failure as unknown as DirectActionReceipt;
+  } }, COMPLETE_TEAM_PLAN_TOOL_NAME, structuredClone(legacyPlanArgs));
+  assert.equal(result.ok, false);
+  assert.deepEqual(JSON.parse(result.message.slice(COMPLETE_TEAM_PLAN_TOOL_NAME.length + 2)), failure);
+});
+
+test("durable A9 省略 workflowId 和 sha256 时接受宿主已绑定的正式回执", async () => {
+  const args = { ...legacyPlanArgs, plan: { path: plan.path, version: plan.version } };
+  const options = (receipt: unknown): GovernedToolsOptions => ({ roleId: "convener", durableFixedWorkflow: true,
+    completeTeamPlan: async input => {
+      assert.deepEqual(input, args);
+      return receipt as DirectActionReceipt;
+    } });
+  const result = await run(options(serviceSuccess), COMPLETE_TEAM_PLAN_TOOL_NAME, structuredClone(args));
+  assert.equal(result.ok, true, result.message);
+  assert.deepEqual(JSON.parse(result.message.slice(COMPLETE_TEAM_PLAN_TOOL_NAME.length + 2)), serviceSuccess);
+
+  for (const receipt of [appliedReceipt, { ...serviceSuccess, workflowId: undefined }, { ...serviceSuccess, workflowId: "wf-\u0001bad" }]) {
+    const rejected = await run(options(receipt), COMPLETE_TEAM_PLAN_TOOL_NAME, structuredClone(args));
+    assert.equal(rejected.ok, false);
+    assert.match(rejected.message, /结果未知或回执不完整/);
+  }
+});
 
 test("B29 配套：fixed 服务成功回执（CompleteTeamPlanFixedResult，含可选 git）被工具层识别 ok:true 并逐字透出", async () => {
   const result = await run({ roleId: "convener", completeTeamPlan: async () => serviceSuccess as unknown as DirectActionReceipt },

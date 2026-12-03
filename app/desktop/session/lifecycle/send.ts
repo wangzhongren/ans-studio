@@ -17,7 +17,7 @@ import { BLOCKED_SCOPE_REPLY_MODEL_PREFIX, durableHash, recordWorkflowNotice } f
 import { a11ResumeKey, evidenceFormalRecoveryForDelivery, a11RetestReviewWakeKey, blockedScopeReplyDeliveryCurrent, documentRevisionCorrectionForDelivery, workflowTaskBindingMatches } from "../../durable-workflow-a.ts";
 import { preflightDesktopA11RetestDelivery, verifyDesktopA11Isolation } from "../../durable-blocked-routing.ts";
 import { desktopQueuedAcceptanceIsCurrent } from "../../durable-acceptance-workspace.ts";
-import { DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX, DURABLE_EVIDENCE_AUDIT_EXECUTOR, DURABLE_GRAPH_EXECUTOR, EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX, EVIDENCE_HANDBACK_MODEL_PREFIX, evidenceHandbackModelKey } from "../../../../src/model/durable-workflow.ts";
+import { DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX, DURABLE_EVIDENCE_AUDIT_EXECUTOR, DURABLE_EXECUTION_CONTRACT_EXECUTOR, DURABLE_GRAPH_EXECUTOR, EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX, EVIDENCE_HANDBACK_MODEL_PREFIX, evidenceHandbackModelKey } from "../../../../src/model/durable-workflow.ts";
 import type { WriteGate, RuntimeAdapter, ShellGate, OperatorChannelFn, CustomerInputFn, CustomerInputRequest, CustomerInputMetadata, CustomerInputOutcome, PromptTurnStartedMetadata, ShellJudgeFn, GovernanceJudgeFn, ViewImageFn, ContractCheckFn, ContractCheckInput, EvidenceCheckFn, EvidenceCheckInput, CriteriaRef, GovernanceCardKind, ShellEscalationPresentFn, ShellEscalationCardRequest, ProjectStateFn, ProjectNoteFn, RequestVersionDecisionFn, VersionDecisionEvent, SubmitVersionChangeFn, SubmitVersionChangeInput, SubmitVersionChangeResult, SubmitRefactorFn, SubmitRefactorInput, SubmitRefactorResult, RequestStableWriteFn, RequestStableWriteInput, RequestStableWriteResult, WorkflowDocumentRef, WorkflowStage } from "../../../../src/model/runtime.ts";
 import type { DispatchTaskPayload, DispatchReceipt, DispatchTaskFn, PromptOptions, TaskStateEvent, RoleActivityLogPayload, RoleActivityLogFn, TerminateRoleRunFn, RedispatchTaskFn, WorkflowEvent, WorkflowArtifactRef, BasisEvent } from "../../../../src/model/runtime.ts";
 import type {
@@ -343,6 +343,8 @@ export class LifecycleSend {
         throw new Error("workflow-owner-conflict: This turn is outside the active durable workflow.");
       }
       const store = await durable.store();
+      const graph = sent.ref.executor === DURABLE_GRAPH_EXECUTOR || sent.ref.executor === DURABLE_EVIDENCE_AUDIT_EXECUTOR
+        || sent.ref.executor === DURABLE_EXECUTION_CONTRACT_EXECUTOR;
       const view = store.lookup(sent.ref);
       const disposition = view?.a11Disposition;
       const retest = disposition?.retest && sent.intent.task?.taskId === disposition.childTask.taskId ? disposition : undefined;
@@ -443,7 +445,7 @@ export class LifecycleSend {
           const failed = await store.failA11Retest(sent.ref, retest.key, claim.message, retestCurrent);
           if (failed.ok) durable.activate();
         }
-        if ((sent.ref.executor === DURABLE_GRAPH_EXECUTOR || sent.ref.executor === DURABLE_EVIDENCE_AUDIT_EXECUTOR) && (claim.code === "effect-attempt-retired"
+        if (graph && (claim.code === "effect-attempt-retired"
           || sent.intent.task?.stage === "A12b" && ["acceptance-preparation-dispatch-held", "acceptance-preparation-generation-stale", "evidence-audit-dispatch-held", "evidence-audit-generation-stale", "evidence-audit-execution-retired", "evidence-audit-legacy-blocked"].includes(claim.code))) {
           origin.assignmentRejectionCode = "effect-attempt-retired";
           if (claim.code !== "effect-attempt-retired") durable.activate();
@@ -503,7 +505,6 @@ export class LifecycleSend {
         await store.settleEffect(sent.ref, { key: effectKey, token, outcome: "not-started", evidence: "session changes before model send" });
         throw new Error("workflow-send-session-changed: The intended session is no longer current.");
       }
-      const graph = sent.ref.executor === DURABLE_GRAPH_EXECUTOR || sent.ref.executor === DURABLE_EVIDENCE_AUDIT_EXECUTOR;
       const stage = sent.intent.task?.stage;
       const directProduct = !scopeReply && graph && (stage === "A1" || stage === "A2")
         && sent.intent.task?.roleId === "product" && sent.intent.task.parentTaskId === sent.ref.instanceId;

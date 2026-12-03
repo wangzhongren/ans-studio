@@ -19,7 +19,8 @@
 //
 // 本文件是纯模块：只 import Model 类型；无 I/O、账本、会话、时钟、随机数、可变状态。
 
-import type { BuiltInRoleId, RolePolicyReason, RoleToolId, RoleToolName } from "../../model/role.ts";
+import type { BuiltInRoleId, GovernanceRoleProfile, RolePolicyReason, RoleToolId, RoleToolName } from "../../model/role.ts";
+import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE, isRetiredGovernanceRoleId } from "../../model/role.ts";
 
 /** 角色专属工具的一条装配项（契约 §3.1 表的一行）。 */
 export interface RoleToolCatalogEntry {
@@ -67,7 +68,15 @@ export const ROLE_TOOL_CATALOG: readonly RoleToolCatalogEntry[] = Object.freeze(
   catalogEntry("requestStableWrite", "request_stable_write", ["convener"]),
   catalogEntry("decidePendingRequest", "decide_pending_request", ["chief"], true),
   catalogEntry("requestWorkflowStart", "request_workflow_start", ["chief"]),
+  catalogEntry("submitExecutionContract", "submit_execution_contract", ["chief"]),
 ]);
+
+// The execution contract owns planning authority. The application owns activation and the Git baseline.
+const CONTRACT_ROLE_TOOLS: Readonly<Partial<Record<BuiltInRoleId, readonly RoleToolId[]>>> = Object.freeze({
+  chief: ["roleActivityLog", "projectNote", "decidePendingRequest", "requestWorkflowStart", "submitExecutionContract"],
+  convener: ["requestRequirementChange", "closeCreatedTask"],
+  verifier: [],
+});
 
 /** 按 id 查装配项；未知 id 返回 `undefined`（调用方必须 fail-closed，不得兜底）。 */
 export function roleToolCatalogEntryOf(id: string): RoleToolCatalogEntry | undefined {
@@ -117,7 +126,15 @@ const ROLE_TOOL_VALIDATION_MESSAGE_KEYS = Object.freeze({
 export function validateRoleToolDeclaration(
   roleId: string,
   declaredToolIds: readonly string[],
+  profile?: GovernanceRoleProfile,
 ): RoleToolDeclarationValidation {
+  if (profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE && isRetiredGovernanceRoleId(roleId)) {
+    return { allow: false, tools: [], reasons: [{
+      code: ROLE_TOOL_VALIDATION_CODES.notAllowed,
+      messageKey: ROLE_TOOL_VALIDATION_MESSAGE_KEYS.notAllowed,
+      details: { roleId },
+    }] };
+  }
   const bindings: RoleToolBinding[] = [];
   const reasons: RolePolicyReason[] = [];
   const seen = new Set<string>();
@@ -131,7 +148,11 @@ export function validateRoleToolDeclaration(
       });
       continue;
     }
-    if (!entry.allowedRoleIds.some((allowed) => allowed === roleId)) {
+    const available = profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE
+      ? CONTRACT_ROLE_TOOLS[roleId as BuiltInRoleId]?.includes(entry.id) === true
+      : entry.id !== "submitExecutionContract";
+    const allowed = available && entry.allowedRoleIds.some((id) => id === roleId);
+    if (!allowed) {
       reasons.push({
         code: ROLE_TOOL_VALIDATION_CODES.notAllowed,
         messageKey: ROLE_TOOL_VALIDATION_MESSAGE_KEYS.notAllowed,

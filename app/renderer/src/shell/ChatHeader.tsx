@@ -9,6 +9,7 @@
  */
 
 import { useEffect, type MouseEvent } from "react";
+import { ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { findRole, roleDisplayName } from "@/chat/role-view";
 import { useChatStore } from "@/chat/chat-store";
@@ -17,9 +18,7 @@ import {
   backgroundRunningCount,
   loadBackgroundTasks,
 } from "@/chat/background-tasks";
-import { versionChangeEntryView } from "@/chat/version-change-view";
-import { trunkUpgradeEntryView } from "@/chat/trunk-view";
-import { getDesktopBridge } from "@/lib/platform";
+import { getDesktopBridge, type DirectDeliveryView } from "@/lib/platform";
 import {
   badgeText,
   pendingCountFor,
@@ -43,7 +42,6 @@ import {
 import { useSettingsStore } from "@/stores/settings-store";
 import { useBackgroundTasksStore } from "@/stores/background-tasks-store";
 import { useUiStore } from "@/stores/ui-store";
-import { useVersionChangeStore } from "@/stores/version-change-store";
 import { useConfirmStore } from "@/stores/confirm-store";
 import { judgeToggleView, JUDGE_GROUP_DECISION } from "@/chat/judge";
 import { EngineSelect } from "@/shell/EngineSelect";
@@ -51,9 +49,41 @@ import { useLocaleState, useT } from "@/i18n";
 import "@/shell/phase4b.css";
 export interface ChatHeaderProps {
   onOpenDrawer: () => void;
+  activeWorkers: ActiveWorkers;
 }
 
-export function ChatHeader({ onOpenDrawer }: ChatHeaderProps) {
+type ActiveWorkers = NonNullable<DirectDeliveryView["activeWorkers"]>;
+
+function DirectWorkerStatus({ workers, expanded, openTasks }: {
+  workers: ActiveWorkers;
+  expanded: boolean;
+  openTasks: (event: MouseEvent<HTMLButtonElement>) => void;
+}) {
+  const t = useT();
+  const locale = useLocaleState((state) => state.locale);
+  const names = [...new Set(workers.map(({ role }) => role))];
+  return (
+    <div className="direct-worker-status-region" role="status" aria-live="polite">
+      {workers.length > 0 ? (
+        <button id="direct-worker-status" className="direct-worker-status" type="button"
+          title={t("ui.taskCenter.title")} aria-haspopup="dialog" aria-expanded={expanded} onClick={openTasks}>
+          <span className="direct-worker-status-copy">
+            <span className="direct-worker-status-count">
+              <span className="role-status-dot" aria-hidden="true" />
+              {t("ui.directDelivery.activeWorkers", { count: workers.length })}
+            </span>
+            <span className="direct-worker-status-names">
+              {locale === "zh-CN" ? names.join("、") : new Intl.ListFormat(locale, { style: "short", type: "unit" }).format(names)}
+            </span>
+          </span>
+          <ChevronRight className="direct-worker-status-arrow" size={14} aria-hidden="true" />
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+export function ChatHeader({ activeWorkers, onOpenDrawer }: ChatHeaderProps) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const runtime = useUiStore((s) => s.runtime);
@@ -73,6 +103,9 @@ export function ChatHeader({ onOpenDrawer }: ChatHeaderProps) {
   const decisionView = judgeToggleView(JUDGE_GROUP_DECISION,
     decision.available && decision.revision !== null, decision.enabled, decision.busy,
     { singleDisabled: governanceModel === "single" }, locale);
+  const decisionTitle = decisionView.available && !decisionView.singleDisabled
+    ? t(decisionView.checked ? "ui.directDelivery.decisionOnTitle" : "ui.directDelivery.decisionOffTitle")
+    : decisionView.title;
   const decisionNotice = Object.values(pendingOperator).find((payload) => {
     const request = payload.request;
     return request && typeof request === "object" && "cardKind" in request
@@ -120,13 +153,17 @@ export function ChatHeader({ onOpenDrawer }: ChatHeaderProps) {
 
   const role = findRole(roles, selectedRoleId);
   const roleName = roleDisplayName(role, locale);
+  const selectedPane = selectedRoleId ? paneMeta[selectedRoleId] : undefined;
+  const selectedMeta = selectedRoleId ? roleMeta[selectedRoleId] : undefined;
   const contextText =
-    (selectedRoleId ? paneMeta[selectedRoleId]?.contextText : "") ||
-    (selectedRoleId ? roleMeta[selectedRoleId]?.contextText : "") ||
+    selectedPane?.contextText ||
+    selectedMeta?.contextText ||
     t("ui.chatHeader.noSession");
   // 恢复失败原因如实放在 title（旧 renderer 同义）：文案里不把失败说成「已从本地恢复」。
-  const contextWarning =
-    selectedRoleId ? roleMeta[selectedRoleId]?.contextWarning || "" : "";
+  const contextWarning = selectedMeta?.contextWarning || "";
+  const quietContext = selectedPane && !selectedPane.error && !selectedPane.loading && !contextWarning
+    && (!selectedMeta?.hadSession || (selectedMeta.contextSourceUnreported && contextText === selectedMeta.contextText));
+  const showContext = !(typeof getDesktopBridge()?.directDeliveryStart === "function" && quietContext);
   const contextWarningMatch = /恢复失败：(.+)）$/.exec(contextText);
   // P2：网络状态行（人话；在线常态隐藏；恢复行 8s 后收起——由 store 计时清理）。
   const networkStatus = networkStatusView(network, locale);
@@ -159,48 +196,14 @@ export function ChatHeader({ onOpenDrawer }: ChatHeaderProps) {
         ? workAriaParts.join(" · ")
         : t("ui.chatHeader.tabWork") + " · " + workAriaParts.join(" · ");
 
-  // 2026-11-04 trunk-amendment-model U1：客户侧不再有「重构」/`#run-change`；会话头只留
-  // 「版本变更」与收窄的「主干升级」（仅紧急/恢复）。可用性只读 D1 单一状态源 `trunk:state`；
-  // 桥缺省/快照错误 ⇒ 禁用并给原因（不本地推导、不轮询）。
-  const bridge = getDesktopBridge();
-  const trunkState = useVersionChangeStore((s) => s.trunkState);
-  const trunkStateError = useVersionChangeStore((s) => s.trunkStateError);
-  const pendingVcaCount = trunkState?.pendingVersionChanges.count ?? 0;
-  const versionChangeView = versionChangeEntryView(
-    {
-      bridgeAvailable:
-        typeof bridge?.listVersionChanges === "function" &&
-        typeof bridge?.onTrunkState === "function",
-      snapshot: trunkState,
-      snapshotError: trunkStateError,
-    },
-    locale,
-  );
-  const trunkUpgradeView = trunkUpgradeEntryView(
-    {
-      bridgeAvailable: typeof bridge?.requestTrunkUpgrade === "function",
-      snapshot: trunkState,
-      snapshotError: trunkStateError,
-    },
-    locale,
-  );
-  /** 打开「主干与版本变更」抽屉并切到指定分段；已在该抽屉时只切分段（不误关）。 */
-  const openTrunkPanel = (
-    segment: "version-change" | "trunk",
-    event: MouseEvent<HTMLButtonElement>,
-    focusUpgrade = false,
-  ) => {
-    setDrawerInvoker(event.currentTarget);
-    if (focusUpgrade) useVersionChangeStore.getState().requestUpgradeFocus();
-    else useVersionChangeStore.getState().setSegment(segment);
-    const current = useDrawerStore.getState();
-    if (useUiStore.getState().drawerOpen && current.tab === "trunk-version") return;
-    useDrawerStore.getState().openTab("trunk-version");
-  };
-
   const openWork = (event: MouseEvent<HTMLButtonElement>) => {
     setDrawerInvoker(event.currentTarget);
     useDrawerStore.getState().openTab("work");
+  };
+
+  const openTasks = (event: MouseEvent<HTMLButtonElement>) => {
+    setDrawerInvoker(event.currentTarget);
+    useDrawerStore.getState().openTab("tasks");
   };
 
   const toggleCard = (event: MouseEvent<HTMLButtonElement>) => {
@@ -232,7 +235,7 @@ export function ChatHeader({ onOpenDrawer }: ChatHeaderProps) {
                 {role ? "" : t("ui.chatHeader.selectRoleHint")}
               </span>
             </div>
-            <span
+            {showContext ? <span
               id="context-state"
               className="context-state"
               role="status"
@@ -240,7 +243,7 @@ export function ChatHeader({ onOpenDrawer }: ChatHeaderProps) {
               title={contextWarning || (contextWarningMatch ? contextWarningMatch[1] : undefined)}
             >
               {contextText}
-            </span>
+            </span> : null}
             <NetworkStatusLine view={networkStatus} />
           </div>
 
@@ -248,7 +251,7 @@ export function ChatHeader({ onOpenDrawer }: ChatHeaderProps) {
             {selectedRoleId === "chief" ? (
               <div className="header-decision" data-revision={decision.revision ?? undefined}>
                 <label className={"header-decision-toggle" + (decisionView.checked ? " is-on" : "")}
-                  data-trust="decision" title={decisionView.title}>
+                  data-trust="decision" title={decisionTitle}>
                   <input type="checkbox" id="judge-decision-toggle"
                     checked={decisionView.checked} disabled={decisionView.disabled}
                     aria-label={t("ui.judge.decisionOff")} aria-describedby="judge-decision-status"
@@ -296,35 +299,6 @@ export function ChatHeader({ onOpenDrawer }: ChatHeaderProps) {
               ) : null}
             </Button>
             <Button
-              id="version-change"
-              variant="ghost"
-              size="sm"
-              disabled={!versionChangeView.enabled || !projectRoot}
-              title={versionChangeView.title}
-              aria-label={versionChangeView.title}
-              aria-disabled={!versionChangeView.enabled || !projectRoot}
-              onClick={(event) => openTrunkPanel("version-change", event)}
-            >
-              {versionChangeView.label}
-              {pendingVcaCount > 0 ? (
-                <span className="tab-badge" aria-hidden="true">
-                  {badgeText(pendingVcaCount)}
-                </span>
-              ) : null}
-            </Button>
-            <Button
-              id="trunk-upgrade"
-              variant="ghost"
-              size="sm"
-              disabled={!trunkUpgradeView.enabled || !projectRoot}
-              title={trunkUpgradeView.title}
-              aria-label={trunkUpgradeView.title}
-              aria-disabled={!trunkUpgradeView.enabled || !projectRoot}
-              onClick={(event) => openTrunkPanel("trunk", event, true)}
-            >
-              {trunkUpgradeView.label}
-            </Button>
-            <Button
               id="tab-decisions"
               variant="ghost"
               size="sm"
@@ -349,7 +323,7 @@ export function ChatHeader({ onOpenDrawer }: ChatHeaderProps) {
               aria-haspopup="dialog"
               aria-expanded={drawerOpen && drawerTab === "tasks"}
               aria-label={t("ui.taskCenter.title")}
-              onClick={() => useDrawerStore.getState().openTab("tasks")}
+              onClick={openTasks}
             >
               {t("ui.taskCenter.panelEntry")}
             </Button>
@@ -371,6 +345,8 @@ export function ChatHeader({ onOpenDrawer }: ChatHeaderProps) {
               ) : null}
             </Button>
           </div>
+          {projectRoot && role?.builtIn === true && selectedRoleId === "convener" ? <DirectWorkerStatus workers={activeWorkers}
+            expanded={drawerOpen && drawerTab === "tasks"} openTasks={openTasks} /> : null}
         </div>
       </header>
 

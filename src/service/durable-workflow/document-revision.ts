@@ -17,6 +17,7 @@ import { decisionProvenanceMatches, engineExecutionId, equal, evidenceAuditConfi
 
 const MaxDocumentBytes = 128 * 1024;
 const maxRevisionsPerInstance = 16;
+export const documentRevisionLimitReached = (value: StoredInstance) => (value.graph?.documentRevisions?.length ?? 0) >= maxRevisionsPerInstance;
 type Source = DurableCapabilityEvent['source'];
 type RevisionUpdate = NonNullable<StoredDocumentRevision['updates']>[number];
 type Submission = { revisionId: string; content: string; source: Source };
@@ -47,7 +48,7 @@ export function documentRevisionOwner(path: string, flow: string, assignedRoles:
 
 export function documentRevisionEnabled(value: StoredInstance): boolean {
   const step = value.definition.steps[value.stepId];
-  return value.definition.schema === 2 && workflowOwnsDispatch(value) && !!step && 'action' in step
+  return value.definition.schema === 2 && !value.definition.executionContract && workflowOwnsDispatch(value) && !!step && 'action' in step
     && step.action === 'operations-implementation' && 'documentRevision' in step && step.documentRevision === true;
 }
 
@@ -868,7 +869,7 @@ export class DocumentRevisionService {
           return fail('document-revision-busy', '另一项实际派发或修订已受理。');
         }
         const items = current.value.graph!.documentRevisions ??= [];
-        if (items.length >= maxRevisionsPerInstance) return fail('document-revision-limit', '工作流修订次数已达到限制。');
+        if (documentRevisionLimitReached(current.value)) return fail('document-revision-limit', '工作流修订次数已达到限制。');
         if (bytes) this.ledger.saveEvidence(ref.instanceId, original.sha256, bytes);
         items.push(candidate);
         return this.#record(current.value, candidate);

@@ -9,7 +9,7 @@ import { isCompleteSnapshot, isActiveRoleEvidence, isFrozenRoleEvidence, type Co
   type ActiveRoleEvidence, type FrozenRoleEvidence, type TrunkManifest } from "../../model/trunk.ts";
 import type { RoleDocumentCheck } from "../../model/boundary.ts";
 import type { Acceptance, BoundaryEntry, BoundarySection1, PinEntry, Root } from "../../model/boundary.ts";
-import type { ProjectConfig } from "../../model/role.ts";
+import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE, isRetiredGovernanceRoleId, type ProjectConfig } from "../../model/role.ts";
 import { parseBoundarySection1 } from "./boundary-parse.ts";
 import { parseBoundaryYamlDoc } from "./boundary-yaml.ts";
 import { joinRoot, readTextFile, sha256File } from "./io.ts";
@@ -23,7 +23,7 @@ import { buildGovernanceSeedBoundaryForGate } from "./governance-seed.ts";
 // trio 四人的 Card/Section 1 来自内置注册表，不再是 su 的单一治理边界文档。注册表是
 // **纯数据 + 纯查询**，不反向读取本文件的顶层绑定（仅以 live binding 再导出 `LEGACY_*`），
 // 故不构成初始化顺序风险。
-import { governanceRoleOf, trioGovernanceSource, ROLE_CARD_REQUIRED_SECTIONS } from "./governance-roles.ts";
+import { executionContractRoleBlock, governanceRoleOf, trioGovernanceSource, ROLE_CARD_REQUIRED_SECTIONS } from "./governance-roles.ts";
 
 export interface SnapshotRolePaths {
   roleId: string;
@@ -105,7 +105,7 @@ export function parseSnapshotRoleDocuments(snapshot: CompleteSnapshot, role: Sna
     cardSha256: hash(role.cardPath), boundaryMdSha256: hash(role.boundaryMdPath), boundaryYamlSha256: hash(role.boundaryYamlPath), ok: true } };
 }
 function isBuiltInReserved(roleId: string): boolean {
-  return roleId === "su" || governanceRoleOf(roleId) !== undefined;
+  return isRetiredGovernanceRoleId(roleId) || governanceRoleOf(roleId.toLowerCase()) !== undefined;
 }
 
 /** Pipeline supplies authoritative module scope; this function has no I/O or state writes. */
@@ -725,7 +725,11 @@ export async function resolveBoundarySection(
   const skillRootAbs = project.skillRoot;
   const gov = project.governanceBoundary;
   const loc = project.roles ? project.roles[roleId] : undefined;
-  const model = project.governanceModel ?? "single";
+  const profile = project.governanceRoleProfile;
+  const blocked = executionContractRoleBlock(roleId, profile);
+  if (blocked) return unaccepted(trioGovernanceSource(roleId), blocked);
+  const contract = profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE;
+  const model = contract ? "trio" : project.governanceModel ?? "single";
 
   if (model === "trio") {
     // su 迁移后归档：隐藏、不可开启、历史只读（评审 §十三 客户拍板）。即便项目 roles 里
@@ -736,7 +740,7 @@ export async function resolveBoundarySection(
         "su 已归档（当前为三权治理模型），不可写入/开启",
       );
     }
-    const spec = governanceRoleOf(roleId);
+    const spec = governanceRoleOf(roleId, profile);
     if (spec !== undefined) {
       const boundarySource = trioGovernanceSource(spec.id);
       // 注册表条目是本角色的 Section 1；项目只提供「接受证据」，不提供条目。
@@ -764,7 +768,8 @@ export async function resolveBoundarySection(
       }
       return { entries, boundarySource, acceptance: { accepted: false, source: "" } };
     }
-    // trio 下的项目角色/未知角色：走下方既有 1–4 步（逐字不变）。
+    if (contract && !loc) return unaccepted(trioGovernanceSource(roleId), `角色 ${roleId} 未登记，不可写入`);
+    // trio 下的项目角色走下方既有 1–4 步。
   } else if (governanceRoleOf(roleId) !== undefined) {
     // single 模型下 trio 四角色不可用（结构性拒绝，不开放）。
     return unaccepted(

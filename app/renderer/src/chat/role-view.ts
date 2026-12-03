@@ -90,6 +90,7 @@ export function roleDisplayName(
   locale: Locale = DEFAULT_LOCALE,
 ): string {
   if (!role) return translate(locale, "ui.role.noneSelected");
+  if (role.builtIn === true && role.displayName?.trim()) return role.displayName;
   const gov = governanceView(role.governanceFunction, locale);
   return gov ? gov.name : role.roleId;
 }
@@ -99,6 +100,7 @@ export function roleSubtitle(
   locale: Locale = DEFAULT_LOCALE,
 ): string {
   if (!role) return "";
+  if (role.builtIn === true && role.displayName?.trim()) return translate(locale, "ui.role.builtinGovernance");
   const gov = governanceView(role.governanceFunction, locale);
   if (gov) return gov.power;
   if (role.builtIn) return translate(locale, "ui.role.builtinGovernance");

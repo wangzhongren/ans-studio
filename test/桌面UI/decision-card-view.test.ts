@@ -39,6 +39,40 @@ test("唯一推荐项进入 recommendedId，但不自动提交", () => {
   assert.equal(view.recommendedId, "b");
 });
 
+test("execution contract accepts only the fixed app-owned single decision or revision feedback", () => {
+  const request = {
+    kind: "choice", cardKind: "execution-contract", application: true, sourceRoleId: "application",
+    title: "Sign the execution contract", preview: "The approved source snapshot belongs to the application.",
+    options: [
+      { id: "approve-execution-contract", label: "Approve", recommended: true },
+      { id: "revise-execution-contract", label: "Return for revision" },
+      { id: "reject-execution-contract", label: "Reject" },
+    ],
+  };
+  const valid = decisionView({ ...payload, request });
+  assert.equal(valid.executionContract, true);
+  assert.equal(valid.freeReply, true);
+  assert.equal(valid.answerable, true);
+  assert.equal(valid.recommendedId, null);
+  assert.equal(valid.options.some((option) => option.recommended), false);
+  assert.deepEqual(valid.options.map(({ id }) => id), request.options.map(({ id }) => id));
+  assert.equal(valid.preview, request.preview);
+  for (const difference of [
+    { application: false },
+    { sourceRoleId: "chief" },
+    { multiple: true },
+    { kind: "confirm" },
+    { options: request.options.slice(0, 2) },
+    { options: [request.options[0], request.options[0], request.options[2]] },
+  ]) {
+    const rejected = decisionView({ ...payload, request: { ...request, ...difference } });
+    assert.equal(rejected.executionContract, false);
+    assert.equal(rejected.freeReply, false);
+    assert.equal(rejected.answerable, false);
+    assert.deepEqual(rejected.options, []);
+  }
+});
+
 test("a reply-enabled blocked scope card hides its transport option and remains answerable without shortcuts", () => {
   const reply = { id: "reply-text", label: "Reply transport", recommended: true };
   const shortcut = { id: "wait", label: "Wait" };

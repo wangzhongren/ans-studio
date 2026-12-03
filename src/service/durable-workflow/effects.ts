@@ -3,6 +3,8 @@ import type { DurableCapability, DurableEffectClaim, DurableEffectIntent, Durabl
 import { DOCUMENT_REVISION_CORRECTION_MODEL_PREFIX, EVIDENCE_FORMAL_RECOVERY_MODEL_PREFIX, EVIDENCE_HANDBACK_MODEL_PREFIX,
   evidenceHandbackModelKey } from '../../model/durable-workflow.ts';
 import { digest } from '../../provider/durable-workflow/public.ts';
+import { teamBaselineCorrectionKey } from '../../common/编排/workflow-preconditions.ts';
+import type { DurableTaskBinding } from '../../model/durable-workflow.ts';
 import type { DurableLedger, StoredEffect, StoredInstance } from '../../provider/durable-workflow/public.ts';
 import { approvalForRelease, storedFact } from './facts.ts';
 import { capabilities } from './capabilities.ts';
@@ -14,7 +16,9 @@ import { acceptancePreparationPermit, acceptanceWorkspaceProjection, allowAccept
 import { a11DispositionProjection, a11OperationsWakeModelKey, a11RecoveryClaimMatches, a11RecoveryEffectKey, a11ResumeModelKey,
   blockedRoutingEnabled, blockedRoutingProjection, blockedScopeReplyEffectCurrent, blockedScopeReplyModelPrefix } from './blocked-routing.ts';
 import { blockedScopeAuditBasisCurrent, evidenceAuditDeliveryPermit, evidenceAuditProjection, evidenceFormalRecoveryIntentMatches,
-  evidenceFormalRecoveryRecorded, evidenceHandbackFor, evidenceReverifiedOperationsWake, isEvidenceReverifiedOperationsWake } from './path-a.ts';
+  evidenceFormalRecoveryRecorded, evidenceHandbackFor, evidenceReverifiedOperationsWake, isEvidenceReverifiedOperationsWake,
+  customerMissingEvidenceCloseKey, executionContractBaselinePlan, executionContractProjection, executionContractRoleEffectKey, executionContractWorktreeKey,
+  implementationDispatchItems, implementationHead } from './path-a.ts';
 import { activeAction, engineExecutionId, equal, evidenceAuditConfiguration, fail, hashValid, liveEffect, oidValid, ok, safePath, sameTask, validKey, workflowOwnsDispatch } from './rules.ts';
 
 function allowedPath(allowed: readonly string[], path: string): boolean {
@@ -50,6 +54,57 @@ function currentGraphTask(instance: StoredInstance, task: DurablePendingTask): b
     task.capability === 'independent-standard' && task.baselineOid === instance.baseline?.oid
       && instance.graph?.proofs['standard-open'] === task.bindingKey ||
     ['product-prepare', 'planning-prepare', 'personnel-prepare'].includes(task.capability) && task.attempt === instance.attempt;
+}
+
+export function teamBaselineTurnCurrent(ledger: DurableLedger, instance: StoredInstance, task: DurableTaskBinding, originId: string): boolean {
+  if (instance.definition.schema !== 2 || instance.status !== 'waiting' || instance.engine !== 'healthy'
+    || activeAction(instance) !== 'team-baseline' || task.stage !== 'A9' || task.roleId !== 'convener' || !validKey(originId)) return false;
+  const id = instance.ref.instanceId;
+  const assignments = instance.graph?.tasks.filter(row => row.capability === 'team-baseline'
+    && row.stepId === instance.stepId && row.attempt === instance.attempt && row.flowId === instance.graph?.flowId) ?? [];
+  const assigned = assignments.length ? assignments.some(row => row.state === 'pending' && !row.report && !row.outcome && sameTask(row.task, task))
+    : ledger.facts(id).some(row => row.receipt.state === 'consumed' && row.fact.kind === 'capability-event'
+      && row.fact.stepId === instance.stepId && row.fact.attempt === instance.attempt && row.fact.event.flowId === instance.graph?.flowId
+      && row.fact.event.input.kind === 'stage-request' && row.fact.event.input.stage === 'A9'
+      && row.fact.event.source.originId === task.parentTaskId);
+  return assigned && ledger.effects(id).some(effect => effect.state === 'succeeded' && effect.intent.kind === 'model-send'
+    && effect.intent.stepId === instance.stepId && effect.intent.attempt === instance.attempt && (effect.executionId ?? id) === engineExecutionId(instance)
+    && sameTask(effect.intent.task, task) && effect.intent.expected?.roleId === task.roleId && effect.intent.expected.runtime === instance.metadata.runtime
+    && effect.result?.result?.turnId === originId);
+}
+
+function teamBaselinePermission(ledger: DurableLedger, instance: StoredInstance, intent: DurableEffectIntent): DurableResult<true> {
+  const id = instance.ref.instanceId;
+  const failClaim = () => fail('workflow-baseline-reconciliation-required', '团队计划重提须绑定当前运营、原未启动作用及同一获批仓库起点；请核对原操作。');
+  const { task, expected } = intent;
+  const flow = instance.graph?.flowId;
+  const version = Number(expected?.planVersion);
+  const planPath = expected?.planPath;
+  const planSha = expected?.planSha256;
+  if (!task || !flow || !expected || instance.baseline || intent.stepId !== instance.stepId || intent.attempt !== instance.attempt
+    || expected.workflowId !== id || expected.parentTaskId !== task.taskId || expected.branch !== 'ans/task/' + id
+    || typeof expected.originId !== 'string' || !teamBaselineTurnCurrent(ledger, instance, task, expected.originId)
+    || expected.baselineEntry !== String(instance.entry) || !Number.isSafeInteger(version) || version < 1 || expected.planVersion !== String(version)
+    || planPath !== `docs/scheduling/${flow}-team-v${version}.md` || typeof planSha !== 'string' || !hashValid(planSha)
+    || typeof expected.operationId !== 'string' || !validKey(expected.operationId) || (expected.repositoryBefore !== 'absent' && expected.repositoryBefore !== 'existing')
+    || (expected.repositoryBefore === 'absent' ? expected.mainBefore !== '' : typeof expected.mainBefore !== 'string'
+      || expected.mainBefore !== '' && !oidValid(expected.mainBefore))) return failClaim();
+  const baseKey = `git:baseline:${intent.stepId}:${intent.attempt}`;
+  const peers = ledger.effects(id).filter(row => row.intent.kind === 'baseline' && row.intent.stepId === intent.stepId && row.intent.attempt === intent.attempt);
+  if (!peers.length) return intent.key === baseKey && !expected.previousBaselineKey && !expected.previousBaselineToken ? ok(true) : failClaim();
+  if (peers.some(row => row.state !== 'not-started')) return failClaim();
+  const previous = peers.at(-1)!;
+  const old = previous.intent.expected;
+  if ((previous.executionId ?? id) !== engineExecutionId(instance) || !sameTask(previous.intent.task, task)
+    || previous.result?.outcome !== 'not-started' || !previous.result.evidence.trim() || previous.result.key !== previous.intent.key || previous.result.token !== previous.token
+    || !old || old.workflowId !== id || old.parentTaskId !== task.taskId || old.branch !== expected.branch
+    || old.baselineEntry !== undefined && old.baselineEntry !== expected.baselineEntry || old.planPath !== planPath || old.planVersion !== expected.planVersion
+    || typeof old.planSha256 !== 'string' || !hashValid(old.planSha256) || old.planSha256 === planSha || old.repositoryBefore !== expected.repositoryBefore
+    || old.mainBefore !== expected.mainBefore || typeof old.originId !== 'string' || !teamBaselineTurnCurrent(ledger, instance, task, old.originId)
+    || expected.previousBaselineKey !== previous.intent.key || expected.previousBaselineToken !== previous.token
+    || previous.intent.key !== baseKey && !previous.intent.key.startsWith(baseKey + ':correction:')
+    || intent.key !== teamBaselineCorrectionKey(previous.intent.key, previous.token, { path: planPath, sha256: planSha, version })) return failClaim();
+  return ok(true);
 }
 
 export function graphImplementationPaths(instance: StoredInstance, task?: DurablePendingTask): readonly string[] {
@@ -108,6 +163,45 @@ function graphPermission(ledger: DurableLedger, instance: StoredInstance, intent
   const workflowOwned = workflowOwnsDispatch(instance);
   const pending = task && graph.tasks.find(item => item.stepId === intent.stepId && item.attempt === intent.attempt &&
     sameTask(item.task, task) && currentGraphTask(instance, item));
+  if (pending?.contractWorktree && (!pending.bindingKey || ledger.fact(id, pending.bindingKey)?.receipt.state !== 'consumed'))
+    return fail('execution-contract-worktree-invalid', '隔离工单须先由持久工作流结算。');
+  if (intent.kind === 'execution-contract-worktree') {
+    const execution = active && action === 'operations-implementation' ? executionContractProjection(ledger, instance) : undefined;
+    const item = execution && implementationDispatchItems(ledger, instance).find(item => item.id === intent.expected?.workItemId);
+    return execution?.state === 'ready' && !!item && !!task && task.roleId === item.roleId && task.stage === 'A11'
+      && task.stageAttempt === instance.attempt && intent.key === executionContractWorktreeKey(task)
+      && intent.snapshotDigest === execution.review?.digest && equal(intent.expected?.paths, [...item.paths].sort())
+      && intent.expected?.contractSha256 === execution.review?.contractSha256 && intent.expected?.commonDir === instance.commonDir
+      ? ok(true) : fail('execution-contract-worktree-invalid', '隔离工作树须绑定当前已签工作项。');
+  }
+  if (intent.kind === 'execution-contract-integration') {
+    const execution = active && action === 'operations-implementation' ? executionContractProjection(ledger, instance) : undefined;
+    return execution?.state === 'ready' && pending?.roleId === 'convener' && !pending.workItemId && !pending.report && !pending.outcome
+      && intent.key.startsWith('git:execution-contract-integration:') && intent.snapshotDigest === execution.review?.digest
+      && intent.expected?.branch === instance.baseline?.branch && intent.expected?.baseOid === implementationHead(instance)
+      && intent.expected?.contractSha256 === execution.review?.contractSha256 && Array.isArray(intent.expected?.commits) && intent.expected.commits.length > 0
+      ? ok(true) : fail('execution-contract-integration-stale', '整合作用须绑定当期契约、原调度官与正式工作项回执。');
+  }
+  if (intent.key.startsWith('execution-contract-role:')) {
+    const execution = active && action === 'provision-execution-contract-roles' ? executionContractProjection(ledger, instance) : undefined;
+    const review = execution?.review;
+    const approvalKey = graph.proofs['execution-contract-approved'];
+    const role = review?.generated.roles.find(item => item.roleId === intent.expected?.roleId);
+    return instance.engine === 'healthy' && execution?.state === 'provisioning' && review && approvalKey && role && !task
+      && intent.kind === 'role-activation' && intent.key === executionContractRoleEffectKey(approvalKey, role.roleId)
+      && intent.requestId === review.requestId && intent.snapshotDigest === review.digest
+      && equal(intent.expected, { approvalKey, roleId: role.roleId, documents: role.documents.map(document => document.sha256) })
+      ? ok(true) : fail('execution-contract-provision-stale', '角色准备的作用须固定到当期已消费批准和准确模板。');
+  }
+  if (customerMissingEvidenceCloseKey(intent.key)) {
+    const audit = active && intent.kind === 'model-send' && pending?.state === 'pending' && !pending.report
+      ? evidenceAuditProjection(ledger, instance) : undefined;
+    const wake = audit?.missingEvidenceClose;
+    return audit && wake && audit.state === 'collecting' && !audit.missing.length && sameTask(pending?.task, wake.parentTask)
+      && 'model:' + wake.key === intent.key && intent.expected?.roleId === wake.parentTask.roleId && intent.expected.runtime === instance.metadata.runtime
+      && intent.expected.evidenceAuditParentGeneration === String(audit.basis.generation) ? ok(true)
+      : fail('effect-graph-context-mismatch', '取证收口须绑定当前本人决定、原正式回交和原运营任务。');
+  }
   if (isEvidenceReverifiedOperationsWake(intent.key)) {
     const wake = active && intent.kind === 'model-send' ? evidenceReverifiedOperationsWake(ledger, instance, pending) : undefined;
     return wake?.key === intent.key && intent.expected?.roleId === 'convener' && intent.expected.runtime === instance.metadata.runtime
@@ -209,6 +303,14 @@ function graphPermission(ledger: DurableLedger, instance: StoredInstance, intent
       ? ok(true) : fail('environment-recovery-effect-invalid', '安装作用缺少当前已派恢复子任务。');
   }
   if (intent.kind === 'baseline') {
+    if (action === 'establish-execution-contract-baseline') {
+      const permit = executionContractBaselinePlan(ledger, instance);
+      return permit && active && !task && !instance.baseline && intent.key === permit.key && intent.snapshotDigest === permit.approvalDigest
+        && intent.expected?.branch === permit.branch && intent.expected.contractSha256 === permit.contractSha256
+        && intent.expected.entry === String(permit.entry) ? ok(true)
+        : fail('execution-contract-baseline-stale', 'Git 基线须由宿主绑定同一已签契约和已读回的角色。');
+    }
+    if (action === 'team-baseline' && (workflowOwned || intent.expected?.baselineEntry !== undefined)) return teamBaselinePermission(ledger, instance, intent);
     const initialChange = active && action === 'prepare-existing-branch' && graph.existingRequest && graph.proofs.observed && !task;
     const teamPlan = active && action === 'team-baseline' && (parent || pending?.roleId === 'convener')
       && intent.expected?.parentTaskId === task?.taskId
@@ -253,6 +355,11 @@ function graphPermission(ledger: DurableLedger, instance: StoredInstance, intent
   }
   const code = graphImplementationPaths(instance, pending);
   const paths = intent.expected?.paths;
+  const worktree = pending?.contractWorktree;
+  const taskBranch = worktree?.branch ?? instance.baseline?.branch;
+  if (worktree && (intent.kind === 'task-commit' || intent.kind === 'task-write')
+    && (intent.expected?.worktreeRoot !== worktree.worktreeRoot || intent.expected?.indexPath !== worktree.indexPath))
+    return fail('execution-contract-worktree-invalid', '业务写入须触及本工单实际隔离工作树和独立索引。');
   if (Array.isArray(paths) && paths.length) {
     if (code.length && (intent.kind === 'task-commit' || intent.kind === 'task-write') && paths.every(path => graphPathAllowed(code, path))) {
       const stage = intent.kind === 'task-write' && intent.key.startsWith('git-add:');
@@ -262,7 +369,7 @@ function graphPermission(ledger: DurableLedger, instance: StoredInstance, intent
           return fail('workflow-implementation-already-committed', '本工单的唯一提交已执行或正在核对。提交后不能追加暂存。请引用应用自测回执并正式回交。');
         }
         if (stage && (pending.state !== 'pending' || intent.expected?.head !== pending.baseOid
-          || intent.expected?.branch !== instance.baseline?.branch)) {
+          || intent.expected?.branch !== taskBranch)) {
           return fail('workflow-implementation-stage-base', '暂存须绑定当前工单的真实任务分支和提交前序。');
         }
         if (intent.kind === 'task-commit' && taskEffects.some(effect => effect.intent.kind === 'task-write'
@@ -271,7 +378,7 @@ function graphPermission(ledger: DurableLedger, instance: StoredInstance, intent
         }
       }
       if (pending?.workItemId && intent.kind === 'task-commit' && (intent.expected?.head !== pending.baseOid
-        || intent.expected?.branch !== instance.baseline?.branch || ledger.effects(id).some(effect =>
+        || intent.expected?.branch !== taskBranch || ledger.effects(id).some(effect =>
           effect.intent.key !== intent.key && effect.intent.kind === 'task-commit' && sameTask(effect.intent.task, pending.task)
           && effect.state !== 'not-started'))) return fail('workflow-implementation-commit-base', '提交基于本工作项的唯一已核验前序。');
       return ok(true);
@@ -484,6 +591,8 @@ export function takeEffect(ledger: DurableLedger, instance: StoredInstance, inte
     }
     if ((existing.executionId ?? id) !== engineExecutionId(instance))
       return fail('effect-execution-retired', '原工作流执行的作用已退休。');
+    if (existing.intent.kind === 'baseline' && activeAction(instance) === 'team-baseline' && instance.definition.schema === 2)
+      return ok({ key: intent.key, token: existing.token, state: existing.state, execute: false, result: existing.result });
   }
   const permission = checkPermission(ledger, instance, intent);
   if (!permission.ok) return permission;
@@ -507,6 +616,10 @@ export function settleEffect(ledger: DurableLedger, instance: StoredInstance, ou
   if (effect.state === 'succeeded' || effect.state === 'not-started') {
     if (!equal(outcome, effect.result)) return fail('effect-outcome-conflict', '此前已确认该操作的结果。');
     return ok({ key: outcome.key, token: outcome.token, state: effect.state, execute: false, result: effect.result });
+  }
+  if (effect.state === 'unknown' && outcome.outcome === 'not-started' && effect.intent.kind === 'baseline'
+    && activeAction(instance) === 'team-baseline' && instance.definition.schema === 2) {
+    return fail('workflow-baseline-reconciliation-required', '原团队基线已记录为结果未知，须核对原操作。');
   }
   if (effect.intent.key.startsWith(blockedScopeReplyModelPrefix) && outcome.outcome === 'succeeded') {
     const turnId = outcome.result?.turnId;

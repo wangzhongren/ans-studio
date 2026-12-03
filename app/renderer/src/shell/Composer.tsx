@@ -1,11 +1,11 @@
 /**
  * 贴底输入区（Phase 3B）：发送/停止/附件（选图、粘贴、拖入、缩略图、移除）/双开关/一次性警告。
  *
- * - 发送：`sendSession(text, images, target, {clientMessageId})`；ok/queued/failure 如实呈现；
- *   未接受拒发恢复原文与附件，已接受轮次由真实 settled 报告结果。
+ * - 规划需求直接创建或补充交付工单。应用确认收录后才显示客户消息。
+ *   已启用的专用约束指令仍走原有的受治理入口。
  * - 停止本轮：`abortSession(target)` 三态如实一行（已请求/不支持/失败），不做乐观「已停止」。
  * - shell审批在输入区；业务决策唯一勾选移至chief会话顶部，状态仍来自主进程。
- * - 客户新任务/澄清仅能发给chief；其他角色保留历史阅读、停止与诊断。
+ * - 客户新任务/澄清仅能发给规划；其他角色保留历史阅读、停止与诊断。
  * - 附件：渲染侧只读 File API 字节并交主进程校验；不触碰 Node/fs。
  * - textarea 保持非受控（DOM value 是唯一文本源，兼容旧 e2e 直接写值）；按角色保存草稿与附件。
  */
@@ -14,9 +14,9 @@ import { useEffect, useRef, useState } from "react";
 import { ImagePlus, ScrollText, ShieldCheck, Square, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { getDesktopBridge } from "@/lib/platform";
+import { getDesktopBridge, type DirectDeliveryView } from "@/lib/platform";
 import { reportRendererDiagnostic } from "@/chat/diagnostics";
-import { getRowModel, useChatStore } from "@/chat/chat-store";
+import { useChatStore } from "@/chat/chat-store";
 import { DirectiveDialog } from "@/chat/directive-dialog";
 import { DirectivePanel } from "@/chat/directive-panel";
 import { findRole, roleDisplayName } from "@/chat/role-view";
@@ -30,6 +30,7 @@ import {
   judgeToggleView,
   judgeWarningLines,
   JUDGE_GROUP_APPROVAL,
+  JUDGE_GROUP_DECISION,
   type JudgeGroup,
 } from "@/chat/judge";
 import { useConfirmStore } from "@/stores/confirm-store";
@@ -51,6 +52,7 @@ interface Attachment {
 interface Draft {
   text: string;
   attachments: Attachment[];
+  deliveryRequest?: { id: string; text: string; attachmentIds: string };
 }
 
 /** 草稿键：runtime×role（内存；成功发送/显式移除/切项目才清）。 */
@@ -98,38 +100,15 @@ function releaseAttachments(list: Attachment[]): void {
 
 let attachSeq = 0;
 
-/**
- * 能力位未知窗口的兜底：主进程仍按指令拦截（`res.directive`）时，移除刚画的乐观用户气泡。
- * 只在 `directivesEnabled` 尚未确认的极窄竞态下发生；不适用于常规指令发送（已抑制）。
- */
-function removeOptimisticUserMessage(roleId: string, text: string): void {
-  const model = getRowModel(roleId);
-  if (!model) return;
-  for (let index = model.rows.length - 1; index >= 0; index -= 1) {
-    const row = model.rows[index]!;
-    if (row.kind !== "user") continue;
-    const data =
-      row.data && typeof row.data === "object"
-        ? (row.data as Record<string, unknown>)
-        : {};
-    if (data.text !== text) continue;
-    model.rows.splice(index, 1);
-    useChatStore.setState((state) => ({
-      paneVersions: {
-        ...state.paneVersions,
-        [roleId]: (state.paneVersions[roleId] || 0) + 1,
-      },
-    }));
-    return;
-  }
-}
-
 export function Composer() {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [status, setStatus] = useState("");
   const [halting, setHalting] = useState(false);
+  const [submittingDelivery, setSubmittingDelivery] = useState(false);
+  const [deliverySummary, setDeliverySummary] = useState("");
+  const deliveryInFlight = useRef(false);
   const composingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const attachmentsRef = useRef<Attachment[]>([]);
@@ -140,7 +119,6 @@ export function Composer() {
   const selectedRoleId = useUiStore((s) => s.selectedRoleId);
   const roles = useChatStore((s) => s.roles);
   const projectRoot = useChatStore((s) => s.projectRoot);
-  const sessionOpenRoleId = useChatStore((s) => s.sessionOpenRoleId);
   const roleBusy = useChatStore((s) => s.roleBusy);
   const appendLocalUser = useChatStore((s) => s.appendLocalUser);
   const appendSystemRow = useChatStore((s) => s.appendSystemRow);
@@ -162,11 +140,10 @@ export function Composer() {
   const runtimeLabel =
     RUNTIME_OPTIONS.find((option) => option.id === runtime)?.label || "Claude";
   const selectedRoleName = role ? roleDisplayName(role, locale) : t("ui.composer.currentRole");
-  const sessionOpen = !!selectedRoleId && sessionOpenRoleId === selectedRoleId;
   const busy = !!selectedRoleId && roleBusy[selectedRoleId] === true;
   const bridge = getDesktopBridge();
   const customerEntry = selectedRoleId === "chief";
-  const canSend = customerEntry && sessionOpen && !!projectRoot;
+  const canSend = customerEntry && !!projectRoot && !!bridge?.directDeliveryStart;
   const directivePanelTitle = directiveCapabilityAvailable
     ? t("ui.directive.panel.title")
     : t("ui.directive.error.capabilityUnavailable");
@@ -179,7 +156,10 @@ export function Composer() {
     null,
     locale,
   );
-  const warningLines = judgeWarningLines(warning.groups, locale);
+  const warningLines = judgeWarningLines(warning.groups.filter((group) => group !== JUDGE_GROUP_DECISION), locale);
+  if (warning.groups.includes(JUDGE_GROUP_DECISION)) {
+    warningLines.push({ text: t("ui.directDelivery.decisionOnTitle"), strong: true });
+  }
 
   attachmentsRef.current = attachments;
 
@@ -209,6 +189,7 @@ export function Composer() {
     setAttachments([]);
     if (textareaRef.current) textareaRef.current.value = "";
     setStatus("");
+    setDeliverySummary("");
   }, [projectRoot]);
 
   // 角色/引擎切换：保存上一视图（runtime×role）的原文与附件，恢复目标视图的草稿。
@@ -232,14 +213,22 @@ export function Composer() {
     // textarea 高度按新内容重算
     requestAnimationFrame(grow);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedRoleId, runtime]);
+  }, [projectRoot, selectedRoleId, runtime]);
 
-  const syncDraft = (key: string) => {
-    if (!key) return;
-    const draft = draftFor(key);
-    draft.text = textareaRef.current?.value || "";
-    draft.attachments = attachmentsRef.current;
-  };
+  useEffect(() => {
+    if (!projectRoot || !customerEntry || !bridge?.directDeliveryRead) return;
+    let cancelled = false;
+    void bridge.directDeliveryRead({ projectRoot }).then((result) => {
+      if (cancelled || !result.ok || !result.value || result.value.runtime !== runtime) return;
+      for (const input of result.value.inputs ?? []) appendLocalUser("chief", input.text, input.id);
+      setDeliverySummary(result.value.summary ?? "");
+    }).catch(() => {
+      // The task center owns delivery read errors. Leave the chat draft available.
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [appendLocalUser, bridge, customerEntry, projectRoot, runtime]);
 
   const applyAttachments = (next: Attachment[]) => {
     attachmentsRef.current = next;
@@ -259,247 +248,98 @@ export function Composer() {
 
   const send = async () => {
     const el = textareaRef.current;
-    const text = (el?.value || "").trim();
     const roleId = selectedRoleId;
-    // Also guard the handler: a disabled DOM control alone is not a send boundary.
-    if (roleId !== "chief" || useUiStore.getState().selectedRoleId !== "chief") return;
-    if (!el || !roleId) return;
-    if (!text) {
-      // 图片随消息发送，不单独发图（队列条目正文形状钉死非空正文）。
+    if (roleId !== "chief" || useUiStore.getState().selectedRoleId !== "chief" || !el || deliveryInFlight.current) return;
+    const rawDraft = el.value;
+    if (!rawDraft.trim()) {
       setStatus(t("ui.composer.emptyMessageHint"));
-      setHint(t("ui.composer.emptyMessageHint"));
       return;
     }
     if (!projectRoot) {
       setStatus(t("ui.sidebar.noProjectPeriod"));
       return;
     }
-    if (!bridge?.sendSession) {
-      setStatus(t("ui.composer.sendChannelUnavailable"));
-      return;
-    }
-    if (sessionOpenRoleId !== roleId) {
-      // 防御路径：正常流程点角色即已开会话；若未开，先补开再发。
-      await useChatStore.getState().selectRole(roleId);
-      if (
-        useUiStore.getState().selectedRoleId !== roleId ||
-        useChatStore.getState().sessionOpenRoleId !== roleId
-      ) {
-        return; // 补开失败/用户已切换：保留输入和附件，不追加假气泡
-      }
-    }
-    const rawDraft = el.value;
-    // 客户授权平面（C2）：共享解析器只用于回显抑制；能力位必须已由主进程 handshake/初始读确认，
-    // 未知能力位下不抑制（旧主进程/超时按普通发送）。不判 target、不解析正文。
-    let suppressUserBubble = false;
-    if (parseDirectiveMarker(rawDraft) !== undefined) {
-      await useDirectiveStore.getState().ensureInitialRead(projectRoot);
-      suppressUserBubble =
-        useDirectiveStore.getState().directivesEnabled === true;
-    }
-    const sent = attachmentsRef.current.slice();
-    const images = sent.map((attachment) => ({
-      type: "image",
-      data: attachment.dataBase64,
-      mimeType: attachment.mime,
-    }));
-    const target = { projectRoot, roleId, runtime };
-    const sendKey = draftKey(runtime, roleId);
-    const clientMessageId = uuid();
-    const displayText = images.length > 0
-      ? t("ui.composer.imageCount", { count: images.length }) + text
-      : text;
-    // 提交后即腾出输入框；未接受拒发时恢复原文与附件。
-    syncDraft(sendKey);
-    el.value = "";
-    draftFor(sendKey).text = "";
-    applyAttachments([]);
-    grow();
+
+    const key = draftKey(runtime, roleId);
+    const sameProject = () => useChatStore.getState().projectRoot === projectRoot;
+    const sameView = () => sameProject() && currentKeyRef.current === key &&
+      useUiStore.getState().runtime === runtime && useUiStore.getState().selectedRoleId === roleId;
+    deliveryInFlight.current = true;
+    setSubmittingDelivery(true);
     setStatus("");
     setHint("");
-    if (!suppressUserBubble) {
-      appendLocalUser(roleId, displayText, clientMessageId);
-    }
-    let res: Record<string, unknown> = {};
     try {
-      res = resultRecord(
-        await bridge.sendSession(text, images, target, { clientMessageId }),
-      );
-    } catch (error) {
-      res = { ok: false, transportException: true, error: String(error) };
-      reportRendererDiagnostic("renderer.event-error", {
-        errorType: "send",
-        errorMessage: String(error),
-      });
-    }
-    const directiveInfo = resultRecord(res.directive);
-    if (typeof directiveInfo.id === "string" && directiveInfo.id !== "") {
-      // 已落账：不画用户气泡、不标角色错误/失效会话、不追加“已记录”系统行（C1 负责回执）。
-      // 能力位未知窗口下曾画过乐观气泡 ⇒ 按 clientMessageId 的本地行移除（不伪造回执）。
-      if (!suppressUserBubble) {
-        removeOptimisticUserMessage(roleId, displayText);
-      }
-      releaseAttachments(sent);
-      setStatus("");
-      setHint("");
-      void useDirectiveStore.getState().refresh();
-      return;
-    }
-    if (res.directiveCancelled === true) {
-      // 取消/关窗：复用“未接受 ⇒ 恢复草稿”路径；本轮没有角色轮次，不标错误/不失效会话。
-      const reason =
-        typeof res.error === "string" && res.error !== ""
-          ? res.error
-          : t("ui.directive.error.cancelled");
-      const stillHere =
-        useUiStore.getState().selectedRoleId === roleId &&
-        useUiStore.getState().runtime === runtime &&
-        useChatStore.getState().projectRoot === projectRoot;
-      if (stillHere && el.value === "") {
-        el.value = rawDraft;
-        draftFor(sendKey).text = rawDraft;
-        applyAttachments(sent);
-        grow();
-      } else if (!stillHere) {
-        const draft = draftFor(sendKey);
-        if (draft.text === "") {
-          draft.text = rawDraft;
-          draft.attachments = sent;
-        }
-      }
-      setStatus(reason);
-      setHint(reason);
-      return;
-    }
-    if (
-      suppressUserBubble &&
-      (res.ok !== false || res.inputAccepted === true) &&
-      !useChatStore.getState().hasClientAck(clientMessageId)
-    ) {
-      // 主进程未按指令拦截（能力位竞态/旧主进程）⇒ 按普通消息补画气泡，继续既有结果处理。
-      appendLocalUser(roleId, displayText, clientMessageId);
-    }
-    if (res.ok === false && suppressUserBubble && res.inputAccepted !== true) {
-      // 指令提交失败：恢复原文/附件，如实显示 C1 错误；不画气泡、不标角色错误、不失效会话。
-      const reason =
-        typeof res.error === "string" && res.error !== ""
-          ? res.error
-          : t("ui.directive.error.writeFailed");
-      const stillHere =
-        useUiStore.getState().selectedRoleId === roleId &&
-        useUiStore.getState().runtime === runtime &&
-        useChatStore.getState().projectRoot === projectRoot;
-      if (stillHere && el.value === "") {
-        el.value = rawDraft;
-        draftFor(sendKey).text = rawDraft;
-        applyAttachments(sent);
-        grow();
-      } else if (!stillHere) {
-        const draft = draftFor(sendKey);
-        if (draft.text === "") {
-          draft.text = rawDraft;
-          draft.attachments = sent;
-        }
-      }
-      setStatus(reason);
-      setHint(reason);
-      return;
-    }
-    if (res.ok === false) {
-      const reason =
-        typeof res.error === "string" && res.error !== ""
-          ? res.error
-          : t("ui.composer.sendFailed");
-      const accepted = res.inputAccepted === true;
-      const outcome = typeof res.outcome === "string" ? res.outcome : "";
-      if (!accepted) {
-        // 未接受：恢复草稿（仅在本会话仍是同一角色/引擎、且用户没有输入新内容时）。
-        const stillHere =
-          useUiStore.getState().selectedRoleId === roleId &&
-          useUiStore.getState().runtime === runtime &&
-          useChatStore.getState().projectRoot === projectRoot;
-        if (stillHere && el.value === "") {
-          el.value = rawDraft;
-          draftFor(sendKey).text = rawDraft;
-          applyAttachments(sent);
-          grow();
-        } else if (!stillHere) {
-          // 迟到的旧引擎拒发：只把原文/附件放回该引擎视图的草稿（不触碰当前视图）。
-          const draft = draftFor(sendKey);
-          if (draft.text === "") {
-            draft.text = rawDraft;
-            draft.attachments = sent;
-          }
-        }
-        if (stillHere) {
-          setRoleError(roleId, true);
-          // 主进程明确报告会话仍当前（sessionCurrent:true）时保留句柄；缺省/显式 false 才失效。
-          if (res.sessionCurrent !== true) {
-            useChatStore.getState().invalidateSession(roleId);
-          }
-          appendSystemRow(
-            roleId,
-            "sys-call",
-            (res.transportException
-              ? t("ui.composer.sendExceptionPrefix")
-              : t("ui.composer.sendFailedPrefix")) + reason,
-          );
-          setStatus(t("ui.composer.sendFailedPrefix") + reason);
-          setHint(t("ui.composer.sendFailedPrefix") + reason);
-        }
+      // Explicit, enabled authorization directives keep their existing trusted entry.
+      const marked = parseDirectiveMarker(rawDraft) !== undefined;
+      if (marked) await useDirectiveStore.getState().ensureInitialRead(projectRoot);
+      if (!sameView() || el.value !== rawDraft) return;
+      const directive = marked && useDirectiveStore.getState().directivesEnabled === true;
+      if (directive ? !bridge?.sendSession : !bridge?.directDeliveryStart) {
+        setStatus(t("ui.composer.sendChannelUnavailable"));
         return;
       }
-      // 已接受：轮次事实由 settled 报告；这里只按返回快照如实更新错误标记/提示。
-      releaseAttachments(sent);
-      const sameView =
-        useUiStore.getState().selectedRoleId === roleId &&
-        useUiStore.getState().runtime === runtime &&
-        useChatStore.getState().projectRoot === projectRoot;
-      if (outcome === "completed" || outcome === "aborted") {
-        if (sameView) setRoleError(roleId, false);
-        setHint("");
-        return;
-      }
-      if (outcome === "failed" || outcome === "timed_out") {
-        if (sameView) setRoleError(roleId, true);
-        return;
-      }
-      if (typeof res.turnId === "string" && res.turnId) {
-        setHint(t("ui.composer.sendNotReturned"), {
-          kind: "send",
-          roleId,
-          runtime,
-          projectRoot,
-          clientMessageId,
-          turnId: res.turnId,
+
+      const draft = draftFor(key);
+      const sent = attachmentsRef.current.slice();
+      const attachmentIds = sent.map((attachment) => attachment.id).join(",");
+      const prior = draft.deliveryRequest;
+      const requestId = !directive && prior?.text === rawDraft && prior.attachmentIds === attachmentIds ? prior.id : uuid();
+      const images = sent.map((attachment) => ({
+        type: "image" as const,
+        data: attachment.dataBase64,
+        mimeType: attachment.mime,
+      }));
+      let delivery: DirectDeliveryView | undefined;
+      if (directive && bridge?.sendSession) {
+        const res = resultRecord(await bridge.sendSession(rawDraft, images, { projectRoot, roleId, runtime }, {
+          clientMessageId: requestId,
+        }));
+        const receipt = resultRecord(res.directive);
+        if (typeof receipt.id !== "string" || !receipt.id) {
+          if (sameView()) setStatus(typeof res.error === "string" ? res.error :
+            t(res.directiveCancelled === true ? "ui.directive.error.cancelled" : "ui.directive.error.writeFailed"));
+          return;
+        }
+        if (sameProject()) void useDirectiveStore.getState().refresh();
+      } else if (bridge?.directDeliveryStart) {
+        draft.deliveryRequest = { id: requestId, text: rawDraft, attachmentIds };
+        const result = await bridge.directDeliveryStart({
+          projectRoot, runtime, requestId, requirement: rawDraft, ...(images.length ? { images } : {}),
         });
-        return;
+        if (!result.ok || !result.value) {
+          if (sameView()) setStatus(t("ui.composer.sendFailedPrefix") + (result.ok ? t("ui.composer.sendFailed") : result.message));
+          return;
+        }
+        delivery = result.value;
       }
-      if (sameView) setRoleError(roleId, true);
-      return;
-    }
-    releaseAttachments(sent);
-    if (res.queued === true) {
-      if (useChatStore.getState().hasClientAck(clientMessageId)) {
-        // 迟到入队回包：真实事件已 ACK 该条输入——不复活「已入队」提示/队列行。
-        setStatus("");
-        setHint("");
-        return;
+
+      releaseAttachments(sent);
+      if (!sameProject()) return;
+      const sentIds = new Set(sent.map((attachment) => attachment.id));
+      const remaining = (sameView() ? attachmentsRef.current : draft.attachments)
+        .filter((attachment) => !sentIds.has(attachment.id));
+      draft.text = "";
+      draft.attachments = remaining;
+      delete draft.deliveryRequest;
+      if (sameView()) {
+        el.value = "";
+        applyAttachments(remaining);
+        grow();
+        if (delivery) setStatus(t("ui.directDelivery.inputAccepted"));
       }
-      const position = Number(res.position) || 1;
-      const queuedMsg = t("ui.composer.queuedPosition", { position });
-      appendSystemRow(roleId, "sys-queue", queuedMsg);
-      setHint(queuedMsg, {
-        kind: "queue",
-        roleId,
-        runtime,
-        projectRoot,
-        clientMessageId,
-      });
-      return;
+      if (delivery && useUiStore.getState().runtime === delivery.runtime) {
+        for (const input of delivery.inputs ?? [{ id: requestId, text: rawDraft }]) {
+          appendLocalUser(roleId, input.text, input.id);
+        }
+        setDeliverySummary(delivery.summary ?? "");
+      }
+    } catch (error) {
+      if (sameView()) setStatus(t("ui.composer.sendExceptionPrefix") + String(error));
+      reportRendererDiagnostic("renderer.event-error", { errorType: "send", errorMessage: String(error) });
+    } finally {
+      deliveryInFlight.current = false;
+      setSubmittingDelivery(false);
     }
-    setStatus("");
-    setHint("");
   };
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -572,7 +412,7 @@ export function Composer() {
   };
 
   const pickImage = async () => {
-    if (!customerEntry) return;
+    if (!customerEntry || deliveryInFlight.current) return;
     const requestRole = selectedRoleId;
     const requestKey = requestRole ? draftKey(runtime, requestRole) : "";
     if (!bridge?.pickImage) {
@@ -613,7 +453,7 @@ export function Composer() {
   };
 
   const attachBrowserFile = async (file: File) => {
-    if (!customerEntry) return;
+    if (!customerEntry || deliveryInFlight.current) return;
     const requestRole = selectedRoleId;
     const requestKey = requestRole ? draftKey(runtime, requestRole) : "";
     const problem = clientImageProblem(file as ImageFileLike, locale);
@@ -697,6 +537,7 @@ export function Composer() {
   };
 
   const removeAttachment = (key: string) => {
+    if (deliveryInFlight.current) return;
     const target = attachmentsRef.current.find((item) => item.key === key);
     if (target) releaseAttachments([target]);
     applyAttachments(attachmentsRef.current.filter((item) => item.key !== key));
@@ -711,9 +552,13 @@ export function Composer() {
   const approvalStatus = judge.approval.error || approvalView.note || "";
   const approvalStatusIsNote =
     !judge.approval.error && approvalView.note !== "";
+  const composerStatus = customerEntry
+    ? status || (submittingDelivery ? t("ui.directDelivery.submitting") : deliverySummary ||
+      (projectRoot && !canSend ? t("ui.directDelivery.unavailable") : ""))
+    : "";
 
   return (
-    <div className="composer">
+    <div className="composer workbench-composer" data-readonly={!customerEntry || undefined}>
       <div
         id="attach-row"
         className="attach-row"
@@ -731,6 +576,7 @@ export function Composer() {
               className="attach-rm"
               type="button"
               data-key={attachment.key}
+            disabled={submittingDelivery}
               title={t("ui.composer.removeImage")}
               aria-label={t("ui.composer.removeImage")}
               onClick={() => removeAttachment(attachment.key)}
@@ -761,6 +607,7 @@ export function Composer() {
         <Textarea
           id="inp-message"
           disabled={!customerEntry}
+          readOnly={submittingDelivery}
           title={!customerEntry ? t("ui.composer.customerEntryChiefOnly") : undefined}
           ref={textareaRef}
           rows={1}
@@ -808,7 +655,7 @@ export function Composer() {
                 : t("ui.composer.addImageUnavailable")
             }
             aria-label={t("ui.composer.ariaAddImage")}
-            disabled={!customerEntry || !bridge?.pickImage || !sessionOpen}
+            disabled={!customerEntry || !bridge?.pickImage || submittingDelivery}
             onClick={() => void pickImage()}
           >
             <ImagePlus size={18} strokeWidth={1.75} aria-hidden="true" />
@@ -874,9 +721,12 @@ export function Composer() {
           <span id="composer-scope" className="composer-scope">
             {roleName} / {runtimeLabel}
           </span>
-          <span className="composer-keyboard">
-            {t("ui.composer.enterHint")}
-          </span>
+          {canSend ? (
+            <span className="composer-keyboard">
+              <span className="composer-keyboard-full">{t("ui.composer.enterHint")}</span>
+              <span className="composer-keyboard-compact">{t("ui.composer.sendWithEnter")}</span>
+            </span>
+          ) : null}
 
           <div className="composer-actions">
             <Button
@@ -924,12 +774,9 @@ export function Composer() {
         </button>
       </div>
 
-      <div className="compose-note">
+      <div className="compose-note" data-feedback={!!composerStatus || undefined}>
         <span id="composer-demo-status" role="status" aria-live="polite">
-          {(!customerEntry ? t("ui.composer.customerEntryChiefOnly") : status) ||
-            (canSend
-              ? t("ui.composer.footerWorking")
-              : t("ui.composer.footerIdle"))}
+          {composerStatus}
         </span>
         <span id="runtime-note" className="runtime-note">
           {t("ui.composer.writeBoundaryNote")}

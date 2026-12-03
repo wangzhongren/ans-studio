@@ -2,6 +2,8 @@
 import { CONTRACT_SCHEMA_TOPICS, GOVERNANCE_SLUG_PATTERN, PLAN_ESCALATION_CATEGORIES, PLAN_ESCALATION_SUMMARY_MAX, REFACTOR_SCOPE_ITEMS_MAX, RUN_CHANGE_MODES, STABLE_WRITE_CONTENT_MAX_CHARS, VCA_SUBMISSION_PATH_MAX_CHARS, VCA_SUBMISSION_TARGETS_MAX, WORKFLOW_STAGES } from "../../model/runtime.ts";
 import { DOCUMENT_REVISION_CONTENT_MAX_BYTES, DOCUMENT_REVISION_PATH_MAX_CHARS, DOCUMENT_REVISION_REASON_MAX_CHARS } from "../../model/runtime.ts";
 import type { DurableChiefPendingDecisionRequest } from "../../model/runtime.ts";
+import { DURABLE_EVIDENCE_AUDIT_CAPABILITIES } from "../../model/durable-workflow.ts";
+import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE, type GovernanceRoleProfile } from "../../model/role.ts";
 import {
   AMENDMENT_ID_PATTERN,
   REFACTOR_REASON_MAX,
@@ -132,7 +134,17 @@ const durableWorkflowToolPresentation: Partial<Record<string, Pick<ToolDescripti
   },
 };
 
-export function describeTool(name: string, durableFixedWorkflow = false, taskGitAvailable = false, evidenceAuditAccess?: "audit" | "collect"): ToolDescription {
+const executionContractToolPresentation: Record<string, Pick<ToolDescription, "description" | "promptGuidelines">> = {
+  write_file: { description: "写入当前受派任务授权的文件。应用核对已签契约、实际任务与写域。" },
+  edit_file: { description: "修改当前受派任务授权的文件。应用核对已签契约、实际任务与写域。" },
+  request_choice: { description: "提交当前任务实际授权的选择请求。正式契约签署和合并决定由应用从客户入口呈现。" },
+  request_confirmation: { description: "提交当前任务实际授权的确认请求。应用核对真实任务和事项后呈现。" },
+  project_state: { description: "只读查询当前工作流、已签执行契约及相关任务。按实际回执核对进度与问题。" },
+  contract_check: { description: "只读核对工作流已记录的契约与证据。使用当前任务提供的契约、工作项和候选依据。" },
+};
+
+export function describeTool(name: string, durableFixedWorkflow = false, taskGitAvailable = false,
+  evidenceAuditAccess?: "audit" | "collect", profile?: GovernanceRoleProfile): ToolDescription {
   const description = describeSharedTool(name, durableFixedWorkflow, durableFixedWorkflow && taskGitAvailable);
 
   if (evidenceAuditAccess !== undefined) {
@@ -159,7 +171,10 @@ export function describeTool(name: string, durableFixedWorkflow = false, taskGit
     const scoped = (guidance as Record<string, string>)[name];
     return scoped ? { ...description, description: scoped, promptGuidelines: [scoped] } : description;
   }
-  const workflow = durableFixedWorkflow ? durableWorkflowToolPresentation[name] : undefined;
+  const workflow = durableFixedWorkflow
+    ? (profile === EXECUTION_CONTRACT_GOVERNANCE_PROFILE ? executionContractToolPresentation[name] : undefined)
+      ?? durableWorkflowToolPresentation[name]
+    : undefined;
   if (!workflow) return description;
   if (name === "dispatch_task") {
     const properties = description.parameters.properties as Record<string, Record<string, unknown>>;
@@ -167,6 +182,39 @@ export function describeTool(name: string, durableFixedWorkflow = false, taskGit
       [field, { ...schema, description: durableImplementationDispatchFields[field] }])) };
   }
   return { ...description, ...workflow, promptGuidelines: workflow.promptGuidelines };
+}
+
+function describeExecutionContractSubmission(): ToolDescription {
+  const text = { type: "string", minLength: 1 };
+  const paths = { type: "array", items: text, description: "项目相对路径。明确批准目录时用末尾 /。" };
+  const object = (properties: Record<string, unknown>, required = Object.keys(properties)) =>
+    ({ type: "object", properties, required, additionalProperties: false });
+  const list = (items: Record<string, unknown>) => ({ type: "array", items });
+  return {
+    parameters: object({ contract: object({
+      schemaVersion: { type: "integer", const: 1 },
+      objectives: list(text),
+      outOfScope: list(text),
+      roles: list(object({ id: text, duty: text, writePaths: paths })),
+      workItems: list(object({ id: text, roleId: text, paths, dependsOn: list(text) })),
+      acceptance: list(object({
+        id: text,
+        behavior: text,
+        stage: { type: "string", enum: ["A11", "A12b"] },
+        capability: { type: "string", enum: DURABLE_EVIDENCE_AUDIT_CAPABILITIES },
+        evidence: list({ type: "string", enum: ["file", "command-receipt", "git-commit", "execution-session"] }),
+        source: { type: "string", enum: ["candidate-file", "candidate-commit", "task-command", "external-session"] },
+        workItemId: text,
+        paths,
+      }, ["id", "behavior", "stage", "capability", "evidence", "source"])),
+    }) }),
+    description: "将当前执行契约交应用校验。契约描述目标、Worker 角色与写域、工作项依赖，以及系统可核验的行为和证据。只有正式客户决定可签发契约。",
+    promptGuidelines: [
+      "只提交 contract。实际项目、客户原文、执行身份、版本和审批由应用绑定。各角色及可并行工作项的写域必须互斥。",
+      "验收项填写行为、证据来源及应用当前支持的能力。具体命令由实际受派角色在应用审批下选择。收到校验问题时按回执给出的字段纠正。",
+    ],
+    executionMode: "sequential",
+  };
 }
 
 // R2: fixed narrow capability shapes, also consumed by the handlers' structural checks.
@@ -313,6 +361,7 @@ function describeSharedTool(name: string, durableFixedWorkflow: boolean, taskGit
   if (git) return git;
   const direct = directCapabilityDescription(name);
   if (direct) return direct;
+  if (name === "submit_execution_contract") return describeExecutionContractSubmission();
   if (name === "request_document_revision") {
     return {
       parameters: { type: "object", additionalProperties: false, required: ["path", "reason"], properties: {

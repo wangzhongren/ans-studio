@@ -37,6 +37,7 @@ import { useConfirmStore } from "@/stores/confirm-store";
 import { useDecisionCenterStore } from "@/stores/decision-center-store";
 import { translate, useLocaleState, useT } from "@/i18n";
 import type { OperatorDecisionPayload } from "@/lib/platform";
+import "@/shell/workbench-panels.css";
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
@@ -58,6 +59,11 @@ const REPLY_COPY = {
 const CORRECTION_COPY = {
   "zh-CN": { label: "纠正要求", invalid: "请填写条目序号、AC-数字编号、完整纠正条款（最多 256 字）和退回原因（最多 1024 字）。" },
   "en-US": { label: "Correction", invalid: "Enter the row number, AC-number ID, complete correction clause (up to 256 characters) and return reason (up to 1024 characters)." },
+};
+
+const CONTRACT_REPLY_COPY = {
+  "zh-CN": { label: "修改意见（可选）", submit: "附意见退回", invalid: REPLY_COPY["zh-CN"].invalid, clear: REPLY_COPY["zh-CN"].clear },
+  "en-US": { label: "Revision feedback (optional)", submit: "Return with feedback", invalid: REPLY_COPY["en-US"].invalid, clear: REPLY_COPY["en-US"].clear },
 };
 
 function ChoiceOption({ option, name, checked, onChange, multiple = false, required = false, disabled = false }: {
@@ -105,6 +111,7 @@ export function DecisionDialog() {
   const payload = activeId ? pending[activeId] : undefined;
   const view = payload ? decisionView(payload, locale) : null;
   const workflowStart = isWorkflowStartCard(decisionRequestOf(payload));
+  const invalidContract = view?.cardKind === "execution-contract" && !view.executionContract;
   const role = view ? findRole(roles, view.sourceRoleId) : null;
   const roleName = role ? roleDisplayName(role, locale) : view?.sourceRoleId || t("ui.role.noneSelected");
   const more = activeId ? pendingMoreCount(pending, activeId) + Object.keys(queued).length : 0;
@@ -174,7 +181,7 @@ export function DecisionDialog() {
   const proposal = view.proposalQuestions;
   const freeReply = view.freeReply && proposal === undefined;
   const correctionReply = freeReply ? view.correctionReply : undefined;
-  const replyCopy = REPLY_COPY[locale];
+  const replyCopy = view.executionContract ? CONTRACT_REPLY_COPY[locale] : REPLY_COPY[locale];
   const correctionCopy = CORRECTION_COPY[locale];
   const replyText = replyDraft?.id === activeId ? replyDraft.text : "";
   const replyDecision = freeReply ? (correctionReply ? documentRevisionCorrectionPayload : blockedScopeReplyPayload)(replyText, selected) : null;
@@ -237,7 +244,7 @@ export function DecisionDialog() {
     const project = useChatStore.getState().projectRoot;
     await useChatStore.getState().respondOperator(activeId, decision);
     const current = useChatStore.getState();
-    if (workflowStart && current.projectRoot !== project) return;
+    if ((workflowStart || view.executionContract) && current.projectRoot !== project) return;
     const remaining = current.pendingOperator[activeId];
     setBusy(false);
     if (remaining) {
@@ -305,7 +312,7 @@ export function DecisionDialog() {
         id="decision-dialog"
         ref={dialogRef}
         className={
-          "decision-dialog" +
+          "decision-dialog workbench-decision" +
           (view.acceptance ? " is-acceptance" : "") +
           (view.highRisk ? " is-high-risk" : "") +
           (view.destructive ? " is-destructive" : "")
@@ -432,7 +439,7 @@ export function DecisionDialog() {
           </div>
         ) : null}
 
-        {proposal === null ? (
+        {invalidContract || proposal === null ? (
           <p className="dd-empty" role="alert">{t("ui.decisionDialog.noOptions")}</p>
         ) : proposal ? (
           <div className="dd-options">
@@ -527,7 +534,7 @@ export function DecisionDialog() {
           >
             {t("ui.decisionDialog.later")}
           </button>
-          {proposal === null ? null : proposal ? (
+          {invalidContract || proposal === null ? null : proposal ? (
             <>
               <button type="button" value="revise" className="dd-reject" disabled={busy} onClick={() => submitProposalDisposition("revise")}>
                 {proposal.actions.revise.label}

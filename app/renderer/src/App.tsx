@@ -6,7 +6,7 @@
  * 全部数据为 demo；不接业务、不做边界判定、不接触 Node。
  */
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { GroupImperativeHandle } from "react-resizable-panels";
 import { CSPProvider } from "@base-ui/react/csp-provider";
 import { PanelLeftOpen } from "lucide-react";
@@ -31,6 +31,44 @@ import { installDecisionCenter } from "@/stores/decision-center-store";
 import { useLocaleStore } from "@/i18n";
 import { useT } from "@/i18n";
 import { useUiStore } from "@/stores/ui-store";
+import { getDesktopBridge, type DirectDeliveryView } from "@/lib/platform";
+import "@/shell/workbench-chrome.css";
+
+type ActiveWorkers = NonNullable<DirectDeliveryView["activeWorkers"]>;
+const noActiveWorkers: ActiveWorkers = [];
+
+function useActiveWorkers(projectRoot: string | null): ActiveWorkers {
+  const [snapshot, setSnapshot] = useState<{ projectRoot: string; workers: ActiveWorkers }>();
+
+  useEffect(() => {
+    setSnapshot(undefined);
+    const readDelivery = getDesktopBridge()?.directDeliveryRead;
+    if (!projectRoot || !readDelivery) return;
+    let disposed = false;
+    let timer: number | undefined;
+    const refresh = async () => {
+      try {
+        const result = await readDelivery({ projectRoot });
+        if (disposed) return;
+        const workers = result.ok ? result.value?.activeWorkers ?? noActiveWorkers : noActiveWorkers;
+        setSnapshot((current) => current?.projectRoot === projectRoot && current.workers.length === workers.length
+          && current.workers.every((worker, index) => worker.id === workers[index]?.id && worker.role === workers[index]?.role)
+          ? current : { projectRoot, workers });
+      } catch {
+        if (!disposed) setSnapshot(undefined);
+      } finally {
+        if (!disposed) timer = window.setTimeout(() => void refresh(), 1000);
+      }
+    };
+    void refresh();
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
+  }, [projectRoot]);
+
+  return snapshot?.projectRoot === projectRoot ? snapshot.workers : noActiveWorkers;
+}
 
 export default function App() {
   const t = useT();
@@ -40,6 +78,8 @@ export default function App() {
   const setDrawerOpen = useUiStore((s) => s.setDrawerOpen);
   const setSidebarCollapsed = useUiStore((s) => s.setSidebarCollapsed);
   const selectedRoleId = useUiStore((s) => s.selectedRoleId);
+  const projectRoot = useChatStore((s) => s.projectRoot);
+  const activeWorkers = useActiveWorkers(projectRoot);
   const hint = useChatStore((s) => s.hint);
   const paneMeta = useChatStore((s) => s.paneMeta);
   const roleBusy = useChatStore((s) => s.roleBusy);
@@ -120,7 +160,7 @@ export default function App() {
               minSize={0}
               maxSize={360}
             >
-              <Sidebar />
+              <Sidebar activeWorkerCount={activeWorkers.length} />
             </ResizablePanel>
             <ResizablePanel id="main" minSize={0}>
               <main className="col-mid">
@@ -152,7 +192,7 @@ export default function App() {
                   />
                 </button>
 
-                <ChatHeader onOpenDrawer={() => setDrawerOpen(true)} />
+                <ChatHeader onOpenDrawer={() => setDrawerOpen(true)} activeWorkers={activeWorkers} />
 
                 <div className="session-notice">
                   <span id="composer-hint" className="composer-hint">
