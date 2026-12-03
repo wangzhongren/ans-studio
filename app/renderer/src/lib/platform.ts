@@ -88,9 +88,19 @@ export type OperatorDecisionPayload =
 export interface DirectDeliveryApproval {
   id: string;
   kind: "contract" | "delivery" | "issue";
+  jobId?: string;
   summary: string;
   details?: string;
   options: readonly { id: string; label: string; requiresDetail?: boolean }[];
+}
+
+export interface DirectDeliveryActivity {
+  id: string;
+  kind: "planning-started" | "planning-completed" | "worker-assigned" | "worker-reported"
+    | "verification-started" | "verification-passed" | "verification-attention"
+    | "contract-approval" | "delivery-approval" | "issue" | "decision-customer" | "decision-delegated"
+    | "delivered" | "closed";
+  role?: string;
 }
 
 export interface DirectDeliveryView {
@@ -101,14 +111,24 @@ export interface DirectDeliveryView {
   summary?: string;
   canStart?: boolean;
   activeWorkers?: readonly { id: string; role: string }[];
+  rolesActivity?: { planning: boolean; execution?: boolean; verification: boolean };
+  activity?: readonly DirectDeliveryActivity[];
   jobs: readonly {
     id: string;
+    kind?: "planning" | "baseline" | "assignment" | "worker" | "integration" | "verification" | "delivery";
     role: string;
     title: string;
     status: "queued" | "active" | "done" | "attention";
     detail?: string;
+    result?: string;
+    paths?: readonly string[];
     retryable?: boolean;
   }[];
+  verification?: {
+    candidate: string;
+    summary: string;
+    rows: readonly { id: string; behavior: string; status: "pass" | "defect" | "missing"; detail: string; acceptedMissing?: true }[];
+  };
   approval?: DirectDeliveryApproval;
   lastDecision?: { id: string; actor: "customer" | "delegated"; label: string; detail?: string };
   receipt?: { digest: string; summary: string; files?: readonly string[] };

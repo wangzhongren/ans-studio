@@ -16,15 +16,16 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import ansIcon from "@/assets/ans-studio-ans-icon.png";
-import { getDesktopBridge } from "@/lib/platform";
+import { getDesktopBridge, type DirectDeliveryView } from "@/lib/platform";
 import { useChatStore } from "@/chat/chat-store";
+import { deliveryExecutionStatus } from "@/chat/direct-job-view";
 import {
   flattenRoles,
   governanceView,
   groupRoles,
   roleDisplayName,
 } from "@/chat/role-view";
-import { deriveRoleStatus, statusBadge } from "@/chat/status";
+import { deriveRoleStatus, statusBadge, type RoleStatus } from "@/chat/status";
 import {
   RoleStatusChip,
   roleStatusChipView,
@@ -64,6 +65,20 @@ function statusIcon(kind: string) {
   return null;
 }
 
+function directRoleStatus(role: RoleView, delivery: DirectDeliveryView | null | undefined): RoleStatus | undefined {
+  if (!role.builtIn || !delivery || delivery.canStart || delivery.receipt) return;
+  if (role.roleId === "convener") return deliveryExecutionStatus(delivery);
+  const approval = delivery.approval;
+  const pendingJob = delivery.jobs.find((job) => job.id === approval?.jobId);
+  if (role.roleId === "chief") {
+    if (approval?.kind === "contract" || pendingJob?.kind === "planning") return "awaiting-confirm";
+    if (delivery.rolesActivity?.planning) return "working";
+  } else if (role.roleId === "verifier") {
+    if (approval?.kind === "delivery" || pendingJob?.kind === "verification") return "awaiting-confirm";
+    if (delivery.rolesActivity?.verification) return "working";
+  }
+}
+
 function RoleRow({
   role,
   primary,
@@ -71,6 +86,7 @@ function RoleRow({
   onSelect,
   locale,
   workerCount,
+  directStatus,
 }: {
   role: RoleView;
   primary: boolean;
@@ -78,6 +94,7 @@ function RoleRow({
   onSelect: () => void;
   locale: Locale;
   workerCount: number;
+  directStatus?: RoleStatus;
 }) {
   const t = useT();
   const selectedRoleId = useUiStore((s) => s.selectedRoleId);
@@ -95,7 +112,8 @@ function RoleRow({
   const pendingKind = pendingKindFor(pendingOperator, role.roleId, locale);
   const awaiting = pendingKind !== null;
   const hasActiveWorkers = workerCount > 0;
-  const status = hasActiveWorkers ? "working" : deriveRoleStatus({
+  const hasDirectStatus = hasActiveWorkers || directStatus !== undefined;
+  const status = hasActiveWorkers ? "working" : directStatus ?? deriveRoleStatus({
     awaitingConfirm: awaiting,
     busy: roleBusy[role.roleId] === true,
     queueDepth: (queueByRole[role.roleId] || []).length,
@@ -142,13 +160,13 @@ function RoleRow({
       data-active-workers={workerCount || undefined}
       tabIndex={tabbable ? 0 : -1}
       aria-current={active ? "true" : undefined}
-      aria-label={hasActiveWorkers ? `${displayName} · ${statusLabel}` : undefined}
+      aria-label={hasDirectStatus ? `${displayName} · ${statusLabel}` : undefined}
       aria-description={description || undefined}
       title={displayName + (description ? (locale === "zh-CN" ? "；" : "; ") + description : "")}
       onClick={onSelect}
     >
       <span className="ti-icon" aria-hidden="true">
-        <span className={"ti-avatar" + (statusView.avatarClass && !hasActiveWorkers ? " " + statusView.avatarClass : "")}>
+        <span className={"ti-avatar" + (statusView.avatarClass && !hasDirectStatus ? " " + statusView.avatarClass : "")}>
           {Array.from(displayName).slice(0, 1).join("")}
         </span>
       </span>
@@ -180,7 +198,7 @@ function RoleRow({
             dot={statusView.dot}
             status={status}
             icon={
-              statusView.working && !hasActiveWorkers ? (
+              statusView.working && !hasDirectStatus ? (
                 <BusySpinner />
               ) : (
                 statusIcon(badge.className)
@@ -193,7 +211,10 @@ function RoleRow({
   );
 }
 
-export function Sidebar({ activeWorkerCount }: { activeWorkerCount: number }) {
+export function Sidebar({ activeWorkerCount, directDelivery }: {
+  activeWorkerCount: number;
+  directDelivery?: DirectDeliveryView | null;
+}) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const sidebarWidth = useUiStore((s) => s.sidebarWidth);
@@ -411,6 +432,7 @@ export function Sidebar({ activeWorkerCount }: { activeWorkerCount: number }) {
                   onSelect={() => void selectRole(role.roleId)}
                   locale={locale}
                   workerCount={role.builtIn === true && role.roleId === "convener" ? activeWorkerCount : 0}
+                  directStatus={directRoleStatus(role, directDelivery)}
                 />
               ))}
             </Fragment>

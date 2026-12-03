@@ -22,6 +22,7 @@ export interface VirtualPaneProps {
   version: number;
   scrollNonce: number;
   paneMeta: PaneMeta;
+  trailingRevision?: string;
 }
 
 export function VirtualPane({
@@ -30,6 +31,7 @@ export function VirtualPane({
   version,
   scrollNonce,
   paneMeta,
+  trailingRevision,
 }: VirtualPaneProps) {
   const model = getRowModel(roleId);
   const paneRef = useRef<HTMLDivElement>(null);
@@ -37,6 +39,7 @@ export function VirtualPane({
   const stickRef = useRef(true);
   const lastNonce = useRef(scrollNonce);
   const lastVersion = useRef(version);
+  const lastTrailingRevision = useRef(trailingRevision);
   const [viewportTick, setViewportTick] = useState(0);
   const [tail, setTail] = useState(true);
 
@@ -86,12 +89,14 @@ export function VirtualPane({
 
   useEffect(() => {
     const force = scrollNonce !== lastNonce.current;
-    if (version !== lastVersion.current && (stickRef.current || force)) {
+    if ((version !== lastVersion.current || trailingRevision !== lastTrailingRevision.current)
+      && (stickRef.current || force)) {
       setTail(true);
     }
     lastNonce.current = scrollNonce;
     lastVersion.current = version;
-  }, [version, scrollNonce, roleId]);
+    lastTrailingRevision.current = trailingRevision;
+  }, [version, scrollNonce, roleId, trailingRevision]);
 
   useLayoutEffect(() => {
     const chat = chatRef.current;

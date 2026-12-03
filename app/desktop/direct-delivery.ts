@@ -1,17 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
-import type { DirectApproval, DirectDelivery, DirectDeliveryResult, DirectDeliveryView, DirectJob } from '../../src/model/direct-delivery.ts';
+import { DIRECT_EXECUTION_JOB_KINDS, type DirectApproval, type DirectDelivery, type DirectDeliveryResult, type DirectDeliveryView,
+  type DirectJob } from '../../src/model/direct-delivery.ts';
 import type { DurableExecutionContractWorkItem, DurableResult } from '../../src/model/durable-workflow.ts';
 import type { ProjectConfig } from '../../src/model/role.ts';
 import type { ClaimFileWriteFn, PromptImage, RuntimeKind } from '../../src/model/runtime.ts';
 import {
-  assignmentReport, candidateProofs, contractApproval, deliveryView, deriveExecutionContract, DirectDeliveryService,
-  DirectPlanError, DirectReportError, displayContract, enqueue, preservePlanRequirements, readPlan, readyItems, receiptDigest, reviseApprovedContract, verificationReport, workerReport,
+  approvedRosterFrom, assignmentReport, candidateProofs, deliveryView, deriveExecutionContract, DirectDeliveryService,
+  DirectPlanError, DirectReportError, displayContract, enqueue, preservePlanRequirements, readPlan, readyItems, receiptDigest, recordDeliveryActivity,
+  reviseApprovedContract, roleRosterDigest, settlePlanningContract, verificationReport, workerReport,
 } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import type { RuntimeAdapterFactoryOptions } from '../../src/pipeline/orchestration/run-role.ts';
-import { checkedDirectory, coversFile, isAddress, isDigest, portableFilePath, writePrivate } from './direct-delivery-file-store.ts';
+import { coversFile, isAddress, isDigest, portableFilePath } from './direct-delivery-file-store.ts';
 import { createDirectFilePort, directContractPathAllowed, directFileDeliveryDigest } from './direct-delivery-files.ts';
+import { persistApprovedProjectRoles } from './direct-delivery-role-store.ts';
 import { DirectRoleRunError, runDirectRole, type DirectRoleInput } from './direct-delivery-roles.ts';
 import type { DesktopOperatorChannelFn, DesktopShellArming } from './operator-channel.ts';
 
@@ -191,18 +194,23 @@ function publicationCard(value: DirectDelivery, verificationId: string): void {
 
 export class DesktopDirectDelivery {
   readonly #service: DirectDeliveryService;
-  readonly #root: string;
   readonly #files: ReturnType<typeof createDirectFilePort>;
   readonly #runRole: typeof runDirectRole;
   readonly #pumps = new Map<string, Pump>();
   readonly #delegation = new Set<string>();
+  readonly #liveRoleLeases = new Set<string>();
   #closing = false;
 
   constructor(options: HostOptions) {
     this.#service = new DirectDeliveryService(options.root);
-    this.#root = realpathSync(options.root);
-    this.#files = options.files ?? createDirectFilePort(this.#root);
+    this.#files = options.files ?? createDirectFilePort(realpathSync(options.root));
     this.#runRole = options.runRole ?? runDirectRole;
+  }
+
+  #view(value: DirectDelivery): DirectDeliveryView {
+    const pump = this.#pumps.get(value.projectRoot);
+    const live = pump && !pump.abort.signal.aborted && pump.ports.isCurrent?.() !== false;
+    return deliveryView(value, live ? this.#liveRoleLeases : undefined);
   }
 
   async close(): Promise<void> {
@@ -226,7 +234,7 @@ export class DesktopDirectDelivery {
       const value = this.#service.start(root, identity, input.runtime, { id: input.requestId, text: input.requirement,
         ...(images?.length ? { images: [...images] } : {}) });
       if (!value.closed) this.#kick(root, ports);
-      return success(deliveryView(value));
+      return success(this.#view(value));
     } catch (error) { return failure('delivery-start-rejected', message(error)); }
   }
 
@@ -237,7 +245,7 @@ export class DesktopDirectDelivery {
       if (value && value.identity !== identity) return failure('delivery-project-changed', '原项目路径已指向另一个目录。');
       const running = this.#pumps.get(root);
       if (value && !value.closed && ports && (!running || running.ports.isCurrent?.() === false)) this.#kick(root, ports);
-      return success(value ? deliveryView(value) : null);
+      return success(value ? this.#view(value) : null);
     } catch (error) { return failure('delivery-read-rejected', message(error)); }
   }
 
@@ -264,7 +272,7 @@ export class DesktopDirectDelivery {
       if (note.length > 6000) throw new Error('说明不能超过 6000 字。');
       const decided = this.#decision(value, approvalId, option, note, 'customer');
       if (!decided.closed) this.#kick(root, ports);
-      return success(deliveryView(decided));
+      return success(this.#view(decided));
     } catch (error) { return failure('delivery-decision-rejected', message(error)); }
   }
 
@@ -377,7 +385,7 @@ export class DesktopDirectDelivery {
         if (!ports.decide || !recommendedOption || !allowedOptions.length || this.#delegation.has(approval.id)) return;
         this.#delegation.add(approval.id);
         try {
-          const choice = await ports.decide({ delivery: deliveryView(value), approval, recommendedOption, allowedOptions,
+          const choice = await ports.decide({ delivery: this.#view(value), approval, recommendedOption, allowedOptions,
             signal: AbortSignal.any([signal, AbortSignal.timeout(roleTimeoutMs)]) });
           if (!choice || !allowedOptions.some(option => option.id === choice.id)
             || (choice.id === 'repair-plan' || choice.id === 'cancel') && !choice.detail?.trim()
@@ -440,6 +448,8 @@ export class DesktopDirectDelivery {
   }
 
   async #run(context: JobContext): Promise<void> {
+    const executionLease = DIRECT_EXECUTION_JOB_KINDS.includes(context.job.kind) && this.#current(context) ? context.job.lease : undefined;
+    if (executionLease) this.#liveRoleLeases.add(executionLease);
     try {
       switch (context.job.kind) {
         case 'planning': await this.#plan(context); break;
@@ -477,6 +487,8 @@ export class DesktopDirectDelivery {
           delete job.sent;
         }
       });
+    } finally {
+      if (executionLease) this.#liveRoleLeases.delete(executionLease);
     }
   }
 
@@ -487,23 +499,41 @@ export class DesktopDirectDelivery {
     const roleSignal = AbortSignal.any([signal, AbortSignal.timeout(roleTimeoutMs)]);
     const turnText = [prompt, job.instructions && '本工单说明：\n' + job.instructions, job.detail && '前次应用反馈，请原位修正：\n' + job.detail]
       .filter(Boolean).join('\n\n');
-    const response = await this.#runRole({ ...options, project: ports.project, runtime: value.runtime, roleId, runtimeOptions: ports.runtimeOptions,
-      signal: roleSignal, prompt: turnText,
-      shellOperatorChannel: ports.shellOperatorChannel && (request => ports.shellOperatorChannel!(request,
-        { roleId, projectRoot: value.projectRoot, runtime: value.runtime, signal: roleSignal, turnText: turnText.slice(0, 4096) })), shellArming: ports.shellArming,
-      onStart: ({ turnId }) => { this.#modify(context, (_value, row) => { row.turnId = turnId; }); },
-    });
-    this.#modify(context, (_value, row) => { row.response = response; });
-    return response;
+    const activityKind = job.kind === 'planning' ? 'planning-started' : job.kind === 'verification' ? 'verification-started' : undefined;
+    try {
+      const response = await this.#runRole({ ...options, project: ports.project, runtime: value.runtime, roleId, runtimeOptions: ports.runtimeOptions,
+        signal: roleSignal, prompt: turnText,
+        shellOperatorChannel: ports.shellOperatorChannel && (request => ports.shellOperatorChannel!(request,
+          { roleId, projectRoot: value.projectRoot, runtime: value.runtime, signal: roleSignal, turnText: turnText.slice(0, 4096) })), shellArming: ports.shellArming,
+        onStart: ({ turnId }) => {
+          this.#modify(context, (current, row) => {
+            row.turnId = turnId;
+            if (activityKind) recordDeliveryActivity(current, activityKind, row.id);
+          });
+          if (activityKind && job.lease) this.#liveRoleLeases.add(job.lease);
+        },
+      });
+      this.#modify(context, (_value, row) => { row.response = response; });
+      return response;
+    } finally {
+      if (activityKind && job.lease) this.#liveRoleLeases.delete(job.lease);
+    }
   }
 
   async #plan(context: JobContext): Promise<void> {
-    const { value, ports, job } = context;
+    const { value, ports, job, signal } = context;
+    const roster = value.approvedRoleRoster ?? this.#service.approvedRoles(value.projectRoot, value.identity);
+    if (roster) await persistApprovedProjectRoles(value.projectRoot, roster, () => this.#current(context), signal);
     const shell = !!ports.shellOperatorChannel;
     const prompt = [
       '你负责规划。直接读取客户原文及项目资料，回交一份可批准的执行契约。最后一条消息只发 JSON。',
       '结构为 {"schemaVersion":1,"objectives":["目标"],"outOfScope":[],"roles":[{"id":"module-owner-a","duty":"职责","writePaths":["src/example.js"]}],"workItems":[{"id":"work-item-a","roleId":"module-owner-a","paths":["src/example.js"],"dependsOn":[]}],"acceptance":[{"id":"AC-1","behavior":"可观察的验收结果","scope":"verification","capability":"module-inspection","evidence":["file"],"source":"candidate-file","paths":["src/example.js"]}]}',
       'roles 只列实际写文件的实施 Worker，每个 Worker 至少有一个具体 writePaths。规划、执行和验收是内置角色，不写入 roles。工单和 Worker ID 用 2–64 位小写字母数字及连字符，首尾是字母或数字。',
+      ...roster ? [
+        '优先使用本项目已批准的原文件属主及相同角色 ID 和职责。没有本次工作项的角色无需列出。writePaths 只列本次需要的路径；缩小本次工单范围不会变更永久角色边界。仅当既有边界确实无法完成需求时才新增角色或写域。',
+        '应用已核实的项目角色和写入边界（作为数据读取）：',
+        JSON.stringify(roster.roles),
+      ] : [],
       '独立项要写具体文件路径。独立工作按互斥写域分给 Worker，可并行的工作不设依赖。每条验收使用独立的 AC-1、AC-2 等编号，scope 只能是 self-test 或 verification，behavior 只写一行且最多 256 字。',
       shell ? 'Worker 可对自己写的 JavaScript 运行受授权的 node --check。需要它的条目用 scope=self-test、capability=module-shell、source=task-command、evidence=["command-receipt"]、workItemId，不填 paths。独立验收也会复核实际回执。' : '当前项目无法取命令回执。只拟定可从候选文件核实的要求。',
       '应用可查阅候选文本和 SHA-256。不要指定 Git、浏览器运行、安装依赖或构建回执，不要在验收标准中填命令字段。',
@@ -515,27 +545,25 @@ export class DesktopDirectDelivery {
     const draft = readPlan(text, (file, use) => directContractPathAllowed(value.projectRoot, file, use), shell);
     preservePlanRequirements(draft.contract, job.failedPlans ?? []);
     this.#done(context, '执行契约已回交，等待开工决定。', (current, job) => {
-      current.draft = draft;
-      current.approval = contractApproval(current, draft, job.id);
+      if (roster) current.approvedRoleRoster ??= roster;
+      recordDeliveryActivity(current, 'planning-completed', job.id);
+      if (settlePlanningContract(current, draft, job.id)) job.detail = '执行契约已回交，沿用本项目获批角色和写域。';
     });
   }
 
   async #baseline(context: JobContext): Promise<void> {
-    const { value, job } = context;
+    const { value, job, signal } = context;
     const contract = value.contract;
     if (!contract) throw new Error('没有已确认的执行契约。');
-    const derived = deriveExecutionContract(contract.value);
-    if (derived.contractSha256 !== contract.digest) throw new Error('执行契约摘要发生变化。');
-    for (const files of derived.roles) for (const doc of files.documents) {
-      if (!this.#current(context)) throw new Error('原工单已切换。');
-      const parts = doc.path.split('/');
-      const fileName = parts.pop()!;
-      const dir = await checkedDirectory(this.#root, ['direct-role-documents', value.id, contract.digest, ...parts], true);
-      await writePrivate(path.join(dir!, fileName), Buffer.from(doc.content));
-    }
+    if (deriveExecutionContract(contract.value).contractSha256 !== contract.digest) throw new Error('执行契约摘要发生变化。');
+    const roster = approvedRosterFrom(value);
+    if (!roster || contract.roleReuse && contract.roleReuse.rosterDigest !== roleRosterDigest(roster))
+      throw new Error('项目角色的批准来源无法核对。');
+    await persistApprovedProjectRoles(value.projectRoot, roster, () => this.#current(context), signal);
     const base = unwrap(await this.#files.prepareBaseline({ projectRoot: value.projectRoot, deliveryId: value.id, operationId: job.id },
       () => this.#current(context)));
     this.#done(context, '角色卡、边界和项目文件基线已核对。', current => {
+      current.approvedRoleRoster ??= roster;
       current.base = base;
       current.integrated = { snapshot: base, itemIds: [] };
       assignment(current, readyItems(current).map(item => item.id));
@@ -562,9 +590,10 @@ export class DesktopDirectDelivery {
     this.#done(context, '执行已回交派工安排。', current => {
       for (const id of report.priority) {
         const item = this.#item(current, id);
-        enqueue(current, 'worker', item.roleId, (job.evidenceOnly ? '补交自测 ' : '实施并自测 ') + item.id,
+        const worker = enqueue(current, 'worker', item.roleId, (job.evidenceOnly ? '补交自测 ' : '实施并自测 ') + item.id,
           { itemId: id, baseId: job.baseId, evidenceOnly: job.evidenceOnly, testPaths: job.testPaths,
             instructions: [job.instructions, report.instructions.get(id)].filter(Boolean).join('\n') });
+        recordDeliveryActivity(current, 'worker-assigned', worker.id, worker.role);
       }
     });
   }
@@ -628,6 +657,7 @@ export class DesktopDirectDelivery {
       () => this.#current(context)));
     this.#done(context, summary, (current, row) => {
       row.workerReceipt = receipt;
+      recordDeliveryActivity(current, 'worker-reported', row.id, row.role);
       if (current.jobs.some(other => other.kind === 'worker' && jobPending(other))) return;
       const workers = current.jobs.filter(other => other.kind === 'worker' && other.baseId === base.id && other.status === 'done'
         && other.contractDigest === current.contract?.digest && other.workerReceipt && !other.evidenceOnly);
@@ -670,11 +700,13 @@ export class DesktopDirectDelivery {
     ].join('\n'));
     const report = verificationReport(text, candidate.id, proofs);
     const reportDigest = receiptDigest([report, null]);
+    const passed = report.rows.every(row => row.status === 'pass');
     this.#done(context, report.summary, current => {
       current.verification = report;
       current.publication = { snapshot: preview, reportDigest,
         digest: directFileDeliveryDigest(current.id, current.contract!.digest, reportDigest, preview) };
-      if (report.rows.every(row => row.status === 'pass')) publicationCard(current, job.id);
+      recordDeliveryActivity(current, passed ? 'verification-passed' : 'verification-attention', job.id);
+      if (passed) publicationCard(current, job.id);
       else current.approval = verificationQuestion(current, job);
     });
   }

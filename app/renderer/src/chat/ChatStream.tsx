@@ -13,6 +13,8 @@ import { ClipboardList, FolderOpen, MessageSquareText } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { getRowModel, useChatStore } from "@/chat/chat-store";
 import { BusySpinner } from "@/chat/BusySpinner";
+import { DirectRoleWorkspace } from "@/chat/DirectRoleWorkspace";
+import { PlanningDeliveryActivity, deliveryActivityLines } from "@/chat/PlanningDeliveryActivity";
 import { VirtualPane } from "@/chat/VirtualPane";
 import { ViewImageLightbox } from "@/chat/ViewImageLightbox";
 import { useViewImageLightbox } from "@/chat/view-image-lightbox";
@@ -23,7 +25,7 @@ import {
   withdrawOutcome,
   type QueueItemView,
 } from "@/chat/confirm-logic";
-import { getDesktopBridge } from "@/lib/platform";
+import { getDesktopBridge, type DirectDeliveryView } from "@/lib/platform";
 import { useUiStore } from "@/stores/ui-store";
 import { openDrawerTab } from "@/stores/drawer-store";
 import { translate, useLocaleState, useT } from "@/i18n";
@@ -127,7 +129,11 @@ function QueueRows({ roleId }: { roleId: string }) {
   );
 }
 
-export function ChatStream() {
+export function ChatStream({ delivery, deliveryStale, enteringReceiptId }: {
+  delivery?: DirectDeliveryView | null;
+  deliveryStale?: boolean;
+  enteringReceiptId?: string;
+}) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const projectRoot = useChatStore((s) => s.projectRoot);
@@ -162,13 +168,22 @@ export function ChatStream() {
   const loading = meta?.loading === true;
   const directDelivery = typeof getDesktopBridge()?.directDeliveryStart === "function";
   const planning = selectedRoleId === "chief";
+  const activity = planning && delivery ? deliveryActivityLines(delivery) : undefined;
+  if (projectRoot && directDelivery && role?.builtIn && (selectedRoleId === "convener" || selectedRoleId === "verifier")) {
+    return (
+      <div id="chat" className="chat workbench-conversation" data-state={error ? "err" : "idle"} key={selectedRoleId}>
+        <DirectRoleWorkspace role={selectedRoleId === "convener" ? "execution" : "verification"}
+          delivery={delivery} stale={deliveryStale === true} />
+      </div>
+    );
+  }
   let emptyTitle = "";
   let emptySub = "";
   let emptyAction: "message" | "tasks" | "session" | undefined;
   if (!projectRoot) {
     emptyTitle = t("ui.sidebar.noProject");
     emptySub = t(directDelivery ? "ui.chatStream.empty.directNoProject" : "ui.chatStream.empty.noProjectSub");
-  } else if (rowCount === 0 && !loading && directDelivery && role?.builtIn) {
+  } else if (rowCount === 0 && !loading && !activity && directDelivery && role?.builtIn) {
     emptyTitle = t(planning ? "ui.chatStream.empty.directPlanning" : "ui.taskCenter.title");
     emptySub = t(planning ? "ui.chatStream.empty.directPlanningSub" : "ui.chatStream.empty.directTasksSub");
     emptyAction = planning ? "message" : "tasks";
@@ -188,7 +203,7 @@ export function ChatStream() {
   } else if (!selectedRoleId) {
     emptyTitle = t("ui.chatStream.empty.selectRoleTitle");
     emptySub = t("ui.chatStream.empty.selectRoleSub");
-  } else if (rowCount === 0 && !loading) {
+  } else if (rowCount === 0 && !loading && !activity) {
     if (!sessionOpen) {
       emptyTitle = t("ui.chatStream.startConversation", {
         roleName: roleDisplayName(role, locale),
@@ -261,8 +276,12 @@ export function ChatStream() {
           version={version}
           scrollNonce={scrollNonce}
           paneMeta={meta || { loading: false, emptyNote: true, contextText: "" }}
+          trailingRevision={activity ? activity.at(-1)?.id + (deliveryStale ? ":stale" : "") : undefined}
         />
       ) : null}
+
+      {delivery && activity ? <PlanningDeliveryActivity delivery={delivery} lines={activity} stale={deliveryStale === true}
+        animateReceipt={enteringReceiptId === delivery.id} /> : null}
 
       {selectedRoleId ? <QueueRows roleId={selectedRoleId} /> : null}
       {busy && selectedRoleId ? (

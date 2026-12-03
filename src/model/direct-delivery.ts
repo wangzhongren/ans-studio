@@ -36,6 +36,8 @@ export type DirectJob = {
   testPaths?: string[];
 };
 
+export const DIRECT_EXECUTION_JOB_KINDS: readonly DirectJob['kind'][] = ['baseline', 'assignment', 'integration', 'delivery'];
+
 export type DirectFileSnapshot = { id: string; operationId: string; files: readonly { path: string; sha256: string; size: number }[] };
 export type DirectFileBinding = { projectRoot: string; deliveryId: string; operationId: string; taskId: string;
   workspaceRoot: string; baseId: string; paths: readonly string[] };
@@ -49,6 +51,10 @@ export type DirectVerification = {
   rows: { id: string; status: 'pass' | 'defect' | 'missing'; detail: string; evidence?: string[]; retestPaths?: string[] }[];
 };
 
+type DirectVerificationView = Pick<DirectVerification, 'candidate' | 'summary'> & {
+  rows: readonly (Pick<DirectVerification['rows'][number], 'id' | 'status' | 'detail'> & { behavior: string; acceptedMissing?: true })[];
+};
+
 export type DirectApproval = {
   id: string;
   kind: 'contract' | 'delivery' | 'issue';
@@ -59,6 +65,24 @@ export type DirectApproval = {
   recommendedOption?: string;
 };
 
+export type DirectDeliveryActivity = {
+  id: string;
+  kind: 'planning-started' | 'planning-completed' | 'worker-assigned' | 'worker-reported'
+    | 'verification-started' | 'verification-passed' | 'verification-attention' | 'contract-approval' | 'delivery-approval' | 'issue'
+    | 'decision-customer' | 'decision-delegated' | 'delivered' | 'closed';
+  role?: string;
+};
+
+export type DirectRoleRoster = {
+  roles: DurableExecutionContract['roles'];
+  source: { deliveryId: string; contractDigest: string; decisionId: string };
+};
+
+type DirectContract = { value: DurableExecutionContract; digest: string } & (
+  { decisionId: string; roleReuse?: never }
+  | { decisionId?: never; roleReuse: DirectRoleRoster['source'] & { rosterDigest: string } }
+);
+
 export type DirectDelivery = {
   id: string;
   requestId: string;
@@ -67,10 +91,12 @@ export type DirectDelivery = {
   runtime: RuntimeKind;
   inputs: DirectInput[];
   jobs: DirectJob[];
+  activity?: DirectDeliveryActivity[];
   decisions: { id: string; option: string; label?: string; detail?: string; at: string; actor: 'customer' | 'delegated' }[];
   approval?: DirectApproval;
   draft?: { contract: DurableExecutionContract; digest: string };
-  contract?: { value: DurableExecutionContract; digest: string; decisionId: string };
+  contract?: DirectContract;
+  approvedRoleRoster?: DirectRoleRoster;
   base?: DirectFileSnapshot;
   integrated?: { snapshot: DirectFileSnapshot; itemIds: string[] };
   superseded?: { contract: NonNullable<DirectDelivery['contract']>; verification?: DirectVerification; candidateId?: string }[];
@@ -87,8 +113,13 @@ export type DirectDeliveryView = {
   runtime: RuntimeKind;
   inputs: { id: string; text: string }[];
   summary?: string;
-  jobs: (Pick<DirectJob, 'id' | 'role' | 'title' | 'status' | 'detail'> & { retryable?: boolean })[];
+  jobs: (Pick<DirectJob, 'id' | 'kind' | 'role' | 'title' | 'status' | 'detail'> & {
+    retryable?: boolean; paths?: readonly string[]; result?: string;
+  })[];
   activeWorkers: readonly Pick<DirectJob, 'id' | 'role'>[];
+  rolesActivity?: { planning: boolean; execution: boolean; verification: boolean };
+  activity?: readonly DirectDeliveryActivity[];
+  verification?: DirectVerificationView;
   approval?: DirectApproval;
   receipt?: DirectDelivery['receipt'];
   lastDecision?: { id: string; actor: 'customer' | 'delegated'; label: string; detail?: string };

@@ -1,25 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { CircleCheck, RefreshCw } from "lucide-react";
-import { useT, type MessageKey } from "@/i18n";
+import { approvalLabels, jobLabels } from "@/chat/direct-delivery-labels";
+import { useT } from "@/i18n";
 import {
   getDesktopBridge,
   type DirectDeliveryApproval,
   type DirectDeliveryResult,
   type DirectDeliveryView,
 } from "@/lib/platform";
-
-const approvalLabels = {
-  contract: "ui.directDelivery.contract",
-  delivery: "ui.directDelivery.delivery",
-  issue: "ui.directDelivery.issue",
-} satisfies Record<DirectDeliveryApproval["kind"], MessageKey>;
-
-const jobLabels = {
-  queued: "ui.directDelivery.queued",
-  active: "ui.directDelivery.active",
-  done: "ui.directDelivery.done",
-  attention: "ui.directDelivery.attention",
-} satisfies Record<DirectDeliveryView["jobs"][number]["status"], MessageKey>;
 
 function ApprovalCard({ approval, enabled, submit }: {
   approval: DirectDeliveryApproval;

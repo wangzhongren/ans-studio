@@ -767,10 +767,6 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     if (clientMessageId) localMessageIds.add(clientMessageId);
     const model = modelFor(roleId);
     appendDescriptor(model, { kind: "user", data: { text } }, roleId);
-    const roleMeta = { ...get().roleMeta };
-    const localMeta = ensureMeta(roleMeta, roleId);
-    localMeta.hadSession = true;
-    localMeta.live = true;
     const paneMeta = { ...get().paneMeta };
     paneMeta[roleId] = {
       ...(paneMeta[roleId] || {
@@ -781,7 +777,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       loading: false,
       emptyNote: false,
     };
-    set({ roleMeta, paneMeta, paneVersions: bumpVersions(get().paneVersions, [roleId]) });
+    set({ paneMeta, paneVersions: bumpVersions(get().paneVersions, [roleId]) });
   },
 
   resetPanes: () => {

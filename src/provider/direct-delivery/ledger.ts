@@ -105,6 +105,15 @@ export class DirectDeliveryLedger {
     return row && snapshot<T>(row).value;
   }
 
+  latestValue<T, U>(projectKey: string, select: (value: T) => U | undefined): U | undefined {
+    const rows = this.#db.prepare('SELECT * FROM delivery WHERE project_key = ? ORDER BY id DESC')
+      .iterate(projectIdentity(projectKey));
+    for (const row of rows) {
+      const selected = select(snapshot<T>(row as Row).value);
+      if (selected !== undefined) return selected;
+    }
+  }
+
   snapshot<T>(projectKey: string): DirectDeliverySnapshot<T> | undefined {
     const row = this.#activeRow(projectIdentity(projectKey));
     return row && snapshot<T>(row);

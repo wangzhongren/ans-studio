@@ -1,0 +1,40 @@
+.workbench-conversation:has(> .planning-delivery-activity) > .chat-pane { padding-bottom: 8px; }
+
+.planning-delivery-activity {
+  display: grid;
+  flex: 0 0 auto;
+  align-content: start;
+  gap: 2px;
+  width: min(100%, var(--content-max));
+  margin: 2px auto 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.planning-delivery-event {
+  --delivery-event-accent: var(--info);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-height: 23px;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.planning-delivery-event[data-tone="attention"] { --delivery-event-accent: var(--warning); }
+.planning-delivery-event[data-tone="success"] { --delivery-event-accent: var(--working); }
+.planning-delivery-event > svg { flex: none; color: var(--delivery-event-accent); }
+.planning-delivery-event > span { min-width: 0; overflow-wrap: anywhere; }
+.planning-delivery-event[data-event-kind="request-received"] > span { color: var(--foreground); font-weight: 600; }
+.planning-delivery-event button { min-height: 26px; gap: 3px; padding-inline: 6px; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .planning-delivery-event[data-entering="true"] { animation: delivery-receipt-enter 210ms ease-out both; }
+}
+
+@keyframes delivery-receipt-enter {
+  from { opacity: .55; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}

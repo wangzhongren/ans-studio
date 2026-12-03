@@ -1,24 +1,121 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { DirectApproval, DirectDelivery, DirectDeliveryView, DirectInput, DirectJob } from '../../model/direct-delivery.ts';
+import { DIRECT_EXECUTION_JOB_KINDS, type DirectApproval, type DirectDelivery, type DirectDeliveryActivity, type DirectDeliveryView,
+  type DirectInput, type DirectJob, type DirectRoleRoster } from '../../model/direct-delivery.ts';
 import type { DurableExecutionContractWorkItem } from '../../model/durable-workflow.ts';
 import type { RuntimeKind } from '../../common/shared/runtime-shared.ts';
 import { createDirectDeliveryLedger, type DirectDeliveryLedger } from '../../provider/direct-delivery/public.ts';
+import { alignTaskRoles, applyRosterChanges, approvedRosterFrom, reusesApprovedRoles, rosterChangeDetails } from './role-roster.ts';
 
 export const receiptDigest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-export function deliveryView(value: DirectDelivery): DirectDeliveryView {
+export const roleRosterDigest = (roster: DirectRoleRoster): string => receiptDigest(roster.roles);
+
+function appendActivity(activity: DirectDeliveryActivity[], id: string, kind: DirectDeliveryActivity['kind'], role?: string): void {
+  if (!activity.some(row => row.id === id)) activity.push({ id, kind, ...(role === undefined ? {} : { role }) });
+}
+
+function approvalActivity(activity: DirectDeliveryActivity[], approval: Pick<DirectApproval, 'id' | 'kind'>): void {
+  const kind = approval.kind === 'contract' ? 'contract-approval' : approval.kind === 'delivery' ? 'delivery-approval' : 'issue';
+  appendActivity(activity, approval.id, kind);
+}
+
+function decisionActivity(activity: DirectDeliveryActivity[], decision: DirectDelivery['decisions'][number]): void {
+  appendActivity(activity, `${decision.id}:decision`, decision.actor === 'customer' ? 'decision-customer' : 'decision-delegated');
+}
+
+function closedActivity(value: DirectDelivery, activity: DirectDeliveryActivity[]): void {
+  if (value.closed === 'delivered' && value.receipt) appendActivity(activity, value.receipt.digest, 'delivered');
+  if (value.closed === 'canceled') appendActivity(activity, receiptDigest([value.id, 'closed']), 'closed');
+}
+
+/** Older ledgers have no timeline. Reproduce only the milestones backed by a decision or receipt. */
+function knownLegacyActivity(value: DirectDelivery): DirectDeliveryActivity[] {
+  const activity: DirectDeliveryActivity[] = [];
+  const addReceipts = () => {
+    for (const job of value.jobs) if (job.kind === 'worker' && job.workerReceipt) {
+      appendActivity(activity, receiptDigest([value.id, 'worker-reported', job.id]), 'worker-reported', job.role);
+    }
+  };
+  for (const decision of value.decisions) {
+    if (decision.id === value.contract?.decisionId) approvalActivity(activity, { id: decision.id, kind: 'contract' });
+    if (decision.id === value.publication?.decisionId) {
+      addReceipts();
+      approvalActivity(activity, { id: decision.id, kind: 'delivery' });
+    }
+    decisionActivity(activity, decision);
+  }
+  addReceipts();
+  if (value.approval) approvalActivity(activity, value.approval);
+  closedActivity(value, activity);
+  return activity;
+}
+
+export function recordDeliveryActivity(value: DirectDelivery, kind: DirectDeliveryActivity['kind'], key: string, role?: string): void {
+  const activity = value.activity ??= knownLegacyActivity(value);
+  appendActivity(activity, receiptDigest([value.id, kind, key]), kind, role);
+}
+
+function verifiedCandidate(value: DirectDelivery): DirectDeliveryView['verification'] {
+  const { contract, integrated, publication, verification } = value;
+  if (!contract || !verification || !publication || verification.candidate !== integrated?.snapshot.id || verification.candidate !== publication.snapshot.candidateId
+    || publication.reportDigest !== receiptDigest([verification, value.acceptedMissing ?? null])) return;
+  const requirements = new Map(contract.value.acceptance.map(row => [row.id, row.behavior]));
+  if (verification.rows.length !== requirements.size || new Set(verification.rows.map(row => row.id)).size !== requirements.size
+    || verification.rows.some(row => !requirements.has(row.id))) return;
+  const waiver = value.acceptedMissing;
+  const acceptedMissing = waiver?.candidate === verification.candidate && value.decisions.some(decision =>
+    decision.id === waiver.approvalId && decision.actor === 'customer' && decision.option === 'accept-missing') ? waiver.ids : [];
+  return { candidate: verification.candidate, summary: verification.summary,
+    rows: verification.rows.map(({ id, status, detail }) => ({ id, behavior: requirements.get(id)!, status, detail,
+      ...(status === 'missing' && acceptedMissing.includes(id) ? { acceptedMissing: true as const } : {}) })) };
+}
+
+function jobOutcome(value: DirectDelivery, job: DirectJob): Pick<DirectDeliveryView['jobs'][number], 'paths' | 'result'> {
+  const { contract } = value;
+  if (!contract || job.contractDigest !== contract.digest) return {};
+  if (job.kind === 'worker') {
+    const item = contract.value.workItems.find(row => row.id === job.itemId && row.roleId === job.role);
+    if (!item) return {};
+    const belongsToJob = (binding: NonNullable<DirectJob['binding']>) => binding.projectRoot === value.projectRoot
+      && binding.deliveryId === value.id && binding.taskId === job.id && binding.operationId === job.id && binding.baseId === job.baseId;
+    const binding = job.binding && belongsToJob(job.binding) ? job.binding : undefined;
+    const scope = binding?.paths ?? (job.evidenceOnly ? (job.testPaths ?? []) : item.paths);
+    const paths = scope.filter(file => item.paths.some(root => file === root || root.endsWith('/') && file.startsWith(root)));
+    const receipt = job.status === 'done' && job.workerReceipt && belongsToJob(job.workerReceipt.binding) ? job.workerReceipt : undefined;
+    const result = receipt ? job.evidenceOnly ? '补证工单已回交，验收可复核凭据。' : `已核对 ${receipt.changes.length} 个文件的变更回交。` : undefined;
+    return { ...(paths.length ? { paths } : {}), ...(result ? { result } : {}) };
+  }
+  if (job.status !== 'done') return {};
+  if (job.kind === 'baseline' && job.id === value.base?.operationId) return { result: '角色权限与项目基线已核对。' };
+  if (job.kind === 'integration' && job.id === value.integrated?.snapshot.operationId) return { result: '文件回交已整合为验收候选。' };
+  if (job.kind === 'delivery' && value.closed === 'delivered' && value.receipt) return { result: value.receipt.summary };
+  return {};
+}
+
+export function deliveryView(value: DirectDelivery, liveRoleLeases?: ReadonlySet<string>): DirectDeliveryView {
   const result = value.receipt ? '已写回项目并送达。' : value.closed ? '本次交付已结束。' : undefined;
   const decision = value.decisions.at(-1);
   const activeWorkers = value.closed ? [] : value.jobs.filter(job => job.kind === 'worker' && job.status === 'active')
     .map(({ id, role }) => ({ id, role }));
+  const isLive = (job: DirectJob) => job.status === 'active' && !!job.lease && liveRoleLeases?.has(job.lease);
+  const roleActive = (kind: 'planning' | 'verification') => !value.closed && value.jobs.some(job => job.kind === kind
+    && !!job.turnId && !job.response && isLive(job));
+  const executionActive = !value.closed && !value.approval && value.jobs.some(job => DIRECT_EXECUTION_JOB_KINDS.includes(job.kind) && isLive(job));
+  const verification = verifiedCandidate(value);
   return {
     id: value.id,
     requirement: value.inputs[0]!.text,
     runtime: value.runtime,
     inputs: value.inputs.map(({ id, text }) => ({ id, text })),
-    jobs: value.jobs.map(({ id, role, title, status, detail }) => ({ id, role, title, status, detail,
-      retryable: status === 'attention' && value.approval?.jobId === id && value.approval.options.some(option => option.id === 'retry') })),
+    jobs: value.jobs.map(job => {
+      const { id, kind, role, title, status, detail } = job;
+      return { id, kind, role, title, status, detail, ...jobOutcome(value, job),
+        retryable: status === 'attention' && value.approval?.jobId === id && value.approval.options.some(option => option.id === 'retry') };
+    }),
     activeWorkers,
+    rolesActivity: { planning: roleActive('planning'), execution: executionActive, verification: roleActive('verification') },
+    activity: value.activity ?? knownLegacyActivity(value),
+    ...(verification ? { verification } : {}),
     approval: value.approval,
     receipt: value.receipt,
     ...(decision?.label ? { lastDecision: { id: decision.id, actor: decision.actor, label: decision.label, detail: decision.detail } } : {}),
@@ -34,13 +131,17 @@ export function enqueue(value: DirectDelivery, kind: DirectJob['kind'], role: st
   return job;
 }
 
-export function contractApproval(value: DirectDelivery, draft: NonNullable<DirectDelivery['draft']>, jobId: string): DirectApproval {
+function contractApproval(value: DirectDelivery, draft: NonNullable<DirectDelivery['draft']>, jobId: string): DirectApproval {
+  const existing = value.approvedRoleRoster?.roles ?? [];
+  const changes = rosterChangeDetails(existing, applyRosterChanges(existing, draft.contract.roles));
   const details = [
     ...draft.contract.objectives,
     '范围之外',
     ...draft.contract.outOfScope,
     '写入权限',
     ...draft.contract.roles.map(role => role.id + ' · ' + role.writePaths.join(', ')),
+    '项目角色变更',
+    ...changes,
     '实施工单',
     ...draft.contract.workItems.map(item => item.id + ' · ' + item.roleId + (item.dependsOn.length ? ' · 依赖 ' + item.dependsOn.join(', ') : '')),
     '验收要求',
@@ -48,13 +149,27 @@ export function contractApproval(value: DirectDelivery, draft: NonNullable<Direc
     '摘要 ' + draft.digest,
   ].join('\n');
   return { id: receiptDigest([value.id, 'contract', draft.digest, jobId, value.inputs.map(input => input.id)]), kind: 'contract',
-    summary: '批准这份执行契约后，应用将按列出的写域准备角色，执行开始派工。', details,
+    summary: '本次需要新增角色或调整写域。批准后，应用将保存项目角色并开始派工。', details,
     recommendedOption: 'approve',
     options: [
       { id: 'approve', label: '批准开工' },
       { id: 'revise', label: '退回规划', requiresDetail: true },
       { id: 'cancel', label: '结束交付' },
     ] };
+}
+
+export function settlePlanningContract(value: DirectDelivery, plan: NonNullable<DirectDelivery['draft']>, jobId: string): boolean {
+  const roster = value.approvedRoleRoster;
+  const draft = alignTaskRoles(plan, roster?.roles ?? []);
+  value.draft = draft;
+  if (roster && reusesApprovedRoles(roster.roles, draft.contract.roles)) {
+    value.contract = { value: draft.contract, digest: draft.digest,
+      roleReuse: { ...roster.source, rosterDigest: roleRosterDigest(roster) } };
+    enqueue(value, 'baseline', '执行', '沿用项目角色并准备代码基线');
+    return true;
+  }
+  value.approval = contractApproval(value, draft, jobId);
+  return false;
 }
 
 export function readyItems(value: DirectDelivery): readonly DurableExecutionContractWorkItem[] {
@@ -118,6 +233,11 @@ export class DirectDeliveryService {
     return this.#ledger.latest<DirectDelivery>(projectRoot);
   }
 
+  approvedRoles(projectRoot: string, identity: string): DirectRoleRoster | undefined {
+    return this.#ledger.latestValue<DirectDelivery, DirectRoleRoster>(projectRoot,
+      value => value.identity === identity ? approvedRosterFrom(value) : undefined);
+  }
+
   active(): DirectDelivery[] {
     return this.#ledger.active<DirectDelivery>().map(row => row.value);
   }
@@ -157,8 +277,9 @@ export class DirectDeliveryService {
         enqueue(value, 'planning', '规划', '更新执行契约');
       });
     }
+    const approvedRoleRoster = this.approvedRoles(projectRoot, identity);
     const value: DirectDelivery = { id: 'direct-' + randomUUID(), requestId: input.id, projectRoot, identity,
-      runtime, inputs: [input], jobs: [], decisions: [] };
+      runtime, inputs: [input], jobs: [], activity: [], decisions: [], ...(approvedRoleRoster ? { approvedRoleRoster } : {}) };
     enqueue(value, 'planning', '规划', '起草执行契约');
     const stored = this.#ledger.create(projectRoot, input.id, value).value;
     if (stored.identity !== identity || stored.runtime !== runtime || receiptDigest(stored.inputs[0]) !== receiptDigest(input))
@@ -169,16 +290,21 @@ export class DirectDeliveryService {
   modify(value: DirectDelivery, apply: (current: DirectDelivery) => void): DirectDelivery {
     return this.#ledger.update<DirectDelivery>(value.projectRoot, current => {
       if (current.id !== value.id) throw new Error('当前交付已经变更。');
+      const previousApproval = current.approval?.id;
+      current.activity ??= knownLegacyActivity(current);
       apply(current);
+      if (current.approval && current.approval.id !== previousApproval) approvalActivity(current.activity, current.approval);
       return current;
     }, value.requestId);
   }
 
   close(value: DirectDelivery, reason: NonNullable<DirectDelivery['closed']>, apply?: (current: DirectDelivery) => void): DirectDelivery {
     return this.#ledger.finish<DirectDelivery>(value.projectRoot, value.requestId, current => {
+      current.activity ??= knownLegacyActivity(current);
       apply?.(current);
       current.closed = reason;
       delete current.approval;
+      closedActivity(current, current.activity);
       return current;
     });
   }
@@ -206,7 +332,9 @@ export class DirectDeliveryService {
       const textReply = actor === 'customer' && option === 'reply' && !!detail;
       if (!approval || approval.id !== approvalId || (!choice && !textReply) || (choice?.requiresDetail && !detail))
         throw new Error('该决定已经变更，或未填写需要的说明。');
-      current.decisions.push({ id: approvalId, option, label: choice?.label ?? '补充说明', ...(detail ? { detail } : {}), at: new Date().toISOString(), actor });
+      const decision = { id: approvalId, option, label: choice?.label ?? '补充说明', ...(detail ? { detail } : {}), at: new Date().toISOString(), actor };
+      current.decisions.push(decision);
+      decisionActivity(current.activity ??= [], decision);
       delete current.approval;
       return approval;
     };
@@ -224,7 +352,12 @@ export class DirectDeliveryService {
         return;
       }
       if (approval.kind === 'contract' && option === 'approve' && current.draft) {
-        current.contract = { value: current.draft.contract, digest: current.draft.digest, decisionId: approvalId };
+        const { contract, digest } = current.draft;
+        current.approvedRoleRoster = {
+          roles: applyRosterChanges(current.approvedRoleRoster?.roles ?? [], contract.roles),
+          source: { deliveryId: current.id, contractDigest: digest, decisionId: approvalId },
+        };
+        current.contract = { value: contract, digest, decisionId: approvalId };
         enqueue(current, 'baseline', '执行', '准备角色权限和代码基线');
         return;
       }
