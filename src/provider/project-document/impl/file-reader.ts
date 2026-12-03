@@ -1,14 +1,32 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { constants, type Stats } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
 import { DocumentFileError, type ProjectDocumentFileReader, type ProjectDocumentFileReaderOptions } from '../abstract/file-reader.ts';
 import { isAbsoluteAny, normalizeLexical } from '../../../common/shared/path-primitives.ts';
 
 const fail = (code: ConstructorParameters<typeof DocumentFileError>[0]): never => { throw new DocumentFileError(code); };
 const identity = (a: {dev:number;ino:number}, b: {dev:number;ino:number}) => a.dev === b.dev && a.ino === b.ino;
 const unchanged = (a: {dev:number;ino:number;size:number;mtimeMs:number;ctimeMs:number}, b: typeof a) => identity(a,b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
-const localTypes = new Set([26, 23, 17, 0xef53, 0x1021994, 0x794c7630, 0x9123683e, 0x58465342]); // APFS/HFS/tmpfs and tested local Linux families
+const linuxLocalTypes = new Set([26, 23, 17, 0xef53, 0x1021994, 0x794c7630, 0x9123683e, 0x58465342]);
+const execFileAsync = promisify(execFile);
+
+async function assertDarwinLocalVolume(target: string): Promise<void> {
+  if (!path.isAbsolute(target)) fail('UNSUPPORTED_ENVIRONMENT');
+  // Darwin filesystem IDs depend on filesystem registration order. df -T
+  // instead checks the filesystem's stable name and fails for an unmatched path.
+  try {
+    await execFileAsync('/bin/df', ['-T', 'apfs,hfs,tmpfs', target], {
+      env: { LC_ALL: 'C' },
+      timeout: 3000,
+      maxBuffer: 16 * 1024,
+    });
+  } catch {
+    fail('UNSUPPORTED_ENVIRONMENT');
+  }
+}
 function relativeSegments(rel: string): string[] {
   if (!rel || rel.includes('\0') || isAbsoluteAny(rel) || rel.includes('\\') || rel.includes(':') || normalizeLexical(rel) !== rel || rel.split('/').some(s => !s || s === '.' || s === '..')) fail('OUTSIDE_PROJECT');
   return rel.split('/');
@@ -24,8 +42,9 @@ export function buildProjectDocumentFileReader(options: ProjectDocumentFileReade
   const roots = new Map<string,{dev:number;ino:number}>();
   async function supported(root: string): Promise<void> {
     if (!['darwin','linux'].includes(platform) || !constants.O_NOFOLLOW) fail('UNSUPPORTED_ENVIRONMENT');
+    if (platform === 'darwin') return assertDarwinLocalVolume(root);
     const stat = await fs.statfs(root);
-    if (!localTypes.has(stat.type)) fail('UNSUPPORTED_ENVIRONMENT');
+    if (!linuxLocalTypes.has(stat.type)) fail('UNSUPPORTED_ENVIRONMENT');
   }
   async function inspect(root: string, rel: string) {
     const segments = relativeSegments(rel);

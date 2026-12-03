@@ -12,6 +12,24 @@ test('B Model budget is raw bytes; Provider reads a checked local descriptor wit
 test('B Provider refuses unsupported platforms, lexical escapes, directories and symlinks',async(t)=>{
  const f=await fixture();try{if(process.platform==='win32'){await assertWindowsFailClosed(f.root);t.diagnostic('Windows B2 fail-closed asserted; POSIX read/race assertions remain active on supported platforms.');return;}await assert.rejects(createProjectDocumentFileReader({platform:'win32'}).resolveRoot(f.root),(e:unknown)=>e instanceof DocumentFileError&&e.code==='UNSUPPORTED_ENVIRONMENT');const p=createProjectDocumentFileReader();const root=await p.resolveRoot(f.root);await fs.writeFile(path.join(root,'a.md'),'a');await fs.symlink('a.md',path.join(root,'link.md'));await fs.mkdir(path.join(root,'dir.md'));for(const [rel,code] of [['../a.md','OUTSIDE_PROJECT'],['link.md','SYMLINK_NOT_ALLOWED'],['dir.md','NOT_FILE'],['missing.md','NOT_FOUND']] as const) await assert.rejects(p.read(root,rel,10),(e:unknown)=>e instanceof DocumentFileError&&e.code===code);}finally{await f.cleanup();}
 });
+if (process.platform === 'darwin') {
+  test('B Darwin recognizes a local temporary volume by name and rejects devfs', async () => {
+    const fixtureRoot = await fixture();
+    const provider = createProjectDocumentFileReader();
+    try {
+      const directory = path.join(fixtureRoot.root, 'local project with spaces');
+      await fs.mkdir(directory);
+      await fs.writeFile(path.join(directory, 'report.md'), 'a local report');
+      const root = await provider.resolveRoot(directory);
+      assert.equal(root, await fs.realpath(directory));
+      assert.equal(Buffer.from(await provider.read(root, 'report.md', 100)).toString(), 'a local report');
+      await assert.rejects(provider.resolveRoot('/dev'),
+        (error: unknown) => error instanceof DocumentFileError && error.code === 'UNSUPPORTED_ENVIRONMENT');
+    } finally {
+      await fixtureRoot.cleanup();
+    }
+  });
+}
 test('B Provider detects check/open and opened/read file replacement and closes the original handle',async(t)=>{
  for(const phase of ['checked','opened','read'] as const){const f=await fixture();try{if(process.platform==='win32'){await assertWindowsFailClosed(f.root);t.diagnostic('Windows B2 fail-closed asserted; POSIX read/race assertions remain active on supported platforms.');return;}await fs.writeFile(path.join(f.root,'a.md'),'first');const p=createProjectDocumentFileReader({checkpoint:async(at,file)=>{if(at===phase){await fs.rename(file,file+'.old');await fs.writeFile(file,'other');}}});const root=await p.resolveRoot(f.root);await assert.rejects(p.read(root,'a.md',100),(e:unknown)=>e instanceof DocumentFileError&&e.code==='CHANGED_DURING_READ');}finally{await f.cleanup();}}
 });
