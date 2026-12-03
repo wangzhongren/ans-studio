@@ -1,9 +1,10 @@
 import { normalizeAcId } from '../../common/编排/evidence-check.ts';
-import type { DirectDelivery, DirectFileSnapshot, DirectJob, DirectPlanDiagnostic, DirectPlanDraftFailure, DirectVerification } from '../../model/direct-delivery.ts';
+import type { DirectChangeReview, DirectDelivery, DirectFileSnapshot, DirectJob, DirectPlanDiagnostic, DirectPlanDraftFailure,
+  DirectVerification } from '../../model/direct-delivery.ts';
 import { DEFAULT_EVIDENCE_COLLECTOR, type DurableExecutionContract, type DurableExecutionContractAcceptance } from '../../model/durable-workflow.ts';
 import { executionContractPathIssue, isExecutionContractId, isReservedExecutionContractWorkerId, parseExecutionContract,
   type ExecutionContractPathUse, type ExecutionContractValidationContext } from '../durable-workflow/execution-contract.ts';
-import { receiptDigest } from './public.ts';
+import { receiptDigest, sourceWorkerJob } from './job-state.ts';
 
 export class DirectReportError extends Error {}
 
@@ -180,6 +181,20 @@ export function readPlan(text: string, pathAllowed: ExecutionContractValidationC
   return { contract: parsed.contract, digest: parsed.sha256 };
 }
 
+export function readChangeReview(text: string, pathAllowed: ExecutionContractValidationContext['pathAllowed'], shellAvailable: boolean): DirectChangeReview {
+  const raw = reportObject(text);
+  const shortText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0 && value.length <= 6000;
+  if ((raw.kind === 'answer' || raw.kind === 'clarify') && shortText(raw.text)
+    && Object.keys(raw).every(key => key === 'kind' || key === 'text')) return { kind: raw.kind, text: raw.text.trim() };
+  if (raw.kind === 'change' && shortText(raw.summary) && isObject(raw.contract) && Array.isArray(raw.affectedItemIds)
+    && raw.affectedItemIds.length <= 128 && raw.affectedItemIds.every(isExecutionContractId)
+    && Object.keys(raw).every(key => ['kind', 'summary', 'contract', 'affectedItemIds'].includes(key))) {
+    const draft = readPlan(JSON.stringify(raw.contract), pathAllowed, shellAvailable);
+    return { kind: 'change', summary: raw.summary.trim(), draft, affectedItemIds: [...new Set(raw.affectedItemIds)] };
+  }
+  throw new DirectPlanError([{ field: 'kind', message: '请返回 answer/clarify + text，或 change + summary、contract 与 affectedItemIds。' }]);
+}
+
 export function preservePlanRequirements(contract: DurableExecutionContract, prior: readonly DirectPlanDraftFailure[]): void {
   const first = prior.find(row => row.text && row.issues.some(issue => issue.field !== '$'));
   if (!first?.text) return;
@@ -245,7 +260,7 @@ function pathsFor(row: DurableExecutionContractAcceptance, jobList: readonly Dir
 export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnapshot, checked: readonly CandidateEntry[]): DirectCriterionProof[] {
   const original = new Map(candidate.files.map(file => [file.path, file.sha256]));
   const observed = new Map(checked.filter(file => original.get(file.path) === file.sha256).map(file => [file.path, file]));
-  const jobs = value.jobs.filter(job => job.status === 'done' && job.workerReceipt && job.contractDigest === value.contract?.digest);
+  const jobs = value.jobs.filter(job => sourceWorkerJob(value, job));
   return (value.contract?.value.acceptance ?? []).map(row => {
     const check: DirectCriterionProof = { criterionId: row.id, proofs: [], missing: [], retestPaths: [] };
     const paths = pathsFor(row, jobs);
@@ -256,7 +271,8 @@ export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnap
       if (!testedPaths.length) check.missing.push('候选中没有该工单产出的 JavaScript 文件。');
       for (const file of testedPaths) {
         const input = observed.get(file);
-        const receipt = input && jobs.filter(job => job.itemId === row.workItemId && job.role === item?.roleId)
+        const receipt = input && jobs.filter(job => job.itemId === row.workItemId && job.role === item?.roleId
+          && job.workerReceipt?.binding.paths.some(path => covers(path, file)))
           .flatMap(job => job.tests ?? []).find(test => test.inputPath === file && test.inputSha256 === input.sha256
             && test.argv.length === 3 && test.argv[0] === 'node' && test.argv[1] === '--check' && test.argv[2] === file
             && test.outcome.exitCode === 0 && !test.outcome.error && !test.outcome.timedOut && test.writeAuditPassed && test.process?.started);

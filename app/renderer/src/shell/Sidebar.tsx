@@ -71,7 +71,7 @@ function directRoleStatus(role: RoleView, delivery: DirectDeliveryView | null | 
   const approval = delivery.approval;
   const pendingJob = delivery.jobs.find((job) => job.id === approval?.jobId);
   if (role.roleId === "chief") {
-    if (approval?.kind === "contract" || pendingJob?.kind === "planning") return "awaiting-confirm";
+    if (approval?.kind === "contract" || approval?.kind === "change" || pendingJob?.kind === "planning") return "awaiting-confirm";
     if (delivery.rolesActivity?.planning) return "working";
   } else if (role.roleId === "verifier") {
     if (approval?.kind === "delivery" || pendingJob?.kind === "verification") return "awaiting-confirm";

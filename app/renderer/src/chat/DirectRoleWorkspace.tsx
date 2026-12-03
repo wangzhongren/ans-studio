@@ -87,7 +87,7 @@ export function DirectRoleWorkspace({ role, delivery, stale }: {
   const jobs = delivery?.jobs.filter((job) => execution ? isExecutionJob(job) : job.kind === "verification") ?? [];
   const report = execution ? undefined : delivery?.verification;
   const approval = delivery?.approval;
-  const pending = !!approval && (jobs.some((job) => job.id === approval.jobId)
+  const pending = !!approval && approval.kind !== "change" && (jobs.some((job) => job.id === approval.jobId)
     || (execution ? approval.kind === "contract" : approval.kind === "delivery"));
   const tasksOpen = drawerOpen && tab === "tasks";
   const receipt = delivery?.receipt;
@@ -99,6 +99,11 @@ export function DirectRoleWorkspace({ role, delivery, stale }: {
       {stale ? (
         <p className="direct-workspace-notice" role="status"><CircleAlert size={16} aria-hidden="true" />
           {t(delivery ? "ui.directDelivery.workspace.stale" : "ui.directDelivery.workspace.unavailable")}
+        </p>
+      ) : null}
+      {delivery?.change?.publicationHeld && !stale ? (
+        <p className="direct-workspace-notice" role="status" data-publication-held>
+          <CircleAlert size={16} aria-hidden="true" />{t("ui.directDelivery.change.publicationHeld")}
         </p>
       ) : null}
       {pending && approval ? (

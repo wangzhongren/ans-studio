@@ -15,6 +15,7 @@ import { getRowModel, useChatStore } from "@/chat/chat-store";
 import { BusySpinner } from "@/chat/BusySpinner";
 import { DirectRoleWorkspace } from "@/chat/DirectRoleWorkspace";
 import { PlanningDeliveryActivity, deliveryActivityLines } from "@/chat/PlanningDeliveryActivity";
+import { PlanningDeliveryChanges } from "@/chat/PlanningDeliveryChanges";
 import { VirtualPane } from "@/chat/VirtualPane";
 import { ViewImageLightbox } from "@/chat/ViewImageLightbox";
 import { useViewImageLightbox } from "@/chat/view-image-lightbox";
@@ -169,6 +170,8 @@ export function ChatStream({ delivery, deliveryStale, enteringReceiptId }: {
   const directDelivery = typeof getDesktopBridge()?.directDeliveryStart === "function";
   const planning = selectedRoleId === "chief";
   const activity = planning && delivery ? deliveryActivityLines(delivery) : undefined;
+  const trailingRevision = activity && delivery
+    ? [activity.at(-1)?.id, delivery.changeMessages?.at(-1)?.id, delivery.change?.status, deliveryStale].join(":") : undefined;
   if (projectRoot && directDelivery && role?.builtIn && (selectedRoleId === "convener" || selectedRoleId === "verifier")) {
     return (
       <div id="chat" className="chat workbench-conversation" data-state={error ? "err" : "idle"} key={selectedRoleId}>
@@ -276,12 +279,13 @@ export function ChatStream({ delivery, deliveryStale, enteringReceiptId }: {
           version={version}
           scrollNonce={scrollNonce}
           paneMeta={meta || { loading: false, emptyNote: true, contextText: "" }}
-          trailingRevision={activity ? activity.at(-1)?.id + (deliveryStale ? ":stale" : "") : undefined}
+          trailingRevision={trailingRevision}
         />
       ) : null}
 
       {delivery && activity ? <PlanningDeliveryActivity delivery={delivery} lines={activity} stale={deliveryStale === true}
         animateReceipt={enteringReceiptId === delivery.id} /> : null}
+      {delivery && planning ? <PlanningDeliveryChanges delivery={delivery} stale={deliveryStale === true} /> : null}
 
       {selectedRoleId ? <QueueRows roleId={selectedRoleId} /> : null}
       {busy && selectedRoleId ? (

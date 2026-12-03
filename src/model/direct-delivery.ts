@@ -15,6 +15,8 @@ export type DirectJob = {
   attempt: number;
   lease?: string;
   failures?: { attempt: number; detail: string; at: string }[];
+  revisionId?: string;
+  changeId?: string;
   corrections?: number;
   failedPlans?: DirectPlanDraftFailure[];
   recoveredPlan?: boolean;
@@ -57,7 +59,7 @@ type DirectVerificationView = Pick<DirectVerification, 'candidate' | 'summary'> 
 
 export type DirectApproval = {
   id: string;
-  kind: 'contract' | 'delivery' | 'issue';
+  kind: 'contract' | 'delivery' | 'issue' | 'change';
   summary: string;
   details?: string;
   options: { id: string; label: string; requiresDetail?: boolean }[];
@@ -78,7 +80,31 @@ export type DirectRoleRoster = {
   source: { deliveryId: string; contractDigest: string; decisionId: string };
 };
 
-type DirectContract = { value: DurableExecutionContract; digest: string } & (
+type DirectChangeProposal = { contract: DurableExecutionContract; digest: string; summary: string; affectedItemIds: string[]; requiresApproval: boolean };
+export type DirectChangeReview = { kind: 'answer' | 'clarify'; text: string }
+  | { kind: 'change'; summary: string; draft: { contract: DurableExecutionContract; digest: string }; affectedItemIds: string[] };
+export type DirectChangeMessage = {
+  id: string;
+  kind: 'input' | 'answer' | 'clarification' | 'proposal' | 'notice';
+  text: string;
+  inputId?: string;
+  approvalId?: string;
+};
+export type DirectChange = {
+  id: string;
+  status: 'reviewing' | 'clarifying' | 'awaiting-approval' | 'applying';
+  parentDigest: string;
+  input: DirectInput;
+  context?: DirectInput[];
+  jobId: string;
+  proposal?: DirectChangeProposal;
+  suspendedApproval?: DirectApproval;
+  decisionId?: string;
+  retried?: boolean;
+};
+
+type DirectContract = { value: DurableExecutionContract; digest: string;
+  reusedScope?: { parentDigest: string; signature?: { decisionId: string; digest: string } } } & (
   { decisionId: string; roleReuse?: never }
   | { decisionId?: never; roleReuse: DirectRoleRoster['source'] & { rosterDigest: string } }
 );
@@ -90,6 +116,13 @@ export type DirectDelivery = {
   identity: string;
   runtime: RuntimeKind;
   inputs: DirectInput[];
+  changeInputs?: DirectInput[];
+  changeMessages?: DirectChangeMessage[];
+  queuedChangeInputs?: string[];
+  change?: DirectChange;
+  changeHistory?: (DirectChange & { outcome: 'answered' | 'kept' | 'applied'; retainedItemIds?: readonly string[] })[];
+  revisionId?: string;
+  retainedWorkerJobIds?: readonly string[];
   jobs: DirectJob[];
   activity?: DirectDeliveryActivity[];
   decisions: { id: string; option: string; label?: string; detail?: string; at: string; actor: 'customer' | 'delegated' }[];
@@ -99,7 +132,8 @@ export type DirectDelivery = {
   approvedRoleRoster?: DirectRoleRoster;
   base?: DirectFileSnapshot;
   integrated?: { snapshot: DirectFileSnapshot; itemIds: string[] };
-  superseded?: { contract: NonNullable<DirectDelivery['contract']>; verification?: DirectVerification; candidateId?: string }[];
+  superseded?: { contract: NonNullable<DirectDelivery['contract']>; verification?: DirectVerification; candidateId?: string;
+    publication?: DirectDelivery['publication']; acceptedMissing?: DirectDelivery['acceptedMissing'] }[];
   verification?: DirectVerification;
   publication?: { snapshot: DirectFileDeliverySnapshot; reportDigest: string; digest: string; decisionId?: string };
   acceptedMissing?: { candidate: string; approvalId: string; ids: string[] };
@@ -112,6 +146,9 @@ export type DirectDeliveryView = {
   requirement: string;
   runtime: RuntimeKind;
   inputs: { id: string; text: string }[];
+  changeMessages?: readonly DirectChangeMessage[];
+  change?: { id: string; status: DirectChange['status']; publicationHeld: boolean; summary?: string;
+    affectedItemIds?: readonly string[]; retainedItemIds?: readonly string[] };
   summary?: string;
   jobs: (Pick<DirectJob, 'id' | 'kind' | 'role' | 'title' | 'status' | 'detail'> & {
     retryable?: boolean; paths?: readonly string[]; result?: string;

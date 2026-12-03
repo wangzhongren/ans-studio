@@ -83,8 +83,10 @@ export function useDirectDelivery(projectRoot: string | null) {
     setSnapshot((previous) => {
       const sameDelivery = previous?.scope === scope && previous.delivery?.id === value.id;
       // A read may already have observed this input and a later stage while the send was returning.
-      if (sameDelivery && !previous.stale
-        && previous.delivery?.inputs?.some((input) => input.id === requestId)) return previous;
+      if (sameDelivery && !previous.stale && (
+        previous.delivery?.inputs?.some((input) => input.id === requestId)
+        || previous.delivery?.changeMessages?.some((message) => message.kind === "input" && (message.id === requestId || message.inputId === requestId))
+      )) return previous;
       return { scope, delivery: { ...value, inputs: value.inputs ?? [{ id: requestId, text }] }, stale: false,
         enteringReceiptId: sameDelivery ? previous.enteringReceiptId : animate ? value.id : undefined };
     });

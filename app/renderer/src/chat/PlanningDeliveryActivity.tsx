@@ -27,14 +27,16 @@ const activityLabels = {
 type ActivityLine = DirectDeliveryActivity | { id: string; kind: "request-received"; role?: undefined };
 
 function currentApproval(delivery: DirectDeliveryView): ActivityLine | undefined {
-  if (!delivery.approval || delivery.canStart || delivery.receipt) return;
+  if (!delivery.approval || delivery.approval.kind === "change" || delivery.canStart || delivery.receipt) return;
   const { id, kind } = delivery.approval;
   return { id, kind: kind === "issue" ? "issue" : kind === "contract" ? "contract-approval" : "delivery-approval" };
 }
 
 export function deliveryActivityLines(delivery: DirectDeliveryView): ActivityLine[] {
   const received = { id: delivery.id + ":received", kind: "request-received" } as const;
-  const activity: ActivityLine[] = [received, ...(delivery.activity ?? [])];
+  const changeApprovalIds = new Set(delivery.changeMessages?.map((message) => message.approvalId));
+  if (delivery.approval?.kind === "change") changeApprovalIds.add(delivery.approval.id);
+  const activity: ActivityLine[] = [received, ...(delivery.activity ?? []).filter((line) => !changeApprovalIds.has(line.id))];
   const awaiting = currentApproval(delivery);
   if (awaiting && !activity.some(({ id }) => id === awaiting.id)) activity.push(awaiting);
   if (delivery.receipt && !activity.some(({ kind }) => kind === "delivered")) {

@@ -10,7 +10,7 @@ export function isExecutionJob(job: Job): boolean {
 export function deliveryExecutionStatus(delivery: DirectDeliveryView | null | undefined) {
   if (!delivery || delivery.canStart || delivery.receipt) return;
   const approval = delivery.approval;
-  if (approval?.kind === "contract"
-    || delivery.jobs.some((job) => job.id === approval?.jobId && isExecutionJob(job))) return "awaiting-confirm";
+  if (approval?.kind === "contract" || (approval && approval.kind !== "change"
+    && delivery.jobs.some((job) => job.id === approval.jobId && isExecutionJob(job)))) return "awaiting-confirm";
   if (delivery.rolesActivity?.execution) return "working";
 }

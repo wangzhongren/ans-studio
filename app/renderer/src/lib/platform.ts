@@ -87,11 +87,19 @@ export type OperatorDecisionPayload =
 
 export interface DirectDeliveryApproval {
   id: string;
-  kind: "contract" | "delivery" | "issue";
+  kind: "contract" | "delivery" | "issue" | "change";
   jobId?: string;
   summary: string;
   details?: string;
   options: readonly { id: string; label: string; requiresDetail?: boolean }[];
+}
+
+export interface DirectDeliveryChangeMessage {
+  id: string;
+  kind: "input" | "answer" | "clarification" | "proposal" | "notice";
+  text: string;
+  inputId?: string;
+  approvalId?: string;
 }
 
 export interface DirectDeliveryActivity {
@@ -113,6 +121,15 @@ export interface DirectDeliveryView {
   activeWorkers?: readonly { id: string; role: string }[];
   rolesActivity?: { planning: boolean; execution?: boolean; verification: boolean };
   activity?: readonly DirectDeliveryActivity[];
+  changeMessages?: readonly DirectDeliveryChangeMessage[];
+  change?: {
+    id: string;
+    status: "reviewing" | "clarifying" | "awaiting-approval" | "applying";
+    summary?: string;
+    affectedItemIds?: readonly string[];
+    retainedItemIds?: readonly string[];
+    publicationHeld?: boolean;
+  };
   jobs: readonly {
     id: string;
     kind?: "planning" | "baseline" | "assignment" | "worker" | "integration" | "verification" | "delivery";
