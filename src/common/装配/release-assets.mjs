@@ -4,14 +4,13 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { directDeliverySources } from './direct-delivery-package.mjs';
-import { SOURCE_REF, SOURCE_SHA } from './release-policy.mjs';
+import { SOURCE_REF, SOURCE_SHA, exactReleaseVersion } from './release-policy.mjs';
 const assets = path.resolve(process.argv[2] ?? 'release-assets');
 const provenanceRoot = path.resolve(process.argv[3] ?? 'release-provenance');
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const sourceRef = process.env.SOURCE_REF ?? SOURCE_REF;
-const exactRelease = sourceRef === 'v2.2.0';
-if (!exactRelease && sourceRef !== SOURCE_REF) throw new Error(`Unsupported release source ${sourceRef}`);
-const expectedVersion = sourceRef.slice(1);
+const expectedVersion = exactReleaseVersion(sourceRef);
+const exactRelease = expectedVersion !== undefined;
 const commit = value => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
 const expectedSha = exactRelease ? process.env.RELEASE_SOURCE_SHA : SOURCE_SHA;
 const git = (...args) => execFileSync('git', args, { maxBuffer: 32 * 1024 * 1024 });
@@ -39,7 +38,7 @@ for (const name of manifestNames) {
   if (process.env.GITHUB_SHA && m.overlaySha !== process.env.GITHUB_SHA) throw new Error('Build overlay differs from release workflow commit');
   if (exactRelease && (m.overlaySha !== expectedSha || m.actualTree !== expectedTree || m.lockSha256 !== expectedLock ||
     m.packageVersion !== expectedVersion || m.smoke?.version !== expectedVersion || m.overlayPatchSha256 !== hash(Buffer.alloc(0)))) {
-    throw new Error(`Frozen v2.2.0 source, version or empty overlay differs: ${target}`);
+    throw new Error(`Frozen ${sourceRef} source, version or empty overlay differs: ${target}`);
   }
   if (!m.smoke?.checks || ['entry','rootMounted','driver','csp','cspViolations','dom','preload','ipc','importDisabled','missingConfiguration','settingsEntryDisabled','envPathMatches','console','load'].some(key => m.smoke.checks[key] !== true)) throw new Error(`Incomplete UI checks: ${target}`);
   if (!m.smoke?.ok || !m.smoke.isPackaged || m.smoke.arch !== m.arch || m.smoke.platform !== m.platform || m.process?.code !== 0) throw new Error(`Packaged smoke not verified: ${target}`);
@@ -69,7 +68,7 @@ for (const dir of dirs) {
   const patch = await readFile(path.join(provenanceRoot, dir.name, 'overlay.patch'));
   if (exactRelease && (patch.length !== 0 || !Array.isArray(candidate.overlayPaths) || candidate.overlayPaths.length ||
     !Array.isArray(candidate.excludedChanges) || candidate.excludedChanges.length)) {
-    throw new Error('v2.2.0 provenance must originate from the unmodified frozen source tree');
+    throw new Error('Release provenance must originate from the unmodified frozen source tree');
   }
   if (hash(patch) !== canonical.overlayPatchSha256 || ['sourceRef','sourceSha','overlaySha','actualTree','overlayPatchSha256'].some(key => candidate[key] !== canonical[key])) throw new Error('Overlay patch/provenance not bound to native build manifests');
   if (provenance && JSON.stringify(candidate) !== JSON.stringify(provenance)) throw new Error('Platform provenance artifacts differ');

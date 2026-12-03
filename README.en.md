@@ -32,13 +32,13 @@ The final report below is from the same theme change. The HTML handback was reus
 
 ## Download and get started
 
-Published bundles and checksums are available from the [v2.2.0 release](https://github.com/wangzhongren/ans-studio/releases/tag/v2.2.0).
+Published bundles and checksums are available from the [latest release](https://github.com/wangzhongren/ans-studio/releases/latest).
 
 | Platform | Download | SHA-256 checksums |
 | --- | --- | --- |
-| macOS 13+ · Apple Silicon | [mac-arm64.zip](https://github.com/wangzhongren/ans-studio/releases/download/v2.2.0/ANS-Studio-2.2.0-mac-arm64.zip) | [Checksums](https://github.com/wangzhongren/ans-studio/releases/download/v2.2.0/SHA256SUMS-darwin-arm64.txt) |
-| macOS 13+ · Intel | [mac-x64.zip](https://github.com/wangzhongren/ans-studio/releases/download/v2.2.0/ANS-Studio-2.2.0-mac-x64.zip) | [Checksums](https://github.com/wangzhongren/ans-studio/releases/download/v2.2.0/SHA256SUMS-darwin-x64.txt) |
-| Windows · x64 | [win-x64.zip](https://github.com/wangzhongren/ans-studio/releases/download/v2.2.0/ANS-Studio-2.2.0-win-x64.zip) | [Checksums](https://github.com/wangzhongren/ans-studio/releases/download/v2.2.0/SHA256SUMS-win32-x64.txt) |
+| macOS 13+ · Apple Silicon | `ANS-Studio-<version>-mac-arm64.zip` | [Checksums](https://github.com/wangzhongren/ans-studio/releases/latest/download/SHA256SUMS-darwin-arm64.txt) |
+| macOS 13+ · Intel | `ANS-Studio-<version>-mac-x64.zip` | [Checksums](https://github.com/wangzhongren/ans-studio/releases/latest/download/SHA256SUMS-darwin-x64.txt) |
+| Windows · x64 | `ANS-Studio-<version>-win-x64.zip` | [Checksums](https://github.com/wangzhongren/ans-studio/releases/latest/download/SHA256SUMS-win32-x64.txt) |
 
 1. Verify the ZIP checksum, extract the full archive, and open `ANS Studio.app` or `ANS Studio.exe`.
 2. Import the project folder using the sidebar. Configure your runtime in Settings. Claude is the desktop default, with Pi and Codex also available.

@@ -3,11 +3,11 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import {SOURCE_REF, SOURCE_SHA, selectOverlay} from './release-policy.mjs';
+import {SOURCE_REF, SOURCE_SHA, exactReleaseVersion, selectOverlay} from './release-policy.mjs';
 const git = (...args) => execFileSync('git', ['-c', 'core.quotePath=false', ...args], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }).trim();
 const sourceRef = process.argv[2] ?? process.env.SOURCE_REF ?? SOURCE_REF;
-const exactRelease = sourceRef === 'v2.2.0';
-if (!exactRelease && sourceRef !== SOURCE_REF) throw new Error(`Unsupported release source ${sourceRef}`);
+const version = exactReleaseVersion(sourceRef);
+const exactRelease = version !== undefined;
 const overlaySha = git('rev-parse', 'HEAD');
 const target = path.resolve('.release/source');
 let sourceSha;
@@ -64,7 +64,6 @@ writeFileSync('.release/overlay.patch', diff);
 console.log(JSON.stringify(provenance, null, 2));
 
 function validateVersions(pkg, lock) {
-  const version = sourceRef.slice(1);
   if (pkg.version !== version || lock.version !== version || lock.packages?.['']?.version !== version) {
     throw new Error(`Package and lockfile root versions must match ${sourceRef}`);
   }

@@ -1,5 +1,14 @@
 export const SOURCE_REF = 'v2.0.0';
 export const SOURCE_SHA = '752953cf229ef9771fb574d0972b80e73ec7c27a';
+
+export function exactReleaseVersion(sourceRef) {
+  if (sourceRef === SOURCE_REF) return undefined;
+  if (!/^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(sourceRef)) {
+    throw new Error(`Unsupported release source ${sourceRef}`);
+  }
+  return sourceRef.slice(1);
+}
+
 // v2.0.0 overlay：冻结源 tag v2.0.0 已含全部产品/测试代码（两条固定工作流路径 T3——新增 A1–A13 / 修改
 // B1–B4、运营=生产线唯一派发者与幕僚产线调度+独立验收派发、Git 简化（默认路径零 trunk/bootstrap/
 // stable-write，治理走应用账本）、B29–B34 修复）；白名单为基础集 + 各批发布阻断修复条目（见下）：

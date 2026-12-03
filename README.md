@@ -32,13 +32,13 @@ Worker 在隔离工作副本内实施，自测后回交。已批准的项目角�
 
 ## 下载与快速上手
 
-公开运行包和校验文件见 [v2.2.0 发布页](https://github.com/wangzhongren/ans-studio/releases/tag/v2.2.0)。
+公开运行包和校验文件见 [最新发布页](https://github.com/wangzhongren/ans-studio/releases/latest)。
 
 | 系统 | 下载 | SHA-256 校验 |
 | --- | --- | --- |
-| macOS 13+ · Apple Silicon | [mac-arm64.zip](https://github.com/wangzhongren/ans-studio/releases/download/v2.2.0/ANS-Studio-2.2.0-mac-arm64.zip) | [校验文件](https://github.com/wangzhongren/ans-studio/releases/download/v2.2.0/SHA256SUMS-darwin-arm64.txt) |
-| macOS 13+ · Intel | [mac-x64.zip](https://github.com/wangzhongren/ans-studio/releases/download/v2.2.0/ANS-Studio-2.2.0-mac-x64.zip) | [校验文件](https://github.com/wangzhongren/ans-studio/releases/download/v2.2.0/SHA256SUMS-darwin-x64.txt) |
-| Windows · x64 | [win-x64.zip](https://github.com/wangzhongren/ans-studio/releases/download/v2.2.0/ANS-Studio-2.2.0-win-x64.zip) | [校验文件](https://github.com/wangzhongren/ans-studio/releases/download/v2.2.0/SHA256SUMS-win32-x64.txt) |
+| macOS 13+ · Apple Silicon | `ANS-Studio-<version>-mac-arm64.zip` | [校验文件](https://github.com/wangzhongren/ans-studio/releases/latest/download/SHA256SUMS-darwin-arm64.txt) |
+| macOS 13+ · Intel | `ANS-Studio-<version>-mac-x64.zip` | [校验文件](https://github.com/wangzhongren/ans-studio/releases/latest/download/SHA256SUMS-darwin-x64.txt) |
+| Windows · x64 | `ANS-Studio-<version>-win-x64.zip` | [校验文件](https://github.com/wangzhongren/ans-studio/releases/latest/download/SHA256SUMS-win32-x64.txt) |
 
 1. 核对下载包的 SHA-256，完整解压后打开 `ANS Studio.app` 或 `ANS Studio.exe`。
 2. 在左下角导入项目目录，再到「设置」填写所选运行时配置。桌面默认使用 Claude，也可以切换到 Pi 或 Codex。

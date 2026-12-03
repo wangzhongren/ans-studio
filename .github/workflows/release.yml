@@ -5,16 +5,19 @@ on:
       source_ref:
         description: Release tag to create after verification
         required: true
-        default: v2.2.0
         type: string
       source_sha:
         description: Full SHA of the release commit at the selected workflow ref
         required: true
         type: string
+      release_notes:
+        description: Release notes displayed on GitHub
+        required: true
+        type: string
 permissions:
   contents: read
 concurrency:
-  group: release-v2.2.0
+  group: release-${{ inputs.source_ref }}
   cancel-in-progress: false
 jobs:
   build:
@@ -41,7 +44,8 @@ jobs:
           RELEASE_SOURCE_SHA: ${{ inputs.source_sha }}
         shell: bash
         run: |
-          test "$SOURCE_REF" = v2.2.0
+          [[ "$SOURCE_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$SOURCE_REF" != v2.0.0
           [[ "$RELEASE_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$RELEASE_SOURCE_SHA" = "$GITHUB_SHA"
       - name: Preserve repository byte identity on native runners
@@ -127,7 +131,7 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: npm run package -- --${{ matrix.platform }} --${{ matrix.arch }} --publish never
-      - name: Verify the extracted archive, packaged UI and bundled Dapr
+      - name: Verify the extracted archive, packaged UI and direct delivery
         working-directory: .release/source
         run: node src/common/装配/release-verify.mjs release-output ${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
@@ -181,15 +185,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE_REF: ${{ inputs.source_ref }}
           RELEASE_SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
         shell: bash
         run: |
           set -euo pipefail
-          test "$SOURCE_REF" = v2.2.0
+          [[ "$SOURCE_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$SOURCE_REF" != v2.0.0
           test "$RELEASE_SOURCE_SHA" = "$GITHUB_SHA"
+          test -n "$RELEASE_NOTES"
           cd release-assets
-          files=(./*.zip ./manifest-*.json ./SHA256SUMS-*.txt ./release-provenance.json ./overlay.patch)
           test "$(find . -maxdepth 1 -name '*.zip' | wc -l)" -eq 3
           for sums in SHA256SUMS-*.txt; do sha256sum -c "$sums"; done
+          # Exact releases have an empty overlay, which GitHub rejects as a standalone asset.
+          tar --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - \
+            overlay.patch release-provenance.json SHA256SUMS-overlay.txt |
+            gzip -n > release-source-evidence.tar.gz
+          files=(./*.zip ./manifest-*.json ./SHA256SUMS-*.txt ./release-provenance.json ./release-source-evidence.tar.gz)
 
           tag_ref="refs/tags/$SOURCE_REF"
           tag_sha() {
@@ -208,7 +219,7 @@ jobs:
           if gh release view "$SOURCE_REF" --json isDraft,assets > "$metadata"; then
             test "$(jq -r .isDraft "$metadata")" = true
           else
-            gh release create "$SOURCE_REF" --verify-tag --draft --title 'ANS Studio 2.2.0' --notes '本版引入随桌面包分发的本地 Dapr Workflow 和 SQLite，支持 YAML 定义的任务派发、审批与逐步恢复，并增加卡点决策和验收证据链。Windows x64、macOS Apple Silicon 和 Intel 的归档均由原生运行器构建、解包验证并提供 SHA-256 校验。安装包未签名和公证。请按同平台校验文件验证下载。'
+            gh release create "$SOURCE_REF" --verify-tag --draft --title "ANS Studio ${SOURCE_REF#v}" --notes "$RELEASE_NOTES"
             gh release view "$SOURCE_REF" --json isDraft,assets > "$metadata"
           fi
           test "$(jq -r .isDraft "$metadata")" = true
