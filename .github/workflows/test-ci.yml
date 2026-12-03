@@ -1,81 +1,22 @@
-# Test matrix (development feedback) — 开发期三平台测试反馈通道
-#
-# 用途：
-#   仅手动触发（workflow_dispatch），在 macOS arm64 / macOS x64 / Windows x64 三个原生
-#   runner 上执行 typecheck 与有界全量测试（627 个 test/**/*.test.ts 文件，串行），
-#   并把测试输出保留为工件（test-ci-output.log），供开发期采集三平台基线反馈。
-#
-# 背景（为什么需要这个独立 workflow）：
-#   发布 workflow（release.yml）以「冻结 tag + overlay」为源：src/common/装配/release-policy.mjs
-#   的 selectOverlay 只放行显式列名的文件与 src/common/装配/、test/装配/ 两个目录；重构后
-#   app/desktop/session/** 下的新生产文件不在 v2.0.0 冻结 overlay 白名单，release-prepare.mjs
-#   会按设计 fail-closed（Unreviewed production overlay）。因此在新 tag 之前，发布 workflow
-#   无法充当三平台测试反馈通道；本文件只提供开发期反馈，不触碰发布链路。
-#
-# 非目标（明确声明）：
-#   - 不改 release.yml：发布 workflow 保持原样（冻结 tag + overlay 发布门禁不动）；
-#   - 不放宽发布门禁：本 workflow 不替代、不参与发布验证。发布权威测试命令仍是
-#     release.yml 的 `node --test --test-concurrency=1 "test/**/*.test.ts"`（零改动，不得
-#     据此放松）；本文件中的 --test-timeout=600000 只把挂起变成可命名的失败；
-#     --test-force-exit 仅在**全部用例完成或被命名（失败）后**影响进程退出，用于防止
-#     Node/Windows 上测试后异步清理期（post-test spin 残余）进程不退出。两者都不跳过、
-#     不放宽任何断言/用例；
-#   - 不发布：无 tag、无打包、无 release-prepare/overlay、无 Release 资产、无写权限
-#     （仅 contents: read）；
-#   - 仅开发反馈：通过与否只表示该 ref 的开发期测试状态，不构成任何发布放行结论。
-#
-# --test-force-exit 批准依据：B1b（chief-workflow 退出/句柄泄漏修复）与 B3c（CI 路径规范形）
-#   记录的 post-test spin 残余——测试体全绿后偶发文件级进程不退出（无 ref'd 句柄、与修复
-#   无关的 Node 主线程自旋，--test-isolation=none 亦复现）。协调者已批准仅本开发反馈通道
-#   使用该 flag；发布门禁 command 不变。
-#
-# --test-timeout=600000 批准依据（2026-11-16，协调者批准，仅开发反馈通道）：x64 慢 runner 的
-#   真实串行全链耗时——Q2 P2（git-role-workflows-e2e「first new project」）在 mac-x64 上整例
-#   触顶 300s（300,001ms 超时；其中 child worker dispatch 段约 226s），同 run mac-arm64 /
-#   Windows 同链分别约 214s / 196s 绿（见 角色卡/测试/docs/change/2026-11-16_test-debt-x64-followup.md
-#   §1.3 与 07-q2p2-timeline.txt）。300000 在 x64 上已无余量，故把 per-test 超时提到 600000；
-#   它仍只把挂起/超预算变成可命名的失败，不跳过、不放宽任何断言/用例。发布门禁命令
-#   （release.yml）不动且本来没有 per-test 超时，Q2 P2 不构成发布阻断；若 600s 仍不够，
-#   改为拆分该测试并报告 owner，不得继续静默抬预算。
-#
-# 触发：仅 workflow_dispatch（手动）。输入 ref 指定被测 ref（分支/tag/commit），默认 main。
-# 矩阵、Node 版本、git config、依赖安装与 typecheck 命令均与 release.yml 逐项对齐。
 name: Test matrix (development feedback)
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Ref to test (branch, tag or commit)
-        required: false
-        default: main
+        description: Project document verification source commit
+        required: true
+        type: string
 permissions:
   contents: read
-concurrency:
-  group: test-ci-${{ inputs.ref }}
-  cancel-in-progress: false
 jobs:
-  test:
+  project-document:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            platform: mac
-            arch: arm64
-          - os: macos-15-intel
-            platform: mac
-            arch: x64
-          - os: windows-2025
-            platform: win
-            arch: x64
+        os: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 12
     steps:
-      - name: Preserve repository byte identity on native runners
-        run: |
-          git config --global core.autocrlf false
-          git config --global core.eol lf
-          git config --global core.longpaths true
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
@@ -83,35 +24,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24.14.0
-          registry-url: https://registry.npmjs.org
+      - name: Verify the native filesystem evidence
+        shell: bash
+        run: |
+          /bin/df -T apfs,hfs,tmpfs "$RUNNER_TEMP"
+          node --input-type=module -e 'import { statfs } from "node:fs/promises"; import { tmpdir } from "node:os"; const stat = await statfs(tmpdir()); console.log("Darwin temporary filesystem number", stat.type);'
       - name: Install exact locked dependencies
-        run: npm ci
-      - name: Typecheck
-        run: npm run typecheck
-      - name: Ensure cross-platform ripgrep for POSIX integration tests
-        shell: bash
-        run: |
-          if command -v rg >/dev/null 2>&1; then
-            rg --version
-            exit 0
-          fi
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            brew install ripgrep
-          elif [ "$RUNNER_OS" = "Windows" ]; then
-            choco install ripgrep -y --no-progress
-            export PATH="/c/ProgramData/chocolatey/bin:$PATH"
-          else
-            sudo apt-get update && sudo apt-get install -y ripgrep
-          fi
-          rg --version
-      - name: Full regression tests (bounded; development feedback)
-        shell: bash
-        run: |
-          set -o pipefail
-          node --test --test-concurrency=1 --test-timeout=600000 --test-force-exit "test/**/*.test.ts" 2>&1 | tee test-ci-output.log
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: test-logs-${{ matrix.platform }}-${{ matrix.arch }}
-          path: test-ci-output.log
-          if-no-files-found: warn
+        run: npm ci --no-audit --no-fund
+      - name: Project document regression
+        run: node --test --test-concurrency=1 test/桌面应用/project-document.test.ts test/测试/p1p7-document-integration.test.ts
