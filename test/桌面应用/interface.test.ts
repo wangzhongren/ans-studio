@@ -467,7 +467,7 @@ test("direct delivery history pages the selected project's completed runs by eng
 test("old static evidence cards can reverify the same candidate once without rerunning the owner", async t => {
   for (const scenario of ["pass", "repeat-missing", "real-defect", "baseline-unavailable", "no-missing"] as const) await t.test(scenario, async () => {
     const fixture = tempDir("ans-interface-baseline-recovery-");
-    const root = fs.realpathSync(fixture.dir);
+    const root = await fs.promises.realpath(fixture.dir);
     const projectDir = path.join(root, "project");
     const profile = path.join(root, "profile");
     fs.mkdirSync(projectDir);
