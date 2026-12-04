@@ -41,12 +41,12 @@ export class DirectRoleRunError extends Error {
 
 function roleFailureSummary(facts: DirectRoleFailureFacts, started: boolean): string {
   if (!started) return mainT("main.directDelivery.roleModelUnavailable");
-  if (facts.outcome === "aborted") return "本轮已中止";
-  if (facts.outcome === "timed_out") return "本轮运行超时";
-  if (facts.timeoutKind === "first-byte") return "本轮请求超时（首字节未返回）";
-  if (facts.timeoutKind === "idle") return "本轮请求超时（响应空闲超时）";
-  if (facts.errorCode === "network-offline-timeout") return "网络已断开，等待恢复超时，本轮已结束。";
-  if (facts.errorCode === "MODEL_REQUEST_RETRY_EXHAUSTED") return "本轮自动重试仍未成功，已结束。";
+  if (facts.outcome === "aborted") return mainT("main.customerInput.reason.aborted");
+  if (facts.outcome === "timed_out") return mainT("main.directDelivery.roleTimedOut");
+  if (facts.timeoutKind === "first-byte") return mainT("main.directDelivery.roleRequestFirstByteTimeout");
+  if (facts.timeoutKind === "idle") return mainT("main.directDelivery.roleRequestIdleTimeout");
+  if (facts.errorCode === "network-offline-timeout") return mainT("main.networkStatus.offlineTimeout");
+  if (facts.errorCode === "MODEL_REQUEST_RETRY_EXHAUSTED") return mainT("main.requestStatus.retryExhausted");
   return mainT("main.directDelivery.roleModelInterrupted");
 }
 

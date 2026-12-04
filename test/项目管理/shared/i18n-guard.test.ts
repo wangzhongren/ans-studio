@@ -19,6 +19,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { DesktopDirectDelivery } from "../../../app/desktop/direct-delivery.ts";
+import { roleFailureDetail } from "../../../app/desktop/direct-delivery-failure.ts";
 import { createMainI18n } from "../../../app/desktop/i18n.ts";
 import { PROTOCOL_LITERALS } from "./i18n-guard-protocol.ts";
 import { I18N_GUARD_ALLOWLIST } from "./i18n-guard-allowlist.ts";
@@ -229,5 +230,29 @@ test("当前交付拒绝按桌面语言显示并保留相同错误码", async ()
   } finally {
     await host.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("模型失败说明随桌面语言生成并保留原始诊断字段", () => {
+  const i18n = createMainI18n("en-US");
+  const facts = { errorCode: "MODEL_REQUEST_RETRY_EXHAUSTED", attempts: 2, timeoutKind: "first-byte", replaySafe: false } as const;
+  try {
+    assert.equal(roleFailureDetail("Claude", facts), [
+      "Claude",
+      "Model request error code: MODEL_REQUEST_RETRY_EXHAUSTED",
+      "ANS request attempts: 2",
+      "Request timeout stage: first-byte",
+      "The original model request cannot be replayed directly.",
+    ].join("\n"));
+    i18n.setLocale("zh-CN");
+    assert.equal(roleFailureDetail("Claude", facts), [
+      "Claude",
+      "模型请求错误码 MODEL_REQUEST_RETRY_EXHAUSTED",
+      "ANS 请求次数 2",
+      "请求超时阶段 first-byte",
+      "原模型请求不可直接重放。",
+    ].join("\n"));
+  } finally {
+    i18n.setLocale("zh-CN");
   }
 });

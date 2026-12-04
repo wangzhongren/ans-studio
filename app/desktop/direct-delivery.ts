@@ -47,6 +47,7 @@ type Pump = { abort: AbortController; ports: DirectDeliveryProjectPorts; pending
 
 const roleIds = { planning: 'chief', assignment: 'convener', verification: 'verifier' } as const;
 const maxRevisions = 3;
+// Legacy ledger signatures are compared independently of locale.
 const verificationFormatPrefix = '应用校验验收回交失败：';
 const maxWorkers = 4;
 const roleTimeoutMinutes = 10;
@@ -55,6 +56,14 @@ const workerDeadlineDetail = `Worker 达到应用运行时限（${roleTimeoutMin
 const message = (error: unknown) => error instanceof Error ? error.message.slice(0, 6000) : mainT("main.directDelivery.workOrderUnsettled");
 const failure = (code: string, detail: string) => ({ ok: false as const, code, message: detail });
 const success = <T>(value: T) => ({ ok: true as const, value });
+
+function visibleFailureDetail(detail: string | undefined): string | undefined {
+  if (detail === workerDeadlineDetail) return mainT("main.directDelivery.workerDeadline", { minutes: roleTimeoutMinutes });
+  if (detail?.startsWith(verificationFormatPrefix)) {
+    return mainT("main.directDelivery.verificationFormatFailure", { detail: detail.slice(verificationFormatPrefix.length) });
+  }
+  return detail;
+}
 
 function unwrap<T>(result: DurableResult<T>): T {
   if (!result.ok) throw new Error(result.message, { cause: result });
@@ -154,7 +163,7 @@ function assignmentRecoveryAvailable(value: DirectDelivery, job: DirectJob): boo
 function enqueueRepairWave(value: DirectDelivery): void {
   const plan = currentRepairPlan(value);
   const snapshot = value.integrated?.snapshot;
-  if (!plan || !snapshot || plan.active) throw new Error('当前返工计划无法继续派发。');
+  if (!plan || !snapshot || plan.active) throw new Error(mainT("main.directDelivery.repairDispatchUnavailable"));
   while (plan.waveIndex < plan.waves.length) {
     const wave = plan.waves[plan.waveIndex]!;
     const evidenceOnly = repairEvidenceOnly(wave[0]?.mode);
@@ -178,7 +187,7 @@ function enqueueRepairWave(value: DirectDelivery): void {
 
 function finishRepairWave(value: DirectDelivery): void {
   const plan = currentRepairPlan(value);
-  if (!plan?.active) throw new Error('原返工批次已变更。');
+  if (!plan?.active) throw new Error(mainT("main.directDelivery.repairBatchChanged"));
   plan.waveIndex++;
   delete plan.active;
   enqueueRepairWave(value);
@@ -235,14 +244,16 @@ function workerRecoveryAvailable(value: DirectDelivery, job: DirectJob, facts: C
 function workerFailureDetails(job: DirectJob, facts: ClaudeWorkerFailure | undefined, canContinue: boolean): string {
   const writes = successfulWorkerWrites(job);
   const files = [...new Set(writes.map(write => write.path))];
-  const cause = facts ? roleFailureDetail('Claude 模型请求未能完成。', facts) : job.detail;
+  const cause = facts ? roleFailureDetail(mainT("main.directDelivery.workerClaudeRequestIncomplete"), facts) : visibleFailureDetail(job.detail);
+  const retries = facts?.sdkRetries ? (facts.httpStatus === undefined
+    ? mainT("main.directDelivery.workerSdkRetries", { count: facts.sdkRetries })
+    : mainT("main.directDelivery.workerSdkRetriesWithStatus", { count: facts.sdkRetries, status: facts.httpStatus })) : undefined;
   return [cause,
-    facts?.sdkRetries ? '同一模型回合记录到 Claude SDK 重试 ' + facts.sdkRetries + ' 次'
-      + (facts.httpStatus === undefined ? '。' : '，最近一次重试为 HTTP ' + facts.httpStatus + '。') : undefined,
-    '工单执行 ' + job.attempt + ' 次，原工单已重试 ' + Math.max(0, job.attempt - 1) + ' 次。',
-    '保留 ' + writes.length + ' 个成功写入回执（' + files.length + ' 个文件）'
-      + (files.length ? '：' + files.slice(0, 12).join('、') + (files.length > 12 ? ' 等。' : '。') : '。'),
-    canContinue ? '重试会沿用原隔离工作区和已保存的产物，启动一个新的 Worker 会话检查完成项并补齐余下工作。' : undefined,
+    retries,
+    mainT("main.directDelivery.workerAttempts", { attempts: job.attempt, retries: Math.max(0, job.attempt - 1) }),
+    mainT("main.directDelivery.workerRetainedWrites", { writes: writes.length, files: files.length }),
+    files.length ? files.slice(0, 12).join(', ') + (files.length > 12 ? ', …' : '') : undefined,
+    canContinue ? mainT("main.directDelivery.workerContinueWithReceipts") : undefined,
   ].filter(Boolean).join('\n');
 }
 
@@ -253,12 +264,12 @@ function question(value: DirectDelivery, job: DirectJob, workerFailure?: ClaudeW
   const recoverVerification = verificationReportRecoveryAvailable(value, job);
   const recoverWorker = workerRecoveryAvailable(value, job, workerFailure);
   const details = recoverAssignment
-    ? ['本轮派工的完整工单 ID：' + JSON.stringify(job.itemIds),
-      '最近一次应用校验错误：' + job.failures?.at(-1)?.detail,
-      '选择重试后，应用会在原工单内纠正回交格式，只派发此批次。'].join('\n')
-    : recoverVerification ? [job.failures?.at(-1)?.detail,
-      '从原验收工单继续。应用核对已留存条目的候选、契约和凭据，只请原验收角色补交剩余条目。'].join('\n')
-      : job.kind === 'worker' ? workerFailureDetails(job, workerFailure, recoverWorker) : job.detail;
+    ? [mainT("main.directDelivery.assignmentRetryItems", { items: JSON.stringify(job.itemIds) }),
+      mainT("main.directDelivery.assignmentRetryProblem", { detail: job.failures!.at(-1)!.detail }),
+      mainT("main.directDelivery.assignmentRetryExplanation")].join('\n')
+    : recoverVerification ? [visibleFailureDetail(job.failures?.at(-1)?.detail),
+      mainT("main.directDelivery.verificationRetryExplanation")].join('\n')
+    : job.kind === 'worker' ? workerFailureDetails(job, workerFailure, recoverWorker) : visibleFailureDetail(job.detail);
   const retryRecommended = recoverAssignment || recoverVerification || recoverWorker
     || job.failures?.length === 1 && (!job.sent || !!job.response);
   return { id: workOrderIssueId(value, job), kind: 'issue', jobId: job.id,
@@ -287,16 +298,16 @@ function verificationQuestion(value: DirectDelivery, job: DirectJob, baselineVer
   const canReverify = !canRepair && !canInvestigate && baselineVerified && !!baselineReverificationScope(value, job);
   const issueDetails = rows.map(row => row.id + ' · ' + row.detail);
   if (stalled.length) issueDetails.push(stalledRepairDetails(value, stalled));
-  if (canInvestigate) issueDetails.push('可在原批准范围内采用另一个具体做法调查一次。请说明改变哪项检查或修复办法。');
-  if (canReverify) issueDetails.push('应用已核对原基线和候选，可把文件差异补给验收复核一次。原有通过项与自测回执继续有效时直接沿用。');
-  if (!canRepair && !canInvestigate && !canReverify) issueDetails.push('当前没有可自动派发的修复或补证工单。可返回规划修订，或结束并保留报告。');
+  if (canInvestigate) issueDetails.push(mainT("main.directDelivery.verificationInvestigateHint"));
+  if (canReverify) issueDetails.push(mainT("main.directDelivery.verificationBaselineHint"));
+  if (!canRepair && !canInvestigate && !canReverify) issueDetails.push(mainT("main.directDelivery.verificationRecoveryUnavailable"));
   return { id: receiptDigest([value.id, job.id, value.verification]), kind: 'issue', jobId: job.id,
     summary: defects ? mainT("main.directDelivery.independentVerificationDefects") : mainT("main.directDelivery.independentVerificationMissingEvidence"),
     details: issueDetails.join('\n'),
     options: [
       ...canRepair ? [{ id: 'repair', label: defects ? mainT("main.directDelivery.originalOwnerRework") : mainT("main.directDelivery.originalOwnerEvidence") }] : [],
-      ...canInvestigate ? [{ id: 'repair-investigate', label: '提交新办法并调查一次', requiresDetail: true }] : [],
-      ...canReverify ? [{ id: baselineReverificationOption, label: '用基线证据续验' }] : [],
+      ...canInvestigate ? [{ id: 'repair-investigate', label: mainT("main.directDelivery.verificationInvestigate"), requiresDetail: true }] : [],
+      ...canReverify ? [{ id: baselineReverificationOption, label: mainT("main.directDelivery.verificationWithBaseline") }] : [],
       ...defects ? [] : [{ id: 'accept-missing', label: mainT("main.directDelivery.acceptUnverified") }],
       { id: 'revise', label: mainT("main.directDelivery.returnToPlanning"), requiresDetail: true }, { id: 'cancel', label: mainT("main.directDelivery.endDelivery") },
     ], recommendedOption: canRepair ? 'repair' : canInvestigate ? 'repair-investigate' : canReverify ? baselineReverificationOption : undefined,
@@ -337,7 +348,11 @@ export class DesktopDirectDelivery {
       const pump = pumps.get(value.projectRoot);
       return pump && !pump.abort.signal.aborted && pump.ports.isCurrent?.() !== false;
     });
-    return deliveryView(value, live ? this.#liveRoleLeases : undefined);
+    const view = deliveryView(value, live ? this.#liveRoleLeases : undefined);
+    return { ...view, jobs: view.jobs.map(job => {
+      const detail = visibleFailureDetail(job.detail);
+      return detail === job.detail ? job : { ...job, detail };
+    }) };
   }
 
   async close(): Promise<void> {
@@ -451,7 +466,7 @@ export class DesktopDirectDelivery {
       }
       if (option === baselineReverificationOption && approval.kind === 'issue' && job) {
         const recovery = baselineReverificationScope(current, job);
-        if (!recovery) throw new Error('原验收候选或基线已变更，或本候选已续验。');
+        if (!recovery) throw new Error(mainT("main.directDelivery.verificationBaselineChanged"));
         const audit = enqueue(current, 'verification', '验收', mainT("main.directDelivery.verifyCandidate"), { baseId: recovery.candidate.id });
         audit.verificationRecovery = { sourceJobId: job.id, report: recovery.report };
         delete current.verification;
@@ -483,7 +498,7 @@ export class DesktopDirectDelivery {
           const findings = investigation ? options.investigate : options.fresh;
           const previousDecision = current.decisions.slice(0, -1).findLast(decision => decision.option === 'repair' || decision.option === 'repair-investigate');
           if (!findings.length || investigation && (!detail.trim() || detail.trim() === previousDecision?.detail?.trim()))
-            throw new Error('没有适用的原属主工单，或调查说明缺少与上次不同的具体做法。');
+            throw new Error(mainT("main.directDelivery.verificationInvestigationUnavailable"));
           current.repairPlan = { contractDigest: current.contract.digest, revisionId: current.revisionId, decisionId: approvalId,
             waves: repairWaves(current, findings), waveIndex: 0, detail };
           recordRepairAttempts(current, findings, investigation ? 'investigate' : 'repair');
@@ -773,7 +788,7 @@ export class DesktopDirectDelivery {
         signal: roleSignal, prompt: turnText,
         shellOperatorChannel: ports.shellOperatorChannel && (async request => {
           if (roleSignal.aborted || options.worker && !await options.worker.isCurrent())
-            return { outcome: 'unavailable', reason: '原工单已变更，无法继续命令审批。' };
+            return { outcome: 'unavailable', reason: mainT("main.directDelivery.originalWorkOrderChanged") };
           return ports.shellOperatorChannel!(request, { roleId, projectRoot: value.projectRoot, runtime: value.runtime,
             signal: roleSignal, turnText: turnText.slice(0, 4096), directWorkerRoot: options.worker?.root });
         }), shellArming: ports.shellArming,
@@ -915,11 +930,11 @@ export class DesktopDirectDelivery {
     const report = assignmentReport(await this.#role(context, roleIds.assignment, prompt), ids);
     this.#done(context, mainT("main.directDelivery.assignmentHandback"), current => {
       const active = currentRepairPlan(current)?.active;
-      if (targets && active?.assignmentId !== job.id) throw new Error('原返工派工批次已变更。');
+      if (targets && active?.assignmentId !== job.id) throw new Error(mainT("main.directDelivery.repairDispatchBatchChanged"));
       for (const id of report.priority) {
         const item = this.#item(current, id);
         const target = targets?.find(target => target.itemId === id);
-        if (targets && !target) throw new Error('返工派工超出批准批次。');
+        if (targets && !target) throw new Error(mainT("main.directDelivery.repairDispatchOutsideBatch"));
         const findings = target && '原验收发现：\n' + target.criteria.map(row => row.id + ' · ' + row.detail).join('\n');
         const worker = enqueue(current, 'worker', item.roleId, (job.evidenceOnly ? mainT("main.directDelivery.selfTestRepairPrefix") : mainT("main.directDelivery.implementationPrefix")) + item.id,
           { itemId: id, baseId: job.baseId, evidenceOnly: job.evidenceOnly, testPaths: job.testPaths,
@@ -979,12 +994,12 @@ export class DesktopDirectDelivery {
       ? value.decisions.find(decision => decision.option === 'retry' && decision.id === workOrderIssueId(value, job, 1)) : undefined;
     const retained: string[] = [];
     if (continuation) {
-      if (binding.workspaceRoot !== job.binding?.workspaceRoot) throw new Error('原 Worker 工作区已变更，无法继续原工单。');
+      if (binding.workspaceRoot !== job.binding?.workspaceRoot) throw new Error(mainT("main.directDelivery.workerContinuationWorkspaceChanged"));
       const expected = new Map(successfulWorkerWrites(job).map(write => [write.path, write.digest]));
       for (const [file, digest] of expected) {
         const target = await checkedFile(binding.workspaceRoot, file);
         if (target && (await readRegular(target))?.hash === digest) retained.push(file);
-        else if (continuation.actor === 'delegated') throw new Error('原 Worker 的成功写入文件已变更，无法继续原工单。');
+        else if (continuation.actor === 'delegated') throw new Error(mainT("main.directDelivery.workerContinuationWriteChanged"));
       }
     }
     this.#modify(context, (_value, row) => {
@@ -1037,11 +1052,11 @@ export class DesktopDirectDelivery {
       recordDeliveryActivity(current, 'worker-reported', row.id, row.role);
       if (repair) {
         const active = currentRepairPlan(current)?.active;
-        if (!active?.workerIds.includes(row.id)) throw new Error('原返工回交批次已变更。');
+        if (!active?.workerIds.includes(row.id)) throw new Error(mainT("main.directDelivery.repairHandbackBatchChanged"));
         const workers = active.workerIds.map(id => current.jobs.find(job => job.id === id));
-        if (workers.some(worker => !worker)) throw new Error('原返工批次缺少工单记录。');
+        if (workers.some(worker => !worker)) throw new Error(mainT("main.directDelivery.repairWorkOrdersMissing"));
         if (workers.some(worker => jobPending(worker!))) return;
-        if (workers.some(worker => !worker?.workerReceipt)) throw new Error('原返工批次缺少回交记录。');
+        if (workers.some(worker => !worker?.workerReceipt)) throw new Error(mainT("main.directDelivery.repairHandbacksMissing"));
         if (repairEvidenceOnly(repair.mode)) finishRepairWave(current);
         else {
           const integration = enqueue(current, 'integration', '执行', mainT("main.directDelivery.integrateHandbacks"),
