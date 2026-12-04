@@ -2,6 +2,7 @@ import type { DirectDelivery, DirectJob, DirectRepairPlan, DirectRepairTarget } 
 import type { DurableExecutionContractWorkItem } from '../../src/model/durable-workflow.ts';
 import { candidateProofs, criterionFingerprints } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { coversFile, portableFilePath } from './direct-delivery-file-store.ts';
+import { mainT } from './i18n.ts';
 
 type Finding = { id: string; detail: string; fingerprint?: string; targets: DirectRepairTarget[] };
 type AttemptMode = 'repair' | 'investigate';
@@ -120,7 +121,7 @@ export function repairWaves(value: DirectDelivery, findings: readonly Finding[])
   let pending = writes;
   while (pending.length) {
     const ready = pending.filter(target => !pending.some(other => waits.get(target.itemId)?.has(other.itemId)));
-    if (!ready.length) throw new Error('原契约的返工工作项依赖无法排序。');
+    if (!ready.length) throw new Error(mainT("main.directDelivery.repairDependencyOrder"));
     waves.push(ready);
     const scheduled = new Set(ready.map(target => target.itemId));
     pending = pending.filter(target => !scheduled.has(target.itemId));
@@ -140,9 +141,9 @@ export function recordRepairAttempts(value: DirectDelivery, findings: readonly F
 export function stalledRepairDetails(value: DirectDelivery, findings: readonly Finding[]): string {
   const files = new Map(value.integrated?.snapshot.files.map(file => [file.path, file.sha256]));
   return findings.map(finding => {
-    const proofs = finding.targets.flatMap(target => target.paths.map(file => file + ' ' + (files.get(file)?.slice(0, 12) ?? '缺文件')));
-    return finding.id + ' · 原工单 ' + finding.targets.map(target => target.itemId).join('、')
-      + ' · 文件和凭据未形成新依据 · ' + proofs.join('、')
-      + (finding.fingerprint ? ' · 依据 ' + finding.fingerprint.slice(0, 12) : '');
+    const proofs = finding.targets.flatMap(target => target.paths.map(file => file + ' ' + (files.get(file)?.slice(0, 12) ?? mainT("main.directDelivery.repairFileMissing"))));
+    return [finding.id, mainT("main.directDelivery.repairEvidenceStalled", {
+      orders: finding.targets.map(target => target.itemId).join(', '), proofs: proofs.join(', '),
+    }), ...(finding.fingerprint ? [mainT("main.directDelivery.repairEvidenceFingerprint", { fingerprint: finding.fingerprint.slice(0, 12) })] : [])].join(' · ');
   }).join('\n');
 }

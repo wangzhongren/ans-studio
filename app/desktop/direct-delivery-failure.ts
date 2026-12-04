@@ -2,6 +2,7 @@ import { lstat, open } from "node:fs/promises";
 import path from "node:path";
 import { flushDiagnostics, getDiagnosticsStatus } from "../../src/common/shared/diagnostics.ts";
 import type { DirectJob } from "../../src/model/direct-delivery.ts";
+import { mainT } from "./i18n.ts";
 
 export type DirectRoleFailureFacts = {
   errorCode?: string;
@@ -39,10 +40,10 @@ export function roleFailureFacts(value: unknown): DirectRoleFailureFacts {
 
 export function roleFailureDetail(summary: string, facts: DirectRoleFailureFacts): string {
   return [summary,
-    facts.errorCode ? "模型请求错误码 " + facts.errorCode : undefined,
-    facts.attempts === undefined ? undefined : "ANS 请求次数 " + facts.attempts,
-    facts.timeoutKind ? "请求超时阶段 " + facts.timeoutKind : undefined,
-    facts.replaySafe === false ? "原模型请求不可直接重放。" : undefined,
+    facts.errorCode ? mainT("main.directDelivery.failureModelErrorCode", { code: facts.errorCode }) : undefined,
+    facts.attempts === undefined ? undefined : mainT("main.directDelivery.failureModelAttempts", { count: facts.attempts }),
+    facts.timeoutKind ? mainT("main.directDelivery.failureModelTimeoutStage", { stage: facts.timeoutKind }) : undefined,
+    facts.replaySafe === false ? mainT("main.directDelivery.failureNotReplayable") : undefined,
   ].filter(Boolean).join("\n");
 }
 
