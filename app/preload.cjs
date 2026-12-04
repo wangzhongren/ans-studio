@@ -53,6 +53,7 @@ contextBridge.exposeInMainWorld("desktop", {
   readProjectDocument: (input) => ipcRenderer.invoke("project:document-read", input),
   directDeliveryStart: input => ipcRenderer.invoke("ans:directDeliveryStart", input),
   directDeliveryRead: input => ipcRenderer.invoke("ans:directDeliveryRead", input),
+  directDeliveryHistory: input => ipcRenderer.invoke("ans:directDeliveryHistory", input),
   directDeliveryRetry: input => ipcRenderer.invoke("ans:directDeliveryRetry", input),
   directDeliveryDecide: input => ipcRenderer.invoke("ans:directDeliveryDecide", input),
   getReportSaveState: input => ipcRenderer.invoke('report:get-save-state', input),

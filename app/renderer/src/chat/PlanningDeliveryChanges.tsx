@@ -17,12 +17,16 @@ const changeLabels = {
   applying: "ui.directDelivery.change.applying",
 } satisfies Record<Change["status"], MessageKey>;
 
-export function PlanningDeliveryChanges({ messages }: { messages: NonNullable<DirectDeliveryView["changeMessages"]> }) {
+export function PlanningDeliveryChanges({ messages, historical }: {
+  messages: NonNullable<DirectDeliveryView["changeMessages"]>;
+  historical?: boolean;
+}) {
   const t = useT();
   if (!messages.length) return null;
   return (
     <section className="planning-delivery-changes" aria-label={t("ui.directDelivery.change.label")}>
-      <ol className="planning-change-messages" role="log" aria-live="polite" aria-relevant="additions text">
+      <ol className="planning-change-messages" role={historical ? undefined : "log"}
+        aria-live={historical ? undefined : "polite"} aria-relevant={historical ? undefined : "additions text"}>
         {messages.map((message) => message.kind === "input" ? (
           <li className="chat-row planning-change-message" key={message.id} data-change-message={message.id} data-kind={message.kind}>
             <p className="msg msg-user planning-change-text">{message.text}</p>

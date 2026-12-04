@@ -29,9 +29,9 @@ export class DirectRoleRunError extends Error {
   readonly started: boolean;
   readonly facts: DirectRoleFailureFacts;
 
-  constructor(code: string, started: boolean, message: string, facts: DirectRoleFailureFacts = {}) {
+  constructor(code: string, started: boolean, message: string, facts: DirectRoleFailureFacts = {}, options?: ErrorOptions) {
     const safeFacts = roleFailureFacts(facts);
-    super(roleFailureDetail(message, safeFacts));
+    super(roleFailureDetail(message, safeFacts), options);
     this.name = "DirectRoleRunError";
     this.code = code;
     this.started = started;
@@ -58,11 +58,13 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
   let turnId: string | undefined;
   let handle: RoleSession | undefined;
   const abort = () => { void Promise.resolve(handle?.abort?.()).catch(() => undefined); };
+  const aborted = () => new DirectRoleRunError("role-turn-aborted", false, mainT("main.directDelivery.roleTurnAborted"),
+    { outcome: "aborted" }, { cause: signal?.reason });
   try {
-    if (signal?.aborted) throw new DirectRoleRunError("role-turn-aborted", false, mainT("main.directDelivery.roleTurnAborted"));
+    if (signal?.aborted) throw aborted();
     handle = worker ? await openDirectDeliveryWorkerSession({ roleId, project, runtime, scope: worker, onSelfTest, shellOperatorChannel, shellArming }, runtimeOptions)
       : await openDirectDeliveryGovernanceSession({ project, runtime, roleId }, runtimeOptions);
-    if (signal?.aborted) throw new DirectRoleRunError("role-turn-aborted", false, mainT("main.directDelivery.roleTurnAborted"));
+    if (signal?.aborted) throw aborted();
     signal?.addEventListener("abort", abort, { once: true });
     const events = handle.events();
     const report = (async () => {
@@ -74,7 +76,8 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
         if (event.kind !== "settled") continue;
         if (detail?.outcome !== "completed") {
           const facts = roleFailureFacts(detail);
-          throw new DirectRoleRunError(facts.errorCode ?? "role-turn-failed", true, roleFailureSummary(facts, true), facts);
+          const options = facts.outcome === "aborted" && signal?.aborted ? { cause: signal.reason } : undefined;
+          throw new DirectRoleRunError(facts.errorCode ?? "role-turn-failed", true, roleFailureSummary(facts, true), facts, options);
         }
         if (text.trim() && Buffer.byteLength(text, "utf8") <= maxReportBytes) return text.trim();
         throw new DirectRoleRunError("invalid-role-report", true, mainT("main.directDelivery.roleReportInvalid"));
@@ -104,8 +107,9 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
     const failure = error instanceof Error ? error as Error & { code?: unknown; attempts?: unknown; replaySafe?: unknown; timeoutKind?: unknown } : undefined;
     const facts = roleFailureFacts({ errorCode: failure?.code, attempts: failure?.attempts, replaySafe: failure?.replaySafe,
       timeoutKind: failure?.timeoutKind, outcome: signal?.aborted ? "aborted" : failure?.code ? "failed" : undefined });
+    const options = signal?.aborted ? { cause: signal.reason } : undefined;
     throw new DirectRoleRunError(facts.errorCode ?? "role-runtime-error", turnId !== undefined,
-      roleFailureSummary(facts, turnId !== undefined), facts);
+      roleFailureSummary(facts, turnId !== undefined), facts, options);
   } finally {
     signal?.removeEventListener("abort", abort);
     await handle?.dispose();

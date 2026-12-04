@@ -15,7 +15,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
+import { DesktopDirectDelivery } from "../../app/desktop/direct-delivery.ts";
+import { createDirectFilePort, directFileDeliveryDigest } from "../../app/desktop/direct-delivery-files.ts";
 import {
   createDesktopInterface,
   createShellJudgeSwitch,
@@ -32,10 +36,13 @@ import {
 } from "../../app/desktop/preferences.ts";
 import type { RoleSessionHandle } from "../../src/pipeline/orchestration/run-role.ts";
 import { inspectRoleSessionOpenFailure, recheckRoleSessionOpenFailure } from "../../src/pipeline/orchestration/run-role.ts";
+import { candidateProofs, criterionFingerprints, readPlan, receiptDigest } from "../../src/pipeline/orchestration/direct-delivery.ts";
+import { createDirectDeliveryLedger } from "../../src/provider/direct-delivery/public.ts";
 import { beginGitHostAction, endGitHostAction, inspectGitHostCoordinator } from "../../src/pipeline/orchestration/trunk-runtime.ts";
 import type { ProjectListing } from "../../src/service/role/resolve-role.ts";
 import type { OrchestrationEvent } from "../../src/common/编排/handback.ts";
 import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE } from "../../src/model/role.ts";
+import type { DirectDelivery, DirectDeliveryView, DirectVerification } from "../../src/model/direct-delivery.ts";
 import { DURABLE_GRAPH_ACTIVITY_CONTRACT, DURABLE_GRAPH_EXECUTOR, type DurableBlockedScopeReplyInput, type DurableProjection } from "../../src/model/durable-workflow.ts";
 import { durableHash } from "../../app/desktop/durable-workflow.ts";
 import { readSessionSource } from "./session-source.ts";
@@ -359,6 +366,255 @@ test("desktop direct delivery requires the native project and main frame and doe
     first.cleanup();
     second.cleanup();
   }
+});
+
+test("direct delivery history pages the selected project's completed runs by engine and survives restart", async () => {
+  const fixture = tempDir("ans-interface-direct-history-");
+  const root = fs.realpathSync(fixture.dir);
+  const projectRoot = path.join(root, "project");
+  const otherRoot = path.join(root, "other");
+  const profileRoot = path.join(root, "profile");
+  fs.mkdirSync(projectRoot);
+  fs.mkdirSync(otherRoot);
+  const identity = (dir: string) => {
+    const stat = fs.statSync(dir);
+    return receiptDigest([dir, stat.dev, stat.ino, stat.birthtimeMs]);
+  };
+  const ledger = createDirectDeliveryLedger(profileRoot);
+  const hosts: DesktopDirectDelivery[] = [];
+  const desktops: DesktopInterface[] = [];
+  const openDesktop = () => {
+    const host = new DesktopDirectDelivery({ root: profileRoot,
+      runRole: async () => assert.fail("Reading archived history started a role turn.") });
+    hosts.push(host);
+    const desktop = createDesktopInterface({ directDelivery: host, pickDirectory: async () => projectRoot, emitEvent: () => {} });
+    desktops.push(desktop);
+    return desktop;
+  };
+  const seed = (requestId: string, { runtime = "claude", dir = projectRoot, key = identity(dir),
+    closed = "delivered" }: { runtime?: DirectDelivery["runtime"]; dir?: string; key?: string;
+      closed?: DirectDelivery["closed"] | false } = {}) => {
+    const value: DirectDelivery = { id: `delivery-${requestId}`, requestId, projectRoot: dir, identity: key, runtime,
+      inputs: [{ id: requestId, text: `Original request ${requestId}`,
+        images: [{ type: "image", mimeType: "image/png", data: "private-attachment" }] }],
+      decisions: [], jobs: [{ id: `worker-${requestId}`, kind: "worker", role: "owner", title: "Implementation",
+        status: "done", detail: "Completed worker handback", attempt: 1, response: "private-model-response" }] };
+    ledger.create(dir, requestId, value);
+    if (closed) ledger.finish<DirectDelivery>(dir, requestId, current => ({ ...current, closed,
+      ...(closed === "delivered" ? { receipt: { digest: "receipt", summary: "Delivered to the project", files: ["app.js"] } } : {}) }));
+  };
+  try {
+    for (let i = 1; i <= 12; i++) {
+      seed(`current-${i}`, { closed: i === 3 ? "canceled" : "delivered" });
+      if (i === 5) seed("using-pi", { runtime: "pi" });
+    }
+    seed("former-directory", { key: "another-identity" });
+    seed("different-project", { dir: otherRoot });
+    seed("active-work", { closed: false });
+
+    const request = { projectRoot, runtime: "claude" };
+    const desktop = openDesktop();
+    assert.equal((await desktop.directDeliveryHistory(request, () => true)).ok, false);
+    assert.equal(await desktop.pickProject(), projectRoot);
+    await desktop.listProject({ projectRoot });
+    assert.equal((await desktop.directDeliveryHistory(request, () => false)).ok, false);
+    assert.equal((await desktop.directDeliveryHistory({ ...request, projectRoot: otherRoot }, () => true)).ok, false);
+    for (const beforeId of [0, -1, 1.5, "3", null]) {
+      assert.equal((await desktop.directDeliveryHistory({ ...request, beforeId }, () => true)).ok, false);
+    }
+    assert.equal((await desktop.directDeliveryHistory({ ...request, runtime: "invalid" }, () => true)).ok, false);
+
+    const active = await desktop.directDeliveryRead({ projectRoot }, () => true);
+    assert.equal(active.ok && active.value?.id, "delivery-active-work");
+    const first = await desktop.directDeliveryHistory(request, () => true);
+    assert.ok(first.ok);
+    assert.deepEqual(first.value.deliveries.map(delivery => delivery.id),
+      Array.from({ length: 10 }, (_, i) => `delivery-current-${12 - i}`));
+    assert.equal(first.value.deliveries[0]?.jobs[0]?.detail, "Completed worker handback");
+    assert.deepEqual(first.value.deliveries[0]?.receipt?.files, ["app.js"]);
+    assert.equal(first.value.deliveries.at(-1)?.inputs[0]?.text, "Original request current-3");
+    assert.ok(first.value.nextCursor);
+    assert.doesNotMatch(JSON.stringify(first.value), /private-attachment|private-model-response|workspaceRoot|projectRoot/);
+    const pi = await desktop.directDeliveryHistory({ ...request, runtime: "pi" }, () => true);
+    assert.ok(pi.ok);
+    assert.deepEqual(pi.value.deliveries.map(delivery => delivery.id), ["delivery-using-pi"]);
+
+    ledger.finish<DirectDelivery>(projectRoot, "active-work", current => ({ ...current, closed: "delivered" }));
+    await hosts[0]!.close();
+    const reopened = openDesktop();
+    await reopened.pickProject();
+    await reopened.listProject({ projectRoot });
+    const older = await reopened.directDeliveryHistory({ ...request, beforeId: first.value.nextCursor }, () => true);
+    assert.ok(older.ok);
+    assert.deepEqual(older.value.deliveries.map(delivery => delivery.id), ["delivery-current-2", "delivery-current-1"]);
+    assert.equal(older.value.nextCursor, undefined);
+    const refreshed = await reopened.directDeliveryHistory(request, () => true);
+    assert.equal(refreshed.ok && refreshed.value.deliveries[0]?.id, "delivery-active-work");
+
+    fs.renameSync(projectRoot, path.join(root, "replaced"));
+    fs.mkdirSync(projectRoot);
+    await reopened.pickProject();
+    await reopened.listProject({ projectRoot });
+    assert.deepEqual(await reopened.directDeliveryHistory(request, () => true), { ok: true, value: { deliveries: [] } });
+  } finally {
+    for (const desktop of desktops) desktop.disposeProjectDocuments();
+    await Promise.all(hosts.map(host => host.close()));
+    ledger.close();
+    fixture.cleanup();
+  }
+});
+
+test("old static evidence cards can reverify the same candidate once without rerunning the owner", async t => {
+  for (const scenario of ["pass", "repeat-missing", "real-defect", "baseline-unavailable", "no-missing"] as const) await t.test(scenario, async () => {
+    const fixture = tempDir("ans-interface-baseline-recovery-");
+    const root = fs.realpathSync(fixture.dir);
+    const projectDir = path.join(root, "project");
+    const profile = path.join(root, "profile");
+    fs.mkdirSync(projectDir);
+    fs.mkdirSync(profile);
+    const projectRoot = await fs.promises.realpath(projectDir);
+    fs.writeFileSync(path.join(projectRoot, "entry.mjs"), "export const score = 1;\n");
+    fs.writeFileSync(path.join(projectRoot, "unchanged.txt"), "outside the write scope\n");
+    const files = createDirectFilePort(profile, { windowsLocalAppData: root });
+    const ledger = createDirectDeliveryLedger(profile);
+    const hosts: DesktopDirectDelivery[] = [];
+    const required = <T,>(result: { ok: true; value: T } | { ok: false; message: string }): T => {
+      if (!result.ok) assert.fail(result.message);
+      return result.value;
+    };
+    try {
+      const paths = ["entry.mjs", "owner.test.mjs"];
+      const deliveryId = "original-delivery";
+      const project = { projectRoot, deliveryId };
+      const base = required(await files.prepareBaseline({ ...project, operationId: "original-baseline" }, () => true));
+      const binding = required(await files.prepareWorker({ ...project, operationId: "original-worker", taskId: "original-worker", base, paths }, () => true));
+      const scripts = ["export const score = 2;\n", "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {score} from './entry.mjs';\ntest('score', () => assert.equal(score, 2));\n"];
+      const expectedWrites = paths.map((file, index) => {
+        const script = scripts[index]!;
+        fs.writeFileSync(path.join(binding.workspaceRoot, file), script);
+        return { path: file, digest: createHash("sha256").update(script).digest("hex") };
+      });
+      const worker = required(await files.settleWorker({ binding, base, expectedWrites }, () => true));
+      const command = ["--test", "owner.test.mjs"];
+      const testEnvironment = { ...process.env };
+      delete testEnvironment.NODE_TEST_CONTEXT;
+      const testOutput = execFileSync(process.execPath, command, { cwd: binding.workspaceRoot, windowsHide: true,
+        env: testEnvironment, encoding: "utf8" });
+      assert.match(testOutput, /^[#ℹ] pass 1\r?$/m);
+      const candidate = required(await files.integrate({ ...project, operationId: "original-candidate", base, workers: [worker] }, () => true));
+      const preview = required(await files.preview({ ...project, baseline: base, candidate, writePaths: paths }));
+      const plan = readPlan(JSON.stringify({ schemaVersion: 1, objectives: ["Change the entry score and test it"], outOfScope: [],
+        roles: [{ id: "entry-owner", duty: "Maintain the entry", writePaths: paths }],
+        workItems: [{ id: "entry-change", roleId: "entry-owner", paths, dependsOn: [] }], acceptance: [
+          { id: "AC-1", behavior: "Entry returns the approved score", scope: "verification", capability: "module-inspection", evidence: ["file"], source: "candidate-file", paths: ["entry.mjs"] },
+          { id: "AC-2", behavior: "Owner behavior test covers the entry", scope: "self-test", capability: "module-shell", evidence: ["command-receipt"], source: "task-command", workItemId: "entry-change" },
+          { id: "AC-3", behavior: "Only the entry and its test changed", scope: "verification", capability: "module-inspection", evidence: ["file"], source: "candidate-file", paths },
+        ] }), () => true, true, "worker-test/v1");
+      const stat = fs.lstatSync(projectRoot);
+      const auditId = "original-audit";
+      const value: DirectDelivery = { id: deliveryId, requestId: "original-request", projectRoot,
+        identity: receiptDigest([projectRoot, stat.dev, stat.ino, stat.birthtimeMs]), runtime: "claude", selfTestProfile: "worker-test/v1",
+        inputs: [{ id: "original-request", text: "Change entry scoring" }],
+        decisions: [{ id: "contract-approval", option: "approve", label: "Approved contract", actor: "customer", at: new Date(0).toISOString() }],
+        contract: { value: plan.contract, digest: plan.digest, decisionId: "contract-approval" }, base,
+        integrated: { snapshot: candidate, itemIds: ["entry-change"] }, jobs: [
+          { id: binding.taskId, kind: "worker", role: "entry-owner", title: "Implement entry", status: "done", attempt: 1,
+            itemId: "entry-change", baseId: base.id, contractDigest: plan.digest, binding, workerReceipt: worker, tests: [{
+              profile: "worker-test/v1", turnId: "original-turn", roleId: "entry-owner", toolCallId: "original-test", cwd: binding.workspaceRoot,
+              argv: ["node", ...command], reviewedBy: "test fixture", outcome: { exitCode: 0 }, writeAuditPassed: true,
+              process: { started: true, transport: { kind: "direct", executable: process.execPath, argv: command } },
+              strictAudit: { status: "passed", digest: receiptDigest(worker.changes) }, inputPath: "owner.test.mjs", inputSha256: expectedWrites[1]!.digest,
+              inputs: candidate.files.map(({ path, sha256 }) => ({ path, sha256 })),
+            }] },
+          { id: auditId, kind: "verification", role: "验收", title: "Original verification", status: "done", attempt: 1,
+            baseId: candidate.id, contractDigest: plan.digest, detail: "Original report", response: "Original verifier submission" },
+        ] };
+      const proofs = candidateProofs(value, candidate, candidate.files);
+      assert.ok(proofs.every(check => check.proofs.length > 0 && check.missing.length === 0), JSON.stringify(proofs));
+      const report: DirectVerification = { candidate: candidate.id, summary: "Original report", rows: proofs.map(check => ({
+        id: check.criterionId,
+        status: check.criterionId !== "AC-3" || scenario === "no-missing" ? "pass" : scenario === "real-defect" ? "defect" : "missing",
+        detail: check.criterionId === "AC-3" ? "Original baseline evidence was absent" : "Verified original evidence",
+        evidence: check.proofs.map(proof => proof.id),
+      })) };
+      const reportDigest = receiptDigest([report, null]);
+      value.verification = report;
+      value.verificationEvidence = { contractDigest: plan.digest, fingerprints: criterionFingerprints(proofs), rows: report.rows };
+      value.publication = { snapshot: preview, reportDigest, digest: directFileDeliveryDigest(value.id, plan.digest, reportDigest, preview) };
+      value.approval = { id: receiptDigest([value.id, auditId, report]), kind: "issue", jobId: auditId, summary: "Old issue",
+        options: [{ id: "accept-missing", label: "Accept" }, { id: "revise", label: "Revise", requiresDetail: true }, { id: "cancel", label: "End" }] };
+      ledger.create(projectRoot, value.requestId, value);
+      const isRecoverable = scenario === "pass" || scenario === "repeat-missing";
+      const delegated: string[] = [];
+      let sent = 0;
+      const open = () => {
+        const host = new DesktopDirectDelivery({ root: profile,
+          files: scenario === "baseline-unavailable" ? { ...files, preview: async () => ({ ok: false, code: "fixture", message: "Baseline unavailable" }) } : files,
+          runRole: async input => {
+            sent++;
+            assert.equal(input.roleId, "verifier");
+            assert.match(input.prompt, /已通过回交校验的验收项：\["AC-1","AC-2"\]/);
+            assert.match(input.prompt, /本轮待补交的验收项：\["AC-3"\]/);
+            const comparison = JSON.parse(/^应用核对的冻结基线与候选差异：(.+)$/m.exec(input.prompt)![1]!);
+            assert.deepEqual(comparison.changedPaths, paths);
+            assert.equal(comparison.omittedChangedPaths, 0);
+            assert.equal(comparison.baselineId, base.id);
+            assert.equal(comparison.candidateId, candidate.id);
+            assert.deepEqual(comparison.relatedFiles, paths.map((file, index) => ({ path: file,
+              baselineSha256: base.files.find(row => row.path === file)?.sha256 ?? null, candidateSha256: expectedWrites[index]!.digest })));
+            return JSON.stringify({ candidate: candidate.id, summary: "Reverified", rows: [{ id: "AC-3",
+              status: scenario === "repeat-missing" ? "missing" : "pass", detail: "Checked baseline file scope" }] });
+          } });
+        hosts.push(host);
+        return host;
+      };
+      const ports = { project: { projectRoot, skillRoot: projectRoot, roles: {} } };
+      let mode = { enabled: false, revision: 0 };
+      const automated = { ...ports, decisionMode: () => mode, async decide(input: { recommendedOption: string }) {
+        delegated.push(input.recommendedOption);
+        return input.recommendedOption === "reverify-baseline" ? { id: "reverify-baseline" } : undefined;
+      } };
+      const awaitDelivery = async (host: DesktopDirectDelivery, predicate: (view: DirectDeliveryView) => boolean) => {
+        for (let i = 0; i < 200; i++) {
+          const view = required(await host.read(projectRoot));
+          if (view && predicate(view)) return view;
+          await tick();
+        }
+        assert.fail(JSON.stringify(ledger.latest(projectRoot)));
+      };
+      const host = open();
+      required(await host.resume(automated));
+      const refreshed = await awaitDelivery(host, view => view.approval?.summary !== "Old issue");
+      assert.equal(refreshed.approval?.id, value.approval.id);
+      assert.equal(refreshed.approval?.recommendedOption === "reverify-baseline", isRecoverable);
+      assert.equal(sent, 0);
+      assert.equal(delegated.length, 0);
+      if (scenario !== "pass") await host.close();
+      const restarted = scenario === "pass" ? host : open();
+      mode = { enabled: true, revision: 1 };
+      required(await restarted.resume(automated));
+      if (!isRecoverable) {
+        await restarted.close();
+        assert.equal(sent, 0);
+        assert.ok(!delegated.includes("reverify-baseline"));
+        return;
+      }
+      const after = await awaitDelivery(restarted, view => !!view.approval && view.approval.id !== value.approval?.id);
+      assert.equal(after.approval?.kind, scenario === "pass" ? "delivery" : "issue");
+      assert.equal(after.approval?.options.some(option => option.id === "reverify-baseline"), false);
+      assert.deepEqual(after.verification?.rows.map(row => row.status), ["pass", "pass", scenario === "pass" ? "pass" : "missing"]);
+      const saved = ledger.get<DirectDelivery>(projectRoot)!;
+      assert.equal(sent, 1);
+      assert.deepEqual(saved.jobs.find(job => job.verificationRecovery)?.verificationRecovery, { sourceJobId: auditId, report });
+      assert.deepEqual(saved.jobs.find(job => job.id === binding.taskId)?.tests, value.jobs[0]!.tests);
+      assert.equal(saved.decisions.filter(decision => decision.option === "reverify-baseline" && decision.actor === "delegated").length, 1);
+      assert.equal(delegated.filter(option => option === "reverify-baseline").length, 1);
+    } finally {
+      await Promise.all(hosts.map(host => host.close()));
+      ledger.close();
+      fixture.cleanup();
+    }
+  });
 });
 
 test("desktop direct delegation runs Planning with only the host-authorized repair and preserves manual control on refusal or interruption", async () => {

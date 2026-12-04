@@ -1,9 +1,10 @@
 /**
- * 项目交付、任务记录和角色运行日志。
+ * 项目交付、审批待办、任务记录和角色运行日志。
  */
 
 import { useEffect, useMemo, useState } from "react";
 import { ListChecks, RefreshCw } from "lucide-react";
+import { DecisionCenterPanel } from "@/chat/DecisionCenterPanel";
 import { DirectDeliveryPanel } from "@/chat/DirectDeliveryPanel";
 import { useChatStore } from "@/chat/chat-store";
 import { findRole, roleDisplayName } from "@/chat/role-view";
@@ -13,6 +14,8 @@ import {
   roleLogBadgeView,
 } from "@/chat/role-log-view";
 import { getDesktopBridge } from "@/lib/platform";
+import { BackgroundTasksPanel } from "@/shell/BackgroundTasksPanel";
+import { useUiStore } from "@/stores/ui-store";
 import { useLocaleState, useT } from "@/i18n";
 import type { Locale } from "@/i18n";
 
@@ -63,9 +66,11 @@ export function TaskCenterPanel() {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const projectRoot = useChatStore((s) => s.projectRoot);
+  const runtime = useUiStore((s) => s.runtime);
   const roles = useChatStore((s) => s.roles);
   const roleBusy = useChatStore((s) => s.roleBusy);
   const pending = useChatStore((s) => s.pendingOperator);
+  const hasQueuedApproval = useChatStore((s) => Object.keys(s.queuedOperator).length > 0);
   const paneVersions = useChatStore((s) => s.paneVersions);
   const [tasks, setTasks] = useState<TaskList>({ tasks: [], errors: 0, unclosed: 0 });
   const [loading, setLoading] = useState(false);
@@ -154,6 +159,10 @@ export function TaskCenterPanel() {
   return (
     <div className="task-center">
       {projectRoot ? <DirectDeliveryPanel key={projectRoot} projectRoot={projectRoot} /> : null}
+      <details className="tc-approvals" open={Object.keys(pending).length > 0 || hasQueuedApproval}>
+        <summary>{t("ui.decisionDialog.panelTitle")}</summary>
+        <DecisionCenterPanel />
+      </details>
       {error ? (
         <p className="tc-error" role="alert">
           {error}
@@ -211,6 +220,9 @@ export function TaskCenterPanel() {
           </ul>
         )}
       </section>
+
+      {projectRoot && getDesktopBridge()?.listBackgroundTasks
+        ? <BackgroundTasksPanel projectRoot={projectRoot} runtime={runtime} /> : null}
 
       <section className="tc-section role-log" aria-label={t("ui.taskCenter.logs")}>
         <h3 className="dc-heading">{t("ui.taskCenter.logs")}</h3>

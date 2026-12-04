@@ -945,6 +945,7 @@ export const enUS = {
     "After the first message, the conversation and tool records appear here. Writes are checked by the governance engine; out-of-boundary operations are flagged directly in the conversation.",
   "ui.chatStream.openingSession": "Opening session with {roleName}…",
   "ui.chatStream.loadingHistory": "Loading session history…",
+  "ui.chatStream.loadOlderDeliveries": "Load earlier records",
   "ui.chatStream.startConversation": "Start a conversation with {roleName}",
   "ui.chatStream.working": "Working",
   "ui.chatStream.pendingLocate": {

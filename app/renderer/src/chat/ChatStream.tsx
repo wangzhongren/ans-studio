@@ -8,17 +8,18 @@
  * E 批：客户决定/审批移入独立对话框/待办面板；聊天流只保留沟通与系统通知。
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ClipboardList, FolderOpen, MessageSquareText } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { getRowModel, useChatStore } from "@/chat/chat-store";
 import { BusySpinner } from "@/chat/BusySpinner";
-import { DeliveryOutcomeMessages, deliveryOutcomeReplies } from "@/chat/DeliveryOutcomeMessages";
+import { deliveryOutcomeReplies } from "@/chat/DeliveryOutcomeMessages";
 import { DirectRoleWorkspace } from "@/chat/DirectRoleWorkspace";
-import { PlanningDeliveryChanges } from "@/chat/PlanningDeliveryChanges";
-import { PlanningDeliveryReply } from "@/chat/PlanningDeliveryReply";
-import { PlanningDeliveryStatus, deliveryProgressKey } from "@/chat/PlanningDeliveryActivity";
-import { isConversationRow, VirtualPane } from "@/chat/VirtualPane";
+import { PlanningDeliveryStatus } from "@/chat/PlanningDeliveryActivity";
+import { PlanningDeliveryTurn } from "@/chat/PlanningDeliveryTurn";
+import { useDirectDeliveryHistory } from "@/chat/use-direct-delivery-history";
+import { usePlanningConversationScroll } from "@/chat/use-planning-conversation-scroll";
+import { isSeparateConversationRow, VirtualPane } from "@/chat/VirtualPane";
 import { ViewImageLightbox } from "@/chat/ViewImageLightbox";
 import { useViewImageLightbox } from "@/chat/view-image-lightbox";
 import { roleDisplayName } from "@/chat/role-view";
@@ -140,6 +141,7 @@ export function ChatStream({ delivery, deliveryStale, enteringReceiptId }: {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const projectRoot = useChatStore((s) => s.projectRoot);
+  const projectViewRevision = useChatStore((s) => s.projectViewRevision);
   const hasRoles = useChatStore((s) => s.hasRoles);
   const roles = useChatStore((s) => s.roles);
   const selectedRoleId = useUiStore((s) => s.selectedRoleId);
@@ -172,14 +174,38 @@ export function ChatStream({ delivery, deliveryStale, enteringReceiptId }: {
   const directDelivery = typeof getDesktopBridge()?.directDeliveryStart === "function";
   const planning = selectedRoleId === "chief";
   const planningConversation = directDelivery && planning;
-  const rowCount = planningConversation ? (model?.rows.filter(isConversationRow).length ?? 0) : (model?.rows.length ?? 0);
   const currentDelivery = planningConversation && delivery?.runtime === runtime ? delivery : undefined;
-  const changeMessages = currentDelivery?.changeMessages?.filter((message) => message.kind !== "notice");
+  const { history, readPage } = useDirectDeliveryHistory(planningConversation ? projectRoot : null, runtime, currentDelivery);
+  const rememberReadingPosition = usePlanningConversationScroll(chatRef, planningConversation,
+    `${projectViewRevision}:${runtime}`, history?.deliveries);
+
+  const loadEarlierDeliveries = () => {
+    const beforeId = history?.failed ? history.failed.beforeId : history?.nextCursor;
+    void readPage(beforeId, rememberReadingPosition);
+  };
+  const deliveryTurns = useMemo(() => {
+    const turns = (history?.deliveries ?? []).filter((record) => record.id !== currentDelivery?.id).reverse();
+    if (currentDelivery) turns.push(currentDelivery);
+    return turns;
+  }, [history?.deliveries, currentDelivery]);
+  const deliveryInputIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const turn of deliveryTurns) {
+      for (const input of turn.inputs ?? []) ids.add(input.id);
+      for (const message of turn.changeMessages ?? []) {
+        if (message.kind === "input") {
+          ids.add(message.id);
+          if (message.inputId) ids.add(message.inputId);
+        }
+      }
+    }
+    return ids;
+  }, [deliveryTurns]);
+  const rowCount = planningConversation
+    ? (model?.rows.filter((row) => isSeparateConversationRow(row, deliveryInputIds)).length ?? 0)
+    : (model?.rows.length ?? 0);
   const outcomeReplies = deliveryOutcomeReplies(currentDelivery, deliveryStale === true);
-  const review = outcomeReplies.find(({ kind }) => kind === "verification");
-  const trailingRevision = currentDelivery ? [outcomeReplies.length, outcomeReplies.at(-1)?.id, review?.text, review?.detail,
-    changeMessages?.at(-1)?.id, deliveryProgressKey(currentDelivery, deliveryStale === true)].join("|") : undefined;
-  const hasDelivery = !!currentDelivery;
+  const hasDelivery = deliveryTurns.length > 0 || history?.busy;
   if (projectRoot && directDelivery && role?.builtIn && (selectedRoleId === "convener" || selectedRoleId === "verifier")) {
     return (
       <div id="chat" className="chat workbench-conversation" data-state={error ? "err" : "idle"} key={selectedRoleId}>
@@ -232,6 +258,7 @@ export function ChatStream({ delivery, deliveryStale, enteringReceiptId }: {
       id="chat"
       className="chat workbench-conversation"
       data-state={busy ? "run" : error ? "err" : "idle"}
+      data-planning-conversation={planningConversation || undefined}
       ref={chatRef}
     >
       {loading && !planningConversation ? (
@@ -287,21 +314,29 @@ export function ChatStream({ delivery, deliveryStale, enteringReceiptId }: {
           version={version}
           scrollNonce={scrollNonce}
           paneMeta={meta || { loading: false, emptyNote: true, contextText: "" }}
-          trailingRevision={trailingRevision}
+          externalScrollOwner={planningConversation}
           messagesOnly={planningConversation}
+          deliveryInputIds={planningConversation ? deliveryInputIds : undefined}
         />
       ) : null}
 
-      {currentDelivery?.planning ? (
-        <PlanningDeliveryReply key={currentDelivery.id} deliveryId={currentDelivery.id} planning={currentDelivery.planning}
-          planningActive={currentDelivery.rolesActivity?.planning === true}
-          stale={deliveryStale === true} animateReceipt={enteringReceiptId === currentDelivery.id} />
+      {history && (history.failed || history.nextCursor !== undefined) ? (
+        <div className="planning-delivery-history-control">
+          {history.failed ? <span role="status">{t("ui.chatStore.context.historyFailed")}</span> : null}
+          <Button type="button" size="sm" variant="outline" disabled={history.busy} onClick={loadEarlierDeliveries}>
+            {history.busy ? t("ui.chatStream.loadingHistory")
+              : history.failed ? t("shared.common.retryRead") : t("ui.chatStream.loadOlderDeliveries")}
+          </Button>
+        </div>
       ) : null}
-      <DeliveryOutcomeMessages replies={outcomeReplies} />
-      {changeMessages?.length ? <PlanningDeliveryChanges messages={changeMessages} /> : null}
-      {currentDelivery || (planningConversation && projectRoot && deliveryStale && !delivery) ? (
-        <PlanningDeliveryStatus delivery={currentDelivery} stale={deliveryStale === true}
-          animateReceipt={!!currentDelivery && enteringReceiptId === currentDelivery.id} />
+      {deliveryTurns.map((record) => {
+        const active = record.id === currentDelivery?.id;
+        return <PlanningDeliveryTurn key={record.id} delivery={record} history={!active}
+          stale={active && deliveryStale === true} animateReceipt={active && enteringReceiptId === record.id}
+          replies={active ? outcomeReplies : undefined} />;
+      })}
+      {planningConversation && projectRoot && deliveryStale && !delivery ? (
+        <PlanningDeliveryStatus stale animateReceipt={false} />
       ) : null}
 
       {selectedRoleId && !planningConversation ? <QueueRows roleId={selectedRoleId} /> : null}

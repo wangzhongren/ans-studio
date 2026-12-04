@@ -959,7 +959,7 @@ function registerIpc(win: BrowserWindow): void {
 
   registerHandler("app:pick-project", (event) => isCurrentMainFrame(event) ? desktop.pickProject() : null);
   registerHandler("project:document-read", (event, input) => desktop.readProjectDocument(isCurrentMainFrame(event) ? input : undefined));
-  for (const channel of ["directDeliveryStart", "directDeliveryRead", "directDeliveryRetry", "directDeliveryDecide"] as const) {
+  for (const channel of ["directDeliveryStart", "directDeliveryRead", "directDeliveryHistory", "directDeliveryRetry", "directDeliveryDecide"] as const) {
     registerHandler(`ans:${channel}`, (event, input) => desktop[channel](input, () => isCurrentMainFrame(event)));
   }
   registerHandler("report:get-save-state", (_e, input) => desktop.getReportSaveState(input));

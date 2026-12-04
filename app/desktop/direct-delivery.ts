@@ -21,6 +21,7 @@ import { createDirectFilePort, directContractPathAllowed, directFileDeliveryDige
 import { persistApprovedProjectRoles } from './direct-delivery-role-store.ts';
 import { currentRepairPlan, recordRepairAttempts, repairChoices, repairEvidenceOnly, repairWaves, repairWorkerTarget, stalledRepairDetails } from './direct-delivery-repair.ts';
 import { DirectRoleRunError, runDirectRole, type DirectRoleInput } from './direct-delivery-roles.ts';
+import { baselineReverificationOption, baselineReverificationScope, verificationBaselineComparison } from './direct-delivery-verification.ts';
 import type { DesktopOperatorChannelFn, DesktopShellArming } from './operator-channel.ts';
 
 export interface DirectDeliveryProjectPorts {
@@ -29,6 +30,7 @@ export interface DirectDeliveryProjectPorts {
   runtimeOptions?: RuntimeAdapterFactoryOptions;
   shellOperatorChannel?: DesktopOperatorChannelFn;
   shellArming?: DesktopShellArming;
+  decisionMode?: () => { enabled: boolean; revision?: number };
   decide?: (input: { delivery: DirectDeliveryView; approval: DirectApproval; recommendedOption: string;
     allowedOptions: DirectApproval['options']; signal: AbortSignal; scope?: ReturnType<typeof directDecisionScope>;
     isApprovalCurrent?: () => boolean }) =>
@@ -37,6 +39,7 @@ export interface DirectDeliveryProjectPorts {
 
 export type DirectDeliveryStart = { projectRoot: string; requestId: string; requirement: string;
   runtime: RuntimeKind; images?: readonly PromptImage[] };
+export type DirectDeliveryHistoryResult = DurableResult<ReturnType<DirectDeliveryService['history']>>;
 
 type HostOptions = { root: string; runRole?: typeof runDirectRole; files?: ReturnType<typeof createDirectFilePort> };
 type JobContext = { value: DirectDelivery; job: DirectJob; ports: DirectDeliveryProjectPorts; signal: AbortSignal };
@@ -46,7 +49,9 @@ const roleIds = { planning: 'chief', assignment: 'convener', verification: 'veri
 const maxRevisions = 3;
 const verificationFormatPrefix = '应用校验验收回交失败：';
 const maxWorkers = 4;
-const roleTimeoutMs = 10 * 60 * 1000;
+const roleTimeoutMinutes = 10;
+const roleTimeoutMs = roleTimeoutMinutes * 60 * 1000;
+const workerDeadlineDetail = `Worker 达到应用运行时限（${roleTimeoutMinutes} 分钟），本轮已中止。`;
 const message = (error: unknown) => error instanceof Error ? error.message.slice(0, 6000) : mainT("main.directDelivery.workOrderUnsettled");
 const failure = (code: string, detail: string) => ({ ok: false as const, code, message: detail });
 const success = <T>(value: T) => ({ ok: true as const, value });
@@ -207,8 +212,11 @@ function successfulWorkerWrites(job: DirectJob) {
 }
 
 function workerRecoveryAvailable(value: DirectDelivery, job: DirectJob, facts: ClaudeWorkerFailure | undefined): boolean {
-  if (!facts || !isTransientClaudeWorkerFailure(facts) || typeof facts.replaySafe !== 'boolean'
-    || job.kind !== 'worker' || job.attempt !== 1 || job.failures?.length !== 1 || job.response || job.workerReceipt) return false;
+  // Generic aborts and old interrupted work orders carry no desktop deadline evidence.
+  const deadline = job.failures?.at(-1)?.detail === workerDeadlineDetail;
+  const transient = facts && isTransientClaudeWorkerFailure(facts) && typeof facts.replaySafe === 'boolean';
+  if ((!deadline && !transient) || job.kind !== 'worker' || job.attempt !== 1
+    || job.failures?.length !== 1 || job.response || job.workerReceipt) return false;
   const { binding } = job;
   const item = value.contract?.value.workItems.find(row => row.id === job.itemId);
   if (!binding || !item || item.roleId !== job.role || job.revisionId !== value.revisionId
@@ -221,7 +229,7 @@ function workerRecoveryAvailable(value: DirectDelivery, job: DirectJob, facts: C
     || job.writes?.some(write => write.outcome !== 'succeeded' && write.outcome !== 'not-started')) return false;
   const succeeded = successfulWorkerWrites(job);
   return succeeded.length === (job.writes ?? []).filter(write => write.outcome === 'succeeded').length
-    && (facts.replaySafe || succeeded.length > 0);
+    && (deadline || facts?.replaySafe === true || succeeded.length > 0);
 }
 
 function workerFailureDetails(job: DirectJob, facts: ClaudeWorkerFailure | undefined, canContinue: boolean): string {
@@ -264,31 +272,34 @@ function question(value: DirectDelivery, job: DirectJob, workerFailure?: ClaudeW
 function delegatedOptions(value: DirectDelivery, approval: DirectApproval): DirectApproval['options'] {
   const option = approval.recommendedOption;
   const allowed = option === 'approve' && approval.kind !== 'issue' || approval.kind === 'issue'
-    && (option === 'repair' || option === 'repair-investigate' || option === 'retry' || option === 'repair-plan'
+    && (option === 'repair' || option === 'repair-investigate' || option === 'retry' || option === 'repair-plan' || option === baselineReverificationOption
       || (option === 'cancel' && untouchedPlanning(value) && value.jobs.some(job => job.id === approval.jobId && job.recoveredPlan && planningFormatExhausted(job))))
     || approval.kind === 'change' && (option === 'approve-change' || option === 'retry-change');
   return allowed ? approval.options.filter(row => row.id === option) : [];
 }
 
-function verificationQuestion(value: DirectDelivery, job: DirectJob): DirectApproval {
+function verificationQuestion(value: DirectDelivery, job: DirectJob, baselineVerified: boolean): DirectApproval {
   const rows = value.verification!.rows.filter(row => row.status !== 'pass');
   const defects = rows.some(row => row.status === 'defect');
   const { fresh, stalled, investigate } = repairChoices(value);
   const canRepair = fresh.length > 0;
   const canInvestigate = !canRepair && investigate.length > 0;
+  const canReverify = !canRepair && !canInvestigate && baselineVerified && !!baselineReverificationScope(value, job);
   const issueDetails = rows.map(row => row.id + ' · ' + row.detail);
   if (stalled.length) issueDetails.push(stalledRepairDetails(value, stalled));
   if (canInvestigate) issueDetails.push('可在原批准范围内采用另一个具体做法调查一次。请说明改变哪项检查或修复办法。');
-  if (!canRepair && !canInvestigate) issueDetails.push('当前没有可自动派发的修复或补证工单。可返回规划修订，或结束并保留报告。');
+  if (canReverify) issueDetails.push('应用已核对原基线和候选，可把文件差异补给验收复核一次。原有通过项与自测回执继续有效时直接沿用。');
+  if (!canRepair && !canInvestigate && !canReverify) issueDetails.push('当前没有可自动派发的修复或补证工单。可返回规划修订，或结束并保留报告。');
   return { id: receiptDigest([value.id, job.id, value.verification]), kind: 'issue', jobId: job.id,
     summary: defects ? mainT("main.directDelivery.independentVerificationDefects") : mainT("main.directDelivery.independentVerificationMissingEvidence"),
     details: issueDetails.join('\n'),
     options: [
       ...canRepair ? [{ id: 'repair', label: defects ? mainT("main.directDelivery.originalOwnerRework") : mainT("main.directDelivery.originalOwnerEvidence") }] : [],
       ...canInvestigate ? [{ id: 'repair-investigate', label: '提交新办法并调查一次', requiresDetail: true }] : [],
+      ...canReverify ? [{ id: baselineReverificationOption, label: '用基线证据续验' }] : [],
       ...defects ? [] : [{ id: 'accept-missing', label: mainT("main.directDelivery.acceptUnverified") }],
       { id: 'revise', label: mainT("main.directDelivery.returnToPlanning"), requiresDetail: true }, { id: 'cancel', label: mainT("main.directDelivery.endDelivery") },
-    ], recommendedOption: canRepair ? 'repair' : canInvestigate ? 'repair-investigate' : undefined,
+    ], recommendedOption: canRepair ? 'repair' : canInvestigate ? 'repair-investigate' : canReverify ? baselineReverificationOption : undefined,
   };
 }
 
@@ -311,7 +322,7 @@ export class DesktopDirectDelivery {
   readonly #runRole: typeof runDirectRole;
   readonly #pumps = new Map<string, Pump>();
   readonly #reviewPumps = new Map<string, Pump>();
-  readonly #delegation = new Set<string>();
+  readonly #delegation = new Map<string, number>();
   readonly #liveRoleLeases = new Set<string>();
   #closing = false;
 
@@ -355,21 +366,28 @@ export class DesktopDirectDelivery {
     } catch (error) { return failure('delivery-start-rejected', message(error)); }
   }
 
-  async read(projectRoot: string, ports?: DirectDeliveryProjectPorts): Promise<DirectDeliveryResult> {
+  async read(projectRoot: string, ports?: DirectDeliveryProjectPorts, options?: { wake?: boolean }): Promise<DirectDeliveryResult> {
     try {
       const { root, identity } = identityFor(projectRoot, ports);
       const value = this.#service.latest(root);
       if (value && value.identity !== identity) return failure('delivery-project-changed', mainT("main.directDelivery.originalProjectRedirected"));
       const running = this.#pumps.get(root);
       const reviewing = this.#reviewPumps.get(root);
-      if (value && !value.closed && ports && (!running || running.ports.isCurrent?.() === false
+      if (value && !value.closed && ports && (options?.wake || !running || running.ports.isCurrent?.() === false
         || hasChangeReviewWork(value) && (!reviewing || reviewing.ports.isCurrent?.() === false))) this.#kick(root, ports);
       return success(value ? this.#view(value) : null);
     } catch (error) { return failure('delivery-read-rejected', message(error)); }
   }
 
+  async history(projectRoot: string, runtime: RuntimeKind, beforeId: number | undefined,
+    ports: DirectDeliveryProjectPorts): Promise<DirectDeliveryHistoryResult> {
+    const { root, identity } = identityFor(projectRoot, ports);
+    return success(this.#service.history(root, identity, runtime, beforeId));
+  }
+
   resume(ports: DirectDeliveryProjectPorts): Promise<DirectDeliveryResult> {
-    return this.read(ports.project.projectRoot, ports);
+    // Opening the project or reauthorizing delegation may happen during an older pending decision.
+    return this.read(ports.project.projectRoot, ports, { wake: true });
   }
 
   async retry(projectRoot: string, jobId: string, ports: DirectDeliveryProjectPorts): Promise<DirectDeliveryResult> {
@@ -429,6 +447,15 @@ export class DesktopDirectDelivery {
       }
       if (option === 'revise' || option === 'reply') {
         reviseApprovedContract(current, detail);
+        return;
+      }
+      if (option === baselineReverificationOption && approval.kind === 'issue' && job) {
+        const recovery = baselineReverificationScope(current, job);
+        if (!recovery) throw new Error('原验收候选或基线已变更，或本候选已续验。');
+        const audit = enqueue(current, 'verification', '验收', mainT("main.directDelivery.verifyCandidate"), { baseId: recovery.candidate.id });
+        audit.verificationRecovery = { sourceJobId: job.id, report: recovery.report };
+        delete current.verification;
+        delete current.publication;
         return;
       }
       if (option === 'accept-missing' && current.verification && current.publication && job?.kind === 'verification'
@@ -529,7 +556,7 @@ export class DesktopDirectDelivery {
       if (!value || value.identity !== selected.identity) return;
       const attention = !review && !directChangeFenced(value) && value.jobs.find(job => job.status === 'attention');
       let workerFailure: ClaudeWorkerFailure | undefined;
-      if (attention && attention.kind === 'worker' && value.runtime === 'claude'
+      if (attention && attention.kind === 'worker' && attention.failures?.at(-1)?.detail !== workerDeadlineDetail && value.runtime === 'claude'
         && (!value.approval || value.approval.kind === 'issue' && value.approval.jobId === attention.id)) {
         workerFailure = await readClaudeWorkerFailure(attention);
         if (signal.aborted || ports.isCurrent?.() === false) return;
@@ -572,7 +599,16 @@ export class DesktopDirectDelivery {
         const audit = value.jobs.find(job => job.id === openIssue.jobId && job.kind === 'verification' && job.status === 'done'
           && job.baseId === verification.candidate && job.revisionId === revisionId && job.contractDigest === contract.digest);
         if (audit) {
-          const refreshed = verificationQuestion(value, audit);
+          let baselineVerified = openIssue.options.some(option => option.id === baselineReverificationOption);
+          if (!baselineVerified && baselineReverificationScope(value, audit)) {
+            baselineVerified = await this.#checkBaselineReverification(value, audit);
+            if (signal.aborted || ports.isCurrent?.() === false) return;
+            const current = this.#service.current(root);
+            if (!current || current.id !== value.id || current.revisionId !== revisionId || current.approval?.id !== openIssue.id
+              || current.publication?.digest !== value.publication?.digest || directChangeFenced(current)) continue;
+            value = current;
+          }
+          const refreshed = verificationQuestion(value, audit, baselineVerified);
           if (refreshed.id === openIssue.id && receiptDigest(refreshed) !== receiptDigest(openIssue)) {
             value = this.#service.modify(value, current => { current.approval = refreshed; });
           }
@@ -584,11 +620,16 @@ export class DesktopDirectDelivery {
         const approval = value.approval;
         const recommendedOption = approval.recommendedOption;
         const allowedOptions = delegatedOptions(value, approval);
-        if (!ports.decide || !recommendedOption || !allowedOptions.length || this.#delegation.has(approval.id)) return;
-        this.#delegation.add(approval.id);
+        const mode = ports.decisionMode?.();
+        const delegationRevision = mode?.revision ?? -1;
+        if (!ports.decide || !recommendedOption || !allowedOptions.length || mode?.enabled === false
+          || this.#delegation.get(approval.id) === delegationRevision) return;
+        this.#delegation.set(approval.id, delegationRevision);
         try {
           const isApprovalCurrent = () => {
-            if (this.#closing || signal.aborted || ports.isCurrent?.() === false) return false;
+            const currentMode = ports.decisionMode?.();
+            if (this.#closing || signal.aborted || ports.isCurrent?.() === false
+              || currentMode?.enabled === false || (currentMode?.revision ?? -1) !== delegationRevision) return false;
             const current = this.#service.current(root);
             return current?.id === snapshot.id && current.revisionId === snapshot.revisionId && current.approval?.id === approval.id;
           };
@@ -598,7 +639,7 @@ export class DesktopDirectDelivery {
           if (!choice || !allowedOptions.some(option => option.id === choice.id)
             || (allowedOptions.some(option => option.id === choice.id && option.requiresDetail)
               || choice.id === 'repair-plan' || choice.id === 'cancel' || choice.id === 'retry-change') && !choice.detail?.trim()
-            || signal.aborted || ports.isCurrent?.() === false) return;
+            || !isApprovalCurrent()) return;
           if (identityFor(root, ports).identity !== selected.identity) return;
           this.#decision(value, approval.id, choice.id, choice.detail?.trim().slice(0, 6000) ?? '', 'delegated');
           continue;
@@ -720,7 +761,8 @@ export class DesktopDirectDelivery {
     const { value, job, ports, signal } = context;
     if (job.response) return job.response;
     this.#modify(context, (_value, row) => { row.sent = true; });
-    const roleSignal = AbortSignal.any([signal, AbortSignal.timeout(roleTimeoutMs)]);
+    const deadline = AbortSignal.timeout(roleTimeoutMs);
+    const roleSignal = AbortSignal.any([signal, deadline]);
     const handoff = [job.instructions && '本工单说明：\n' + job.instructions, job.detail && '前次应用反馈，请原位修正：\n' + job.detail];
     const turnText = (job.kind === 'assignment' ? [...handoff, prompt] : [prompt, ...handoff]).filter(Boolean).join('\n\n');
     const roleWorking = job.kind === 'planning' || job.kind === 'verification';
@@ -745,6 +787,11 @@ export class DesktopDirectDelivery {
       });
       this.#modify(context, (_value, row) => { row.response = response; });
       return response;
+    } catch (error) {
+      if (job.kind === 'worker' && deadline.aborted && error instanceof DirectRoleRunError && error.cause === deadline.reason) {
+        throw new DirectRoleRunError('worker-deadline-exceeded', error.started, workerDeadlineDetail);
+      }
+      throw error;
     } finally {
       if (roleWorking && job.lease) this.#liveRoleLeases.delete(job.lease);
     }
@@ -1031,6 +1078,23 @@ export class DesktopDirectDelivery {
     });
   }
 
+  async #checkBaselineReverification(value: DirectDelivery, job: DirectJob): Promise<boolean> {
+    const recovery = baselineReverificationScope(value, job);
+    if (!recovery) return false;
+    const { base, candidate, paths, preview } = recovery;
+    const project = { projectRoot: value.projectRoot, deliveryId: value.id };
+    const wanted = new Set(paths);
+    const baselinePaths = base.files.filter(file => wanted.has(file.path)).map(file => file.path);
+    const writePaths = value.contract!.value.roles.flatMap(role => [...role.writePaths]);
+    const [comparison, oldFiles, newFiles] = await Promise.all([
+      this.#files.preview({ ...project, baseline: base, candidate, writePaths }),
+      this.#files.readCandidate({ ...project, snapshot: base, paths: baselinePaths }),
+      this.#files.readCandidate({ ...project, snapshot: candidate, paths }),
+    ]);
+    return comparison.ok && comparison.value.digest === preview.digest
+      && oldFiles.ok && oldFiles.value.length === baselinePaths.length && newFiles.ok && newFiles.value.length === paths.length;
+  }
+
   async #verify(context: JobContext): Promise<void> {
     const { value, job } = context;
     const candidate = value.integrated?.snapshot;
@@ -1066,6 +1130,11 @@ export class DesktopDirectDelivery {
     const pendingIds = pendingProofs.map(check => check.criterionId);
     const pendingRules = displayContract(value.contract.value).acceptance.filter(rule => pendingIds.includes(rule.id));
     const pendingPaths = new Set(pendingProofs.flatMap(check => check.paths ?? []));
+    if (job.verificationRecovery) {
+      const baselinePaths = value.base.files.filter(file => pendingPaths.has(file.path)).map(file => file.path);
+      unwrap(await this.#files.readCandidate({ ...project, snapshot: value.base, paths: baselinePaths }));
+    }
+    const baselineComparison = verificationBaselineComparison(value.base, candidate, preview, pendingPaths);
     const pendingFiles = checked.filter(file => pendingPaths.has(file.path)).map(file => file.path);
     const reread = pendingFiles.length < checked.length;
     const candidateFiles = reread ? unwrap(await this.#files.readCandidate({ ...project, snapshot: candidate,
@@ -1096,6 +1165,8 @@ export class DesktopDirectDelivery {
       '本轮待补交的验收项：' + JSON.stringify(pendingIds),
       '标准：' + JSON.stringify(pendingRules),
       '应用核对的逐项证据和缺项：' + JSON.stringify(proofDescriptions), '应用读到的候选文件：' + JSON.stringify(candidateFiles),
+      '应用核对的冻结基线与候选差异：' + JSON.stringify(baselineComparison),
+      '可用改动路径清单和相关文件 SHA-256 判断本轮是否修改了某文件。null 表示对应快照没有该文件；omittedChangedPaths 大于 0 时，清单不能证明未列文件都未变。哈希只能证明文件身份或有无变化，不能替代行为核验。',
       '有 textExcerpts 的文件只提供已核对的片段，无法证明要求时填 missing。只有确认了功能缺陷才填 defect；可用 repairPaths 列出本条已批准且必须修复的相对文件。',
       '最后一条只发 {"candidate":"实际 candidate","summary":"验收结论","rows":[{"id":"AC-1","status":"pass|defect|missing（三选一）","detail":"实际核对说明"}]}。仅填写本轮待补交的项目，每项一次，不要改动已核对的条目。没有待补交项目时 rows 用空数组。凭据由应用按当前候选和验收项自动绑定，无需在回交中填写 evidence 或复制凭据哈希。',
     ].join('\n'));
@@ -1110,7 +1181,7 @@ export class DesktopDirectDelivery {
         digest: directFileDeliveryDigest(current.id, current.contract!.digest, reportDigest, preview) };
       recordDeliveryActivity(current, passed ? 'verification-passed' : 'verification-attention', job.id);
       if (passed) publicationCard(current, job.id);
-      else current.approval = verificationQuestion(current, job);
+      else current.approval = verificationQuestion(current, row, false);
     });
   }
 

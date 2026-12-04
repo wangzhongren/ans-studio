@@ -8,8 +8,42 @@
 .workbench-conversation > :is(.planning-delivery-changes, .planning-delivery-status)
   + :is(.planning-delivery-changes, .planning-delivery-status) { margin-block-start: 16px; }
 
-.workbench-conversation:has(.chat-empty) > .chat-pane:empty {
+.workbench-conversation:is(:has(.chat-empty), [data-planning-conversation]) > .chat-pane:empty {
   display: none;
+}
+
+.workbench-conversation[data-planning-conversation] {
+  overflow-anchor: none;
+}
+
+.planning-delivery-turn {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 16px;
+  width: min(100%, var(--content-max));
+  min-width: 0;
+  margin-inline: auto;
+}
+
+.planning-delivery-turn + .planning-delivery-turn {
+  margin-block-start: 28px;
+}
+
+.planning-delivery-turn > .chat-row:has(> .msg-user) {
+  padding-bottom: 0;
+}
+
+.planning-delivery-history-control {
+  display: flex;
+  flex-wrap: wrap;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-block-end: 20px;
+  color: var(--text-2);
+  font-size: 12px;
 }
 
 .workbench-conversation .chat-empty {

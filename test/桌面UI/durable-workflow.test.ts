@@ -11,7 +11,7 @@ import { enUS, zhCN } from "../../src/common/shared/i18n/index.ts";
 import { isWorkflowStartCard } from "../../app/renderer/src/chat/decision-card.ts";
 import type { DesktopWorkflowStartProposal } from "../../app/desktop/workflow-chief-start.ts";
 import type { DurableAcceptedMissingEvidenceRow } from "../../src/model/durable-workflow.ts";
-import type { DirectDeliveryView } from "../../app/renderer/src/lib/platform.ts";
+import type { DirectDeliveryHistoryResult, DirectDeliveryView } from "../../app/renderer/src/lib/platform.ts";
 
 const here = fileURLToPath(import.meta.url);
 const repo = fileURLToPath(new URL("../../", import.meta.url));
@@ -61,7 +61,7 @@ if (!process.versions.electron) {
     assert.match(ipc, /recoverBlockedDurableWorkflow\?\(input:/);
     assert.match(ipc, /startDurableWorkflow\?\(input:/);
     assert.doesNotMatch(preload, /durable-workflow:|tasks:restore|tasks:redispatch|run:change-request|trunk:upgrade-request/);
-    for (const method of ["directDeliveryStart", "directDeliveryRead", "directDeliveryRetry", "directDeliveryDecide"]) {
+    for (const method of ["directDeliveryStart", "directDeliveryRead", "directDeliveryHistory", "directDeliveryRetry", "directDeliveryDecide"]) {
       assert.ok(preload.includes(`${method}: input => ipcRenderer.invoke("ans:${method}", input)`));
     }
     assert.match(panel, /showDefinitions && drawerOpen \? \(/);
@@ -96,6 +96,7 @@ if (!process.versions.electron) {
   for (const scenario of [
     { mode: "direct", title: "built renderer sends planning chat to direct delivery and settles its approvals" },
     { mode: "direct-change", title: "built renderer keeps midrun replies in Planning chat and approval in project activity" },
+    { mode: "direct-history", title: "built renderer keeps completed delivery turns in order and isolates late history" },
   ]) test(scenario.title, { skip: process.env.ANS_DIRECT_RENDERER_SMOKE !== "1" }, async () => {
     const electron = (await import("electron")).default as unknown as string;
     const profile = await mkdtemp(join(tmpdir(), "ans-direct-ui-"));
@@ -134,11 +135,12 @@ if (!process.versions.electron) {
       await rm(profile, { recursive: true, force: true });
     }
   });
-} else if (process.argv[3] === "direct" || process.argv[3] === "direct-change") {
+} else if (["direct", "direct-change", "direct-history"].includes(process.argv[3] ?? "")) {
   const { app, BrowserWindow, ipcMain } = await import("electron");
   app.setPath("userData", process.argv[2]!);
-  const ok = <T>(value: T) => ({ ok: true, value });
+  const ok = <T>(value: T) => ({ ok: true as const, value });
   const midrun = process.argv[3] === "direct-change";
+  const historyRun = process.argv[3] === "direct-history";
   let view: DirectDeliveryView | null = null;
   let fixtureDeliveryId = midrun ? "delivery-change-ui" : "delivery-ui";
   let pickedRoot: string | null = root;
@@ -149,6 +151,7 @@ if (!process.versions.electron) {
   const starts: { requirement: string; requestId: string; projectRoot: string; runtime: "claude" }[] = [];
   const sessionOpens: string[] = [];
   const decisions: Record<string, unknown>[] = [];
+  const operatorResponses: unknown[] = [];
   const candidateDigest = "e".repeat(64);
   const inputs: { id: string; text: string }[] = [];
   const original = "  做一个本地 CSV 报表工具。\n按月份汇总销售数据，并保留原始文件。  ";
@@ -158,6 +161,23 @@ if (!process.versions.electron) {
     workItems: [{ id: "monthly-report", roleId: "report-owner", dependsOn: [] }],
     acceptance: [{ id: "AC-1", behavior: "Summarize sales by month." }] } as const;
   const approvedPlanning = { jobId: planJob.id, status: "complete", correctionCount: 1, contract: planningContract } as const;
+  const firstRequirement = ["First completed requirement", "```text", "Long code line ".repeat(14),
+    ...Array.from({ length: 12 }, (_, index) => `Code line ${index + 1}`), "```"].join("\n");
+  const firstCompleted: DirectDeliveryView = { id: "first-completed", requirement: firstRequirement, runtime: "claude",
+    inputs: [{ id: "first-request", text: firstRequirement }, { id: "refinement-request", text: "Saved refinement" }],
+    changeMessages: [{ id: "refinement-log", inputId: "refinement-request", kind: "input", text: "Saved refinement" }],
+    canStart: true, planning: approvedPlanning,
+    jobs: [planJob, ...Array.from({ length: 5 }, (_, index) => ({ id: `first-work-${index}`, kind: "worker" as const,
+      title: `Historic work order ${index}`, role: "report-owner", status: "done" as const, result: `Saved worker report ${index}` }))],
+    verification: { candidate: candidateDigest, summary: "Saved verification report", rows: [] },
+    receipt: { digest: candidateDigest, summary: "Saved completion receipt" } };
+  const earlierCompleted: DirectDeliveryView = { id: "earlier-completed", requirement: "An earlier requirement", runtime: "claude",
+    canStart: true, jobs: [], receipt: { digest: digest, summary: "Earlier receipt" } };
+  const codexCompleted: DirectDeliveryView = { ...earlierCompleted, id: "codex-completed", runtime: "codex", requirement: "Codex history only" };
+  let historyFailure = false;
+  let historyReplaced = false;
+  let heldHistory: { began: () => void; result: Promise<DirectDeliveryHistoryResult> } | undefined;
+  const historyRequests: { projectRoot: string; runtime: string; beforeId?: number }[] = [];
   const contractApproval = { id: "contract-ui", jobId: planJob.id, kind: "contract", summary: "Approve the current contract", details: "Worker may write src/report.ts",
     options: [{ id: "approve", label: "Approve" }, { id: "revise", label: "Revise", requiresDetail: true }] } as const;
   if (midrun) {
@@ -167,6 +187,7 @@ if (!process.versions.electron) {
       jobs: [{ ...planJob, status: "done" }, { id: "original-report-worker", kind: "worker", role: "report-owner",
         title: "实现原 CSV 工单", status: "active" }], activeWorkers: [{ id: "original-report-worker", role: "report-owner" }] };
   }
+  if (historyRun) view = firstCompleted;
   ipcMain.handle("app:pick-project", () => {
     pickerOpened?.();
     return pickedRoot;
@@ -190,6 +211,10 @@ if (!process.versions.electron) {
   ipcMain.handle("shell:judge-get", () => ({ version: 1, ok: true, enabled: false, available: true, revision: 0, paused: false }));
   ipcMain.handle("decision:judge-get", () => ({ version: 1, ok: true, enabled: false, available: true, revision: 0 }));
   ipcMain.handle("tasks:list", () => ({ tasks: [] }));
+  ipcMain.handle("session:operator-response", (_, input) => {
+    operatorResponses.push(input);
+    return { ok: true };
+  });
   ipcMain.handle("roles:activity-log", () => ({ ok: true, text: "" }));
   for (const channel of ["app:recovery-state", "app:recovery-ready", "app:renderer-diagnostic", "window:is-maximized",
     "session:role-states", "session:live", "session:live-views", "network:get-state",
@@ -206,11 +231,34 @@ if (!process.versions.electron) {
       hold.began();
       return ok(await hold.result);
     }
-    return ok(!midrun && starts.length === 1 ? null : view);
+    return ok(!historyRun && !midrun && starts.length === 1 ? null : view);
+  });
+  ipcMain.handle("ans:directDeliveryHistory", async (_, request) => {
+    historyRequests.push(request);
+    if (request.projectRoot === otherRoot || historyReplaced || !historyRun) return ok({ deliveries: [] });
+    assert.equal(request.projectRoot, root);
+    if (request.runtime === "codex") return ok({ deliveries: [codexCompleted] });
+    assert.equal(request.runtime, "claude");
+    if (historyFailure) return { ok: false, code: "unavailable", message: "Fixture history unavailable" };
+    if (request.beforeId !== undefined) {
+      if (heldHistory) {
+        const hold = heldHistory;
+        hold.began();
+        return hold.result;
+      }
+      assert.equal(request.beforeId, 2);
+      return ok({ deliveries: [earlierCompleted, earlierCompleted] });
+    }
+    return ok({ deliveries: [firstCompleted], nextCursor: 2 });
   });
   ipcMain.handle("ans:directDeliveryStart", (_, request) => {
     assert.equal(request.projectRoot, root);
     starts.push(request);
+    if (historyRun) {
+      view = { id: "second-active", requirement: request.requirement, runtime: "claude", jobs: [planJob],
+        inputs: [{ id: request.requestId, text: request.requirement }] };
+      return ok(view);
+    }
     if (midrun) {
       assert.ok(view);
       if (!view.changeMessages?.some((message) => message.id === request.requestId)) {
@@ -383,10 +431,218 @@ if (!process.versions.electron) {
     await setMotion("no-preference");
     await js(trackReceiptAnimations);
     assert.equal(await js(`Boolean(${activity})`), false, "The activity column is absent before a project is imported");
+    if (historyRun) {
+      const first = `document.querySelector('[data-delivery-turn="first-completed"]')`;
+      const second = `document.querySelector('[data-delivery-turn="second-active"]')`;
+      const pageControl = ".planning-delivery-history-control button";
+      const hasEarlier = `document.querySelector('[data-delivery-turn="earlier-completed"]')`;
+      const bottomGap = `(() => { const chat = document.querySelector('#chat'); return chat.scrollHeight - chat.clientHeight - chat.scrollTop; })()`;
+      const scrollTop = `document.querySelector('#chat').scrollTop`;
+      const wheelAt = async (target: string, deltaY: number) => {
+        const point = await js<{ x: number; y: number; hit: boolean }>(`(() => {
+          const element = ${target};
+          const rect = element.getBoundingClientRect();
+          const chat = document.querySelector('#chat').getBoundingClientRect();
+          const top = Math.max(rect.top, chat.top);
+          const bottom = Math.min(rect.bottom, chat.bottom);
+          const x = Math.round((rect.left + rect.right) / 2);
+          const y = Math.round((top + bottom) / 2);
+          return { x, y, hit: bottom > top && element.contains(document.elementFromPoint(x, y)) };
+        })()`);
+        assert.ok(point.hit, `Wheel target must be visible: ${target}`);
+        await window.webContents.debugger.sendCommand("Input.dispatchMouseEvent", {
+          type: "mouseWheel", x: point.x, y: point.y, deltaX: 0, deltaY,
+        });
+      };
+      const scrollKey = async (key: "PageUp" | "End") => {
+        const windowsVirtualKeyCode = key === "PageUp" ? 33 : 35;
+        for (const type of ["keyDown", "keyUp"]) {
+          await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode });
+        }
+      };
+      const loadProject = async (path: string) => {
+        pickedRoot = path;
+        await click("#btn-import");
+        await checkProjectDirectory(path);
+      };
+      const watchReceiptAndHistory = async () => {
+        await waitFor(`${first}?.hasAttribute('data-historical-delivery') && ${second} && !${second}.hasAttribute('data-historical-delivery')`);
+        assert.deepEqual(await js(`Array.from(document.querySelectorAll('[data-delivery-turn]'), node => node.dataset.deliveryTurn)`),
+          ["first-completed", "second-active"]);
+        assert.deepEqual(await js(`Array.from(${first}.querySelectorAll('[data-delivery-input], [data-planning-reply], [data-delivery-reply]'),
+          node => node.dataset.deliveryInput ? 'request' : node.dataset.planningReply ? 'planning' : node.dataset.kind)`),
+          ["request", "planning", "worker", "worker", "worker", "worker", "worker", "verification", "delivery"]);
+        assert.equal(await js(`${first}.querySelectorAll('[data-change-message="refinement-log"]').length`), 1);
+        assert.equal(await js(`${first}.querySelectorAll('.msg-user').length`), 2);
+        assert.equal(await js(`${first}.querySelector('[data-current-status], button[type="submit"]')`), null);
+        assert.equal(await js(`${second}.querySelectorAll('.msg-user').length`), 1);
+        assert.equal(await js(`document.querySelectorAll('#chat .msg-user').length`), 3);
+      };
+
+      await loadProject(root);
+      await waitFor(`${first} && document.querySelector(${JSON.stringify(pageControl)})?.textContent === 'Load earlier records'`);
+      assert.equal(await js(`document.querySelectorAll('[data-delivery-turn="first-completed"]').length`), 1,
+        "The completed latest round is rendered only once even when returned by both reads");
+      await click('[data-delivery-turn="first-completed"] [data-planning-contract] > summary');
+      historyFailure = true;
+      await send("Second request starts after delivery.");
+      await watchReceiptAndHistory();
+      const secondRequest = starts.at(-1)!;
+      window.webContents.send("session:events", [{ projectRoot: root, runtime: "claude", roleId: "chief",
+        clientMessageId: secondRequest.requestId, event: { kind: "message", turnId: "new-client-turn",
+          detail: { source: "prompt-input", text: secondRequest.requirement } } }]);
+      await delay(100);
+      assert.equal(await js("document.querySelectorAll('#chat .msg-user').length"), 3,
+        "An event with the direct request id does not render a second customer bubble");
+      assert.equal(await js(`${first}.querySelector('[data-planning-contract]').open`), true);
+      await waitFor("window.receiptAnimations.length === 1");
+      assert.deepEqual(await js("window.receiptAnimations"), [{ id: "second-active:received", duration: 210 }]);
+      await waitFor(`document.querySelector(${JSON.stringify(pageControl)})?.textContent === 'Retry reading'`);
+      historyFailure = false;
+      await click(pageControl);
+      await waitFor(`document.querySelector(${JSON.stringify(pageControl)})?.textContent === 'Load earlier records'`);
+      const secondDetails = `${second}.querySelector('[data-planning-contract]')`;
+      assert.ok(view);
+      view.planning = { ...approvedPlanning, contract: { ...planningContract,
+        objectives: Array.from({ length: 24 }, (_, index) => `Expanded contract line ${index + 1}`) } };
+      await waitFor(`${secondDetails}`);
+      const chatTarget = `document.querySelector('#chat')`;
+      await wheelAt(chatTarget, 1800);
+      await waitFor(`${bottomGap} <= 2`);
+      await click('[data-delivery-turn="second-active"] [data-planning-contract] > summary');
+      await waitFor(`${secondDetails}.open && ${secondDetails}.offsetHeight > 300 && ${bottomGap} <= 2`);
+      const expandedGap = await js<number>(bottomGap);
+      await wheelAt(secondDetails, 1600);
+      await waitFor(`${bottomGap} <= 2`);
+      await wheelAt(secondDetails, -12);
+      await waitFor(`${bottomGap} >= 8 && ${bottomGap} <= 20`);
+      await delay(80);
+      const readingTop = await js<number>(scrollTop);
+      view.jobs = [...view.jobs, { id: "new-worker", kind: "worker", title: "New worker delivered", role: "report-owner",
+        status: "done", result: "New receipt during reading" }];
+      await waitFor(`${second}.textContent.includes('New receipt during reading')`);
+      await delay(125);
+      const afterUpdateGap = await js<number>(bottomGap);
+      const afterUpdateTop = await js<number>(scrollTop);
+      console.log(`Planning scroll probe: expanded gap ${expandedGap}; reading ${readingTop} → ${afterUpdateTop}; gap after update ${afterUpdateGap}`);
+      assert.ok(expandedGap <= 2, `Opening the current contract during follow keeps the bottom gap within 2px; was ${expandedGap}`);
+      assert.ok(Math.abs(afterUpdateTop - readingTop) <= 2, `An upward wheel gesture keeps the reading position, got ${readingTop} → ${afterUpdateTop}`);
+      await wheelAt(chatTarget, 1600);
+      await waitFor(`${bottomGap} <= 2`);
+      const chatHeight = `${chatTarget}.clientHeight`;
+      const beforeInput = await js<number>(chatHeight);
+      await js(`{
+        const input = document.querySelector('#inp-message');
+        input.value = ${JSON.stringify("Draft line\n".repeat(14))};
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }`);
+      await waitFor(`${chatHeight} < ${beforeInput - 20} && ${bottomGap} <= 2`);
+      console.log(`Composer resize probe: height ${beforeInput} → ${await js<number>(chatHeight)}; gap ${await js<number>(bottomGap)}`);
+      await js(`{
+        const input = document.querySelector('#inp-message');
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }`);
+      await waitFor(`${chatHeight} >= ${beforeInput} && ${bottomGap} <= 2`);
+      await js(`${secondDetails}.querySelector('summary').focus({ preventScroll: true })`);
+      await scrollKey("PageUp");
+      await waitFor(`${bottomGap} > 24`);
+      const keyReadingTop = await js<number>(scrollTop);
+      view.jobs = [...view.jobs, { id: "keyboard-worker", kind: "worker", title: "Another worker delivered", role: "report-owner",
+        status: "done", result: "New receipt after keyboard scrolling" }];
+      await waitFor(`${second}.textContent.includes('New receipt after keyboard scrolling')`);
+      assert.ok(Math.abs(await js<number>(scrollTop) - keyReadingTop) <= 2, "Page Up detaches scrolling from new content");
+      await scrollKey("End");
+      await waitFor(`${bottomGap} <= 2`);
+      view.jobs = [...view.jobs, { id: "following-worker", kind: "worker", title: "Tail worker delivered", role: "report-owner",
+        status: "done", result: "New receipt after returning to bottom" }];
+      await waitFor(`${second}.textContent.includes('New receipt after returning to bottom') && ${bottomGap} <= 2`);
+      await wheelAt(chatTarget, -4800);
+      await waitFor(`${scrollTop} <= 2`);
+      const historicalCode = `${first}.querySelector('.md-pre')`;
+      await js(`${historicalCode}.scrollIntoView({ block: 'center', inline: 'nearest' })`);
+      await wheelAt(historicalCode, 4800);
+      await waitFor(`${bottomGap} <= 2`);
+      await wheelAt(chatTarget, -4800);
+      await waitFor(`${scrollTop} <= 2`);
+
+      const pageBegan = Promise.withResolvers<void>();
+      const pageReply = Promise.withResolvers<DirectDeliveryHistoryResult>();
+      heldHistory = { began: pageBegan.resolve, result: pageReply.promise };
+      await click(pageControl);
+      await pageBegan.promise;
+      await wheelAt(chatTarget, 140);
+      await waitFor(`${scrollTop} >= 100 && ${bottomGap} > 2`);
+      const firstOffset = await js<number>(`${first}.getBoundingClientRect().top`);
+      pageReply.resolve(ok({ deliveries: [earlierCompleted, earlierCompleted] }));
+      heldHistory = undefined;
+      await waitFor(`${hasEarlier} && !document.querySelector(${JSON.stringify(pageControl)})`);
+      assert.deepEqual(await js(`Array.from(document.querySelectorAll('[data-delivery-turn]'), node => node.dataset.deliveryTurn)`),
+        ["earlier-completed", "first-completed", "second-active"]);
+      assert.ok(Math.abs(await js<number>(`${first}.getBoundingClientRect().top`) - firstOffset) <= 2,
+        "Adding an earlier page keeps the visible round anchored");
+      assert.ok(historyRequests.some((request) => request.projectRoot === root && request.runtime === "claude" && request.beforeId === 2));
+
+      await window.loadFile(rendererFile);
+      await js(trackReceiptAnimations);
+      await loadProject(root);
+      await watchReceiptAndHistory();
+      assert.equal(await js("window.receiptAnimations.length"), 0, "Reload does not animate old requests");
+      const bottomPageBegan = Promise.withResolvers<void>();
+      const bottomPageReply = Promise.withResolvers<DirectDeliveryHistoryResult>();
+      heldHistory = { began: bottomPageBegan.resolve, result: bottomPageReply.promise };
+      await wheelAt(chatTarget, -4800);
+      await waitFor(`${scrollTop} <= 2`);
+      await click(pageControl);
+      await bottomPageBegan.promise;
+      await wheelAt(chatTarget, 4800);
+      await waitFor(`${bottomGap} <= 2`);
+      bottomPageReply.resolve(ok({ deliveries: [earlierCompleted] }));
+      heldHistory = undefined;
+      await waitFor(`${hasEarlier} && ${bottomGap} <= 2`);
+      await window.loadFile(rendererFile);
+      await js(trackReceiptAnimations);
+      await loadProject(root);
+      await watchReceiptAndHistory();
+      const waited = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<DirectDeliveryHistoryResult>();
+      heldHistory = { began: waited.resolve, result: reply.promise };
+      await click(pageControl);
+      await waited.promise;
+      await click("#runtime-select");
+      await click("#runtime-option-codex");
+      await waitFor(`document.querySelector('[data-delivery-turn="codex-completed"]') && !${first} && !${second}`);
+      reply.resolve(ok({ deliveries: [earlierCompleted] }));
+      heldHistory = undefined;
+      await delay(100);
+      assert.equal(await js(`Boolean(${hasEarlier})`), false, "The previous runtime's delayed page is ignored");
+      await click("#runtime-select");
+      await click("#runtime-option-claude");
+      await watchReceiptAndHistory();
+
+      const samePathWait = Promise.withResolvers<void>();
+      const samePathReply = Promise.withResolvers<DirectDeliveryHistoryResult>();
+      heldHistory = { began: samePathWait.resolve, result: samePathReply.promise };
+      await click(pageControl);
+      await samePathWait.promise;
+      historyReplaced = true;
+      view = null;
+      await loadProject(root);
+      await waitFor(`!document.querySelector('[data-delivery-turn]') && document.querySelector('#chat .chat-empty')`);
+      samePathReply.resolve(ok({ deliveries: [earlierCompleted] }));
+      heldHistory = undefined;
+      await loadProject(otherRoot);
+      await waitFor(`!document.querySelector('[data-delivery-turn]') && document.querySelector('#chat .chat-empty')`);
+      assert.equal(await js("window.receiptAnimations.length"), 0);
+      window.destroy();
+      console.log("Direct delivery renderer scenarios passed");
+      return;
+    }
     const directoryPlaceholder = "document.querySelector('.chat-head [data-project-directory-placeholder]')";
     const directoryHint = "document.querySelector('.chat-head [data-project-directory-hint]')";
     await waitFor(`${directoryPlaceholder}?.textContent === 'No working directory selected'
       && ${directoryHint}?.textContent === 'Click the folder icon on the left to choose a project directory.'`);
+    assert.equal(await js(`!!document.querySelector('#tab-tasks:not([disabled]) svg.lucide-list-todo')`), true);
     assert.equal(await js(`document.querySelector(${JSON.stringify([
       ".chat-head #chat-role", ".chat-head #chat-role-sub", ".chat-head #context-state", ".chat-head #tab-card",
       ".chat-head [data-project-directory]", ".chat-head #planning-execution", ".chat-head #planning-verification",
@@ -414,11 +670,24 @@ if (!process.versions.electron) {
     await escapeMenu();
     assert.equal(await js(`(() => {
       const decision = document.querySelector('.chat-head .header-decision');
-      return decision.nextElementSibling.id === 'planning-execution'
-        && decision.nextElementSibling.nextElementSibling.id === 'planning-verification'
+      const execution = decision.nextElementSibling;
+      const verification = execution.nextElementSibling;
+      const tasks = verification.nextElementSibling;
+      return execution.id === 'planning-execution' && verification.id === 'planning-verification'
+        && tasks.id === 'tab-tasks' && tasks.nextElementSibling.querySelector('#runtime-select')
+        && tasks.textContent.trim() === 'Tasks' && tasks.getAttribute('aria-controls') === 'right-drawer'
+        && tasks.querySelector('[aria-hidden="true"] > svg.lucide-list-todo')
         && !document.querySelector('.planning-workspace');
     })()`), true);
     assert.equal(await js(drawerClosed), true);
+    assert.equal(await js(`document.querySelectorAll('#tab-work, #tab-decisions, #tab-tasks').length === 1
+      && !!document.querySelector('#tab-tasks')`), true);
+    await click('#tab-tasks');
+    await waitFor(`document.querySelector('#tab-tasks')?.getAttribute('aria-expanded') === 'true'
+      && document.querySelector('#right-drawer[data-drawer-view="tasks"][data-open="true"]')
+      && document.activeElement.id === 'drawer-close'`);
+    await closeWorkspace();
+    await waitFor(`document.activeElement.id === 'tab-tasks'`);
     for (const role of ["execution", "verification"] as const) {
       assert.equal(await js(`!!document.querySelector('#planning-${role}[aria-expanded="false"] [data-delivery-avatar="${role}"]')`), true);
     }
@@ -677,9 +946,13 @@ if (!process.versions.electron) {
         const sidebar = document.querySelector('.col-left').getBoundingClientRect();
         const chat = document.querySelector('#chat').getBoundingClientRect();
         const toolbar = document.querySelector('.chat-head').getBoundingClientRect();
+        const verification = document.querySelector('#planning-verification').getBoundingClientRect();
+        const tasks = document.querySelector('#tab-tasks').getBoundingClientRect();
+        const engine = document.querySelector('#runtime-select').getBoundingClientRect();
         const input = document.querySelector('#inp-message').getBoundingClientRect();
         return Math.abs(sidebar.right - chat.left) <= 1 && ${activity}.closest('#chat')
-          && chat.width >= innerWidth - 60 && toolbar.width > 0 && input.bottom <= innerHeight && input.width > 0;
+          && chat.width >= innerWidth - 60 && toolbar.width > 0 && input.bottom <= innerHeight && input.width > 0
+          && tasks.left >= verification.right && engine.left >= tasks.right && Math.abs(tasks.top - verification.top) <= 1;
       })()`), true, `At ${width}px the conversation starts directly after the icon rail`);
     }
     const existingActivity = view.activity;
@@ -1011,6 +1284,22 @@ if (!process.versions.electron) {
     view.rolesActivity = { planning: false, verification: false };
     view.approval = contractApproval;
     await waitForActivity("contract-approval", "The execution contract is awaiting approval.", false);
+    await waitFor(`document.querySelector('#tab-tasks .tab-badge')?.textContent === '1'`);
+    const operatorId = "unified-task-approval";
+    window.webContents.send("session:operator-request", { id: operatorId, projectRoot: root, runtime: "claude", roleId: "chief",
+      request: { kind: "confirm", title: "Confirm verification notes" } });
+    await click("#decision-dialog .dd-later");
+    await waitFor(`document.querySelector('#tab-tasks .tab-badge')?.textContent === '2'
+      && document.querySelector('#tab-tasks')?.getAttribute('aria-label') === 'Tasks and logs · 2 pending'`);
+    await click("#tab-tasks");
+    await waitFor(`document.querySelector('.task-center .direct-delivery-approval')
+      && document.querySelector('.tc-approvals')?.open && document.querySelector('.role-log-view')`);
+    await click(`.tc-approvals [data-request-id="${operatorId}"] .dc-open`);
+    await waitFor(`document.querySelector('#decision-dialog')?.dataset.requestId === '${operatorId}'`);
+    await click("#decision-dialog .dd-confirm");
+    await waitFor(`!document.querySelector('#decision-dialog') && document.activeElement.id === 'tab-tasks'
+      && document.querySelector('#tab-tasks .tab-badge')?.textContent === '1'`);
+    assert.deepEqual(operatorResponses, [{ id: operatorId, decision: { kind: "confirm", confirmed: true } }]);
     await click("#planning-delivery-status button");
     await waitFor(`document.querySelector('.direct-delivery')?.textContent.includes('Worker may write src/report.ts')`);
     assert.equal(await js(`document.querySelector('[data-durable-workflow]')`), null);
@@ -1064,6 +1353,7 @@ if (!process.versions.electron) {
     await click('.direct-delivery-approval button[type="submit"]');
     await waitFor(`document.querySelector('.direct-delivery')?.textContent.includes('Written back and delivered')`);
     await waitFor(`document.querySelector('.direct-delivery')?.textContent.includes('${candidateDigest}')`);
+    await waitFor(`!document.querySelector('#tab-tasks .tab-badge')`);
     await waitForActivity("delivered", "The result was written back to the project and delivered.");
     await waitFor(`${outcome("delivery")}?.textContent.includes('Written back and delivered')`);
     assert.equal(await js(`document.querySelectorAll('#chat [data-delivery-reply][data-kind="delivery"]').length`), 1);

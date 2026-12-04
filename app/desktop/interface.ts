@@ -476,7 +476,7 @@ import type { DurableRequestWorkflowStartFn, DurableResult, DurableWorkflowRecov
 import { WorkflowChiefStart, type DesktopWorkflowStartProposal } from "./workflow-chief-start.ts";
 import { A11_STOP_COMMAND, BLOCKED_SCOPE_REPLY_COMMAND, EVIDENCE_FORMAL_RECOVERY_COMMAND, EVIDENCE_REVERIFICATION_COMMAND, openWorkflowBlockedScopeReply, openWorkflowStopConfirmation, requestDesktopEvidenceFormalRecovery, reverifyDesktopEvidenceCollection, submitDesktopA11BlockedReply } from "./durable-blocked-routing.ts";
 import { MERGE_MAIN_OPTION_IDS } from "./customer-input.ts";
-import type { DesktopDirectDelivery, DirectDeliveryProjectPorts } from "./direct-delivery.ts";
+import type { DesktopDirectDelivery, DirectDeliveryHistoryResult, DirectDeliveryProjectPorts } from "./direct-delivery.ts";
 import { parseDelegatedDecision } from "./direct-delivery-change.ts";
 import { runDirectRole } from "./direct-delivery-roles.ts";
 import type { DirectDeliveryResult } from "../../src/model/direct-delivery.ts";
@@ -783,6 +783,7 @@ export interface DesktopInterface {
   readProjectDocument(input: unknown): Promise<ReadProjectDocumentResult>;
   directDeliveryStart(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryResult>;
   directDeliveryRead(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryResult>;
+  directDeliveryHistory(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryHistoryResult>;
   directDeliveryRetry(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryResult>;
   directDeliveryDecide(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryResult>;
   listDurableWorkflows(input: unknown): Promise<DurableResult<{ definitions: DesktopDurableDefinition[]; controlPlane: DesktopDurableView["controlPlane"] }>>;
@@ -2506,7 +2507,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     }
   }
 
-  const directFailure = (code: string, message: string): DirectDeliveryResult => ({ ok: false, code, message });
+  const directFailure = (code: string, message: string) => ({ ok: false as const, code, message });
   const directSelection = (projectRoot: unknown) => {
     const registered = registeredProjectLifecycle;
     return registered && registered.projectRoot === projectRoot && importedProjectRoot === projectRoot &&
@@ -2553,7 +2554,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
       }
     };
     return {
-      project, isCurrent, runtimeOptions: deps.runtimeOptions, shellArming: deps.shellArming,
+      project, isCurrent, decisionMode: () => decisionJudgeSwitch.get(), runtimeOptions: deps.runtimeOptions, shellArming: deps.shellArming,
       shellOperatorChannel: deps.shellOperatorChannel && ((prompt, metadata) => {
         if (!isCurrent() || !metadata || metadata.signal.aborted || metadata.projectRoot !== project.projectRoot) {
           return { outcome: "unavailable", reason: "原项目已切换，无法显示命令批准。" };
@@ -2588,9 +2589,9 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     };
   }
 
-  async function directCall(input: unknown, isMainFrameCurrent: () => boolean,
-    operation: (delivery: DesktopDirectDelivery, request: Record<string, unknown>, ports: DirectDeliveryProjectPorts) => Promise<DirectDeliveryResult>,
-  ): Promise<DirectDeliveryResult> {
+  async function directCall<T>(input: unknown, isMainFrameCurrent: () => boolean,
+    operation: (delivery: DesktopDirectDelivery, request: Record<string, unknown>, ports: DirectDeliveryProjectPorts) => Promise<DurableResult<T>>,
+  ): Promise<DurableResult<T>> {
     if (!isMainFrameCurrent()) return directFailure("delivery-source-invalid", "请求来源无效。");
     const request = durableRequest(input);
     const ports = directPorts(request.projectRoot, isMainFrameCurrent);
@@ -2638,6 +2639,14 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     }),
     directDeliveryRead: (input, isCurrent) => directCall(input, isCurrent, (delivery, _request, ports) =>
       delivery.read(ports.project.projectRoot, ports)),
+    directDeliveryHistory: (input, isCurrent) => directCall(input, isCurrent, async (delivery, request, ports) => {
+      const { runtime, beforeId } = request;
+      if (!isRuntimeKind(runtime) || runtime === "demo" || (beforeId !== undefined
+        && (typeof beforeId !== "number" || !Number.isSafeInteger(beforeId) || beforeId < 1))) {
+        return directFailure("delivery-history-input-invalid", "历史记录的模型或分页游标无效。");
+      }
+      return delivery.history(ports.project.projectRoot, runtime, beforeId, ports);
+    }),
     directDeliveryRetry: (input, isCurrent) => directCall(input, isCurrent, (delivery, request, ports) =>
       durableIdentifier(request.jobId) ? delivery.retry(ports.project.projectRoot, request.jobId, ports)
         : Promise.resolve(directFailure("delivery-job-invalid", "工单标识无效。"))),

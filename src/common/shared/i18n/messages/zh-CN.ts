@@ -863,6 +863,7 @@ export const zhCN = {
     "发送第一条消息后，这里会显示对话与工具记录。写入由治理引擎把关，越界操作会在对话中直接提示。",
   "ui.chatStream.openingSession": "正在开启与角色 {roleName} 的会话…",
   "ui.chatStream.loadingHistory": "正在载入会话历史…",
+  "ui.chatStream.loadOlderDeliveries": "查看更早记录",
   "ui.chatStream.startConversation": "开始与 {roleName} 对话",
   "ui.chatStream.working": "正在工作",
   "ui.chatStream.pendingLocate": "有 {count} 条待确认 · 定位",

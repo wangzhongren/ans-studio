@@ -21,14 +21,20 @@ export function isConversationRow(row: ChatRow): boolean {
   return row.kind === "user" || row.kind === "assistant";
 }
 
+export function isSeparateConversationRow(row: ChatRow, deliveryInputIds: ReadonlySet<string>): boolean {
+  const inputId = row.kind === "user" ? (row.data as { clientMessageId?: string } | undefined)?.clientMessageId : undefined;
+  return isConversationRow(row) && (!inputId || !deliveryInputIds.has(inputId));
+}
+
 export interface VirtualPaneProps {
   roleId: string;
   chatRef: React.RefObject<HTMLDivElement | null>;
   version: number;
   scrollNonce: number;
   paneMeta: PaneMeta;
-  trailingRevision?: string;
+  externalScrollOwner?: boolean;
   messagesOnly?: boolean;
+  deliveryInputIds?: ReadonlySet<string>;
 }
 
 export function VirtualPane({
@@ -37,16 +43,18 @@ export function VirtualPane({
   version,
   scrollNonce,
   paneMeta,
-  trailingRevision,
+  externalScrollOwner,
   messagesOnly,
+  deliveryInputIds,
 }: VirtualPaneProps) {
   const source = getRowModel(roleId);
   const model = useMemo(() => {
     if (!source || !messagesOnly) return source;
     const conversation = new RowModel<ChatRow>(source.gap, source.minRows);
-    conversation.setRows(source.rows.filter(isConversationRow));
+    conversation.setRows(source.rows.filter((row) => deliveryInputIds
+      ? isSeparateConversationRow(row, deliveryInputIds) : isConversationRow(row)));
     return conversation;
-  }, [source, messagesOnly, version]);
+  }, [source, messagesOnly, version, deliveryInputIds]);
   const lastMessage = model?.rows.at(-1);
   const contentVersion = messagesOnly ? [model?.rows.length, lastMessage?.id,
     (lastMessage?.data as { text?: string } | undefined)?.text].join(":") : version;
@@ -55,7 +63,6 @@ export function VirtualPane({
   const stickRef = useRef(true);
   const lastNonce = useRef(scrollNonce);
   const lastVersion = useRef(contentVersion);
-  const lastTrailingRevision = useRef(trailingRevision);
   const [viewportTick, setViewportTick] = useState(0);
   const [tail, setTail] = useState(true);
 
@@ -105,23 +112,21 @@ export function VirtualPane({
 
   useEffect(() => {
     const force = scrollNonce !== lastNonce.current;
-    if ((contentVersion !== lastVersion.current || trailingRevision !== lastTrailingRevision.current)
-      && (stickRef.current || force)) {
+    if (!externalScrollOwner && contentVersion !== lastVersion.current && (stickRef.current || force)) {
       setTail(true);
     }
     lastNonce.current = scrollNonce;
     lastVersion.current = contentVersion;
-    lastTrailingRevision.current = trailingRevision;
-  }, [contentVersion, scrollNonce, roleId, trailingRevision]);
+  }, [contentVersion, scrollNonce, roleId, externalScrollOwner]);
 
   useLayoutEffect(() => {
     const chat = chatRef.current;
-    if (!chat || !tail) return;
+    if (externalScrollOwner || !chat || !tail) return;
     chat.scrollTop = chat.scrollHeight;
     stickRef.current = true;
     setTail(false);
     setViewportTick((tick) => tick + 1);
-  }, [tail, contentVersion, chatRef]);
+  }, [tail, contentVersion, chatRef, externalScrollOwner]);
 
   useLayoutEffect(() => {
     if (!model) return;
@@ -139,17 +144,17 @@ export function VirtualPane({
     if (changed) {
       model.rebuild();
       const chat = chatRef.current;
-      if (chat && stickRef.current) chat.scrollTop = chat.scrollHeight;
+      if (!externalScrollOwner && chat && stickRef.current) chat.scrollTop = chat.scrollHeight;
       setViewportTick((tick) => tick + 1);
     }
-  }, [model, version, viewportTick, tail, chatRef, roleId]);
+  }, [model, version, viewportTick, tail, chatRef, roleId, externalScrollOwner]);
 
   // full replay 的阅读锚点还原（PM §十七）：在行高测量之后、同一行仍在窗口内时，
   // 按「新偏移 - 旧偏移」一次性校正 scrollTop 并刷新虚拟窗口。找不到同一行、
   // 或记录时已贴底 ⇒ 什么都不做（不猜行、不播放动画、不加定时器）。
   useLayoutEffect(() => {
     const anchor = takeReadingAnchor(roleId);
-    if (!anchor) return;
+    if (externalScrollOwner || !anchor) return;
     const chat = chatRef.current;
     const pane = paneRef.current;
     if (!chat || !pane) return;
@@ -168,7 +173,7 @@ export function VirtualPane({
     if (Math.abs(next - chat.scrollTop) < 0.5) return;
     chat.scrollTop = next;
     setViewportTick((tick) => tick + 1);
-  }, [model, version, roleId, chatRef]);
+  }, [model, version, roleId, chatRef, externalScrollOwner]);
 
   if (!model) {
     return <div className="chat-pane" data-role-id={roleId} ref={paneRef} />;
@@ -185,7 +190,7 @@ export function VirtualPane({
   const viewTop = chat ? Math.max(0, chat.scrollTop - paneTop) : 0;
   const viewBottom = viewTop + (chat ? chat.clientHeight : 0);
   const windowResult = model.getWindow(viewTop, viewBottom, {
-    preferTail: tail && stickRef.current,
+    preferTail: !externalScrollOwner && tail && stickRef.current,
   });
 
   return (

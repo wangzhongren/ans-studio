@@ -48,12 +48,6 @@ function currentStatuses(delivery: DirectDeliveryView | null | undefined, stale:
   return statuses;
 }
 
-export function deliveryProgressKey(delivery: DirectDeliveryView | null | undefined, stale: boolean): string {
-  return [delivery?.id, delivery?.change?.id, delivery?.change?.status,
-    delivery?.planning?.status, delivery?.planning?.correctionCount, delivery?.planning?.contract?.digest,
-    ...currentStatuses(delivery, stale, false).map(({ id, kind }) => `${id}:${kind}`)].join("|");
-}
-
 export function PlanningDeliveryStatus({ delivery, stale, animateReceipt }: {
   delivery?: DirectDeliveryView | null; stale: boolean; animateReceipt: boolean;
 }) {
