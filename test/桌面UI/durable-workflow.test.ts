@@ -455,10 +455,27 @@ if (!process.versions.electron) {
         });
       };
       const scrollKey = async (key: "PageUp" | "End") => {
+        // CDP acknowledges a key before the browser finishes its native scroll animation.
+        await js(`{
+          const chat = document.querySelector('#chat');
+          const start = chat.scrollTop;
+          const pageUp = ${key === "PageUp"};
+          window.directHistoryKeyboardScroll = null;
+          const onScrollEnd = () => {
+            const top = chat.scrollTop;
+            const gap = chat.scrollHeight - chat.clientHeight - top;
+            if (pageUp ? start - top <= 24 : gap > 2) return;
+            window.directHistoryKeyboardScroll = top;
+            chat.removeEventListener('scrollend', onScrollEnd);
+          };
+          chat.addEventListener('scrollend', onScrollEnd);
+        }`);
         const windowsVirtualKeyCode = key === "PageUp" ? 33 : 35;
         for (const type of ["keyDown", "keyUp"]) {
           await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode });
         }
+        await waitFor("window.directHistoryKeyboardScroll !== null");
+        return js<number>("window.directHistoryKeyboardScroll");
       };
       const loadProject = async (path: string) => {
         pickedRoot = path;
@@ -545,13 +562,14 @@ if (!process.versions.electron) {
       }`);
       await waitFor(`${chatHeight} >= ${beforeInput} && ${bottomGap} <= 2`);
       await js(`${secondDetails}.querySelector('summary').focus({ preventScroll: true })`);
-      await scrollKey("PageUp");
-      await waitFor(`${bottomGap} > 24`);
-      const keyReadingTop = await js<number>(scrollTop);
+      const keyReadingTop = await scrollKey("PageUp");
       view.jobs = [...view.jobs, { id: "keyboard-worker", kind: "worker", title: "Another worker delivered", role: "report-owner",
         status: "done", result: "New receipt after keyboard scrolling" }];
       await waitFor(`${second}.textContent.includes('New receipt after keyboard scrolling')`);
-      assert.ok(Math.abs(await js<number>(scrollTop) - keyReadingTop) <= 2, "Page Up detaches scrolling from new content");
+      const afterKeyUpdateTop = await js<number>(scrollTop);
+      console.log(`Planning keyboard scroll probe: Page Up settled at ${keyReadingTop}; after update ${afterKeyUpdateTop}`);
+      assert.ok(Math.abs(afterKeyUpdateTop - keyReadingTop) <= 2,
+        `Page Up detaches scrolling from new content, got ${keyReadingTop} → ${afterKeyUpdateTop}`);
       await scrollKey("End");
       await waitFor(`${bottomGap} <= 2`);
       view.jobs = [...view.jobs, { id: "following-worker", kind: "worker", title: "Tail worker delivered", role: "report-owner",
