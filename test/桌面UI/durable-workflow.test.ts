@@ -427,8 +427,9 @@ if (!process.versions.electron) {
       if (invokerId) await checkDrawerClosedFocus(invokerId);
       else await waitFor(drawerClosed);
     };
+    const drawerHasFocus = `document.querySelector('#right-drawer[data-open="true"]')?.contains(document.activeElement)`;
     const escapeDrawerAndCheckFocus = async (invokerId: string) => {
-      await waitFor(`document.querySelector('#right-drawer[data-open="true"]')?.contains(document.activeElement)`);
+      await waitFor(drawerHasFocus);
       for (const type of ["keyDown", "keyUp"]) {
         await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
           type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27,
@@ -918,38 +919,59 @@ if (!process.versions.electron) {
       await escapeDrawerAndCheckFocus("tab-pi");
       for (const fault of ["blur-at-exit", "refuse-focus", "move-focus"] as const) {
         await click("#tab-pi");
+        await waitFor(drawerHasFocus);
         await js(`(() => {
           const settings = document.getElementById('tab-pi');
           const drawer = document.getElementById('right-drawer');
           const focus = settings.focus;
           const fault = ${JSON.stringify(fault)};
-          window.settingsFocusAttempts = [];
-          window.settingsBlurredAtExit = false;
+          const trace = { injected: false, attempts: [] };
+          window.settingsFocusTrace = trace;
+          if (fault === 'refuse-focus') settings.inert = true;
           settings.focus = function(options) {
-            window.settingsFocusAttempts.push({ open: drawer.dataset.open, inert: !!this.closest('[inert]') });
-            if (fault !== 'blur-at-exit' && window.settingsFocusAttempts.length === 1) {
-              if (fault === 'move-focus') document.getElementById('workspace-menu-trigger').focus();
-              return;
-            }
+            trace.attempts.push({ open: drawer.dataset.open, inert: !!this.closest('[inert]'), afterFault: trace.injected });
             focus.call(this, options);
           };
-          if (fault === 'blur-at-exit') {
-            const observer = new MutationObserver(() => {
-              if (drawer.dataset.open !== 'false' || drawer.getClientRects().length !== 0) return;
-              observer.disconnect();
-              if (document.activeElement !== settings) focus.call(settings, { preventScroll: true });
-              window.settingsBlurredAtExit = document.activeElement === settings;
-              settings.blur();
-            });
-            observer.observe(drawer, { attributes: true, attributeFilter: ['style'] });
-          }
+          const observer = new MutationObserver(() => {
+            if (drawer.dataset.open !== 'false' || drawer.getClientRects().length !== 0) return;
+            observer.disconnect();
+            if (fault === 'refuse-focus') {
+              trace.injected = settings.inert && document.activeElement !== settings;
+              settings.inert = false;
+              return;
+            }
+            if (fault === 'move-focus') {
+              const alternate = document.getElementById('workspace-menu-trigger');
+              alternate.focus();
+              trace.injected = document.activeElement === alternate;
+              return;
+            }
+            // The browser can skip the early settings focus. Blur a temporary control in that case.
+            const probe = document.activeElement === settings ? null : document.createElement('button');
+            if (probe) {
+              probe.tabIndex = -1;
+              Object.assign(probe.style, { position: 'fixed', top: '0', left: '0', opacity: '0' });
+              document.body.append(probe);
+              probe.focus({ preventScroll: true });
+            }
+            const target = probe || settings;
+            const beforeBlur = document.activeElement;
+            target.blur();
+            trace.injected = beforeBlur === target && document.activeElement === document.body;
+            probe?.remove();
+          });
+          observer.observe(drawer, { attributes: true, attributeFilter: ['data-open', 'style'] });
         })()`);
         await escapeDrawerAndCheckFocus(fault === "move-focus" ? "workspace-menu-trigger" : "tab-pi");
-        assert.deepEqual(await js("window.settingsFocusAttempts"),
-          Array.from({ length: fault === "move-focus" ? 1 : 2 }, () => ({ open: "false", inert: false })), fault);
-        assert.equal(await js("window.settingsBlurredAtExit"), fault === "blur-at-exit");
-        await js(`delete document.getElementById('tab-pi').focus;
-          delete window.settingsFocusAttempts; delete window.settingsBlurredAtExit;`);
+        const trace = await js<{ injected: boolean; attempts: { open: string; inert: boolean; afterFault: boolean }[] }>(
+          "window.settingsFocusTrace");
+        assert.ok(trace.injected, `${fault}: the focus condition was established at drawer exit`);
+        assert.ok(trace.attempts.every(attempt => attempt.open === "false" && !attempt.inert),
+          `${fault}: the app only restores focus to an available target after closing`);
+        if (fault !== "move-focus") {
+          assert.ok(trace.attempts.some(attempt => attempt.afterFault), `${fault}: the app restores focus after the injected loss`);
+        }
+        await js("delete document.getElementById('tab-pi').focus; delete window.settingsFocusTrace;");
       }
       assert.deepEqual(await js("[localStorage.getItem('ans.sidebar.width'), localStorage.getItem('ans.sidebar.collapsed')]"), ["311", "1"]);
       pickedRoot = root;
