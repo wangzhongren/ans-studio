@@ -167,6 +167,9 @@ export interface DirectDeliveryView {
 
 export type DirectDeliveryResult = { ok: true; value: DirectDeliveryView | null }
   | { ok: false; code: string; message: string };
+export type DirectDeliveryHistoryResult = { ok: true; value: {
+  deliveries: readonly DirectDeliveryView[]; nextCursor?: number;
+} } | { ok: false; code: string; message: string };
 
 /** preload 暴露面的本阶段子集；方法逐个探测，不假定整体存在。 */
 export interface DesktopBridge {
@@ -202,6 +205,7 @@ export interface DesktopBridge {
   directDeliveryStart?: (input: { projectRoot: string; requestId: string; requirement: string;
     runtime: RuntimeId; images?: readonly { type: "image"; data: string; mimeType: string }[] }) => Promise<DirectDeliveryResult>;
   directDeliveryRead?: (input: { projectRoot: string }) => Promise<DirectDeliveryResult>;
+  directDeliveryHistory?: (input: { projectRoot: string; runtime: RuntimeId; beforeId?: number }) => Promise<DirectDeliveryHistoryResult>;
   directDeliveryRetry?: (input: { projectRoot: string; jobId: string }) => Promise<DirectDeliveryResult>;
   directDeliveryDecide?: (input: { projectRoot: string; deliveryId: string; approvalId: string;
     option: string; detail?: string }) => Promise<DirectDeliveryResult>;

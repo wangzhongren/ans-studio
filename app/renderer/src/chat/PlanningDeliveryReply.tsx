@@ -19,18 +19,19 @@ const issueLabels = {
   failed: "ui.directDelivery.planning.failed",
 } satisfies Record<NonNullable<DirectDeliveryPlanningView["issue"]>["kind"], MessageKey>;
 
-export function PlanningDeliveryReply({ deliveryId, planning, stale, animateReceipt, planningActive }: {
+export function PlanningDeliveryReply({ deliveryId, planning, stale, animateReceipt, planningActive, historical }: {
   deliveryId: string;
   planning: DirectDeliveryPlanningView;
   stale: boolean;
   animateReceipt: boolean;
   planningActive: boolean;
+  historical?: boolean;
 }) {
   const t = useT();
   const { contract, status } = planning;
-  const issue = stale ? undefined : planning.issue;
+  const issue = stale || historical ? undefined : planning.issue;
   const issueMessage = issue && (status !== "correcting" || issue.kind !== "format") ? t(issueLabels[issue.kind]) : undefined;
-  const working = !animateReceipt && (status === "drafting" || (status === "correcting" && planningActive));
+  const working = !historical && !animateReceipt && (status === "drafting" || (status === "correcting" && planningActive));
   if (stale && !contract) return null;
 
   return (
@@ -39,8 +40,8 @@ export function PlanningDeliveryReply({ deliveryId, planning, stale, animateRece
       <DeliveryRoleAvatar role="planning" />
       <div>
         <div className="planning-change-author">{t("ui.directDelivery.planning")}</div>
-        {!stale ? (
-          <p className="planning-change-text planning-live-label planning-delivery-event" role="status"
+        {!stale && (!historical || status === "complete") ? (
+          <p className="planning-change-text planning-live-label planning-delivery-event" role={historical ? undefined : "status"}
             data-event-id={animateReceipt ? `${deliveryId}:received` : undefined}
             data-event-kind={animateReceipt || status === "queued" ? "request-received" : undefined}
             data-entering={animateReceipt || undefined}>

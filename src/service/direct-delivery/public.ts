@@ -301,6 +301,11 @@ export class DirectDeliveryService {
     return value ? deliveryView(value) : null;
   }
 
+  history(projectRoot: string, identity: string, runtime: RuntimeKind, beforeId?: number): { deliveries: DirectDeliveryView[]; nextCursor?: number } {
+    const { values, nextCursor } = this.#ledger.completed<DirectDelivery>(projectRoot, identity, runtime, beforeId);
+    return { deliveries: values.map(value => deliveryView(value)), ...(nextCursor === undefined ? {} : { nextCursor }) };
+  }
+
   latest(projectRoot: string): DirectDelivery | undefined {
     return this.#ledger.latest<DirectDelivery>(projectRoot);
   }

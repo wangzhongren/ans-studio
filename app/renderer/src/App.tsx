@@ -46,7 +46,6 @@ export default function App() {
   const sidebarCollapsed = useUiStore((s) => s.sidebarCollapsed);
   const sidebarWidth = useUiStore((s) => s.sidebarWidth);
   const drawerOpen = useUiStore((s) => s.drawerOpen);
-  const setDrawerOpen = useUiStore((s) => s.setDrawerOpen);
   const setSidebarCollapsed = useUiStore((s) => s.setSidebarCollapsed);
   const selectedRoleId = useUiStore((s) => s.selectedRoleId);
   const runtime = useUiStore((s) => s.runtime);
@@ -174,8 +173,8 @@ export default function App() {
                   />
                 </button> : null}
 
-                  <ChatHeader onOpenDrawer={() => setDrawerOpen(true)} activeWorkers={activeWorkers}
-                    executionWorking={executionStatus === "working"} planningDeliveryPhase={planningDeliveryPhase} />
+                  <ChatHeader activeWorkers={activeWorkers} executionWorking={executionStatus === "working"}
+                    planningDeliveryPhase={planningDeliveryPhase} deliveryDecisionPending={!!currentPlanningDelivery?.approval} />
 
                   <div className="session-notice">
                     <span id="composer-hint" className="composer-hint">

@@ -3,7 +3,7 @@
  *
  * 只读展示 D1 冻结载荷：待批/历史 VCA、冻结清单、产品/策划**只读提交指引**（F10：
  * 提交只经发起角色能力工具，无表单/无渲→主提交 IPC）。批准/拒绝只在决策卡完成；
- * 面板只提供「在决策面板处理」跳转与 `submitted` 的重发卡（D1 幂等）。
+ * 面板只提供打开任务待办与 `submitted` 的重发卡（D1 幂等）。
  *
  * 无 drift 区；不本地统计、不重算哈希、不判定冻结/许可。
  */
@@ -60,10 +60,9 @@ function VcaRow({
             <button
               type="button"
               className="vc-action"
-              aria-label={t("ui.versionChange.openCard")}
-              onClick={() => useDrawerStore.getState().openTab("decisions")}
+              onClick={() => useDrawerStore.getState().openTab("tasks")}
             >
-              {t("ui.versionChange.openCard")}
+              {t("ui.decisionDialog.open")}
             </button>
           ) : null}
           {row.canPresent ? (

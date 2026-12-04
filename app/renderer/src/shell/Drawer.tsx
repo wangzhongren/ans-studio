@@ -28,7 +28,6 @@ import { documentSourceTitle } from "@/chat/document-view";
 import { SettingsPanel } from "@/shell/SettingsPanel";
 import { ProfilePanel } from "@/shell/ProfilePanel";
 import { WorkOverview } from "@/shell/WorkOverview";
-import { DecisionCenterPanel } from "@/chat/DecisionCenterPanel";
 import { TaskCenterPanel } from "@/chat/TaskCenterPanel";
 import { TrunkPanels } from "@/chat/TrunkPanels";
 import { DocumentView } from "@/shell/DocumentView";
@@ -87,8 +86,6 @@ export function Drawer({ workspaceDelivery, workspaceStale = false }: {
         ? workTitle(roleName, locale)
         : effective === "trunk-version"
           ? t("ui.trunk.panelTitle")
-          : effective === "decisions"
-            ? t("ui.decisionDialog.panelTitle")
           : effective === "tasks"
             ? t("ui.taskCenter.title")
             : effective === "document" && docsView
@@ -285,7 +282,6 @@ export function Drawer({ workspaceDelivery, workspaceStale = false }: {
           ) : null}
           {!showingQueue && effective === "card" ? <ProfilePanel roleId={selectedRoleId || null} /> : null}
           {!showingQueue && effective === "work" ? <WorkOverview roleId={selectedRoleId || null} /> : null}
-          {effective === "decisions" ? <DecisionCenterPanel /> : null}
           {effective === "tasks" ? <TaskCenterPanel /> : null}
           {workspaceRole ? <DirectRoleWorkspace role={workspaceRole} delivery={workspaceDelivery} stale={workspaceStale} insideDrawer /> : null}
           {effective === "trunk-version" ? <TrunkPanels /> : null}

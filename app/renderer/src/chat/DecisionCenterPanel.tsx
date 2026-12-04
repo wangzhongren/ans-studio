@@ -1,5 +1,5 @@
 /**
- * 决策中心独立面板（E 批）：待办 / 历史 / judge 代批结果，不在聊天流内。
+ * 任务抽屉的审批记录：待办、历史与自动审批结果。
  *
  * 只读 chat-store pendingOperator 与行模型；「处理」打开模态对话框（稍后处理仍留在待办）。
  */
@@ -142,7 +142,7 @@ export function DecisionCenterPanel() {
     (!showHistory || visibleHistory.length === 0);
 
   const openItem = (id: string) => {
-    useDrawerStore.getState().close({ restoreFocus: false });
+    useDrawerStore.getState().close();
     open(id);
   };
 

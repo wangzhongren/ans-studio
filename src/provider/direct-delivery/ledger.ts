@@ -18,6 +18,7 @@ export class DirectDeliveryLedgerError extends Error {
 }
 
 type Row = { project_key: string; request_id: string; revision: number; data: string; active: number };
+const completedPageSize = 10;
 
 // The caller resolves real paths and checks the selected workspace and Git identity.
 function projectIdentity(projectKey: string): string {
@@ -103,6 +104,18 @@ export class DirectDeliveryLedger {
     const key = projectIdentity(projectKey);
     const row = this.#db.prepare('SELECT * FROM delivery WHERE project_key = ? ORDER BY id DESC LIMIT 1').get(key) as Row | undefined;
     return row && snapshot<T>(row).value;
+  }
+
+  completed<T>(projectKey: string, identity: string, runtime: string, beforeId?: number): { values: T[]; nextCursor?: number } {
+    const cursor = beforeId === undefined ? [] : [beforeId];
+    const rows = this.#db.prepare(`SELECT id, data FROM delivery
+      WHERE project_key = ? AND active = 0 AND json_extract(data, '$.identity') = ? AND json_extract(data, '$.runtime') = ?
+      AND json_extract(data, '$.closed') IN ('delivered', 'canceled') ${beforeId === undefined ? '' : 'AND id < ?'}
+      ORDER BY id DESC LIMIT ?`).all(projectIdentity(projectKey), identity, runtime, ...cursor, completedPageSize + 1) as { id: number; data: string }[];
+    return {
+      values: rows.slice(0, completedPageSize).map(row => JSON.parse(row.data) as T),
+      ...(rows.length > completedPageSize ? { nextCursor: rows[completedPageSize - 1]!.id } : {}),
+    };
   }
 
   latestValue<T, U>(projectKey: string, select: (value: T) => U | undefined): U | undefined {

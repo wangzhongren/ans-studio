@@ -112,7 +112,6 @@ const historySignatures = new Map<string, string[]>();
 const historyKeyCounts = new Map<string, Map<string, number>>();
 const liveKeyCounts = new Map<string, Map<string, number>>();
 const pendingHistories: Array<Record<string, unknown>> = [];
-const localMessageIds = new Set<string>();
 const ackedClientIds = new Set<string>();
 const pendingSingles: SessionEnvelope[] = [];
 let singleFlushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -331,6 +330,7 @@ function rowText(row: ChatRow): string {  const data = asDict(row.data);
 
 interface ChatStore {
   projectRoot: string | null;
+  projectViewRevision: number;
   primaryRoleId: string | null;
   hasRoles: boolean;
   roles: RoleView[];
@@ -363,7 +363,6 @@ interface ChatStore {
   /** P2：收起「网络已恢复」行（仅当仍是同一次恢复时刻）。 */
   clearNetworkRecovered: (recoveredAt: number) => void;
   setHint: (hint: string, source?: HintSource | null) => void;
-  appendLocalUser: (roleId: string, text: string, clientMessageId?: string) => void;
   loadProject: (projectRoot: string, fresh?: boolean) => Promise<Listing | null>;
   applyListing: (listing: Listing, fresh: boolean) => void;
   refreshProject: () => Promise<void>;
@@ -708,6 +707,7 @@ function updateOperatorRows(
 
 export const useChatStore = create<ChatStore>((set, get) => ({
   projectRoot: null,
+  projectViewRevision: 0,
   primaryRoleId: null,
   hasRoles: false,
   roles: [],
@@ -761,31 +761,11 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     set({ network: { ...current, recoveredAt: null } });
   },
 
-  appendLocalUser: (roleId, text, clientMessageId) => {
-    if (!roleId || !text.trim()) return;
-    if (clientMessageId && (localMessageIds.has(clientMessageId) || ackedClientIds.has(clientMessageId))) return;
-    if (clientMessageId) localMessageIds.add(clientMessageId);
-    const model = modelFor(roleId);
-    appendDescriptor(model, { kind: "user", data: { text } }, roleId);
-    const paneMeta = { ...get().paneMeta };
-    paneMeta[roleId] = {
-      ...(paneMeta[roleId] || {
-        loading: false,
-        emptyNote: false,
-        contextText: translate(currentLocale(), "ui.chatStore.context.opened"),
-      }),
-      loading: false,
-      emptyNote: false,
-    };
-    set({ paneMeta, paneVersions: bumpVersions(get().paneVersions, [roleId]) });
-  },
-
   resetPanes: () => {
     models.clear();
     historySignatures.clear();
     historyKeyCounts.clear();
     liveKeyCounts.clear();
-    localMessageIds.clear();
     ackedClientIds.clear();
     pendingSingles.length = 0;
     activityGroupByRole.clear();
@@ -916,6 +896,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }
     set({
       projectRoot: listing.projectRoot,
+      projectViewRevision: fresh ? current.projectViewRevision + 1 : current.projectViewRevision,
       primaryRoleId: listing.primaryRoleId,
       hasRoles: listing.hasRoles !== false,
       roles,
@@ -1263,28 +1244,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
           .getState()
           .ensureDelivery(scope, asString(identity.attemptId), undefined);
       }
-      if (
-        descriptor.kind === "user" &&
-        typeof envelope.clientMessageId === "string" &&
-        localMessageIds.has(envelope.clientMessageId)
-      ) {
-        // 本地乐观行已呈现：真实事件只补齐 turnId（报告折叠需要精确轮次），不重复加行。
-        const turnId = asString(event.turnId);
-        const text = asString(asDict(descriptor.data).text);
-        const model = modelFor(roleId);
-        if (turnId) {
-          for (let index = model.rows.length - 1; index >= 0; index -= 1) {
-            const row = model.rows[index];
-            if (row.kind !== "user" || row.turnId) continue;
-            if (asString(asDict(row.data).text) !== text) continue;
-            row.turnId = turnId;
-            row.data = { ...asDict(row.data) };
-            applyFoldToRow(row, roleId);
-            dirty.add(roleId);
-            break;
-          }
-        }
-        continue;
+      if (descriptor.kind === "user" && envelope.clientMessageId) {
+        descriptor.data = { ...asDict(descriptor.data), clientMessageId: envelope.clientMessageId };
       }
       const key = eventKey(event);
       let liveMap = liveCounts.get(roleId);

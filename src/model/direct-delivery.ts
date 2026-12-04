@@ -26,6 +26,7 @@ export type DirectJob = {
   failedPlans?: DirectPlanDraftFailure[];
   recoveredPlan?: boolean;
   verificationDraft?: { basis: string; rows: DirectVerification['rows'] };
+  verificationRecovery?: { sourceJobId: string; report: DirectVerification };
   contractDigest?: string;
   detail?: string;
   itemId?: string;

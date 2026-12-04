@@ -1042,7 +1042,8 @@ export function historyRowToDescriptor(
         },
       };
     }
-    return { ...base, kind: "user", data: { text, projection: row.textProjection } };
+    return { ...base, kind: "user", data: { text, projection: row.textProjection,
+      ...(typeof row.clientMessageId === "string" ? { clientMessageId: row.clientMessageId } : {}) } };
   }
   if (kind === "assistant") {
     return {

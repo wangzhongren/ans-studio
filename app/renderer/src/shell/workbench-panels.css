@@ -122,18 +122,27 @@
   overflow-wrap: anywhere;
 }
 
-.workbench-drawer .direct-delivery-disclosure > summary {
+.workbench-drawer :is(.direct-delivery-disclosure, .tc-approvals) > summary {
   cursor: pointer;
   color: var(--foreground);
   font-weight: 600;
 }
 
-.workbench-drawer .direct-delivery-disclosure > summary::marker {
+.workbench-drawer :is(.direct-delivery-disclosure, .tc-approvals) > summary::marker {
   color: var(--text-2);
 }
 
 .workbench-drawer .direct-delivery-disclosure[open] > summary {
   margin-bottom: 6px;
+}
+
+.workbench-drawer .tc-approvals {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.workbench-drawer .tc-approvals[open] > summary {
+  margin-bottom: 12px;
 }
 
 .workbench-drawer .direct-delivery-disclosure ul {

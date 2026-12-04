@@ -3,15 +3,15 @@ import { useChatStore } from "@/chat/chat-store";
 import { getDesktopBridge, type DirectDeliveryView } from "@/lib/platform";
 import { useUiStore } from "@/stores/ui-store";
 
-type Scope = { projectRoot: string | null; receipts: number };
+type Scope = { projectRoot: string | null; projectViewRevision: number; receipts: number };
 type Snapshot = { scope: Scope; delivery: DirectDeliveryView | null; stale: boolean; enteringReceiptId?: string };
 const receiptEntranceWindowMs = 250;
 
 export function useDirectDelivery(projectRoot: string | null) {
-  const scope = useMemo<Scope>(() => ({ projectRoot, receipts: 0 }), [projectRoot]);
+  const projectViewRevision = useChatStore((state) => state.projectViewRevision);
+  const scope = useMemo<Scope>(() => ({ projectRoot, projectViewRevision, receipts: 0 }), [projectRoot, projectViewRevision]);
   const activeScope = useRef(scope);
   const [snapshot, setSnapshot] = useState<Snapshot>();
-  const runtime = useUiStore((state) => state.runtime);
   const selectedRoleId = useUiStore((state) => state.selectedRoleId);
   const current = snapshot?.scope === scope ? snapshot : undefined;
   const enteringReceiptId = current?.enteringReceiptId;
@@ -32,7 +32,8 @@ export function useDirectDelivery(projectRoot: string | null) {
     });
     const refresh = async () => {
       const receipts = scope.receipts;
-      const isCurrent = () => !stopped && activeScope.current === scope && scope.receipts === receipts;
+      const isCurrent = () => !stopped && activeScope.current === scope && scope.receipts === receipts
+        && useChatStore.getState().projectViewRevision === scope.projectViewRevision;
       try {
         const result = await read({ projectRoot });
         if (!isCurrent()) return;
@@ -67,14 +68,9 @@ export function useDirectDelivery(projectRoot: string | null) {
 
   const delivery = current?.delivery;
 
-  useEffect(() => {
-    const chat = useChatStore.getState();
-    if (chat.projectRoot !== projectRoot || delivery?.runtime !== runtime) return;
-    for (const input of delivery.inputs ?? []) chat.appendLocalUser("chief", input.text, input.id);
-  }, [delivery, projectRoot, runtime]);
-
   function recordReceipt(value: DirectDeliveryView, requestId: string, text: string) {
-    if (activeScope.current !== scope || useChatStore.getState().projectRoot !== scope.projectRoot) return;
+    const chat = useChatStore.getState();
+    if (activeScope.current !== scope || chat.projectRoot !== scope.projectRoot || chat.projectViewRevision !== scope.projectViewRevision) return;
     scope.receipts += 1;
     const ui = useUiStore.getState();
     const firstInput = value.inputs?.[0]?.id === requestId && !value.receipt && !value.canStart;

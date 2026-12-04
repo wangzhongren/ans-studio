@@ -1,15 +1,15 @@
 /**
- * 会话头（Phase 4A）：真实角色名/副标题/上下文状态 + 引擎选择器 + 工作概览/角色资料。
+ * 会话头：项目与会话状态、引擎选择器和统一的任务入口。
  *
  * - `#runtime-select` 接真实切换（`switchRuntime`：每引擎视图/会话/草稿）；
- * - `#tab-work` 启用，角标 = 待确认/待选择数（真实 pendingOperator 快照）；
+ * - `#tab-tasks` 角标来自待办、交付批准和运行中的后台任务；
  * - `#tab-card` 角标 = 当前工作 + 排队数；
  * - 会话头下 `#runtime-config-notice`：仅当前引擎缺配/读取失败时显示，
  *   「打开 X 设置」为上下文入口（键盘可聚焦，不遮聊天、不抢焦点）。
  */
 
 import { useEffect, type MouseEvent } from "react";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, ListTodo } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { findRole, roleDisplayName } from "@/chat/role-view";
 import { useChatStore } from "@/chat/chat-store";
@@ -21,11 +21,8 @@ import {
 import { getDesktopBridge, type DirectDeliveryView } from "@/lib/platform";
 import {
   badgeText,
-  pendingCountFor,
   roleBadgeAria,
   roleBadgeCount,
-  workBadgeAria,
-  workBadgeCount,
 } from "@/chat/work-view";
 import { openEngineSettingsLabel, runtimeLabel } from "@/chat/runtime-config";
 import {
@@ -50,10 +47,10 @@ import { PlanningDeliveryWorkspaceActions } from "@/chat/PlanningDeliveryWorkspa
 import { useLocaleState, useT } from "@/i18n";
 import "@/shell/phase4b.css";
 export interface ChatHeaderProps {
-  onOpenDrawer: () => void;
   activeWorkers: ActiveWorkers;
   executionWorking: boolean;
   planningDeliveryPhase?: "execution" | "verification";
+  deliveryDecisionPending: boolean;
 }
 
 type ActiveWorkers = NonNullable<DirectDeliveryView["activeWorkers"]>;
@@ -87,7 +84,7 @@ function DirectWorkerStatus({ workers, expanded, openTasks }: {
   );
 }
 
-export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPhase, onOpenDrawer }: ChatHeaderProps) {
+export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPhase, deliveryDecisionPending }: ChatHeaderProps) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const runtime = useUiStore((s) => s.runtime);
@@ -181,8 +178,7 @@ export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPh
   // P2：网络状态行（人话；在线常态隐藏；恢复行 8s 后收起——由 store 计时清理）。
   const networkStatus = networkStatusView(network, locale);
 
-  const pendingCount = pendingCountFor(pendingOperator, selectedRoleId || null);
-  const pendingTotal = Object.keys(pendingOperator).length;
+  const pendingTotal = Object.keys(pendingOperator).length + Number(deliveryDecisionPending);
   const roleCount = roleBadgeCount(
     !!selectedRoleId && roleBusy[selectedRoleId] === true,
     selectedRoleId ? (queueByRole[selectedRoleId] || []).length : 0,
@@ -195,25 +191,13 @@ export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPh
     locale,
   );
   const noticeVisible = !!projectRoot && notice.visible;
-  const workAriaParts: string[] = [];
-  if (pendingCount > 0) workAriaParts.push(workBadgeAria(pendingCount, locale));
+  const taskAriaParts = [t("ui.taskCenter.title")];
+  if (pendingTotal > 0) taskAriaParts.push(t("ui.status.pendingCount", { count: pendingTotal }));
   if (backgroundRunning > 0) {
-    workAriaParts.push(
+    taskAriaParts.push(
       t("ui.background.runningSummary", { count: backgroundRunning }),
     );
   }
-  const workAriaLabel =
-    workAriaParts.length === 0
-      ? t("ui.chatHeader.tabWork")
-      : pendingCount > 0
-        ? workAriaParts.join(" · ")
-        : t("ui.chatHeader.tabWork") + " · " + workAriaParts.join(" · ");
-
-  const openWork = (event: MouseEvent<HTMLButtonElement>) => {
-    setDrawerInvoker(event.currentTarget);
-    useDrawerStore.getState().openTab("work");
-  };
-
   const openTasks = (event: MouseEvent<HTMLButtonElement>) => {
     setDrawerInvoker(event.currentTarget);
     useDrawerStore.getState().openTab("tasks");
@@ -290,26 +274,24 @@ export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPh
               </div>
             ) : null}
             {directPlanning ? <PlanningDeliveryWorkspaceActions /> : null}
-            <EngineSelect
-              value={runtime}
-              disabled={!projectRoot}
-              onChange={(next) => switchRuntime(next)}
-            />
-
             <Button
-              id="tab-work"
+              id="tab-tasks"
               variant="ghost"
               size="sm"
-              className={drawerOpen && drawerTab === "work" ? "active" : undefined}
+              className={drawerOpen && drawerTab === "tasks" ? "active" : undefined}
               aria-haspopup="dialog"
-              aria-expanded={drawerOpen && drawerTab === "work"}
-              aria-label={workAriaLabel}
-              onClick={openWork}
+              aria-expanded={drawerOpen && drawerTab === "tasks"}
+              aria-controls="right-drawer"
+              aria-label={taskAriaParts.join(" · ")}
+              onClick={openTasks}
             >
-              {t("ui.chatHeader.tabWork")}
-              {workBadgeCount(pendingCount) > 0 ? (
+              <span className="delivery-role-avatar" aria-hidden="true">
+                <ListTodo size={14} strokeWidth={1.8} />
+              </span>
+              {t("ui.taskCenter.panelEntry")}
+              {pendingTotal > 0 ? (
                 <span className="tab-badge" aria-hidden="true">
-                  {badgeText(pendingCount)}
+                  {badgeText(pendingTotal)}
                 </span>
               ) : null}
               {backgroundRunning > 0 ? (
@@ -324,35 +306,11 @@ export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPh
                 </span>
               ) : null}
             </Button>
-            <Button
-              id="tab-decisions"
-              variant="ghost"
-              size="sm"
-              className={drawerOpen && drawerTab === "decisions" ? "active" : undefined}
-              aria-haspopup="dialog"
-              aria-expanded={drawerOpen && drawerTab === "decisions"}
-              aria-label={t("ui.decisionDialog.panelTitle")}
-              onClick={() => useDrawerStore.getState().openTab("decisions")}
-            >
-              {t("ui.decisionDialog.panelEntry")}
-              {pendingTotal > 0 ? (
-                <span className="tab-badge" aria-hidden="true">
-                  {badgeText(pendingTotal)}
-                </span>
-              ) : null}
-            </Button>
-            <Button
-              id="tab-tasks"
-              variant="ghost"
-              size="sm"
-              className={drawerOpen && drawerTab === "tasks" ? "active" : undefined}
-              aria-haspopup="dialog"
-              aria-expanded={drawerOpen && drawerTab === "tasks"}
-              aria-label={t("ui.taskCenter.title")}
-              onClick={openTasks}
-            >
-              {t("ui.taskCenter.panelEntry")}
-            </Button>
+            <EngineSelect
+              value={runtime}
+              disabled={!projectRoot}
+              onChange={(next) => switchRuntime(next)}
+            />
             {!directDelivery ? <Button
               id="tab-card"
               variant="ghost"
