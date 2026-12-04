@@ -132,6 +132,7 @@ function readingOf(state: DrawerState, key: string): ReadingState {
 let documentReadVersion = 0;
 let drawerInvoker: HTMLElement | null = null;
 let pendingFocusSelector: string | null = null;
+let pendingDrawerFocusRestore: (() => void) | null = null;
 
 /** 抽屉内容切换后要聚焦的选择器（返回角色资料等跨视图焦点）。 */
 export function queueDrawerFocus(selector: string): void {
@@ -142,6 +143,12 @@ export function consumeDrawerFocus(): string | null {
   const selector = pendingFocusSelector;
   pendingFocusSelector = null;
   return selector;
+}
+
+export function consumeDrawerFocusRestore(): (() => void) | null {
+  const restore = pendingDrawerFocusRestore;
+  pendingDrawerFocusRestore = null;
+  return restore;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -163,7 +170,7 @@ export function getDrawerInvoker(): HTMLElement | null {
 }
 
 function validInvoker(element: HTMLElement | null): element is HTMLElement {
-  if (!element || !element.isConnected || (element as HTMLButtonElement).disabled) {
+  if (!element || !element.isConnected || (element as HTMLButtonElement).disabled || element.closest("[inert]")) {
     return false;
   }
   if (typeof element.getClientRects !== "function" || element.getClientRects().length === 0) {
@@ -174,19 +181,25 @@ function validInvoker(element: HTMLElement | null): element is HTMLElement {
 }
 
 /** 关闭后焦点返回：优先原触发元素，否则回退到给定元素。 */
-export function restoreDrawerFocus(fallbackId: string): void {
-  // 抽屉关闭的同一 tick 里背景仍带 inert；先解除（Drawer 的 effect 随后同向清理），
-  // 否则对背景元素的 focus() 会被浏览器拒绝、焦点落回 body。
-  document.querySelector(".col-left")?.removeAttribute("inert");
-  document.querySelector(".col-mid")?.removeAttribute("inert");
-  if (validInvoker(drawerInvoker)) {
-    drawerInvoker.focus({ preventScroll: true });
-    return;
-  }
-  const fallback = document.getElementById(fallbackId);
-  if (fallback && validInvoker(fallback as HTMLElement)) {
-    (fallback as HTMLElement).focus({ preventScroll: true });
-  }
+function prepareDrawerFocusRestore(fallbackId: string, nonce: number): () => void {
+  const invoker = drawerInvoker;
+  const projectRoot = useChatStore.getState().projectRoot;
+  const runtime = useUiStore.getState().runtime;
+  const focusInvoker = () => {
+    const replacement = invoker?.id ? document.getElementById(invoker.id) : null;
+    const target = [invoker, replacement, document.getElementById(fallbackId)].find(validInvoker);
+    target?.focus({ preventScroll: true });
+  };
+  pendingDrawerFocusRestore = () => {
+    const current = useUiStore.getState();
+    const drawer = document.getElementById("right-drawer");
+    if (current.drawerOpen || drawer?.dataset.open !== "false" || useDrawerStore.getState().nonce !== nonce
+      || current.runtime !== runtime || useChatStore.getState().projectRoot !== projectRoot
+      || document.querySelector('[data-slot="alert-dialog-content"]')) return;
+    const active = document.activeElement;
+    if (!active || active === document.body || drawer.contains(active)) focusInvoker();
+  };
+  return focusInvoker;
 }
 
 export function fallbackTabId(tab: DrawerTab): string {
@@ -257,10 +270,22 @@ export const useDrawerStore = create<DrawerState>((set, get) => ({
 
   close: (options) => {
     const prior = get().tab;
-    get().invalidateDocumentRead();
-    set((state) => ({ tab: null, queueView: null, nonce: state.nonce + 1 }));
-    useUiStore.getState().setDrawerOpen(false);
-    if (options?.restoreFocus !== false) restoreDrawerFocus(fallbackTabId(prior));
+    const restoreFocus = options?.restoreFocus !== false;
+    const dismiss = () => {
+      pendingDrawerFocusRestore = null;
+      get().invalidateDocumentRead();
+      const nonce = get().nonce + 1;
+      const focus = restoreFocus ? prepareDrawerFocusRestore(fallbackTabId(prior), nonce) : null;
+      set({ tab: null, queueView: null, nonce });
+      useUiStore.getState().setDrawerOpen(false);
+      return focus;
+    };
+    if (!restoreFocus) {
+      dismiss();
+      return;
+    }
+    const focus = flushSync(dismiss);
+    focus?.();
   },
 
   toggleTab: (tab) => get().openTab(tab),

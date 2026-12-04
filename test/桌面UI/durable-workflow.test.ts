@@ -424,8 +424,13 @@ if (!process.versions.electron) {
         });
       }
       await waitFor(`${drawerClosed} && document.querySelector('#right-drawer').getClientRects().length === 0`);
-      assert.equal(await js("document.activeElement.id || document.activeElement.tagName"), invokerId,
-        "Escape keeps focus on the original trigger after the drawer exits");
+      await js("new Promise(resolve => requestAnimationFrame(() => resolve()))");
+      const focus = await js<{ active: string; triggerExists: boolean; triggerInert: boolean; triggerDisabled: boolean }>(`(() => {
+        const trigger = document.getElementById(${JSON.stringify(invokerId)});
+        return { active: document.activeElement.id || document.activeElement.tagName, triggerExists: !!trigger,
+          triggerInert: !!trigger?.closest('[inert]'), triggerDisabled: !!trigger?.disabled };
+      })()`);
+      assert.equal(focus.active, invokerId, `Escape keeps focus on the expected control after the drawer exits: ${JSON.stringify(focus)}`);
     };
     const visualDir = process.env.ANS_DIRECT_WORKER_VISUAL_DIR;
     if (visualDir) await mkdir(visualDir, { recursive: true });
@@ -909,6 +914,41 @@ if (!process.versions.electron) {
         && !!${rail}.querySelector('#tab-pi[title="设置"][aria-label="设置"]')`), true);
       await click("#tab-pi");
       await escapeDrawerAndCheckFocus("tab-pi");
+      for (const fault of ["blur-at-exit", "refuse-focus", "move-focus"] as const) {
+        await click("#tab-pi");
+        await js(`(() => {
+          const settings = document.getElementById('tab-pi');
+          const drawer = document.getElementById('right-drawer');
+          const focus = settings.focus;
+          const fault = ${JSON.stringify(fault)};
+          window.settingsFocusAttempts = [];
+          window.settingsBlurredAtExit = false;
+          settings.focus = function(options) {
+            window.settingsFocusAttempts.push({ open: drawer.dataset.open, inert: !!this.closest('[inert]') });
+            if (fault !== 'blur-at-exit' && window.settingsFocusAttempts.length === 1) {
+              if (fault === 'move-focus') document.getElementById('workspace-menu-trigger').focus();
+              return;
+            }
+            focus.call(this, options);
+          };
+          if (fault === 'blur-at-exit') {
+            const observer = new MutationObserver(() => {
+              if (drawer.dataset.open !== 'false' || drawer.getClientRects().length !== 0) return;
+              observer.disconnect();
+              if (document.activeElement !== settings) focus.call(settings, { preventScroll: true });
+              window.settingsBlurredAtExit = document.activeElement === settings;
+              settings.blur();
+            });
+            observer.observe(drawer, { attributes: true, attributeFilter: ['style'] });
+          }
+        })()`);
+        await escapeDrawerAndCheckFocus(fault === "move-focus" ? "workspace-menu-trigger" : "tab-pi");
+        assert.deepEqual(await js("window.settingsFocusAttempts"),
+          Array.from({ length: fault === "move-focus" ? 1 : 2 }, () => ({ open: "false", inert: false })), fault);
+        assert.equal(await js("window.settingsBlurredAtExit"), fault === "blur-at-exit");
+        await js(`delete document.getElementById('tab-pi').focus;
+          delete window.settingsFocusAttempts; delete window.settingsBlurredAtExit;`);
+      }
       assert.deepEqual(await js("[localStorage.getItem('ans.sidebar.width'), localStorage.getItem('ans.sidebar.collapsed')]"), ["311", "1"]);
       pickedRoot = root;
       await click("#btn-import");
