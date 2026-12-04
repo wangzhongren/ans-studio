@@ -33,6 +33,16 @@ export function WorkspaceRail({ navigation, pickAvailable, onImportProject }: {
   const importLabel = t(projectRoot ? "ui.sidebar.switchProject" : "ui.sidebar.importProject");
   const settingsLabel = t("ui.sidebar.settings");
   const projectName = projectRoot?.split(/[\\/]/).filter(Boolean).at(-1) || projectRoot || t("ui.sidebar.noProject");
+  const restoreMenuFocus = () => {
+    const trigger = triggerRef.current;
+    if (!trigger || useUiStore.getState().drawerOpen) return false;
+    const document = trigger.ownerDocument;
+    const active = document.activeElement;
+    const popup = document.getElementById("workspace-menu");
+    // An exiting menu must not reclaim focus already given to another control.
+    if (active && active !== document.body && active !== trigger && !popup?.contains(active)) return false;
+    return trigger;
+  };
 
   return (
     <aside className="col-left workspace-rail" data-workspace-rail>
@@ -43,7 +53,7 @@ export function WorkspaceRail({ navigation, pickAvailable, onImportProject }: {
           <LayoutGrid size={21} strokeWidth={1.65} aria-hidden="true" />
         </DropdownMenuTrigger>
         <DropdownMenuContent id="workspace-menu" className="w-60" side="right" sideOffset={8} aria-label={workspace}
-          finalFocus={() => useUiStore.getState().drawerOpen ? false : triggerRef.current}>
+          finalFocus={restoreMenuFocus}>
           <DropdownMenuGroup>
             {navigation.hasProjectHome ? (
               <DropdownMenuItem id="project-home" title={projectRoot ?? undefined}

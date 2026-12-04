@@ -103,7 +103,8 @@ if (!process.versions.electron) {
     try {
       const output = await promisify(execFile)(electron, [here, profile, scenario.mode], {
         cwd: repo,
-        timeout: 55_000,
+        // The long delivery scenario crosses more native menu and drawer transitions.
+        timeout: scenario.mode === "direct" ? 75_000 : 55_000,
         windowsHide: true,
       });
       assert.match(output.stdout, /Direct delivery renderer scenarios passed/);
@@ -364,12 +365,26 @@ if (!process.versions.electron) {
     const menuTrigger = `document.querySelector('#workspace-menu-trigger')`;
     const menuOpen = `${menuTrigger}?.getAttribute('aria-expanded') === 'true'`;
     const projectHome = `document.querySelector('#project-home')`;
+    const pressBrowserKey = async (key: "Escape" | "Enter") => {
+      const windowsVirtualKeyCode = key === "Escape" ? 27 : 13;
+      for (const type of ["keyDown", "keyUp"]) {
+        const text = key === "Enter" && type === "keyDown" ? "\r" : undefined;
+        await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
+          type, key, code: key, windowsVirtualKeyCode, text, unmodifiedText: text,
+        });
+      }
+    };
     const openProjectMenu = async () => {
       if (!await js<boolean>(menuOpen)) await click("#workspace-menu-trigger");
       await waitFor(`${menuOpen} && ${menu}`);
     };
+    const waitForMenuExit = async () => {
+      await waitFor(`!(${menuOpen}) && !document.getElementById('workspace-menu')`);
+      await js("new Promise(resolve => requestAnimationFrame(() => resolve()))");
+    };
     const escapeMenu = async () => {
-      await js("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))");
+      await waitFor(`${menu}?.contains(document.activeElement)`);
+      await pressBrowserKey("Escape");
       await waitFor(`!(${menuOpen}) && document.activeElement.id === 'workspace-menu-trigger'`);
     };
     const selectProjectMenuItem = async (selector: string) => {
@@ -430,11 +445,7 @@ if (!process.versions.electron) {
     const drawerHasFocus = `document.querySelector('#right-drawer[data-open="true"]')?.contains(document.activeElement)`;
     const escapeDrawerAndCheckFocus = async (invokerId: string) => {
       await waitFor(drawerHasFocus);
-      for (const type of ["keyDown", "keyUp"]) {
-        await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
-          type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27,
-        });
-      }
+      await pressBrowserKey("Escape");
       await checkDrawerClosedFocus(invokerId);
     };
     const visualDir = process.env.ANS_DIRECT_WORKER_VISUAL_DIR;
@@ -912,13 +923,33 @@ if (!process.versions.electron) {
       }
       await checkProjectInMenu(otherRoot);
       assert.equal(await js(`${menu}.querySelector('#btn-import, #tab-pi')`), null);
-      await escapeMenu();
+      const focusSettings = async () => {
+        await js("document.getElementById('tab-pi').focus({ preventScroll: true })");
+        await waitFor("document.activeElement.id === 'tab-pi'");
+      };
+      const openSettingsFromKeyboard = async () => {
+        await focusSettings();
+        await pressBrowserKey("Enter");
+      };
+      await waitFor(`${menu}?.contains(document.activeElement)`);
+      // Keep the exiting popup mounted until focus has moved to Settings.
+      await js(`(() => {
+        const hold = ${menu}.animate([{ opacity: 1 }, { opacity: 0.99 }], 1000);
+        hold.pause();
+        window.workspaceExitHold = hold;
+      })()`);
+      await pressBrowserKey("Escape");
+      await waitFor(`!(${menuOpen}) && ${menu}`);
+      await focusSettings();
+      await js("window.workspaceExitHold.cancel(); delete window.workspaceExitHold;");
+      await waitForMenuExit();
+      assert.equal(await js("document.activeElement.id"), "tab-pi", "An exiting workspace menu does not reclaim Settings focus");
       assert.equal(await js(`!!${rail}.querySelector('#btn-import[title="切换项目"][aria-label="切换项目"]')
         && !!${rail}.querySelector('#tab-pi[title="设置"][aria-label="设置"]')`), true);
-      await click("#tab-pi");
+      await openSettingsFromKeyboard();
       await escapeDrawerAndCheckFocus("tab-pi");
       for (const fault of ["blur-at-exit", "refuse-focus", "move-focus"] as const) {
-        await click("#tab-pi");
+        await openSettingsFromKeyboard();
         await waitFor(drawerHasFocus);
         await js(`(() => {
           const settings = document.getElementById('tab-pi');
