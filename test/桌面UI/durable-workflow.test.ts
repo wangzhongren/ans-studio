@@ -103,7 +103,8 @@ if (!process.versions.electron) {
     try {
       const output = await promisify(execFile)(electron, [here, profile, scenario.mode], {
         cwd: repo,
-        timeout: 55_000,
+        // The long delivery scenario crosses more native menu and drawer transitions.
+        timeout: scenario.mode === "direct" ? 75_000 : 55_000,
         windowsHide: true,
       });
       assert.match(output.stdout, /Direct delivery renderer scenarios passed/);
