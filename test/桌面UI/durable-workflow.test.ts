@@ -412,9 +412,20 @@ if (!process.versions.electron) {
       }
       await waitFor(`${button}?.getAttribute('aria-expanded') === 'true' && ${workspacePanel} && ${planningSurface}`);
     };
-    const closeWorkspace = async () => {
+    const checkDrawerClosedFocus = async (invokerId: string) => {
+      await waitFor(`${drawerClosed} && document.querySelector('#right-drawer').getClientRects().length === 0`);
+      await js("new Promise(resolve => requestAnimationFrame(() => resolve()))");
+      const focus = await js<{ active: string; triggerExists: boolean; triggerInert: boolean; triggerDisabled: boolean }>(`(() => {
+        const trigger = document.getElementById(${JSON.stringify(invokerId)});
+        return { active: document.activeElement.id || document.activeElement.tagName, triggerExists: !!trigger,
+          triggerInert: !!trigger?.closest('[inert]'), triggerDisabled: !!trigger?.disabled };
+      })()`);
+      assert.equal(focus.active, invokerId, `Closing the drawer keeps focus on the expected control after it exits: ${JSON.stringify(focus)}`);
+    };
+    const closeWorkspace = async (invokerId?: string) => {
       await click('#drawer-close');
-      await waitFor(drawerClosed);
+      if (invokerId) await checkDrawerClosedFocus(invokerId);
+      else await waitFor(drawerClosed);
     };
     const escapeDrawerAndCheckFocus = async (invokerId: string) => {
       await waitFor(`document.querySelector('#right-drawer[data-open="true"]')?.contains(document.activeElement)`);
@@ -423,14 +434,7 @@ if (!process.versions.electron) {
           type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27,
         });
       }
-      await waitFor(`${drawerClosed} && document.querySelector('#right-drawer').getClientRects().length === 0`);
-      await js("new Promise(resolve => requestAnimationFrame(() => resolve()))");
-      const focus = await js<{ active: string; triggerExists: boolean; triggerInert: boolean; triggerDisabled: boolean }>(`(() => {
-        const trigger = document.getElementById(${JSON.stringify(invokerId)});
-        return { active: document.activeElement.id || document.activeElement.tagName, triggerExists: !!trigger,
-          triggerInert: !!trigger?.closest('[inert]'), triggerDisabled: !!trigger?.disabled };
-      })()`);
-      assert.equal(focus.active, invokerId, `Escape keeps focus on the expected control after the drawer exits: ${JSON.stringify(focus)}`);
+      await checkDrawerClosedFocus(invokerId);
     };
     const visualDir = process.env.ANS_DIRECT_WORKER_VISUAL_DIR;
     if (visualDir) await mkdir(visualDir, { recursive: true });
@@ -727,8 +731,7 @@ if (!process.versions.electron) {
     await waitFor(`document.querySelector('#tab-tasks')?.getAttribute('aria-expanded') === 'true'
       && document.querySelector('#right-drawer[data-drawer-view="tasks"][data-open="true"]')
       && document.activeElement.id === 'drawer-close'`);
-    await closeWorkspace();
-    await waitFor(`document.activeElement.id === 'tab-tasks'`);
+    await closeWorkspace("tab-tasks");
     for (const role of ["execution", "verification"] as const) {
       assert.equal(await js(`!!document.querySelector('#planning-${role}[aria-expanded="false"] [data-delivery-avatar="${role}"]')`), true);
     }
@@ -740,8 +743,7 @@ if (!process.versions.electron) {
     }`);
     await openWorkspace("execution");
     assert.equal(await js(`${workspacePanel} !== null && document.querySelector('#inp-message').value === ${JSON.stringify(draft)}`), true);
-    await closeWorkspace();
-    assert.equal(await js("document.activeElement.id"), "planning-execution");
+    await closeWorkspace("planning-execution");
     await selectProjectMenuItem("#project-home");
     assert.equal(await js(`document.querySelector('#inp-message').value`), draft);
     await js("document.querySelector('#inp-message').value = ''");
