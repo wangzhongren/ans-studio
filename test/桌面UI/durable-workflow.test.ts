@@ -336,8 +336,15 @@ if (!process.versions.electron) {
         if (await js<boolean>(`Boolean(${expression})`)) return;
         await delay(35);
       }
-      const state = await js(`Object.fromEntries(['#chat-role', '#chat .chat-empty h2', '#chat .sys-loading',
-        '#runtime-config-notice', '#context-state'].map(selector => [selector, document.querySelector(selector)?.textContent]))`);
+      const state = await js(`({
+        activeElement: document.activeElement?.id || document.activeElement?.tagName,
+        drawerOpen: document.querySelector('#right-drawer')?.dataset.open,
+        drawerView: document.querySelector('#right-drawer')?.dataset.drawerView,
+        backgroundInert: document.querySelector('.col-left')?.inert,
+        confirmationOpen: !!document.querySelector('[data-slot="alert-dialog-content"]'),
+        notices: Object.fromEntries(['#chat-role', '#chat .chat-empty h2', '#chat .sys-loading',
+          '#runtime-config-notice', '#context-state'].map(selector => [selector, document.querySelector(selector)?.textContent])),
+      })`);
       assert.fail(`Renderer condition not met: ${expression}\n${JSON.stringify(state)}`);
     };
     const click = async (selector: string) => {
@@ -410,10 +417,15 @@ if (!process.versions.electron) {
       await waitFor(drawerClosed);
     };
     const escapeDrawerAndCheckFocus = async (invokerId: string) => {
-      await js("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))");
+      await waitFor(`document.querySelector('#right-drawer[data-open="true"]')?.contains(document.activeElement)`);
+      for (const type of ["keyDown", "keyUp"]) {
+        await window.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
+          type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27,
+        });
+      }
       await waitFor(`${drawerClosed} && document.querySelector('#right-drawer').getClientRects().length === 0`);
       assert.equal(await js("document.activeElement.id || document.activeElement.tagName"), invokerId,
-        "Closing the task log keeps focus on the workspace trigger after the drawer exits");
+        "Escape keeps focus on the original trigger after the drawer exits");
     };
     const visualDir = process.env.ANS_DIRECT_WORKER_VISUAL_DIR;
     if (visualDir) await mkdir(visualDir, { recursive: true });
@@ -896,9 +908,7 @@ if (!process.versions.electron) {
       assert.equal(await js(`!!${rail}.querySelector('#btn-import[title="切换项目"][aria-label="切换项目"]')
         && !!${rail}.querySelector('#tab-pi[title="设置"][aria-label="设置"]')`), true);
       await click("#tab-pi");
-      await waitFor(`${drawer}?.dataset.open === 'true'`);
-      await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
-      await waitFor(`${drawerClosed} && document.activeElement.id === 'tab-pi'`);
+      await escapeDrawerAndCheckFocus("tab-pi");
       assert.deepEqual(await js("[localStorage.getItem('ans.sidebar.width'), localStorage.getItem('ans.sidebar.collapsed')]"), ["311", "1"]);
       pickedRoot = root;
       await click("#btn-import");

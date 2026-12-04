@@ -120,7 +120,7 @@ export function Drawer({ workspaceDelivery, workspaceStale = false }: {
   }, [projectRoot, runtime]);
 
   // 背景 inert / aria-hidden（确认卡打开时抽屉让位；AlertDialog 自身带模态语义）。
-  useEffect(() => {
+  useLayoutEffect(() => {
     const left = document.querySelector<HTMLElement>(".col-left");
     const mid = document.querySelector<HTMLElement>(".col-mid");
     const target = open ? "" : null;
@@ -167,7 +167,8 @@ export function Drawer({ workspaceDelivery, workspaceStale = false }: {
     return () => cancelAnimationFrame(frame);
   }, [open, tab, nonce, selectedRoleId]);
 
-  useEffect(() => {
+  // 抽屉显示的同一次提交就开始响应 Escape。
+  useLayoutEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       // 确认卡在最上层时，Esc 归它（关闭 = 不放行）。
