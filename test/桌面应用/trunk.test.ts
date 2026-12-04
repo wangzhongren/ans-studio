@@ -446,7 +446,11 @@ test("桌面历史 Git 管理入口不暴露 IPC，直交付决定使用当前�
     assert.ok(!preload.includes(method + ":"), "旧方法应退役：" + method);
   }
   assert.match(main, /"session:operator-response", \(event, input\) => isCurrentMainFrame\(event\)/);
-  assert.match(main, /"directDeliveryStart", "directDeliveryRead", "directDeliveryRetry", "directDeliveryDecide"/);
-  assert.match(main, /desktop\[channel\]\(input, \(\) => isCurrentMainFrame\(event\)\)/);
-  assert.match(preload, /directDeliveryDecide: input => ipcRenderer\.invoke\("ans:directDeliveryDecide", input\)/);
+  const directChannels = ["directDeliveryStart", "directDeliveryRead", "directDeliveryHistory", "directDeliveryRetry", "directDeliveryDecide"];
+  const registration = /for \(const channel of (\[[^\]]+\]) as const\) \{\s*registerHandler\(`ans:\$\{channel\}`, \(event, input\) => desktop\[channel\]\(input, \(\) => isCurrentMainFrame\(event\)\)/.exec(main);
+  assert.ok(registration, "直交付通道必须经过当前主窗口校验");
+  assert.deepEqual(JSON.parse(registration[1]!), directChannels);
+  for (const channel of directChannels) {
+    assert.ok(preload.includes(`${channel}: input => ipcRenderer.invoke("ans:${channel}", input)`), channel);
+  }
 });
