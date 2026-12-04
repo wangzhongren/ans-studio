@@ -1343,6 +1343,7 @@ const SCHEMA_WHITELIST: ReadonlyArray<{ literal: string; reason: string }> = [
   { literal: "ans-release/v1", reason: "fixed 路径账本 schema（model/runtime.ts；common/编排/workflow-service.ts 写入）；应用内部状态，非项目文档格式" },
   { literal: "ans-workflow/v1", reason: "fixed 路径账本 schema（model/runtime.ts；common/编排/workflow-service.ts 写入）；应用内部状态，非项目文档格式" },
   { literal: "direct-node-check/v1", reason: "直接交付的运行期语法检查审批规则标识（pipeline/orchestration/run-role.ts）；非项目文档格式" },
+  { literal: "worker-test/v1", reason: "直接交付的 Worker 行为自测运行期配置，用于审批规则、写入审计摘要和自测回执（pipeline/orchestration/run-role.ts）；非项目文档格式" },
   { literal: "execution-contract/v1", reason: "治理角色及状态投射的内部 profile；实际执行契约载荷使用数字 schemaVersion" },
   { literal: "ans-task-git-shell/v1", reason: "任务级 Git shell 分类器 kind（pipeline/orchestration/run-role.ts）；运行期匹配标识，非文档格式" },
   { literal: "chief-workflow/v2", reason: "应用内置 Chief workflow 资源版本（run-role.ts fixed 资源校验）；资源元数据，非项目文档格式" },
