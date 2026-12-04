@@ -409,6 +409,12 @@ if (!process.versions.electron) {
       await click('#drawer-close');
       await waitFor(drawerClosed);
     };
+    const escapeDrawerAndCheckFocus = async (invokerId: string) => {
+      await js("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))");
+      await waitFor(`${drawerClosed} && document.querySelector('#right-drawer').getClientRects().length === 0`);
+      assert.equal(await js("document.activeElement.id || document.activeElement.tagName"), invokerId,
+        "Closing the task log keeps focus on the workspace trigger after the drawer exits");
+    };
     const visualDir = process.env.ANS_DIRECT_WORKER_VISUAL_DIR;
     if (visualDir) await mkdir(visualDir, { recursive: true });
     const capture = async (name: string) => {
@@ -1168,8 +1174,7 @@ if (!process.versions.electron) {
       view.approval = approval;
       view.jobs = jobs;
     }
-    await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
-    await waitFor(`${drawerClosed} && document.activeElement.id === 'planning-execution'`);
+    await escapeDrawerAndCheckFocus("planning-execution");
     if (visualDir) {
       await waitFor(`${planningSurface}
         && document.querySelectorAll('#chat .msg-user').length === 2 && !document.querySelector('#chat .sys-loading')
@@ -1289,8 +1294,7 @@ if (!process.versions.electron) {
     await waitFor(`document.querySelector('#right-drawer[data-open="true"][data-drawer-view="tasks"] .direct-delivery')?.textContent.includes('需要处理空月份证据缺项')
       && document.activeElement.id === 'drawer-close'`);
     assert.equal(decisions.length, 0, "Opening an inline pending decision leaves the ledger untouched");
-    await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
-    await waitFor(`${drawerClosed} && document.activeElement.id === 'planning-verification'`);
+    await escapeDrawerAndCheckFocus("planning-verification");
     view.verification = { ...view.verification, rows: view.verification.rows.map((row) => row.status === "missing"
       ? { ...row, acceptedMissing: true } : row) };
     await openWorkspace("verification");

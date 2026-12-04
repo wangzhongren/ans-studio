@@ -93,19 +93,18 @@ export function Drawer({ workspaceDelivery, workspaceStale = false }: {
           : profileTitle(roleName, locale);
 
   useEffect(() => {
+    wasOpen.current = open;
     if (open) {
       setRendered(true);
-      requestAnimationFrame(() => {
+      const frame = requestAnimationFrame(() => {
         // 打开瞬间若焦点已被内容控件接走（脚本/键盘连续操作），不抢回关闭钮。
-        if (asideRef.current?.contains(document.activeElement)) return;
+        if (!useUiStore.getState().drawerOpen || asideRef.current?.contains(document.activeElement)) return;
         closeRef.current?.focus();
       });
-    } else {
-      const timer = setTimeout(() => setRendered(false), 130);
-      wasOpen.current = open;
-      return () => clearTimeout(timer);
+      return () => cancelAnimationFrame(frame);
     }
-    wasOpen.current = open;
+    const timer = setTimeout(() => setRendered(false), 130);
+    return () => clearTimeout(timer);
   }, [open]);
 
   useLayoutEffect(() => {
@@ -157,13 +156,16 @@ export function Drawer({ workspaceDelivery, workspaceStale = false }: {
     if (!open) return;
     const selector = consumeDrawerFocus();
     if (!selector) return;
-    requestAnimationFrame(() => {
+    const frame = requestAnimationFrame(() => {
+      const current = useDrawerStore.getState();
+      if (!useUiStore.getState().drawerOpen || current.tab !== tab || current.nonce !== nonce) return;
       const element = document.querySelector<HTMLElement>(selector);
       if (element && element.getClientRects().length > 0) {
         element.focus({ preventScroll: true });
       }
     });
-  }, [open, effective, nonce, selectedRoleId]);
+    return () => cancelAnimationFrame(frame);
+  }, [open, tab, nonce, selectedRoleId]);
 
   useEffect(() => {
     if (!open) return;
