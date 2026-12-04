@@ -19,6 +19,7 @@ import {
   useDrawerStore,
   currentReadingKey,
   consumeDrawerFocus,
+  consumeDrawerFocusRestore,
   getDrawerInvoker,
 } from "@/stores/drawer-store";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -106,6 +107,15 @@ export function Drawer({ workspaceDelivery, workspaceStale = false }: {
     const timer = setTimeout(() => setRendered(false), 130);
     return () => clearTimeout(timer);
   }, [open]);
+
+  useLayoutEffect(() => {
+    if (open || rendered) return;
+    const restore = consumeDrawerFocusRestore();
+    if (!restore) return;
+    // Chromium may drop the immediate focus as the closing drawer leaves the layout.
+    const frame = requestAnimationFrame(restore);
+    return () => cancelAnimationFrame(frame);
+  }, [open, rendered]);
 
   useLayoutEffect(() => {
     const previous = workspaceScope.current;
