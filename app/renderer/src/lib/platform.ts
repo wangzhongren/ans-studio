@@ -111,6 +111,19 @@ export interface DirectDeliveryActivity {
   role?: string;
 }
 
+export interface DirectDeliveryPlanningView {
+  jobId?: string;
+  status: "queued" | "drafting" | "correcting" | "awaiting-approval" | "complete" | "attention";
+  correctionCount: number;
+  issue?: { kind: "format" | "interrupted" | "failed"; fields?: readonly string[] };
+  contract?: {
+    digest: string;
+    objectives: readonly string[];
+    workItems: readonly { id: string; roleId: string; dependsOn: readonly string[] }[];
+    acceptance: readonly { id: string; behavior: string }[];
+  };
+}
+
 export interface DirectDeliveryView {
   id: string;
   requirement: string;
@@ -121,6 +134,7 @@ export interface DirectDeliveryView {
   activeWorkers?: readonly { id: string; role: string }[];
   rolesActivity?: { planning: boolean; execution?: boolean; verification: boolean };
   activity?: readonly DirectDeliveryActivity[];
+  planning?: DirectDeliveryPlanningView;
   changeMessages?: readonly DirectDeliveryChangeMessage[];
   change?: {
     id: string;

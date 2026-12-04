@@ -18,6 +18,8 @@
 .planning-change-messages:empty { display: none; }
 .planning-change-message { min-width: 0; }
 .planning-change-text { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.planning-live-label { display: flex; align-items: baseline; gap: 6px; }
+.planning-live-label > .status-spinner { flex: none; align-self: center; color: var(--working); }
 
 .planning-change-response {
   display: flex;
@@ -28,11 +30,33 @@
   line-height: 1.55;
 }
 
-.planning-change-response > svg { flex: none; margin-top: 2px; color: var(--info); }
 .planning-change-response > div { min-width: 0; }
-.planning-change-response[data-kind="clarification"] > svg { color: var(--warning); }
+.planning-change-author { color: var(--foreground); font-size: 11px; font-weight: 600; }
 .planning-change-response strong { color: var(--foreground); }
 .planning-change-response strong + p { margin-top: 3px; }
+
+.delivery-outcome-messages { row-gap: 14px; }
+.delivery-outcome-body { display: grid; gap: 5px; overflow-wrap: anywhere; }
+.delivery-outcome-title { font-size: 14px; line-height: 1.5; }
+.delivery-outcome-body > .planning-change-text { margin: 0; line-height: 1.65; }
+.delivery-outcome-summary { color: var(--foreground); }
+
+.planning-delivery-changes.planning-contract-reply { display: flex; }
+.planning-contract-reply > div { flex: 1 1 auto; }
+.planning-contract-fields { display: block; }
+.planning-contract-details {
+  margin-top: 6px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.planning-contract-details > summary { color: var(--foreground); cursor: pointer; }
+.planning-contract-details > summary:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.planning-contract-section h3 { margin: 8px 0 2px; color: var(--foreground); font-size: 12px; }
+.planning-contract-section ul { margin: 0; padding-inline-start: 18px; list-style: disc; }
+.planning-contract-section li { white-space: pre-wrap; }
 
 .planning-change-current {
   display: grid;

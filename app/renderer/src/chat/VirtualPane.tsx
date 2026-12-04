@@ -5,16 +5,21 @@
  * 返回 16。窗口内行才构造 DOM/Markdown；离屏行不挂载。
  */
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getRowModel } from "@/chat/chat-store";
 import { reportRendererDiagnostic } from "@/chat/diagnostics";
 import { ChatRowView } from "@/chat/ChatRow";
+import { RowModel } from "@/chat/row-model";
 import {
   readingAnchorMatches,
   restoredScrollTop,
   takeReadingAnchor,
 } from "@/chat/reading-anchor";
-import type { PaneMeta } from "@/chat/types";
+import type { ChatRow, PaneMeta } from "@/chat/types";
+
+export function isConversationRow(row: ChatRow): boolean {
+  return row.kind === "user" || row.kind === "assistant";
+}
 
 export interface VirtualPaneProps {
   roleId: string;
@@ -23,6 +28,7 @@ export interface VirtualPaneProps {
   scrollNonce: number;
   paneMeta: PaneMeta;
   trailingRevision?: string;
+  messagesOnly?: boolean;
 }
 
 export function VirtualPane({
@@ -32,13 +38,23 @@ export function VirtualPane({
   scrollNonce,
   paneMeta,
   trailingRevision,
+  messagesOnly,
 }: VirtualPaneProps) {
-  const model = getRowModel(roleId);
+  const source = getRowModel(roleId);
+  const model = useMemo(() => {
+    if (!source || !messagesOnly) return source;
+    const conversation = new RowModel<ChatRow>(source.gap, source.minRows);
+    conversation.setRows(source.rows.filter(isConversationRow));
+    return conversation;
+  }, [source, messagesOnly, version]);
+  const lastMessage = model?.rows.at(-1);
+  const contentVersion = messagesOnly ? [model?.rows.length, lastMessage?.id,
+    (lastMessage?.data as { text?: string } | undefined)?.text].join(":") : version;
   const paneRef = useRef<HTMLDivElement>(null);
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
   const stickRef = useRef(true);
   const lastNonce = useRef(scrollNonce);
-  const lastVersion = useRef(version);
+  const lastVersion = useRef(contentVersion);
   const lastTrailingRevision = useRef(trailingRevision);
   const [viewportTick, setViewportTick] = useState(0);
   const [tail, setTail] = useState(true);
@@ -89,14 +105,14 @@ export function VirtualPane({
 
   useEffect(() => {
     const force = scrollNonce !== lastNonce.current;
-    if ((version !== lastVersion.current || trailingRevision !== lastTrailingRevision.current)
+    if ((contentVersion !== lastVersion.current || trailingRevision !== lastTrailingRevision.current)
       && (stickRef.current || force)) {
       setTail(true);
     }
     lastNonce.current = scrollNonce;
-    lastVersion.current = version;
+    lastVersion.current = contentVersion;
     lastTrailingRevision.current = trailingRevision;
-  }, [version, scrollNonce, roleId, trailingRevision]);
+  }, [contentVersion, scrollNonce, roleId, trailingRevision]);
 
   useLayoutEffect(() => {
     const chat = chatRef.current;
@@ -105,7 +121,7 @@ export function VirtualPane({
     stickRef.current = true;
     setTail(false);
     setViewportTick((tick) => tick + 1);
-  }, [tail, version, chatRef]);
+  }, [tail, contentVersion, chatRef]);
 
   useLayoutEffect(() => {
     if (!model) return;

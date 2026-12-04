@@ -22,6 +22,7 @@ import type {
   AcceptanceEnvironmentToolCall,
   ImplementationSelfTestObservation,
   ImplementationSelfTestTransport,
+  DirectWorkerTestProfile,
   ShellPostAuditFn,
   ShellStrictAuditObservation,
   ShellExecutionOutcome,
@@ -1958,8 +1959,9 @@ function strictAuditResult(audit: ShellStrictAuditObservation | undefined, viola
   return { status: "failed", reason: audit?.status === "failed" && audit.reason ? audit.reason : "缺少已结算的补测写审计" };
 }
 
-function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutMs: number, execTimeoutMs: number, gate?: InteractionGate, diagnostics?: DiagnosticLog, currentTurnId?: () => string | undefined, extraCredentialEnvVars?: readonly string[], shellPostAudit?: ShellPostAuditFn, lifecycle?: RuntimeToolLifecycle, roleId?: string, readonlyGit?: ReadonlyGitCapability, observers?: Pick<GovernedToolsOptions, "observeAcceptanceEnvironmentShell" | "observeImplementationSelfTest">, collectionCurrent?: EvidenceAuditCurrent, workerCurrent?: EvidenceAuditCurrent, directSyntaxCheck = false): ExecutableTool {
+function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutMs: number, execTimeoutMs: number, gate?: InteractionGate, diagnostics?: DiagnosticLog, currentTurnId?: () => string | undefined, extraCredentialEnvVars?: readonly string[], shellPostAudit?: ShellPostAuditFn, lifecycle?: RuntimeToolLifecycle, roleId?: string, readonlyGit?: ReadonlyGitCapability, observers?: Pick<GovernedToolsOptions, "observeAcceptanceEnvironmentShell" | "observeImplementationSelfTest">, collectionCurrent?: EvidenceAuditCurrent, workerCurrent?: EvidenceAuditCurrent, directMode?: "syntax-only" | DirectWorkerTestProfile): ExecutableTool {
   const name = SHELL_TOOL_NAME;
+  const directSyntaxCheck = directMode === "syntax-only";
   const { observeAcceptanceEnvironmentShell: observeAcceptanceShell, observeImplementationSelfTest } = observers ?? {};
   return {
     name,
@@ -2033,7 +2035,7 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
         }) : undefined;
         let writeAuditPassed: boolean | undefined;
         let strictAudit: ShellStrictAuditObservation | undefined;
-        const strict = review?.implementationSelfTest?.strictAuditReady === true;
+        const strict = review?.implementationSelfTest?.strictAuditReady === true || review?.allow === true && !!review.directWorkerTest;
         const auditUnavailable = () => {
           if (!strict) return { note: "", violated: false };
           strictAudit = { status: "failed", reason: "补测写审计未能读取或结算" };
@@ -2120,6 +2122,12 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
       }
 
       const retest = review.implementationSelfTest;
+      const directTest = review.directWorkerTest;
+      if (directMode === "worker-test/v1" && (!directTest || !shellPostAudit || !observeImplementationSelfTest
+        || !observedCall || !review.by?.trim() || !currentObservation() || !isAbsolute(directTest.argv[0] ?? ""))) {
+        return { ok: false, message: "run_shell：当前自测缺少可信执行器、审批或完整审计，未执行。" };
+      }
+      if (directTest && directMode !== "worker-test/v1") return { ok: false, message: "run_shell：自测执行配置不匹配，未执行。" };
       if (collectionCurrent && !retest)
         return { ok: false, message: "run_shell：取证命令缺少当前工单的严格审批与写审计，未执行。" };
       if (retest && (!retest.strictAuditReady || !shellPostAudit || !observeImplementationSelfTest || !observedCall
@@ -2178,7 +2186,7 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
         processStarted = facts.exitCode !== undefined || facts.signal != null;
       } else {
         const selfTest = observeImplementationSelfTest && observedCall && observedArgv ? { cwd, isCurrent: currentObservation } : undefined;
-        const transport = directSyntaxCheck
+        const transport = directTest ? { argv: [...directTest.argv], env: { ...directTest.env } } : directSyntaxCheck
           ? { argv: [process.execPath, ...argv.slice(1)], env: { ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
             ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}) } }
           : await resolveApprovedCommandTransport(argv, buildShellEnv(process.env, extraCredentialEnvVars), undefined, selfTest);
@@ -2191,6 +2199,12 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
           if (!observedArgv || !observedTransport || !verifiedSelfTestTransport(observedArgv, observedTransport)) {
             transportError ??= "补测的实际执行器或入口无法核验（implementation-self-test-transport-unverified）";
           }
+        }
+        if (directTest && transportError === undefined) {
+          try {
+            if (!currentObservation() || !await directTest.recheck() || !currentObservation())
+              transportError = "自测脚本、工作副本或执行器在批准后发生变化。";
+          } catch { transportError = "无法复核已批准的自测执行环境。"; }
         }
         if (transportError !== undefined || "error" in transport) {
           outcome = { stdout: "", stderr: "", error: "error" in transport ? transport.error : transportError };
@@ -6350,7 +6364,7 @@ function makeOrdinaryGovernedTools(gate: WriteGate, options?: GovernedToolsOptio
     const fixedWorkflow = options?.durableFixedWorkflow === true;
     tools.push(makeRunShellTool(shellGate, shellCwd, reviewMs, execMs, options?.interactionGate, options?.diagnostics, options?.currentTurnId, options?.extraCredentialEnvVars, options?.shellPostAudit, lifecycle, options?.roleId, options?.readonlyGit,
       fixedWorkflow || options?.directDeliveryWorker ? { observeAcceptanceEnvironmentShell: options?.observeAcceptanceEnvironmentShell, observeImplementationSelfTest: options?.observeImplementationSelfTest } : undefined,
-      undefined, worker?.current, options?.directDeliveryWorker !== undefined));
+      undefined, worker?.current, options?.directDeliveryWorker && (options.directDeliveryWorker.selfTestProfile ?? "syntax-only")));
     if (fixedWorkflow && options?.restoreAcceptanceEnvironment && options.currentTurnId && options.roleId && options.shellCwd) {
       tools.push(makeRestoreAcceptanceEnvironmentTool(
         options.restoreAcceptanceEnvironment, shellGate, shellCwd, reviewMs,

@@ -1,6 +1,6 @@
 import type { PersistenceReply, PersistenceValues, PersistenceUpdated, PersistenceScope } from "./session.ts";
 
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 
 import path from "node:path";
@@ -2555,13 +2555,30 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     return {
       project, isCurrent, runtimeOptions: deps.runtimeOptions, shellArming: deps.shellArming,
       shellOperatorChannel: deps.shellOperatorChannel && ((prompt, metadata) => {
-        if (!isCurrent() || !metadata || metadata.projectRoot !== project.projectRoot) {
+        if (!isCurrent() || !metadata || metadata.signal.aborted || metadata.projectRoot !== project.projectRoot) {
           return { outcome: "unavailable", reason: "原项目已切换，无法显示命令批准。" };
+        }
+        let reviewProject = project;
+        if (metadata.directWorkerRoot) {
+          const root = metadata.directWorkerRoot;
+          try {
+            const info = lstatSync(root);
+            if (!info.isDirectory() || info.isSymbolicLink() || path.relative(realpathSync(root), root)
+              || !path.isAbsolute(prompt.cwd) || path.relative(root, prompt.cwd) || !path.relative(project.projectRoot, root)) {
+              return { outcome: "unavailable", reason: "命令不在已绑定的 Worker 隔离目录内。" };
+            }
+          } catch {
+            return { outcome: "unavailable", reason: "无法核对已绑定的 Worker 隔离目录。" };
+          }
+          reviewProject = { ...project, projectRoot: root, skillRoot: root };
         }
         let judge = metadata.judge;
         try {
-          if (!judge && shellJudgeSwitch.isEnabled()) judge = createShellJudgeFn({ project, runtime: metadata.runtime,
-            runtimeOptions: deps.runtimeOptions, createAdapter: (runtimeFactory ?? realCreateRuntimeAdapterFactory)(project, metadata.runtime, deps.runtimeOptions) });
+          if (!judge && shellJudgeSwitch.isEnabled()) {
+            const review = createShellJudgeFn({ project: reviewProject, runtime: metadata.runtime, runtimeOptions: deps.runtimeOptions,
+              createAdapter: (runtimeFactory ?? realCreateRuntimeAdapterFactory)(reviewProject, metadata.runtime, deps.runtimeOptions) });
+            judge = reviewProject === project ? review : (request, signal) => review({ ...request, projectRoot: reviewProject.projectRoot }, signal);
+          }
         } catch (error) {
           createDiagnosticLogger({ component: "desktop.direct-delivery", projectRoot: project.projectRoot }).error("delivery.shell-judge.failed", error);
         }

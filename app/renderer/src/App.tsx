@@ -6,7 +6,7 @@
  * 全部数据为 demo；不接业务、不做边界判定、不接触 Node。
  */
 
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import type { GroupImperativeHandle } from "react-resizable-panels";
 import { CSPProvider } from "@base-ui/react/csp-provider";
 import { PanelLeftOpen } from "lucide-react";
@@ -19,7 +19,8 @@ import { ChatStream } from "@/chat/ChatStream";
 import { DecisionDialog } from "@/chat/DecisionDialog";
 import { installChatRuntime } from "@/chat/ipc";
 import { useChatStore } from "@/chat/chat-store";
-import { deliveryExecutionStatus } from "@/chat/direct-job-view";
+import { currentDeliveryRoleWork, deliveryExecutionStatus } from "@/chat/direct-job-view";
+import { projectNavigation } from "@/chat/role-view";
 import { useDirectDelivery } from "@/chat/use-direct-delivery";
 import { workingRolesSummary } from "@/chat/role-status-view";
 import { ChatHeader } from "@/shell/ChatHeader";
@@ -32,16 +33,17 @@ import { installTestDriver } from "@/test-driver";
 import { installDecisionCenter } from "@/stores/decision-center-store";
 import { useLocaleStore } from "@/i18n";
 import { useT } from "@/i18n";
-import { useUiStore } from "@/stores/ui-store";
-import type { DirectDeliveryView } from "@/lib/platform";
+import { SIDEBAR_MAX, useUiStore } from "@/stores/ui-store";
+import { getDesktopBridge, type DirectDeliveryView } from "@/lib/platform";
 import "@/shell/workbench-chrome.css";
 
 type ActiveWorkers = NonNullable<DirectDeliveryView["activeWorkers"]>;
 const noActiveWorkers: ActiveWorkers = [];
+const workspaceRailWidth = 56;
 
 export default function App() {
   const t = useT();
-  const collapsed = useUiStore((s) => s.sidebarCollapsed);
+  const sidebarCollapsed = useUiStore((s) => s.sidebarCollapsed);
   const sidebarWidth = useUiStore((s) => s.sidebarWidth);
   const drawerOpen = useUiStore((s) => s.drawerOpen);
   const setDrawerOpen = useUiStore((s) => s.setDrawerOpen);
@@ -49,8 +51,18 @@ export default function App() {
   const selectedRoleId = useUiStore((s) => s.selectedRoleId);
   const runtime = useUiStore((s) => s.runtime);
   const projectRoot = useChatStore((s) => s.projectRoot);
+  const roles = useChatStore((s) => s.roles);
   const { delivery, stale, enteringReceiptId, recordReceipt } = useDirectDelivery(projectRoot);
+  const directDeliveryEnabled = typeof getDesktopBridge()?.directDeliveryStart === "function";
+  const navigation = projectNavigation(roles, projectRoot, directDeliveryEnabled);
+  const showCollapsedSidebar = !navigation.workspaceRail && sidebarCollapsed;
+  const visibleSidebarWidth = navigation.workspaceRail ? workspaceRailWidth : showCollapsedSidebar ? 0 : sidebarWidth;
+  const showPlanningWorkspace = !!projectRoot && selectedRoleId === "chief" && directDeliveryEnabled;
   const currentDelivery = stale ? undefined : delivery;
+  const workspaceDelivery = delivery && delivery.runtime !== runtime ? null : delivery;
+  const currentPlanningDelivery = showPlanningWorkspace && !stale ? workspaceDelivery : undefined;
+  const planningRoleWork = currentDeliveryRoleWork(currentPlanningDelivery);
+  const planningDeliveryPhase = planningRoleWork.verification ? "verification" : planningRoleWork.execution ? "execution" : undefined;
   const activeWorkers = currentDelivery?.activeWorkers ?? noActiveWorkers;
   const executionStatus = deliveryExecutionStatus(currentDelivery);
   const hint = useChatStore((s) => s.hint);
@@ -84,29 +96,25 @@ export default function App() {
     installDecisionCenter();
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const applyLayout = () => {
       const group = groupRef.current;
       const host = groupHostRef.current;
       if (!group || !host) return;
       const total = host.getBoundingClientRect().width;
       if (!(total > 0)) return;
-      const state = useUiStore.getState();
-      const px = state.sidebarCollapsed ? 0 : state.sidebarWidth;
-      const percent = Math.max(0, Math.min(100, (px / total) * 100));
+      const percent = Math.min(100, (visibleSidebarWidth / total) * 100);
       group.setLayout({ sidebar: percent, main: 100 - percent });
     };
 
     applyLayout();
     const raf = requestAnimationFrame(applyLayout);
-    const unsubscribe = useUiStore.subscribe(applyLayout);
     window.addEventListener("resize", applyLayout);
     return () => {
       cancelAnimationFrame(raf);
-      unsubscribe();
       window.removeEventListener("resize", applyLayout);
     };
-  }, []);
+  }, [visibleSidebarWidth]);
 
   const expandSidebar = () => {
     setSidebarCollapsed(false);
@@ -120,7 +128,7 @@ export default function App() {
       <CSPProvider disableStyleElements>
         <div className="app-shell">
         <TitleBar />
-        <div className={`app${collapsed ? " is-sidebar-collapsed" : ""}${drawerOpen ? " drawer-open" : ""}`}>
+        <div className={`app${showCollapsedSidebar ? " is-sidebar-collapsed" : ""}${drawerOpen ? " drawer-open" : ""}`}>
           <ResizablePanelGroup
             orientation="horizontal"
             groupRef={groupRef}
@@ -129,15 +137,16 @@ export default function App() {
           >
             <ResizablePanel
               id="sidebar"
-              defaultSize={collapsed ? 0 : sidebarWidth}
+              defaultSize={visibleSidebarWidth}
               minSize={0}
-              maxSize={360}
+              maxSize={SIDEBAR_MAX}
             >
-              <Sidebar activeWorkerCount={activeWorkers.length} directDelivery={currentDelivery} />
+              <Sidebar activeWorkerCount={activeWorkers.length} directDelivery={currentDelivery}
+                navigation={navigation} />
             </ResizablePanel>
             <ResizablePanel id="main" minSize={0}>
               <main className="col-mid">
-                <button
+                {!navigation.workspaceRail ? <button
                   id="sidebar-expand"
                   className={
                     "sidebar-toggle sidebar-expand" +
@@ -150,9 +159,9 @@ export default function App() {
                       : t("ui.app.expandSidebar")
                   }
                   title={workingLabel || t("ui.app.expandSidebar")}
-                  aria-expanded={!collapsed}
+                  aria-expanded={!showCollapsedSidebar}
                   data-working-count={working.count > 0 ? working.count : undefined}
-                  hidden={!collapsed}
+                  hidden={!showCollapsedSidebar}
                   onClick={expandSidebar}
                 >
                   {working.count > 0 ? (
@@ -163,33 +172,33 @@ export default function App() {
                     strokeWidth={1.5}
                     aria-hidden="true"
                   />
-                </button>
+                </button> : null}
 
-                <ChatHeader onOpenDrawer={() => setDrawerOpen(true)} activeWorkers={activeWorkers}
-                  executionWorking={executionStatus === "working"} />
+                  <ChatHeader onOpenDrawer={() => setDrawerOpen(true)} activeWorkers={activeWorkers}
+                    executionWorking={executionStatus === "working"} planningDeliveryPhase={planningDeliveryPhase} />
 
-                <div className="session-notice">
-                  <span id="composer-hint" className="composer-hint">
-                    {hint}
-                  </span>
-                  <span
-                    id="history-projection-note"
-                    className="context-state"
-                    role={projectionText ? "status" : undefined}
-                    aria-live={projectionText ? "polite" : undefined}
-                    hidden={!projectionText}
-                  >
-                    {projectionText}
-                  </span>
-                </div>
+                  <div className="session-notice">
+                    <span id="composer-hint" className="composer-hint">
+                      {hint}
+                    </span>
+                    <span
+                      id="history-projection-note"
+                      className="context-state"
+                      role={projectionText ? "status" : undefined}
+                      aria-live={projectionText ? "polite" : undefined}
+                      hidden={!projectionText}
+                    >
+                      {projectionText}
+                    </span>
+                  </div>
 
-                <ChatStream delivery={delivery} deliveryStale={stale} enteringReceiptId={enteringReceiptId} />
-                <Composer onDeliveryAccepted={recordReceipt}
-                  awaitingClarification={currentDelivery?.runtime === runtime && currentDelivery.change?.status === "clarifying"} />
+                  <ChatStream delivery={delivery} deliveryStale={stale} enteringReceiptId={enteringReceiptId} />
+                  <Composer onDeliveryAccepted={recordReceipt}
+                    awaitingClarification={currentDelivery?.runtime === runtime && currentDelivery.change?.status === "clarifying"} />
               </main>
             </ResizablePanel>
           </ResizablePanelGroup>
-          <Drawer />
+          <Drawer workspaceDelivery={workspaceDelivery} workspaceStale={stale && (!delivery || delivery.runtime === runtime)} />
         </div>
         <ConfirmCard />
         <DecisionDialog />

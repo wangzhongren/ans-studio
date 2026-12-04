@@ -1,12 +1,22 @@
+import { isAbsolute } from 'node:path';
 import { normalizeAcId } from '../../common/编排/evidence-check.ts';
-import type { DirectChangeReview, DirectDelivery, DirectFileSnapshot, DirectJob, DirectPlanDiagnostic, DirectPlanDraftFailure,
-  DirectVerification } from '../../model/direct-delivery.ts';
+import type { DirectCandidateEvidence, DirectChangeReview, DirectDelivery, DirectFileSnapshot, DirectJob, DirectPlanDiagnostic, DirectPlanDraftFailure,
+  DirectSelfTest, DirectSelfTestProfile, DirectVerification } from '../../model/direct-delivery.ts';
 import { DEFAULT_EVIDENCE_COLLECTOR, type DurableExecutionContract, type DurableExecutionContractAcceptance } from '../../model/durable-workflow.ts';
 import { executionContractPathIssue, isExecutionContractId, isReservedExecutionContractWorkerId, parseExecutionContract,
   type ExecutionContractPathUse, type ExecutionContractValidationContext } from '../durable-workflow/execution-contract.ts';
 import { receiptDigest, sourceWorkerJob } from './job-state.ts';
 
 export class DirectReportError extends Error {}
+
+export class DirectVerificationReportError extends DirectReportError {
+  readonly rows: DirectVerification['rows'];
+
+  constructor(issues: readonly string[], rows: DirectVerification['rows']) {
+    super(issues.join('\n'));
+    this.rows = rows;
+  }
+}
 
 export class DirectPlanError extends DirectReportError {
   readonly issues: readonly DirectPlanDiagnostic[];
@@ -36,7 +46,8 @@ const isObject = (value: unknown): value is Record<string, unknown> => !!value &
 const shown = (value: unknown) => typeof value === 'string' ? JSON.stringify(value.slice(0, 100)) : value === undefined ? '缺失' : JSON.stringify(value).slice(0, 100);
 
 /** Collect independent shape errors before handing permissions and graph relations to the canonical validator. */
-function diagnosePlan(raw: Record<string, unknown>, context: ExecutionContractValidationContext, shellAvailable: boolean): readonly DirectPlanDiagnostic[] {
+function diagnosePlan(raw: Record<string, unknown>, context: ExecutionContractValidationContext, shellAvailable: boolean,
+  selfTestProfile?: DirectSelfTestProfile): readonly DirectPlanDiagnostic[] {
   const issues: DirectPlanDiagnostic[] = [];
   const add = (field: string, message: string) => { if (issues.length < maxPlanIssues) issues.push({ field, message }); };
   const rows = (value: unknown, field: string, min: number, max: number): unknown[] => {
@@ -140,11 +151,11 @@ function diagnosePlan(raw: Record<string, unknown>, context: ExecutionContractVa
     hasIndependentReview ||= verification;
     if (row.capability !== 'module-inspection' && !(shellAvailable && row.capability === 'module-shell'))
       add(`${field}.capability`, `收到 ${shown(row.capability)}。当前可用 ${shellAvailable ? 'module-inspection 或 module-shell' : 'module-inspection'}。`);
-    const syntax = row.capability === 'module-shell';
-    if (syntax && verification) add(`${field}.scope`, 'module-shell 须绑定 Worker 自测，使用 self-test。验收会复核这条凭据。');
-    if (row.capability === 'module-inspection' || syntax) {
-      const source = syntax ? 'task-command' : 'candidate-file';
-      const evidence = syntax ? 'command-receipt' : 'file';
+    const commandTest = row.capability === 'module-shell';
+    if (commandTest && verification) add(`${field}.scope`, 'module-shell 须绑定 Worker 自测，使用 self-test。验收会复核这条凭据。');
+    if (row.capability === 'module-inspection' || commandTest) {
+      const source = commandTest ? 'task-command' : 'candidate-file';
+      const evidence = commandTest ? 'command-receipt' : 'file';
       if (row.source !== source) add(`${field}.source`, `收到 ${shown(row.source)}。该能力的来源须为 ${source}。`);
       if (!Array.isArray(row.evidence) || row.evidence.length !== 1 || row.evidence[0] !== evidence)
         add(`${field}.evidence`, `收到 ${shown(row.evidence)}。该能力须填写 [${JSON.stringify(evidence)}]。`);
@@ -152,10 +163,12 @@ function diagnosePlan(raw: Record<string, unknown>, context: ExecutionContractVa
     if (selfTest || Object.hasOwn(row, 'workItemId')) {
       if (typeof row.workItemId !== 'string' || !workItems.has(row.workItemId))
         add(`${field}.workItemId`, `收到 ${shown(row.workItemId)}。须引用已声明的工作项 ID。`);
-      else if (syntax) {
+      else if (commandTest) {
         const work = workItems.get(row.workItemId)!;
-        if (!Array.isArray(work.paths) || !work.paths.some(path => typeof path === 'string' && (path.endsWith('/') || /\.(?:js|mjs|cjs)$/i.test(path))))
-          add(`${field}.workItemId`, '用于语法检查的工作项至少需要一个 JavaScript 文件或目录。');
+        const fileExtension = selfTestProfile ? /\.(?:js|mjs|cjs|py)$/i : /\.(?:js|mjs|cjs)$/i;
+        if (!Array.isArray(work.paths) || !work.paths.some(path => typeof path === 'string' && (path.endsWith('/') || fileExtension.test(path))))
+          add(`${field}.workItemId`, selfTestProfile ? '工单须有可由原属主编写测试的 JavaScript、Python 文件或目录。'
+            : '用于语法检查的工作项至少需要一个 JavaScript 文件或目录。');
       }
     }
     if (selfTest && Object.hasOwn(row, 'paths')) add(`${field}.paths`, '自测沿用工作项路径，删除此字段。');
@@ -165,12 +178,13 @@ function diagnosePlan(raw: Record<string, unknown>, context: ExecutionContractVa
   return issues;
 }
 
-export function readPlan(text: string, pathAllowed: ExecutionContractValidationContext['pathAllowed'], shellAvailable: boolean) {
+export function readPlan(text: string, pathAllowed: ExecutionContractValidationContext['pathAllowed'], shellAvailable: boolean,
+  selfTestProfile?: DirectSelfTestProfile) {
   let raw: Record<string, unknown>;
   try { raw = reportObject(text); }
   catch (error) { if (error instanceof DirectReportError) throw new DirectPlanError([{ field: '$', message: error.message }]); throw error; }
   const context = { pathAllowed, capabilities: supportedCapabilities(shellAvailable) };
-  const issues = diagnosePlan(raw, context, shellAvailable);
+  const issues = diagnosePlan(raw, context, shellAvailable, selfTestProfile);
   if (issues.length) throw new DirectPlanError(issues);
   const acceptance = (raw.acceptance as Record<string, unknown>[]).map(({ scope, ...fields }) => ({
     ...fields, stage: scope === 'self-test' ? 'A11' : 'A12b',
@@ -181,7 +195,8 @@ export function readPlan(text: string, pathAllowed: ExecutionContractValidationC
   return { contract: parsed.contract, digest: parsed.sha256 };
 }
 
-export function readChangeReview(text: string, pathAllowed: ExecutionContractValidationContext['pathAllowed'], shellAvailable: boolean): DirectChangeReview {
+export function readChangeReview(text: string, pathAllowed: ExecutionContractValidationContext['pathAllowed'], shellAvailable: boolean,
+  selfTestProfile?: DirectSelfTestProfile): DirectChangeReview {
   const raw = reportObject(text);
   const shortText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0 && value.length <= 6000;
   if ((raw.kind === 'answer' || raw.kind === 'clarify') && shortText(raw.text)
@@ -189,7 +204,7 @@ export function readChangeReview(text: string, pathAllowed: ExecutionContractVal
   if (raw.kind === 'change' && shortText(raw.summary) && isObject(raw.contract) && Array.isArray(raw.affectedItemIds)
     && raw.affectedItemIds.length <= 128 && raw.affectedItemIds.every(isExecutionContractId)
     && Object.keys(raw).every(key => ['kind', 'summary', 'contract', 'affectedItemIds'].includes(key))) {
-    const draft = readPlan(JSON.stringify(raw.contract), pathAllowed, shellAvailable);
+    const draft = readPlan(JSON.stringify(raw.contract), pathAllowed, shellAvailable, selfTestProfile);
     return { kind: 'change', summary: raw.summary.trim(), draft, affectedItemIds: [...new Set(raw.affectedItemIds)] };
   }
   throw new DirectPlanError([{ field: 'kind', message: '请返回 answer/clarify + text，或 change + summary、contract 与 affectedItemIds。' }]);
@@ -246,9 +261,20 @@ export function workerReport(text: string): string {
 }
 
 type Evidence = { id: string; detail: string };
-export type DirectCriterionProof = { criterionId: string; proofs: Evidence[]; missing: string[]; retestPaths: string[] };
-type CandidateEntry = DirectFileSnapshot['files'][number];
+export type DirectCriterionProof = {
+  criterionId: string;
+  proofs: Evidence[];
+  missing: string[];
+  retestPaths: string[];
+  paths?: string[];
+  fingerprint?: string;
+};
 const covers = (root: string, file: string) => root === file || root.endsWith('/') && file.startsWith(root);
+const textOmissionDetails: Record<NonNullable<DirectCandidateEvidence['textOmission']>, string> = {
+  'file-limit': '超过单文件验收正文读取上限',
+  'request-limit': '本轮验收正文读取预算已用完',
+  'not-utf8': '无法提供 UTF-8 正文',
+};
 
 function pathsFor(row: DurableExecutionContractAcceptance, jobList: readonly DirectJob[]): string[] {
   if (row.paths?.length) return [...row.paths];
@@ -257,15 +283,105 @@ function pathsFor(row: DurableExecutionContractAcceptance, jobList: readonly Dir
   return [...new Set(files)];
 }
 
-export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnapshot, checked: readonly CandidateEntry[]): DirectCriterionProof[] {
+function criterionDependencyPaths(value: DirectDelivery, row: DurableExecutionContractAcceptance, paths: readonly string[]): string[] {
+  const items = value.contract?.value.workItems ?? [];
+  const byId = new Map(items.map(item => [item.id, item]));
+  const sources = items.filter(item => item.id === row.workItemId
+    || item.paths.some(scope => paths.some(path => covers(scope, path) || covers(path, scope))));
+  const dependencies = new Set<string>();
+  const pending = sources.flatMap(item => [...item.dependsOn]);
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (dependencies.has(id)) continue;
+    dependencies.add(id);
+    pending.push(...(byId.get(id)?.dependsOn ?? []));
+  }
+  return [...dependencies].flatMap(id => byId.get(id)?.paths ?? []);
+}
+
+function workerTestInvocation(test: DirectSelfTest): string | undefined {
+  if (test.profile !== 'worker-test/v1') return;
+  const { argv, inputPath } = test;
+  if (argv.length === 3 && argv[0] === 'node' && argv[1] === '--test' && argv[2] === inputPath && /\.(?:js|mjs|cjs)$/i.test(inputPath))
+    return 'Node 行为测试';
+  if (argv.length === 2 && argv[0] === 'python' && argv[1] === inputPath && /\.py$/i.test(inputPath)) return 'Python 行为测试';
+}
+
+function workerTestInputsMatch(test: DirectSelfTest, original: ReadonlyMap<string, string>, requiredFiles: readonly string[]): boolean {
+  if (!test.inputs?.length || test.inputs.length > 6000) return false;
+  const observed = new Map(test.inputs.map(({ path, sha256 }) => [path, sha256]));
+  return observed.size === test.inputs.length && observed.get(test.inputPath) === test.inputSha256
+    && test.inputs.every(({ path, sha256 }) => /^[a-f0-9]{64}$/.test(sha256) && original.get(path) === sha256)
+    && requiredFiles.every(file => observed.has(file));
+}
+
+function actualWorkerTestPassed(test: DirectSelfTest): boolean {
+  const transport = test.process?.transport;
+  const argv = test.argv[0] === 'python' ? ['-B', '-S', test.inputPath] : ['--test', test.inputPath];
+  return !!test.reviewedBy?.trim() && test.process?.started === true && !!transport && isAbsolute(transport.executable)
+    && transport.argv.length === argv.length && argv.every((part, index) => transport.argv[index] === part)
+    && test.outcome.exitCode === 0 && !test.outcome.error && !test.outcome.timedOut && !test.outcome.signal
+    && test.writeAuditPassed && test.strictAudit?.status === 'passed' && /^[a-f0-9]{64}$/.test(test.strictAudit.digest);
+}
+
+function collectWorkerTestProof(check: DirectCriterionProof, candidate: DirectFileSnapshot, jobs: readonly DirectJob[],
+  observed: ReadonlyMap<string, DirectCandidateEvidence>, original: ReadonlyMap<string, string>,
+  ownerPaths: readonly string[], requiredFiles: readonly string[]): void {
+  for (const job of jobs) {
+    const binding = job.workerReceipt!.binding;
+    for (const test of job.tests ?? []) {
+      const runner = workerTestInvocation(test);
+      const file = test.inputPath;
+      if (!runner || !original.has(file) || !ownerPaths.some(scope => covers(scope, file))
+        || test.roleId !== job.role || test.cwd !== binding.workspaceRoot || !test.turnId || !test.toolCallId
+        || !binding.paths.some(scope => covers(scope, file)) && !job.testPaths?.includes(file)) continue;
+      const script = observed.get(file);
+      const authored = jobs.some(owner => owner.workerReceipt!.changes.some(change => change.path === file && change.after === test.inputSha256));
+      if (!script || script.text === undefined && script.textOmission || !authored || !actualWorkerTestPassed(test)
+        || !workerTestInputsMatch(test, original, requiredFiles)) {
+        if (!check.retestPaths.includes(file)) check.retestPaths.push(file);
+        continue;
+      }
+      const id = receiptDigest([candidate.id, check.criterionId, job.id, test.turnId, test.toolCallId]);
+      if (!check.proofs.some(row => row.id === id)) check.proofs.push({ id,
+        detail: `${runner} · ${file} · 实际退出 0 · SHA-256 ${test.inputSha256}` });
+    }
+  }
+  if (!check.proofs.length) check.missing.push('缺少原属主测试脚本在当前候选上的有效执行凭据。');
+}
+
+export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnapshot, checked: readonly DirectCandidateEvidence[]): DirectCriterionProof[] {
   const original = new Map(candidate.files.map(file => [file.path, file.sha256]));
   const observed = new Map(checked.filter(file => original.get(file.path) === file.sha256).map(file => [file.path, file]));
   const jobs = value.jobs.filter(job => sourceWorkerJob(value, job));
   return (value.contract?.value.acceptance ?? []).map(row => {
-    const check: DirectCriterionProof = { criterionId: row.id, proofs: [], missing: [], retestPaths: [] };
-    const paths = pathsFor(row, jobs);
+    const item = value.contract?.value.workItems.find(item => item.id === row.workItemId);
+    const workerTest = value.selfTestProfile === 'worker-test/v1' && row.capability === 'module-shell';
+    const declaredPaths = workerTest ? [...(item?.paths ?? [])] : pathsFor(row, jobs);
+    const paths = [...new Set(declaredPaths.flatMap(scope => {
+      if (!scope.endsWith('/')) return [scope];
+      const matches = candidate.files.filter(file => covers(scope, file.path)).map(file => file.path);
+      return matches.length ? matches : [scope];
+    }))];
+    const check: DirectCriterionProof = { criterionId: row.id, proofs: [], missing: [], retestPaths: [], paths };
+    const scope = [...declaredPaths, ...criterionDependencyPaths(value, row, declaredPaths)];
+    const relevantFiles = candidate.files.filter(file => !scope.length || scope.some(path => covers(path, file.path)))
+      .map(file => [file.path, file.sha256]).sort(([a], [b]) => a!.localeCompare(b!));
+    const finish = () => {
+      // Proof IDs change with the candidate and command execution. Equivalent evidence should not count as progress.
+      check.fingerprint = receiptDigest([value.contract?.digest, row.id, relevantFiles,
+        check.proofs.map(proof => proof.detail).sort(), [...check.missing].sort(), [...check.retestPaths].sort(),
+        ...(workerTest ? [value.selfTestProfile] : [])]);
+      return check;
+    };
+    if (workerTest) {
+      const requiredFiles = relevantFiles.map(([file]) => file!);
+      check.paths = requiredFiles;
+      collectWorkerTestProof(check, candidate, jobs.filter(job => job.itemId === item?.id && job.role === item?.roleId),
+        observed, original, declaredPaths, requiredFiles);
+      return finish();
+    }
     if (row.capability === 'module-shell') {
-      const item = value.contract?.value.workItems.find(item => item.id === row.workItemId);
       const testedPaths = paths.filter(file => /\.(?:js|mjs|cjs)$/i.test(file) && item?.paths.some(root => covers(root, file))
         && original.has(file));
       if (!testedPaths.length) check.missing.push('候选中没有该工单产出的 JavaScript 文件。');
@@ -274,6 +390,7 @@ export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnap
         const receipt = input && jobs.filter(job => job.itemId === row.workItemId && job.role === item?.roleId
           && job.workerReceipt?.binding.paths.some(path => covers(path, file)))
           .flatMap(job => job.tests ?? []).find(test => test.inputPath === file && test.inputSha256 === input.sha256
+            && test.profile === undefined
             && test.argv.length === 3 && test.argv[0] === 'node' && test.argv[1] === '--check' && test.argv[2] === file
             && test.outcome.exitCode === 0 && !test.outcome.error && !test.outcome.timedOut && test.writeAuditPassed && test.process?.started);
         if (!receipt) {
@@ -281,50 +398,131 @@ export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnap
           if (input) check.retestPaths.push(file);
           continue;
         }
-        check.proofs.push({ id: receiptDigest([candidate.id, file, receipt.inputSha256, receipt.turnId, receipt.toolCallId]),
+        check.proofs.push({ id: receiptDigest([candidate.id, row.id, file, receipt.inputSha256, receipt.turnId, receipt.toolCallId]),
           detail: `${file} · node --check 退出 0 · SHA-256 ${receipt.inputSha256}` });
       }
-      return check;
+      return finish();
     }
     if (!paths.length) check.missing.push('候选中没有可核对的工作项文件。');
     for (const file of paths) {
       const observedFile = observed.get(file);
       if (!observedFile) { check.missing.push(`${file} 缺当前候选文件。`); continue; }
-      check.proofs.push({ id: receiptDigest([candidate.id, file, observedFile.sha256]),
+      if (observedFile.textOmission && observedFile.text === undefined) {
+        check.missing.push(`${file} ${textOmissionDetails[observedFile.textOmission]}，${observedFile.textExcerpts?.length
+          ? '已附候选片段，尚缺完整正文' : '当前仅有文件摘要'}。`);
+      }
+      check.proofs.push({ id: receiptDigest([candidate.id, row.id, file, observedFile.sha256]),
         detail: `${file} · SHA-256 ${observedFile.sha256}` });
     }
-    return check;
+    return finish();
   });
 }
 
-export function verificationReport(text: string, candidate: string, checks: readonly DirectCriterionProof[]): DirectVerification {
-  const report = reportObject(text);
-  if (report.candidate !== candidate || typeof report.summary !== 'string' || !report.summary.trim() || report.summary.length > 6000
-    || !Array.isArray(report.rows) || report.rows.length !== checks.length)
-    throw new DirectReportError('验收报告须绑定实际 candidate，并逐项填写 rows 与 summary。');
-  const expected = new Map(checks.map(check => [check.criterionId, check]));
-  const rows: DirectVerification['rows'] = [];
-  for (const raw of report.rows as unknown[]) {
-    if (!raw || typeof raw !== 'object') throw new DirectReportError('验收报告各项须为对象。');
-    const row = raw as Record<string, unknown>;
-    const check = typeof row.id === 'string' ? expected.get(row.id) : undefined;
-    if (!check || typeof row.id !== 'string' || typeof row.status !== 'string' || !['pass', 'defect', 'missing'].includes(row.status)
-      || typeof row.detail !== 'string' || !row.detail.trim()
-      || row.detail.length > 4000 || !Array.isArray(row.evidence) || row.evidence.length > 6000) {
-      throw new DirectReportError('验收报告各项须有准确编号、结论、说明和 evidence 数组。');
-    }
-    expected.delete(row.id);
-    const admissible = new Set(check.proofs.map(proof => proof.id));
-    const claimed = new Set(row.evidence as unknown[]);
-    if ([...claimed].some(id => typeof id !== 'string' || !admissible.has(id)))
-      throw new DirectReportError(`${row.id} · 所引用的 evidence 不属于这一候选和验收项。`);
-    const unjustified = row.status === 'pass' && (check.missing.length > 0 || !admissible.size);
-    if (row.status === 'pass' && !unjustified && [...admissible].some(id => !claimed.has(id)))
-      throw new DirectReportError(`${row.id} · 通过须引用该项的全部实际证据。`);
-    rows.push({ id: row.id, status: unjustified ? 'missing' : row.status as DirectVerification['rows'][number]['status'], evidence: [...claimed] as string[],
-      detail: unjustified ? [...check.missing, row.detail].join('\n') : row.detail,
-      ...((unjustified || row.status === 'missing') && check.retestPaths.length ? { retestPaths: check.retestPaths } : {}),
-    });
+type VerificationRow = DirectVerification['rows'][number];
+
+export function criterionFingerprints(checks: readonly DirectCriterionProof[]): Record<string, string> {
+  return Object.fromEntries(checks.flatMap(check => check.fingerprint ? [[check.criterionId, check.fingerprint]] : []));
+}
+
+export function reusableVerificationRows(value: DirectDelivery, checks: readonly DirectCriterionProof[]): VerificationRow[] {
+  const saved = value.verificationEvidence;
+  if (!saved || saved.contractDigest !== value.contract?.digest) return [];
+  const byId = new Map(saved.rows.map(row => [row.id, row]));
+  return checks.flatMap(check => {
+    const row = byId.get(check.criterionId);
+    if (!row || row.status !== 'pass' || !check.fingerprint || saved.fingerprints[check.criterionId] !== check.fingerprint
+      || check.missing.length || !check.proofs.length) return [];
+    return [{ id: row.id, status: row.status, detail: row.detail, evidence: check.proofs.map(proof => proof.id) }];
+  });
+}
+
+function verificationRow(row: Record<string, unknown>, check: DirectCriterionProof, detailLimit = 4000): VerificationRow | string {
+  const { status, detail, evidence, repairPaths } = row;
+  if (status !== 'pass' && status !== 'defect' && status !== 'missing') return 'status 只允许 pass、defect 或 missing。';
+  if (typeof detail !== 'string' || !detail.trim() || detail.length > detailLimit) return 'detail 必须是 1–4000 字的核对说明。';
+  let identifiedPaths: string[] | undefined;
+  if (repairPaths !== undefined) {
+    if (!Array.isArray(repairPaths) || repairPaths.length > (check.paths?.length ?? 0)
+      || repairPaths.length > 0 && (status !== 'defect' || repairPaths.some(path => typeof path !== 'string'
+        || path.endsWith('/') || !check.paths?.includes(path)))) return 'repairPaths 只可在存在缺陷时填入此验收项对应的候选文件路径。';
+    if (repairPaths.length) identifiedPaths = [...new Set(repairPaths as string[])];
   }
-  return { candidate, summary: report.summary.trim(), rows };
+  const admissible = new Set(check.proofs.map(proof => proof.id));
+  let claimed = [...admissible];
+  if (evidence !== undefined) {
+    if (!Array.isArray(evidence) || evidence.length > 6000) return '如填写 evidence，须为有效的证据 ID 数组。';
+    const wrong = evidence.filter(id => typeof id !== 'string' || !admissible.has(id));
+    if (wrong.length) {
+      const ids = wrong.filter(id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)).slice(0, 3).map(id => `${id.slice(0, 12)}…`);
+      return `所引用的 evidence 不属于这一候选和验收项${ids.length ? `（${ids.join('、')}）` : ''}。请省略 evidence，由应用绑定。`;
+    }
+    claimed = [...new Set(evidence as string[])];
+  }
+  const unjustified = status === 'pass' && (check.missing.length > 0 || !admissible.size);
+  if (status === 'pass' && !unjustified && claimed.length !== admissible.size)
+    return '通过须引用该项的全部实际证据。可省略 evidence，由应用绑定。';
+  return { id: check.criterionId, status: unjustified ? 'missing' : status, evidence: claimed,
+    detail: unjustified ? [...check.missing, detail].join('\n') : detail,
+    ...(identifiedPaths ? { repairPaths: identifiedPaths } : {}),
+    ...((unjustified || status === 'missing') && check.retestPaths.length ? { retestPaths: check.retestPaths } : {}),
+  };
+}
+
+export function verificationReport(text: string, candidate: string, checks: readonly DirectCriterionProof[],
+  retained: readonly VerificationRow[] = []): DirectVerification {
+  const expected = new Map(checks.map(check => [check.criterionId, check]));
+  const accepted = new Map<string, VerificationRow>();
+  for (const row of retained) {
+    const check = expected.get(row.id);
+    if (!check) continue;
+    const detailLimit = 4000 + (row.status === 'missing' ? check.missing.join('\n').length + 1 : 0);
+    const validated = verificationRow(row, check, detailLimit);
+    if (typeof validated !== 'string') accepted.set(row.id, validated);
+  }
+  const inContractOrder = () => checks.flatMap(({ criterionId }) => {
+    const row = accepted.get(criterionId);
+    return row ? [row] : [];
+  });
+  let report: Record<string, unknown>;
+  try { report = reportObject(text); }
+  catch (error) {
+    if (!(error instanceof DirectReportError)) throw error;
+    throw new DirectVerificationReportError([error.message], inContractOrder());
+  }
+  if (report.candidate !== candidate)
+    throw new DirectVerificationReportError([`candidate 须绑定当前冻结候选 ${candidate}。`], inContractOrder());
+  if (!Array.isArray(report.rows))
+    throw new DirectVerificationReportError(['rows 须为待回交验收条目的数组。'], inContractOrder());
+
+  const issues: string[] = [];
+  const settled = new Set(accepted.keys());
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const [index, raw] of (report.rows as unknown[]).entries()) {
+    const id = isObject(raw) && typeof raw.id === 'string' ? raw.id : '';
+    const check = expected.get(id);
+    if (!isObject(raw) || !check) {
+      const label = /^AC-[0-9]{1,12}$/.test(id) ? `（${id}）` : '';
+      issues.push(`rows[${index}]${label} · 须填写本次契约中的验收编号。`);
+      continue;
+    }
+    if (settled.has(id)) continue;
+    if (seen.has(id)) {
+      accepted.delete(id);
+      if (!duplicates.has(id)) issues.push(`${id} · 同一条目只能填写一次。`);
+      duplicates.add(id);
+      continue;
+    }
+    seen.add(id);
+    const validated = verificationRow(raw, check);
+    if (typeof validated === 'string') issues.push(`${id} · ${validated}`);
+    else accepted.set(id, validated);
+  }
+  const missing = checks.filter(({ criterionId }) => !accepted.has(criterionId) && !seen.has(criterionId));
+  if (missing.length) issues.push(`尚未填写 ${missing.map(({ criterionId }) => criterionId).join('、')}。`);
+  const summary = typeof report.summary === 'string' ? report.summary.trim() : '';
+  if (!summary || summary.length > 6000) issues.push('summary 必须是 1–6000 字的验收结论。');
+  const rows = inContractOrder();
+  if (issues.length) throw new DirectVerificationReportError(issues, rows);
+  return { candidate, summary, rows };
 }

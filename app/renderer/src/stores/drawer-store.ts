@@ -31,7 +31,8 @@ function currentLocale(): Locale {
   return useLocaleStore.getState().locale;
 }
 
-export type DrawerTab = "card" | "work" | "pi" | "document" | "decisions" | "tasks" | "trunk-version" | null;
+export type DrawerTab = "card" | "work" | "pi" | "document" | "decisions" | "tasks" | "trunk-version"
+  | "delivery-execution" | "delivery-verification" | null;
 
 export interface ReadingState {
   sections: Record<string, boolean>;
@@ -193,6 +194,8 @@ export function fallbackTabId(tab: DrawerTab): string {
   if (tab === "pi") return "tab-pi";
   if (tab === "work") return "tab-work";
   if (tab === "trunk-version") return "version-change";
+  if (tab === "delivery-execution") return "planning-execution";
+  if (tab === "delivery-verification") return "planning-verification";
   return "tab-card";
 }
 

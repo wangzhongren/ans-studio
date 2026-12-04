@@ -2,7 +2,13 @@ import type { DurableExecutionContract, DurableResult } from './durable-workflow
 import type { ImplementationSelfTestObservation, PromptImage, RuntimeKind } from './runtime.ts';
 
 export type DirectInput = { id: string; text: string; images?: readonly PromptImage[] };
-export type DirectSelfTest = ImplementationSelfTestObservation & { inputPath: string; inputSha256: string };
+export type DirectSelfTestProfile = 'worker-test/v1';
+export type DirectSelfTest = ImplementationSelfTestObservation & {
+  inputPath: string;
+  inputSha256: string;
+  profile?: DirectSelfTestProfile;
+  inputs?: readonly { path: string; sha256: string }[];
+};
 export type DirectPlanDiagnostic = { field: string; message: string };
 export type DirectPlanDraftFailure = { attempt: number; sha256: string; text?: string; issues: readonly DirectPlanDiagnostic[] };
 export type DirectJob = {
@@ -19,6 +25,7 @@ export type DirectJob = {
   corrections?: number;
   failedPlans?: DirectPlanDraftFailure[];
   recoveredPlan?: boolean;
+  verificationDraft?: { basis: string; rows: DirectVerification['rows'] };
   contractDigest?: string;
   detail?: string;
   itemId?: string;
@@ -40,6 +47,11 @@ export type DirectJob = {
 export const DIRECT_EXECUTION_JOB_KINDS: readonly DirectJob['kind'][] = ['baseline', 'assignment', 'integration', 'delivery'];
 
 export type DirectFileSnapshot = { id: string; operationId: string; files: readonly { path: string; sha256: string; size: number }[] };
+export type DirectCandidateEvidence = DirectFileSnapshot['files'][number] & {
+  text?: string;
+  textOmission?: 'file-limit' | 'request-limit' | 'not-utf8';
+  textExcerpts?: readonly { fromByte: number; toByte: number; text: string }[];
+};
 export type DirectFileBinding = { projectRoot: string; deliveryId: string; operationId: string; taskId: string;
   workspaceRoot: string; baseId: string; paths: readonly string[] };
 export type DirectFileChange = { path: string; before: string | null; after: string | null };
@@ -49,7 +61,18 @@ export type DirectFileDeliverySnapshot = { baselineId: string; candidateId: stri
 export type DirectVerification = {
   candidate: string;
   summary: string;
-  rows: { id: string; status: 'pass' | 'defect' | 'missing'; detail: string; evidence?: string[]; retestPaths?: string[] }[];
+  rows: { id: string; status: 'pass' | 'defect' | 'missing'; detail: string; evidence?: string[]; retestPaths?: string[]; repairPaths?: string[] }[];
+};
+
+export type DirectRepairTarget = { itemId: string; mode: 'write' | 'syntax' | 'self-test' | 'test-write'; paths: string[]; criteria: { id: string; detail: string }[] };
+export type DirectRepairPlan = {
+  contractDigest: string;
+  revisionId?: string;
+  decisionId: string;
+  waves: DirectRepairTarget[][];
+  waveIndex: number;
+  active?: { assignmentId: string; workerIds: string[]; integrationId?: string };
+  detail?: string;
 };
 
 type DirectVerificationView = Pick<DirectVerification, 'candidate' | 'summary'> & {
@@ -114,6 +137,7 @@ export type DirectDelivery = {
   projectRoot: string;
   identity: string;
   runtime: RuntimeKind;
+  selfTestProfile?: DirectSelfTestProfile;
   inputs: DirectInput[];
   changeInputs?: DirectInput[];
   changeMessages?: DirectChangeMessage[];
@@ -134,10 +158,26 @@ export type DirectDelivery = {
   superseded?: { contract: NonNullable<DirectDelivery['contract']>; verification?: DirectVerification; candidateId?: string;
     publication?: DirectDelivery['publication']; acceptedMissing?: DirectDelivery['acceptedMissing'] }[];
   verification?: DirectVerification;
+  verificationEvidence?: { contractDigest: string; fingerprints: Record<string, string>; rows: DirectVerification['rows'] };
+  repairPlan?: DirectRepairPlan;
+  repairAttempts?: { revisionId?: string; contractDigest: string; criterionId: string; fingerprint: string; mode: 'repair' | 'investigate' }[];
   publication?: { snapshot: DirectFileDeliverySnapshot; reportDigest: string; digest: string; decisionId?: string };
   acceptedMissing?: { candidate: string; approvalId: string; ids: string[] };
   receipt?: { digest: string; summary: string; files: readonly string[] };
   closed?: 'canceled' | 'delivered';
+};
+
+export type DirectDeliveryPlanning = {
+  jobId?: string;
+  status: 'queued' | 'drafting' | 'correcting' | 'awaiting-approval' | 'complete' | 'attention';
+  correctionCount: number;
+  issue?: { kind: 'format' | 'interrupted' | 'failed'; fields?: readonly string[] };
+  contract?: {
+    digest: string;
+    objectives: readonly string[];
+    workItems: readonly { id: string; roleId: string; dependsOn: readonly string[] }[];
+    acceptance: readonly { id: string; behavior: string }[];
+  };
 };
 
 export type DirectDeliveryView = {
@@ -154,6 +194,7 @@ export type DirectDeliveryView = {
   })[];
   activeWorkers: readonly Pick<DirectJob, 'id' | 'role'>[];
   rolesActivity?: { planning: boolean; execution: boolean; verification: boolean };
+  planning?: DirectDeliveryPlanning;
   activity?: readonly DirectDeliveryActivity[];
   verification?: DirectVerificationView;
   approval?: DirectApproval;

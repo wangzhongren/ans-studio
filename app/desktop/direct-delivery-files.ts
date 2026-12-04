@@ -1,6 +1,6 @@
 import { mainT } from "./i18n.ts";
 import path from "node:path";
-import type { DirectFileBinding, DirectFileChange, DirectFileDeliverySnapshot, DirectFileSnapshot, DirectFileWorkerReceipt } from "../../src/model/direct-delivery.ts";
+import type { DirectCandidateEvidence, DirectFileBinding, DirectFileChange, DirectFileDeliverySnapshot, DirectFileSnapshot, DirectFileWorkerReceipt } from "../../src/model/direct-delivery.ts";
 import type { DurableResult } from "../../src/model/durable-workflow.ts";
 import type { ExecutionContractPathUse } from "../../src/service/durable-workflow/execution-contract.ts";
 import {
@@ -88,6 +88,22 @@ async function readBlob(ctx: Context, file: FileEntry): Promise<Buffer> {
   requireFileCondition(blob && blob.hash === file.sha256 && blob.bytes.length === file.size,
     "delivery-blob-drift", mainT("main.directDelivery.fileReadbackMismatch", { path: file.path }));
   return blob.bytes;
+}
+
+/** Return bounded UTF-8 head and tail slices, with exact byte locations in the already verified blob. */
+function candidateTextExcerpts(bytes: Buffer, budget: number): NonNullable<DirectCandidateEvidence['textExcerpts']> {
+  const span = Math.min(8 * 1024, Math.floor(budget / 2));
+  if (span < 512 || bytes.length <= 2 * span || bytes.includes(0)) return [];
+  const continuation = (offset: number) => (bytes[offset]! & 0xc0) === 0x80;
+  let headEnd = span;
+  let tailStart = bytes.length - span;
+  while (headEnd > 0 && continuation(headEnd)) headEnd -= 1;
+  while (tailStart < bytes.length && continuation(tailStart)) tailStart += 1;
+  try {
+    const decode = (fromByte: number, toByte: number) => ({ fromByte, toByte,
+      text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(fromByte, toByte)) });
+    return [decode(0, headEnd), decode(tailStart, bytes.length)];
+  } catch { return []; }
 }
 
 async function loadSnapshot(ctx: Context, snapshot: DirectFileSnapshot): Promise<DirectFileSnapshot> {
@@ -349,25 +365,55 @@ export function createDirectFilePort(workRoot: string, options: { windowsLocalAp
       });
     }),
 
-    readCandidate: (input: Project & { snapshot: DirectFileSnapshot; paths: readonly string[] }):
-      Promise<DurableResult<{ path: string; sha256: string; size: number; text?: string }[]>> => attempt(async () => {
+    readCandidate: (input: Project & { snapshot: DirectFileSnapshot; paths: readonly string[];
+      evidence?: 'verification'; prioritizePaths?: readonly string[] }): Promise<DurableResult<DirectCandidateEvidence[]>> => attempt(async () => {
       const ctx = await context(input);
       const snapshot = await loadSnapshot(ctx, input.snapshot);
       requireFileCondition(input.paths.length <= maxFiles && input.paths.every(file => portableFilePath(file) && !file.endsWith("/")),
         "delivery-candidate-selection-invalid", mainT("main.directDelivery.candidateEvidencePathInvalid"));
       const selected = new Set(input.paths);
-      let budget = 96 * 1024;
-      const result: { path: string; sha256: string; size: number; text?: string }[] = [];
-      for (const file of snapshot.files.filter(file => selected.has(file.path))) {
+      const priorities = input.prioritizePaths ?? [];
+      requireFileCondition(priorities.length <= maxFiles && priorities.every(file => selected.has(file)),
+        "delivery-candidate-selection-invalid", mainT("main.directDelivery.candidateEvidencePathInvalid"));
+      const files = snapshot.files.filter(file => selected.has(file.path));
+      const prioritized = new Set(priorities);
+      const ordered = [...files.filter(file => prioritized.has(file.path)), ...files.filter(file => !prioritized.has(file.path))];
+      const verifyText = input.evidence === 'verification';
+      const perFileBudget = (verifyText ? 64 : 24) * 1024;
+      let budget = (verifyText ? 256 : 96) * 1024;
+      const result = new Map<string, DirectCandidateEvidence>();
+      for (const file of ordered) {
         const bytes = await readBlob(ctx, file);
-        let text: string | undefined;
-        if (bytes.length <= Math.min(budget, 24 * 1024) && !bytes.includes(0)) {
-          try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { /* Binary evidence is measured by digest. */ }
+        let textOmission: DirectCandidateEvidence['textOmission'];
+        if (bytes.includes(0)) textOmission = 'not-utf8';
+        else if (bytes.length > perFileBudget) textOmission = 'file-limit';
+        else if (bytes.length > budget) textOmission = 'request-limit';
+        else {
+          try {
+            const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: verifyText }).decode(bytes);
+            budget -= bytes.length;
+            result.set(file.path, { ...file, text });
+            continue;
+          } catch { textOmission = 'not-utf8'; }
         }
-        if (text !== undefined) budget -= bytes.length;
-        result.push({ ...file, ...(text === undefined ? {} : { text }) });
+        result.set(file.path, { ...file, ...(verifyText ? { textOmission } : {}) });
       }
-      return result;
+      // Give full evidence precedence. Use the remaining budget for explicit partial excerpts only in verification.
+      if (verifyText) {
+        const excerptFiles = ordered.filter(file => {
+          const reason = result.get(file.path)?.textOmission;
+          return reason === 'file-limit' || reason === 'request-limit';
+        }).slice(0, 8);
+        for (const file of excerptFiles) {
+          if (budget < 1024) break;
+          const entry = result.get(file.path)!;
+          const textExcerpts = candidateTextExcerpts(await readBlob(ctx, file), budget);
+          if (!textExcerpts.length) continue;
+          budget -= textExcerpts.reduce((used, excerpt) => used + excerpt.toByte - excerpt.fromByte, 0);
+          result.set(file.path, { ...entry, textExcerpts });
+        }
+      }
+      return files.map(file => result.get(file.path)!);
     }),
 
     preview: (input: Preview): Promise<DurableResult<DirectFileDeliverySnapshot>> => attempt(async () => makePreview(await context(input), input)),

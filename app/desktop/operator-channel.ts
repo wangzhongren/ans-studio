@@ -283,6 +283,8 @@ export interface OperatorDecision {
 export interface DesktopOperatorMetadata {
   roleId: string;
   projectRoot: string;
+  /** Host-bound private direct-delivery workspace, used only to scope Shell review. */
+  directWorkerRoot?: string;
   runtime: RuntimeKind;
   signal: AbortSignal;
   /** 当前轮投递给该角色的文本（≤4KB，内存内）；仅用于判断，不展示、不入审计。 */

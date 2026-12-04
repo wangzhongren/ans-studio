@@ -6,11 +6,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
-import { DesktopDirectDelivery, type DirectDeliveryProjectPorts } from '../../app/desktop/direct-delivery.ts';
+import { DesktopDirectDelivery, type DirectDeliveryProjectPorts, type DirectDeliveryStart } from '../../app/desktop/direct-delivery.ts';
 import { createDirectFilePort } from '../../app/desktop/direct-delivery-files.ts';
+import { repairChoices } from '../../app/desktop/direct-delivery-repair.ts';
 import { DirectRoleRunError, type DirectRoleInput } from '../../app/desktop/direct-delivery-roles.ts';
 import type { DirectDelivery, DirectDeliveryResult, DirectDeliveryView } from '../../src/model/direct-delivery.ts';
-import { deliveryView, deriveExecutionContract, readPlan, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { deliveryView, deriveExecutionContract, enqueue, readPlan, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { createDirectDeliveryLedger } from '../../src/provider/direct-delivery/public.ts';
 
 const roles = [
@@ -43,7 +44,7 @@ async function observe(host: DesktopDirectDelivery, root: string, check: (curren
   assert.fail(JSON.stringify(await host.read(root)));
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, historical = true) {
   const temporary = await realpath(await mkdtemp(path.join(tmpdir(), 'ans-direct-test-')));
   const root = path.join(temporary, 'profile');
   const projectRoot = path.join(temporary, 'project');
@@ -55,10 +56,30 @@ async function fixture(t: TestContext) {
   });
   const ports: DirectDeliveryProjectPorts = { project: { projectRoot, skillRoot: projectRoot, roles: {} },
     shellOperatorChannel: async () => ({ outcome: 'allow', operatorId: 'test fixture' }) };
+  class HistoricalDirectDelivery extends DesktopDirectDelivery {
+    override async start(input: DirectDeliveryStart, ports: DirectDeliveryProjectPorts): Promise<DirectDeliveryResult> {
+      const ledger = createDirectDeliveryLedger(root);
+      try {
+        if (!ledger.latest(projectRoot)) {
+          const stat = await lstat(projectRoot);
+          const identity = receiptDigest([projectRoot, stat.dev, stat.ino, stat.birthtimeMs]);
+          const value: DirectDelivery = { id: 'direct-' + randomUUID(), requestId: input.requestId, projectRoot, identity,
+            runtime: input.runtime, inputs: [{ id: input.requestId, text: input.requirement, ...(input.images?.length ? { images: input.images } : {}) }],
+            jobs: [], activity: [], decisions: [] };
+          enqueue(value, 'planning', '规划', '起草执行契约');
+          ledger.create(projectRoot, input.requestId, value);
+        }
+      } finally {
+        ledger.close();
+      }
+      return super.start(input, ports);
+    }
+  }
   return { projectRoot, root, ports, open(runRole: (input: DirectRoleInput) => Promise<string>,
     wrapFiles?: (files: ReturnType<typeof createDirectFilePort>) => ReturnType<typeof createDirectFilePort>) {
     const files = createDirectFilePort(root, { windowsLocalAppData: temporary });
-    const host = new DesktopDirectDelivery({ root, runRole, files: wrapFiles?.(files) ?? files });
+    const Host = historical ? HistoricalDirectDelivery : DesktopDirectDelivery;
+    const host = new Host({ root, runRole, files: wrapFiles?.(files) ?? files });
     hosts.add(host);
     return host;
   } };
@@ -554,7 +575,7 @@ test('an interrupted model request leaves a decision on the same work order and 
 });
 
 test('a new delivery adopts legacy approved project roles and keeps the Worker within the current work item', async t => {
-  const fx = await fixture(t);
+  const fx = await fixture(t, false);
   const existing = {
     ...plan, roles: [{ ...roles[0]!, writePaths: ['alpha.js', 'alpha-extra.js'] }, roles[1]!],
     workItems: [{ ...items[0]!, paths: ['alpha.js', 'alpha-extra.js'] }, items[1]!],
@@ -666,6 +687,103 @@ test('evidence repair authorizes only the missing file and keeps the earlier val
   assert.deepEqual(evidenceJobs[0]?.paths, ['alpha-extra.js']);
 });
 
+test('new delivery sends missing behavioral evidence to the original owner and binds the approved script to the candidate', async t => {
+  const fx = await fixture(t, false);
+  const sourcePath = 'pricing.mjs';
+  const scriptPath = 'pricing.spec.mjs';
+  const roleId = 'pricing-owner';
+  const itemId = 'item-pricing';
+  const paths = [sourcePath, scriptPath];
+  const modernPlan = { ...plan, roles: [{ id: roleId, duty: 'Own pricing and its tests', writePaths: paths }],
+    workItems: [{ id: itemId, roleId, dependsOn: [], paths }],
+    acceptance: [{ ...plan.acceptance[1]!, id: 'AC-1', workItemId: itemId, behavior: 'A 25 percent discount changes 100 to 75.' },
+      { ...plan.acceptance[0]!, id: 'AC-2', paths: [sourcePath], behavior: 'The pricing module exports its discount function.' }] };
+  const sha256 = (content: string) => createHash('sha256').update(content).digest('hex');
+  const source = 'export const discount = (price, rate) => price * (1 - rate);\n';
+  const script = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {discount} from './pricing.mjs';\ntest('discount', () => assert.equal(discount(100, .25), 75));\n";
+  let workerTurns = 0;
+  const observedProofs: { criterionId: string; missing: string[]; proofs: { detail: string }[] }[] = [];
+  const reviewed: string[] = [];
+  const ports: DirectDeliveryProjectPorts = { ...fx.ports, shellOperatorChannel: async (prompt, metadata) => {
+    assert.equal(metadata?.projectRoot, fx.projectRoot);
+    assert.equal(metadata?.directWorkerRoot, prompt.cwd);
+    assert.notEqual(prompt.cwd, fx.projectRoot);
+    assert.equal(metadata?.roleId, roleId);
+    assert.equal(prompt.approvalContext?.scripts?.[0]?.sha256, sha256(script));
+    reviewed.push(prompt.command);
+    return { outcome: 'allow', operatorId: 'customer' };
+  } };
+  const host = fx.open(async input => {
+    const turnId = randomUUID();
+    input.onStart?.({ turnId, roleId: input.roleId, runtime: input.runtime });
+    if (input.roleId === 'chief') {
+      assert.match(input.prompt, /node --test/);
+      assert.match(input.prompt, /python/);
+      return JSON.stringify(modernPlan);
+    }
+    if (input.roleId === 'convener') return JSON.stringify({ assignments: [{ itemId, instructions: 'Confirm the discount with an assertion.' }] });
+    if (input.roleId === 'verifier') {
+      const candidate = /^实际 candidate：(.+)$/m.exec(input.prompt)![1];
+      const observations = JSON.parse(/^应用核对的逐项证据和缺项：(.+)$/m.exec(input.prompt)![1]!) as typeof observedProofs;
+      const behavioral = observations.find(observation => observation.criterionId === 'AC-1');
+      assert.ok(behavioral);
+      observedProofs.push(behavioral);
+      if (!behavioral.missing.length) assert.match(input.prompt, /assert\.equal\(discount/);
+      return JSON.stringify({ candidate, summary: 'Checked behavior evidence.', rows: observations.map(observation => ({
+        id: observation.criterionId, status: observation.missing.length ? 'missing' : 'pass', detail: 'Reviewed candidate and available assertions.' })) });
+    }
+    const worker = input.worker;
+    assert.ok(worker);
+    assert.equal(input.roleId, roleId);
+    assert.equal(worker.selfTestProfile, 'worker-test/v1');
+    assert.deepEqual(new Set(worker.paths), new Set(paths));
+    assert.match(input.prompt, /断言/);
+    const first = ++workerTurns === 1;
+    if (!first) assert.match(input.prompt, /缺证项补写或补全行为测试脚本/);
+    const [relative, content] = first ? [sourcePath, source] : [scriptPath, script];
+    const targetPath = path.join(worker.root, relative);
+    const claim = await worker.claimFileWrite({ targetPath, operation: 'write', operationId: randomUUID(), contentSha256: sha256(content), signal: input.signal });
+    assert.ok(claim.ok);
+    await writeFile(targetPath, content);
+    await claim.value.finish('succeeded', 'fixture observed');
+    const toolCallId = randomUUID();
+    const argv = ['node', first ? '--check' : '--test', relative];
+    if (!first) {
+      const approval = await input.shellOperatorChannel?.({ command: argv.join(' '), argv, cwd: worker.root, toolCallId,
+        approvalContext: { scripts: [{ path: scriptPath, label: scriptPath, content: script, bytes: Buffer.byteLength(script), sha256: sha256(script) }] } });
+      assert.equal(approval?.outcome, 'allow');
+    }
+    const environment = { ...process.env };
+    delete environment.NODE_TEST_CONTEXT;
+    const output = execFileSync(process.execPath, argv.slice(1), { cwd: worker.root, windowsHide: true, env: environment, encoding: 'utf8' });
+    if (!first) assert.match(output, /^[#ℹ] pass 1\r?$/m);
+    await input.onSelfTest?.({ turnId, roleId, toolCallId, cwd: worker.root, argv, reviewedBy: 'customer', outcome: { exitCode: 0 },
+      writeAuditPassed: true, process: { started: true, transport: { kind: 'direct', executable: process.execPath, argv: argv.slice(1) } },
+      inputPath: relative, inputSha256: sha256(content),
+      ...(!first ? { profile: 'worker-test/v1', strictAudit: { status: 'passed', digest: sha256(content) },
+        inputs: [{ path: sourcePath, sha256: sha256(source) }, { path: scriptPath, sha256: sha256(script) }] } as const : {}) });
+    return '{"summary":"Reported work and actual test evidence."}';
+  });
+  const started = value(await host.start({ projectRoot: fx.projectRoot, requestId: 'pricing-test', requirement: 'Implement pricing', runtime: 'claude' }, ports));
+  const contract = await observe(host, fx.projectRoot, view => view.approval?.kind === 'contract');
+  value(await host.decide(fx.projectRoot, started.id, contract.approval!.id, 'approve', '', ports));
+  const missing = await observe(host, fx.projectRoot, view => view.approval?.kind === 'issue');
+  assert.equal(missing.verification?.rows[0]?.status, 'missing');
+  assert.ok(missing.approval?.options.some(option => option.id === 'repair'));
+  assert.equal(observedProofs[0]?.proofs.length, 0);
+  value(await host.decide(fx.projectRoot, started.id, missing.approval!.id, 'repair', '', ports));
+  const ready = await observe(host, fx.projectRoot, view => view.approval?.kind === 'delivery');
+  assert.equal(workerTurns, 2);
+  assert.equal(ready.verification?.rows[0]?.status, 'pass');
+  assert.deepEqual(reviewed, [`node --test ${scriptPath}`]);
+  const ledger = createDirectDeliveryLedger(fx.root);
+  try {
+    const stored = ledger.get<DirectDelivery>(fx.projectRoot);
+    assert.equal(stored?.selfTestProfile, 'worker-test/v1');
+    assert.deepEqual(stored?.jobs.flatMap(job => job.tests?.map(test => test.inputPath) ?? []), [scriptPath]);
+  } finally { ledger.close(); }
+});
+
 function invalidPlan() {
   const draft = structuredClone(plan);
   draft.roles[0]!.id = 'verifier';
@@ -766,4 +884,119 @@ test('a refusal at the one-time repair preserves the original record and can sto
   assert.equal(attempts, 5);
   assert.deepEqual(stopped.jobs.map(job => job.id), [initial.jobs[0]!.id]);
   await assert.rejects(lstat(path.join(fx.projectRoot, 'alpha.js')), { code: 'ENOENT' });
+});
+
+test('repair runs all scoped owners in dependency waves and binds missing syntax proof to the final candidate', async t => {
+  const fx = await fixture(t);
+  const scope = {
+    ...plan,
+    roles: [{ ...roles[0]!, writePaths: ['alpha.js', 'alpha-extra.js'] }, roles[1]!,
+      { id: 'worker-entry', duty: 'Integrate the modules', writePaths: ['entry.js'] }],
+    workItems: [{ ...items[0]!, paths: ['alpha.js', 'alpha-extra.js'] }, items[1]!,
+      { id: 'item-entry', roleId: 'worker-entry', paths: ['entry.js'], dependsOn: ['item-alpha', 'item-beta'] }],
+    acceptance: [
+      ...[['AC-1', 'alpha.js'], ['AC-2', 'beta.js'], ['AC-3', 'entry.js']].map(([id, file]) =>
+        ({ ...plan.acceptance[0]!, id, paths: [file!] })),
+      { ...plan.acceptance[1]!, id: 'AC-4', workItemId: 'item-beta' },
+    ],
+  };
+  let audits = 0;
+  const events: string[] = [];
+  const turns = new Map<string, number>();
+  const host = fx.open(async input => {
+    const turnId = randomUUID();
+    input.onStart?.({ turnId, roleId: input.roleId, runtime: input.runtime });
+    if (input.roleId === 'chief') return JSON.stringify(scope);
+    if (input.roleId === 'convener') {
+      const tasks = JSON.parse(input.prompt.split('\n').find(line => line.startsWith('[{"id":'))!) as { id: string }[];
+      return JSON.stringify({ assignments: tasks.map(({ id }) => ({ itemId: id, instructions: 'Handle the approved check.' })) });
+    }
+    if (input.roleId === 'verifier') {
+      const candidate = /^实际 candidate：([a-f0-9]+)$/m.exec(input.prompt)?.[1];
+      const raw = /^应用核对的逐项证据和缺项：(.+)$/m.exec(input.prompt)?.[1];
+      assert.ok(candidate && raw);
+      const proofs = JSON.parse(raw) as { criterionId: string; paths: string[]; missing: string[] }[];
+      const initial = ++audits === 1;
+      events.push('verify');
+      if (!initial) assert.ok(proofs.every(check => !check.missing.length));
+      return JSON.stringify({ candidate, summary: 'Verified current candidate.',
+        rows: proofs.map(({ criterionId: id, paths }) => initial && id !== 'AC-4'
+          ? { id, status: 'defect', detail: 'Incorrect behavior in ' + paths[0], repairPaths: paths }
+          : { id, status: initial ? 'missing' : 'pass', detail: initial ? 'Missing syntax receipt.' : 'Checked original behavior.' }),
+      });
+    }
+
+    assert.ok(input.worker);
+    const worker = input.worker;
+    const turn = (turns.get(input.roleId) ?? 0) + 1;
+    turns.set(input.roleId, turn);
+    const evidenceOnly = input.prompt.includes('不能写任何文件');
+    if (turn > 1) {
+      const expected = input.roleId === 'worker-alpha' ? 'alpha.js' : input.roleId === 'worker-beta' ? 'beta.js' : 'entry.js';
+      assert.deepEqual(worker.paths, [expected]);
+      assert.match(input.prompt, /原验收发现/);
+      events.push(evidenceOnly ? 'syntax' : input.roleId);
+      if (input.roleId === 'worker-entry' || evidenceOnly) {
+        assert.equal(await readFile(path.join(worker.root, 'alpha.js'), 'utf8'), 'const repaired = true;\n');
+        assert.equal(await readFile(path.join(worker.root, 'beta.js'), 'utf8'), 'const repaired = true;\n');
+      }
+    }
+    for (const relative of worker.paths) {
+      const target = path.join(worker.root, relative);
+      if (evidenceOnly) {
+        const digest = createHash('sha256').update(await readFile(target)).digest('hex');
+        assert.equal((await worker.claimFileWrite({ targetPath: target, operation: 'write', operationId: randomUUID(),
+          contentSha256: digest, signal: input.signal })).ok, false);
+        execFileSync(process.execPath, ['--check', target], { windowsHide: true });
+        await input.onSelfTest?.({ turnId, roleId: input.roleId, toolCallId: randomUUID(), cwd: worker.root,
+          argv: ['node', '--check', relative], reviewedBy: 'customer', outcome: { exitCode: 0 }, writeAuditPassed: true,
+          process: { started: true }, inputPath: relative, inputSha256: digest });
+      } else {
+        const content = turn === 1 ? 'const repaired = false;\n' : 'const repaired = true;\n';
+        const claim = await worker.claimFileWrite({ targetPath: target, operation: 'write', operationId: randomUUID(),
+          contentSha256: createHash('sha256').update(content).digest('hex'), signal: input.signal });
+        assert.ok(claim.ok);
+        await writeFile(target, content);
+        await claim.value.finish('succeeded', 'fixture observed');
+      }
+    }
+    return '{"summary":"Finished the approved scoped work."}';
+  });
+  const decisions: { id: string; title?: string; details?: string }[] = [];
+  const ports: DirectDeliveryProjectPorts = { ...fx.ports, decide: async ({ allowedOptions, approval, delivery }) => {
+    const id = allowedOptions[0]!.id;
+    decisions.push({ id, title: delivery.jobs.find(job => job.id === approval.jobId)?.title, details: approval.details });
+    return { id, detail: 'Proceed within the original approved scope.' };
+  } };
+  value(await host.start({ projectRoot: fx.projectRoot, requestId: 'repair-all-owners', requirement: 'original request', runtime: 'claude' }, ports));
+  await observe(host, fx.projectRoot, view => !!view.receipt);
+  assert.equal(audits, 2);
+  assert.deepEqual(decisions.map(decision => decision.id), ['approve', 'repair', 'approve'], JSON.stringify(decisions));
+  assert.deepEqual(events.slice(1, 3).sort(), ['worker-alpha', 'worker-beta']);
+  assert.deepEqual(events.slice(3), ['worker-entry', 'syntax', 'verify']);
+  assert.equal(await readFile(path.join(fx.projectRoot, 'alpha-extra.js'), 'utf8'), 'const repaired = false;\n');
+});
+
+test('legacy cross-owner findings permit only the already approved related work item scopes', () => {
+  const { contract, digest } = readPlan(JSON.stringify({
+    ...plan,
+    roles: [{ ...roles[0]!, writePaths: ['alpha.js', 'alpha-extra.js'] }, roles[1]!,
+      { id: 'worker-unrelated', duty: 'Unrelated work', writePaths: ['unrelated.js'] }],
+    workItems: [{ ...items[0]!, paths: ['alpha.js', 'alpha-extra.js'] }, items[1]!,
+      { id: 'item-unrelated', roleId: 'worker-unrelated', paths: ['unrelated.js'], dependsOn: [] }],
+    acceptance: [plan.acceptance[0]!],
+  }), () => true, true);
+  const files = ['alpha.js', 'alpha-extra.js', 'beta.js', 'unrelated.js'].map(file => ({
+    path: file, size: 42, sha256: createHash('sha256').update(file).digest('hex'),
+  }));
+  const snapshot = { id: 'candidate', operationId: 'capture', files };
+  const value: DirectDelivery = { id: 'delivery', requestId: 'request', identity: 'project', projectRoot: '/project',
+    runtime: 'claude', inputs: [], jobs: [], decisions: [], contract: { value: contract, digest, decisionId: 'approved' },
+    integrated: { snapshot, itemIds: contract.workItems.map(item => item.id) },
+    verification: { candidate: snapshot.id, summary: 'Interface defect.',
+      rows: [{ id: 'AC-1', status: 'defect', detail: 'The arithmetic output reaches the formatter without the expected metadata.' }] } };
+  const findTargets = () => Object.fromEntries(repairChoices(value).fresh[0]!.targets.map(target => [target.itemId, target.paths]));
+  assert.deepEqual(findTargets(), { 'item-alpha': ['alpha-extra.js', 'alpha.js'], 'item-beta': ['beta.js'] });
+  value.verification!.rows[0]!.repairPaths = ['alpha.js'];
+  assert.deepEqual(findTargets(), { 'item-alpha': ['alpha.js'] });
 });

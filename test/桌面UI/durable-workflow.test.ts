@@ -16,7 +16,7 @@ import type { DirectDeliveryView } from "../../app/renderer/src/lib/platform.ts"
 const here = fileURLToPath(import.meta.url);
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 const root = join(tmpdir(), "ans-durable-fixture");
-const otherRoot = join(tmpdir(), "ans-ordinary-fixture");
+const otherRoot = join(tmpdir(), "ans-project-with-a-display-name-longer-than-the-compact-rail");
 const emptyRoot = join(tmpdir(), "ans-unversioned-workflow-fixture");
 const contractRoot = join(tmpdir(), "ans-execution-contract-fixture");
 const instanceId = "dw-renderer-fixture";
@@ -95,7 +95,7 @@ if (!process.versions.electron) {
 
   for (const scenario of [
     { mode: "direct", title: "built renderer sends planning chat to direct delivery and settles its approvals" },
-    { mode: "direct-change", title: "built renderer keeps midrun clarification and change approval in the existing Planning chat" },
+    { mode: "direct-change", title: "built renderer keeps midrun replies in Planning chat and approval in project activity" },
   ]) test(scenario.title, { skip: process.env.ANS_DIRECT_RENDERER_SMOKE !== "1" }, async () => {
     const electron = (await import("electron")).default as unknown as string;
     const profile = await mkdtemp(join(tmpdir(), "ans-direct-ui-"));
@@ -141,36 +141,50 @@ if (!process.versions.electron) {
   const midrun = process.argv[3] === "direct-change";
   let view: DirectDeliveryView | null = null;
   let fixtureDeliveryId = midrun ? "delivery-change-ui" : "delivery-ui";
-  let pickedRoot = root;
+  let pickedRoot: string | null = root;
+  let pickerOpened: (() => void) | undefined;
   let heldStatusRead: { began: () => void; result: Promise<DirectDeliveryView | null> } | undefined;
   let statusReadFailed = false;
   let legacyCalls = 0;
   const starts: { requirement: string; requestId: string; projectRoot: string; runtime: "claude" }[] = [];
+  const sessionOpens: string[] = [];
   const decisions: Record<string, unknown>[] = [];
   const candidateDigest = "e".repeat(64);
   const inputs: { id: string; text: string }[] = [];
   const original = "  做一个本地 CSV 报表工具。\n按月份汇总销售数据，并保留原始文件。  ";
   const supplement = "没有交易记录的月份也要显示，金额记为 0。";
   const planJob = { id: "plan-task", kind: "planning", role: "规划", title: "整理需求和验收标准", status: "queued" } as const;
+  const planningContract = { digest: "c".repeat(64), objectives: ["Preserve the original sales records."],
+    workItems: [{ id: "monthly-report", roleId: "report-owner", dependsOn: [] }],
+    acceptance: [{ id: "AC-1", behavior: "Summarize sales by month." }] } as const;
+  const approvedPlanning = { jobId: planJob.id, status: "complete", correctionCount: 1, contract: planningContract } as const;
   const contractApproval = { id: "contract-ui", jobId: planJob.id, kind: "contract", summary: "Approve the current contract", details: "Worker may write src/report.ts",
     options: [{ id: "approve", label: "Approve" }, { id: "revise", label: "Revise", requiresDetail: true }] } as const;
   if (midrun) {
     inputs.push({ id: "original-approved-input", text: original });
     view = { id: fixtureDeliveryId, requirement: original, runtime: "claude", inputs, changeMessages: [],
+      planning: approvedPlanning, rolesActivity: { planning: true, execution: true, verification: false },
       jobs: [{ ...planJob, status: "done" }, { id: "original-report-worker", kind: "worker", role: "report-owner",
         title: "实现原 CSV 工单", status: "active" }], activeWorkers: [{ id: "original-report-worker", role: "report-owner" }] };
   }
-  ipcMain.handle("app:pick-project", () => pickedRoot);
+  ipcMain.handle("app:pick-project", () => {
+    pickerOpened?.();
+    return pickedRoot;
+  });
   ipcMain.handle("app:list-project", (_, { projectRoot }) => ({
     projectRoot, primaryRoleId: "chief", hasRoles: true, governanceModel: "trio",
     roles: [
       { roleId: "chief", displayName: "规划", builtIn: true, governanceFunction: "chief" },
       { roleId: "convener", displayName: "执行", builtIn: true, governanceFunction: "schedule" },
       { roleId: "verifier", displayName: "验收", builtIn: true, governanceFunction: "verification" },
+      ...(projectRoot === root ? [{ roleId: "report-owner", displayName: "Report owner", builtIn: false }] : []),
     ],
   }));
   ipcMain.handle("preferences:get", () => ({ version: 1, locale: "en-US", supported: ["zh-CN", "en-US"] }));
-  ipcMain.handle("session:open", (_, { projectRoot, runtime }) => ({ ok: true, projectRoot, runtime }));
+  ipcMain.handle("session:open", (_, { projectRoot, runtime, roleId }) => {
+    sessionOpens.push(roleId);
+    return { ok: true, projectRoot, runtime };
+  });
   ipcMain.handle("session:history-get", (_, request) => ({ ...request, rows: [] }));
   ipcMain.handle("runtime-config:get", (_, { runtime }) => ({ runtime, fields: [], missingKeys: [], revision: 0, application: "current" }));
   ipcMain.handle("shell:judge-get", () => ({ version: 1, ok: true, enabled: false, available: true, revision: 0, paused: false }));
@@ -253,7 +267,7 @@ if (!process.versions.electron) {
       {
         const recorded = new WeakSet();
         new MutationObserver(() => {
-          const row = document.querySelector('#chat [data-event-kind="request-received"]');
+          const row = document.querySelector('#planning-delivery-status [data-event-kind="request-received"]');
           for (const animation of row?.getAnimations() ?? []) {
             if (animation.animationName !== 'delivery-receipt-enter' || recorded.has(animation)) continue;
             recorded.add(animation);
@@ -288,9 +302,65 @@ if (!process.versions.electron) {
       ${requirement === undefined ? "" : `input.value = ${JSON.stringify(requirement)};`}
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     }`);
-    const activity = "document.querySelector('#chat #planning-delivery-activity')";
-    const planningRow = `document.querySelector('#role-tree [data-role-id="chief"]')`;
-    const verificationRow = `document.querySelector('#role-tree [data-role-id="verifier"]')`;
+    const activity = "document.querySelector('#chat #planning-delivery-status')";
+    const outcome = (kind: string) => `document.querySelector('#chat [data-delivery-reply][data-kind="${kind}"]')`;
+    const rail = `document.querySelector('aside[data-workspace-rail]')`;
+    const menu = `document.querySelector('#workspace-menu[role="menu"]')`;
+    const menuTrigger = `document.querySelector('#workspace-menu-trigger')`;
+    const menuOpen = `${menuTrigger}?.getAttribute('aria-expanded') === 'true'`;
+    const projectHome = `document.querySelector('#project-home')`;
+    const openProjectMenu = async () => {
+      if (!await js<boolean>(menuOpen)) await click("#workspace-menu-trigger");
+      await waitFor(`${menuOpen} && ${menu}`);
+    };
+    const escapeMenu = async () => {
+      await js("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))");
+      await waitFor(`!(${menuOpen}) && document.activeElement.id === 'workspace-menu-trigger'`);
+    };
+    const selectProjectMenuItem = async (selector: string) => {
+      await openProjectMenu();
+      await click(`#workspace-menu ${selector}`);
+      await waitFor(`!(${menuOpen})`);
+    };
+    const checkProjectInMenu = async (expectedRoot: string) => {
+      await openProjectMenu();
+      await waitFor(`${projectHome}?.title === ${JSON.stringify(expectedRoot)}`);
+    };
+    const planningStatus = `${activity}?.querySelector('[data-current-status="planning-active"]')`;
+    const planningReply = `document.querySelector('#chat [data-planning-reply]')`;
+    const planningContractDetails = `${planningReply}?.querySelector('details[data-planning-contract]')`;
+    const phaseBadge = `document.querySelector('.chat-head [data-current-delivery-phase]')`;
+    const spinner = (owner: string) => `${owner}?.querySelector('[data-spin-motion]')`;
+    const rotation = (owner: string) => `getComputedStyle(${spinner(owner)}.querySelector('.status-spinner-motion')).transform`;
+    const assertRotating = async (owner: string) => {
+      await waitFor(`${spinner(owner)}?.dataset.reducedMotion === 'false' && ${rotation(owner)} !== 'none'`);
+      const firstTransform = await js<string>(rotation(owner));
+      await waitFor(`${rotation(owner)} !== ${JSON.stringify(firstTransform)}`);
+    };
+    const workspacePanel = `document.querySelector('#right-drawer[data-open="true"][data-drawer-view^="delivery-"] #right-body')`;
+    const executionWorkspace = `${workspacePanel}?.querySelector('[data-role-workspace="execution"]')`;
+    const verificationWorkspace = `${workspacePanel}?.querySelector('[data-role-workspace="verification"]')`;
+    const workerCount = `${executionWorkspace}?.querySelector('[data-execution-workers]')`;
+    const drawerClosed = `document.querySelector('#right-drawer')?.dataset.open === 'false'`;
+    const projectDirectory = `document.querySelector('.chat-head [data-project-directory]')`;
+    const planningSurface = `Boolean(${projectDirectory}) && Boolean(document.querySelector('.chat-head #planning-execution'))
+      && !document.querySelector('#chat-role, #chat-role-sub, #tab-card')`;
+    const checkProjectDirectory = (path: string) => waitFor(`${projectDirectory}?.textContent === ${JSON.stringify(path)}
+      && ${projectDirectory}.title === ${JSON.stringify(path)}`);
+    const workspaceSelector = (role: "execution" | "verification") => `#planning-${role}`;
+    const openWorkspace = async (role: "execution" | "verification") => {
+      const selector = workspaceSelector(role);
+      const button = `document.querySelector('${selector}')`;
+      if (await js(`${button}?.getAttribute('aria-expanded')`) !== "true") {
+        if (!await js<boolean>(drawerClosed)) await closeWorkspace();
+        await click(selector);
+      }
+      await waitFor(`${button}?.getAttribute('aria-expanded') === 'true' && ${workspacePanel} && ${planningSurface}`);
+    };
+    const closeWorkspace = async () => {
+      await click('#drawer-close');
+      await waitFor(drawerClosed);
+    };
     const visualDir = process.env.ANS_DIRECT_WORKER_VISUAL_DIR;
     if (visualDir) await mkdir(visualDir, { recursive: true });
     const capture = async (name: string) => {
@@ -305,27 +375,88 @@ if (!process.versions.electron) {
       return waitFor(`${event}?.textContent.includes(${JSON.stringify(text)})
         && ${open === undefined ? "true" : `${event}.querySelector('button')?.getAttribute('aria-expanded') === '${open}'`}`);
     };
-    await window.loadFile(join(repo, "app/renderer/dist/index.html"));
+    const rendererFile = join(repo, "app/renderer/dist/index.html");
+    await window.loadFile(rendererFile);
+    await js(`localStorage.setItem('ans.sidebar.width', '311'); localStorage.setItem('ans.sidebar.collapsed', '1')`);
+    await window.loadFile(rendererFile);
     window.webContents.debugger.attach("1.3");
     await setMotion("no-preference");
     await js(trackReceiptAnimations);
+    assert.equal(await js(`Boolean(${activity})`), false, "The activity column is absent before a project is imported");
+    const directoryPlaceholder = "document.querySelector('.chat-head [data-project-directory-placeholder]')";
+    const directoryHint = "document.querySelector('.chat-head [data-project-directory-hint]')";
+    await waitFor(`${directoryPlaceholder}?.textContent === 'No working directory selected'
+      && ${directoryHint}?.textContent === 'Click the folder icon on the left to choose a project directory.'`);
+    assert.equal(await js(`document.querySelector(${JSON.stringify([
+      ".chat-head #chat-role", ".chat-head #chat-role-sub", ".chat-head #context-state", ".chat-head #tab-card",
+      ".chat-head [data-project-directory]", ".chat-head #planning-execution", ".chat-head #planning-verification",
+    ].join(","))})`), null);
+    assert.equal(await js(`Math.abs(${directoryPlaceholder}.getBoundingClientRect().left - ${rail}.getBoundingClientRect().right - 12) <= 1
+      && Math.abs(${directoryHint}.getBoundingClientRect().left - ${directoryPlaceholder}.getBoundingClientRect().left) <= 1`), true);
+    window.webContents.send("preferences:locale-changed", { locale: "zh-CN" });
+    await waitFor(`${directoryPlaceholder}?.textContent === '未选择工作目录' && ${directoryHint}?.textContent === '点击左侧文件夹图标，选择项目目录'
+      && document.querySelector('#chat .empty-sub')?.textContent === '导入后，即可在这里描述需求。'`);
+    window.webContents.send("preferences:locale-changed", { locale: "en-US" });
+    await waitFor(`${menuTrigger}?.getAttribute('aria-label') === 'Workspace' && Math.abs(${rail}.getBoundingClientRect().width - 56) < 1`);
+    assert.equal(await js(`document.querySelector('#sidebar-collapse, #sidebar-expand, #sidebar-resizer')`), null);
+    await waitFor(`${rail}.querySelector('#btn-import[aria-label="Import project"][title="Import project"]')
+      && ${rail}.querySelector('#tab-pi[disabled][aria-label="Settings"]')`);
+    await openProjectMenu();
+    assert.equal(await js(`${menu}.querySelector('#btn-import, #tab-pi')`), null);
+    await escapeMenu();
     await click("#btn-import");
-    await waitFor(`document.querySelector('#project-path')?.textContent === ${JSON.stringify(root)}
-      && !document.querySelector('#inp-message')?.disabled && typeof window.desktop.directDeliveryStart === 'function'`);
-    for (const [roleId, label] of [["chief", "规划"], ["convener", "执行"], ["verifier", "验收"]]) {
-      await waitFor(`document.querySelector('[data-role-id="${roleId}"]')?.textContent.includes(${JSON.stringify(label)})`);
+    await waitFor(`${planningSurface} && !document.querySelector('#inp-message')?.disabled && typeof window.desktop.directDeliveryStart === 'function'`);
+    await checkProjectDirectory(root);
+    assert.equal(await js(`document.querySelector('[data-project-directory-placeholder], [data-project-directory-hint]')`), null);
+    await checkProjectInMenu(root);
+    assert.equal(await js(`${projectHome}.getAttribute('aria-current')`), "page");
+    assert.equal(await js(`!!${menu}.querySelector('[data-role-id="report-owner"]') && !${menu}.querySelector('[data-role-id="chief"], [data-role-id="convener"], [data-role-id="verifier"]')`), true);
+    await escapeMenu();
+    assert.equal(await js(`(() => {
+      const decision = document.querySelector('.chat-head .header-decision');
+      return decision.nextElementSibling.id === 'planning-execution'
+        && decision.nextElementSibling.nextElementSibling.id === 'planning-verification'
+        && !document.querySelector('.planning-workspace');
+    })()`), true);
+    assert.equal(await js(drawerClosed), true);
+    for (const role of ["execution", "verification"] as const) {
+      assert.equal(await js(`!!document.querySelector('#planning-${role}[aria-expanded="false"] [data-delivery-avatar="${role}"]')`), true);
     }
+    const draft = "Keep the currently typed draft.";
+    await js(`{
+      const input = document.querySelector('#inp-message');
+      input.value = ${JSON.stringify(draft)};
+      input.focus();
+    }`);
+    await openWorkspace("execution");
+    assert.equal(await js(`${workspacePanel} !== null && document.querySelector('#inp-message').value === ${JSON.stringify(draft)}`), true);
+    await closeWorkspace();
+    assert.equal(await js("document.activeElement.id"), "planning-execution");
+    await selectProjectMenuItem("#project-home");
+    assert.equal(await js(`document.querySelector('#inp-message').value`), draft);
+    await js("document.querySelector('#inp-message').value = ''");
+    assert.deepEqual(sessionOpens, []);
+    await selectProjectMenuItem('[data-role-id="report-owner"]');
+    await waitFor(`!${activity} && !${workspacePanel} && !${projectDirectory} && !document.querySelector('#tab-card')
+      && document.querySelector('#chat-role')?.textContent.includes('report-owner') && document.querySelector('#tab-tasks')`);
+    await checkProjectInMenu(root);
+    assert.equal(await js(`${projectHome}.hasAttribute('aria-current')`), false);
+    await selectProjectMenuItem("#project-home");
+    await waitFor(`${planningSurface} && ${drawerClosed}`);
+    assert.deepEqual(sessionOpens, ["report-owner"], "Project navigation opens no session for Planning");
     if (midrun) {
       const snapshot = view;
       assert.ok(snapshot);
-      const changeHistory = "document.querySelector('#chat .planning-delivery-changes')";
-      const changeState = "document.querySelector('#chat [data-change-status]')";
+      const changeHistory = "document.querySelector('#chat section:has(> .planning-change-messages)')";
+      const changeState = `${activity}?.querySelector('[data-change-status]')`;
       const drawer = "document.querySelector('#right-drawer')";
       const sendFollowUp = async (text: string) => {
         await send(text);
         await waitFor(`${changeState}?.dataset.changeStatus === 'reviewing' && ${changeHistory}.textContent.includes(${JSON.stringify(text)})`);
         assert.equal(starts.at(-1)?.requirement, text);
         assert.equal(snapshot.inputs?.length, 1, "A midrun message does not create a second original request");
+        await waitFor(`${planningReply}?.dataset.planningStage === 'complete' && ${phaseBadge}?.dataset.currentDeliveryPhase === 'execution'
+          && !${planningStatus}`);
         return starts.at(-1)!.requestId;
       };
       const propose = (approvalId: string, inputId: string) => {
@@ -339,7 +470,7 @@ if (!process.versions.electron) {
         ] };
       };
       const decideChange = async (option: "approve-change" | "keep-current") => {
-        await click("#chat [data-change-status] button");
+        await click("#planning-delivery-status [data-change-status] button");
         await waitFor(`${drawer}?.dataset.open === 'true' && ${drawer}.querySelector('.direct-delivery-approval')`);
         assert.equal(await js(`${drawer}.querySelectorAll('.direct-delivery-approval').length`), 1);
         if (option === "keep-current") {
@@ -354,12 +485,19 @@ if (!process.versions.electron) {
         await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
         await waitFor(`${drawer}.dataset.open === 'false'`);
       };
-      await waitForActivity("request-received", "Request received.");
+      await waitForActivity("execution-active", "Execution · Working");
       const questionId = await sendFollowUp("导出时会修改原 CSV 文件吗？");
+      await waitForActivity("execution-active", "Execution · Working");
+      await assertRotating(changeState);
+      snapshot.rolesActivity = { planning: false, execution: true, verification: false };
+      await waitFor(`${changeState}?.dataset.changeStatus === 'reviewing' && !${spinner(changeState)}`);
       const textAnswer = "原文件保留。<mark>说明以普通文本展示。</mark>";
       snapshot.changeMessages = [...(snapshot.changeMessages ?? []), { id: "answer", kind: "answer", inputId: questionId, text: textAnswer }];
       delete snapshot.change;
-      await waitFor(`${changeHistory}?.querySelector('[data-kind="answer"]')?.textContent === ${JSON.stringify(textAnswer)} && !${changeState}`);
+      await waitFor(`${changeHistory}?.querySelector('[data-kind="answer"] .planning-change-text')?.textContent === ${JSON.stringify(textAnswer)} && !${changeState}`);
+      assert.equal(await js(`!!${changeHistory}.querySelector('[data-kind="answer"] [data-delivery-avatar="planning"]')
+        && ${changeHistory}.querySelector('[data-kind="answer"] .planning-change-author')?.textContent === 'Planning'
+        && !${changeHistory}.querySelector('[data-kind="input"] [data-delivery-avatar]')`), true);
       assert.equal(await js(`${changeHistory}.querySelector('mark, button')`), null, "A direct answer creates no approval and renders as plain text");
 
       const unclear = await sendFollowUp("报表显示能调整一下吗？");
@@ -374,11 +512,12 @@ if (!process.versions.electron) {
       await waitFor(`${changeState}?.dataset.changeStatus === 'awaiting-approval' && ${changeState}.textContent.includes('delivery-change-ui')
         && ${changeState}.textContent.includes('report-summary') && ${changeState}.textContent.includes('export-csv')`);
       assert.equal(await js(`${activity}.querySelector('[data-event-id="change-declined"]')`), null);
-      assert.equal(await js(`${changeHistory}.querySelectorAll('button').length`), 1);
+      assert.equal(await js(`${changeState}.querySelectorAll('button').length`), 1);
+      assert.equal(await js(`${changeHistory}.querySelector('button')`), null);
       assert.equal(await js(`${changeHistory}.querySelector('form')`), null);
-      await click('[data-role-id="convener"]');
-      await waitFor("document.querySelector('#chat [data-role-workspace=execution] [data-publication-held]') && document.querySelector('#chat [data-work-order=original-report-worker]')");
-      await click('[data-role-id="chief"]');
+      await openWorkspace("execution");
+      await waitFor(`${executionWorkspace}?.querySelector('[data-publication-held]') && ${executionWorkspace}.querySelector('[data-work-order=original-report-worker]')`);
+      await closeWorkspace();
       statusReadFailed = true;
       await waitFor(`!${changeState} && ${changeHistory}?.textContent.includes('调整月份顺序')`);
       statusReadFailed = false;
@@ -390,28 +529,91 @@ if (!process.versions.electron) {
         await capture("midrun-change-planning-zh");
       }
       await decideChange("keep-current");
-      await waitFor(`${changeHistory}.textContent.includes('未接受变更，原方案继续执行。') && !${changeState}`);
+      await waitFor(`!${changeState}`);
+      await waitForActivity("execution-active", "Working");
       assert.equal(await js(`${activity}.querySelector('[data-event-id="change-declined"]')`), null, "Historic change should not appear again as a generic pending issue");
 
       const nextChange = await sendFollowUp("允许把汇总列移到最后一列。");
       propose("change-approved", nextChange);
       await waitFor(`${changeState}?.dataset.changeStatus === 'awaiting-approval'`);
       await decideChange("approve-change");
-      await waitFor(`${changeState}?.dataset.changeStatus === 'applying' && ${changeHistory}.textContent.includes('变更已批准，将继续使用原工单。')`);
+      await waitFor(`${changeState}?.dataset.changeStatus === 'applying'`);
       delete snapshot.change;
       snapshot.changeMessages = [...(snapshot.changeMessages ?? []), { id: "continued", kind: "notice", text: "已从原工单继续。" }];
-      await waitFor(`${changeHistory}.textContent.includes('已从原工单继续。') && !${changeState}`);
+      await waitFor(`!${changeState}`);
+      assert.equal(await js(`${changeHistory}.textContent.includes('已从原工单继续。')`), false, "Application notices stay out of the conversation");
+      assert.equal(await js(`document.querySelector('#planning-delivery-activity')`), null);
       assert.deepEqual(decisions, [
         { projectRoot: root, deliveryId: snapshot.id, approvalId: "change-declined", option: "keep-current" },
         { projectRoot: root, deliveryId: snapshot.id, approvalId: "change-approved", option: "approve-change" },
       ]);
       assert.equal(await js("window.receiptAnimations.length"), 0);
+      const opened = Promise.withResolvers<void>();
+      pickerOpened = opened.resolve;
+      pickedRoot = null;
+      await click("#btn-import");
+      await opened.promise;
+      pickerOpened = undefined;
+      await checkProjectInMenu(root);
+      assert.equal(await js(`${changeHistory}?.textContent.includes('把月份按倒序排列')`), true);
+      await escapeMenu();
+
       pickedRoot = otherRoot;
       await click("#btn-import");
-      await waitFor(`document.querySelector('#project-path')?.textContent === ${JSON.stringify(otherRoot)} && !${changeHistory}`);
+      await waitFor(`!${changeHistory} && ${drawerClosed}`);
+      await checkProjectDirectory(otherRoot);
+      await checkProjectInMenu(otherRoot);
+      assert.equal(await js(`!!${projectHome}["id"] && !${menu}.querySelector('[data-role-id]')`), true);
+      await escapeMenu();
+      window.webContents.send("preferences:locale-changed", { locale: "zh-CN" });
+      await waitFor(`${menuTrigger}?.getAttribute('aria-label') === '工作空间'`);
+      for (const [width, height] of [[1360, 860], [960, 620]] as const) {
+        window.setContentSize(width, height);
+        await waitFor(`innerWidth === ${width} && Math.abs(${rail}.getBoundingClientRect().width - 56) < 1`);
+        const layout = await js(`(() => {
+          const bounds = ${rail}.getBoundingClientRect();
+          const origin = document.querySelector('#chat').getBoundingClientRect();
+          const button = ${menuTrigger}.getBoundingClientRect();
+          const folder = document.querySelector('#btn-import').getBoundingClientRect();
+          const gear = document.querySelector('#tab-pi').getBoundingClientRect();
+          return { children: ${rail}.children.length, icon: !!${rail}.querySelector('img[alt="ANS"]'),
+            adjacent: Math.abs(bounds.right - origin.left) <= 1,
+            buttonsVisible: [button, folder, gear].every((item) => item.width >= 32 && item.height >= 32
+              && item.left >= bounds.left && item.right <= bounds.right),
+            positions: button.bottom < folder.top && folder.bottom < gear.top && bounds.bottom - gear.bottom <= 14,
+            inputVisible: document.querySelector('#inp-message').getBoundingClientRect().bottom <= innerHeight,
+            legacyHandles: !!document.querySelector('#sidebar-resizer, #sidebar-collapse, #sidebar-expand') };
+        })()`);
+        assert.deepEqual(layout, { children: 4, icon: true, adjacent: true, buttonsVisible: true, positions: true,
+          inputVisible: true, legacyHandles: false }, `At ${width}px import sits below Workspace and settings stays at the bottom`);
+        assert.equal(await js(`(() => {
+          const directory = ${projectDirectory};
+          const style = getComputedStyle(directory);
+          const actions = document.querySelector('#right-tabs').getBoundingClientRect();
+          const header = directory.closest('.chat-head').getBoundingClientRect();
+          return style.whiteSpace === 'nowrap' && style.overflowX === 'hidden' && style.textOverflow === 'ellipsis'
+            && Math.abs(directory.getBoundingClientRect().left - ${rail}.getBoundingClientRect().right - 12) <= 1
+            && actions.width > 0 && actions.right <= header.right + 1
+            && (${width} !== 960 || directory.scrollWidth > directory.clientWidth);
+        })()`), true, `At ${width}px the project path starts 12 pixels after the left rail`);
+      }
+      await checkProjectInMenu(otherRoot);
+      assert.equal(await js(`${menu}.querySelector('#btn-import, #tab-pi')`), null);
+      await escapeMenu();
+      assert.equal(await js(`!!${rail}.querySelector('#btn-import[title="切换项目"][aria-label="切换项目"]')
+        && !!${rail}.querySelector('#tab-pi[title="设置"][aria-label="设置"]')`), true);
+      await click("#tab-pi");
+      await waitFor(`${drawer}?.dataset.open === 'true'`);
+      await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
+      await waitFor(`${drawerClosed} && document.activeElement.id === 'tab-pi'`);
+      assert.deepEqual(await js("[localStorage.getItem('ans.sidebar.width'), localStorage.getItem('ans.sidebar.collapsed')]"), ["311", "1"]);
       pickedRoot = root;
       await click("#btn-import");
-      await waitFor(`${changeHistory}?.textContent.includes('已从原工单继续。')`);
+      await waitFor(`${changeHistory}?.textContent.includes('把月份按倒序排列')`);
+      await checkProjectDirectory(root);
+      await checkProjectInMenu(root);
+      assert.equal(await js(`!!${menu}.querySelector('[data-role-id="report-owner"]')`), true);
+      await escapeMenu();
       assert.equal(await js(`${changeHistory}.querySelectorAll('[data-kind="clarification"]').length`), 1);
       assert.equal(await js("window.receiptAnimations.length"), 0);
       assert.equal(legacyCalls, 0);
@@ -420,15 +622,22 @@ if (!process.versions.electron) {
       return;
     }
     assert.equal(await js("document.querySelector('#version-change, #trunk-upgrade')"), null);
-    await waitFor(`document.querySelector('#chat .chat-empty h2')?.textContent === 'What would you like to do in this project?'
+    await waitFor(`!${activity} && !document.querySelector('#planning-delivery-activity')
+      && document.querySelector('#chat .chat-empty h2')?.textContent === 'What would you like to do in this project?'
       && !document.querySelector('#runtime-config-notice:not([hidden]), #chat .sys-loading, #context-state')`);
+    assert.equal(await js(`${projectDirectory}.closest('.session-title-row').childElementCount`), 1);
+    assert.equal(await js(`(() => {
+      const tools = document.querySelector('.chat-head #right-tabs');
+      return tools.firstElementChild.querySelector('#judge-decision-toggle') !== null
+        && tools.getBoundingClientRect().right <= tools.parentElement.getBoundingClientRect().right + 1;
+    })()`), true);
     await click("#btn-start-primary");
     assert.equal(await js("document.activeElement?.id"), "inp-message");
     await send(original);
     await waitFor(`document.querySelector('#composer-demo-status')?.textContent.includes('Response interrupted after recording')`);
     assert.equal(await js("document.querySelector('#inp-message').value"), original);
     assert.equal(await js("document.querySelectorAll('#chat .msg-user').length"), 0);
-    assert.equal(await js(`Boolean(${activity})`), false, "Unconfirmed submissions do not show a receipt");
+    assert.equal(await js(`Boolean(${activity}?.querySelector('[data-event-kind="request-received"]'))`), false, "Unconfirmed submissions do not show a receipt");
     const pendingRead = Promise.withResolvers<DirectDeliveryView | null>();
     const startRead = Promise.withResolvers<void>();
     heldStatusRead = { began: startRead.resolve, result: pendingRead.promise };
@@ -438,14 +647,14 @@ if (!process.versions.electron) {
     await waitForActivity("request-received", "Request received.");
     await waitFor("window.receiptAnimations.length === 1");
     assert.deepEqual(await js("window.receiptAnimations"), [{ id: "delivery-ui:received", duration: 210 }]);
-    assert.notEqual(await js(`${planningRow}?.dataset.status`), "working", "A queued planner is not working");
+    assert.equal(await js(planningStatus), null, "A queued planner is not working");
     heldStatusRead = undefined;
     pendingRead.resolve(null);
     await delay(80);
     assert.equal(await js(`${activity}?.querySelectorAll('[data-event-kind="request-received"]').length`), 1,
       "An older read cannot erase or duplicate the immediate receipt");
-    await click('[data-role-id="convener"]');
-    await click('[data-role-id="chief"]');
+    await openWorkspace("execution");
+    await closeWorkspace();
     await waitForActivity("request-received", "Request received.");
     assert.equal(await js("window.receiptAnimations.length"), 1, "Revisiting Planning must not replay an entrance");
     assert.equal(await js("document.querySelector('#chat .chat-empty')"), null);
@@ -455,77 +664,138 @@ if (!process.versions.electron) {
     view.jobs = [{ ...planJob, status: "active", detail: "Private fixture draft working note" }];
     view.rolesActivity = { planning: true, verification: false };
     view.activity = [{ id: "plan-started", kind: "planning-started" }];
-    await waitForActivity("planning-started", "Planning started drafting the execution contract.");
+    await waitForActivity("planning-active", "Planning · Working");
+    await assertRotating(planningStatus);
     assert.equal(await js("document.querySelector('#chat [role=progressbar], #chat .msg-assistant')"), null);
-    await waitFor(`${planningRow}?.dataset.status === 'working' && !${planningRow}.hasAttribute('data-active-workers')
-      && !${verificationRow}.hasAttribute('data-active-workers')`);
+    await waitFor(`${planningStatus}?.textContent.includes('Working')`);
     assert.equal(await js(`${activity}.textContent.includes('Private fixture draft working note')`), false);
-    if (visualDir) {
-      window.setContentSize(650, 660);
-      window.webContents.send("preferences:locale-changed", { locale: "zh-CN" });
-      await waitForActivity("planning-started", "规划已开始起草执行契约。");
-      await waitFor(`window.innerWidth === 650 && ${activity}.textContent.includes('需求已收到')`);
-      const layout = await js(`(() => {
-        const activity = ${activity}.getBoundingClientRect();
+    for (const [width, height] of [[1362, 861], [960, 620]]) {
+      window.setContentSize(width, height);
+      await waitFor(`window.innerWidth === ${width} && window.innerHeight === ${height}
+        && Math.abs(${rail}.getBoundingClientRect().width - 56) < 1`);
+      assert.equal(await js(`(() => {
+        const sidebar = document.querySelector('.col-left').getBoundingClientRect();
         const chat = document.querySelector('#chat').getBoundingClientRect();
-        return activity.width > 0 && activity.left >= chat.left && activity.right <= chat.right && activity.bottom <= chat.bottom;
-      })()`);
-      assert.equal(layout, true, "Planning feedback is visible inside the conversation in a narrow window");
+        const toolbar = document.querySelector('.chat-head').getBoundingClientRect();
+        const input = document.querySelector('#inp-message').getBoundingClientRect();
+        return Math.abs(sidebar.right - chat.left) <= 1 && ${activity}.closest('#chat')
+          && chat.width >= innerWidth - 60 && toolbar.width > 0 && input.bottom <= innerHeight && input.width > 0;
+      })()`), true, `At ${width}px the conversation starts directly after the icon rail`);
+    }
+    const existingActivity = view.activity;
+    view.activity = [...existingActivity, ...Array.from({ length: 48 }, (_, index) => ({
+      id: `timeline-${index}`, kind: "worker-reported" as const, role: index === 0 ? "integration-console-report-owner" : "report-owner",
+    }))];
+    const chatScroll = await js<number>("document.querySelector('#chat').scrollTop");
+    await js("document.querySelector('#inp-message').focus()");
+    await delay(1100);
+    assert.equal(await js(`document.querySelectorAll('#chat [data-current-status]').length`), 1);
+    assert.equal(await js(`document.querySelector('#chat [data-event-id^="timeline-"], #chat [data-delivery-reply]')`), null,
+      "Activity records alone never create conversation replies");
+    assert.equal(await js("document.activeElement?.id"), "inp-message");
+    assert.equal(await js("document.querySelector('#chat').scrollTop"), chatScroll);
+    view.activity = existingActivity;
+    if (visualDir) {
+      window.webContents.send("preferences:locale-changed", { locale: "zh-CN" });
+      await waitForActivity("planning-active", "规划 · 工作中");
       await capture("planning-in-progress-zh-narrow");
       window.webContents.send("preferences:locale-changed", { locale: "en-US" });
     }
     statusReadFailed = true;
     await waitForActivity("stale", "Project activity could not refresh.");
-    await waitFor(`${planningRow}?.dataset.status !== 'working'`);
+    await waitFor(`!${planningStatus}`);
     statusReadFailed = false;
-    await waitFor(`!${activity}?.querySelector('[data-event-kind="stale"]') && ${planningRow}?.dataset.status === 'working'`);
+    await waitFor(`!${activity}?.querySelector('[data-event-kind="stale"]') && ${planningStatus}`);
     await send(supplement);
     await waitFor("document.querySelector('#inp-message')?.value === '' && document.querySelectorAll('#chat .msg-user').length === 2");
     assert.equal(await js("window.receiptAnimations.length"), 1, "Polling and supplementary requests share the existing receipt");
     assert.notEqual(starts[2]?.requestId, starts[1]?.requestId);
     assert.equal(starts[2]?.requirement, supplement);
 
-    const badge = "document.querySelector('#direct-worker-status')";
-    const executionRow = `document.querySelector('#role-tree [data-role-id="convener"]')`;
-    const executionWorkspace = `document.querySelector('#chat [data-role-workspace="execution"]')`;
-    const verificationWorkspace = `document.querySelector('#chat [data-role-workspace="verification"]')`;
-    const drawerClosed = `document.querySelector('#right-drawer')?.dataset.open === 'false'`;
-    const roleWorkingChip = `document.querySelector('.chat-role-working[data-status="working"]')`;
-    assert.equal(await js(`Boolean(${badge})`), false);
-    assert.equal(await js(`${executionRow}?.hasAttribute('data-active-workers')`), false);
-    assert.equal(await js(`${executionRow}?.querySelector('.ti-power, .ti-builtin')`), null);
-    assert.match(await js<string>(`${executionRow}.getAttribute('title')`), /Assigns work.*approved contract/);
+    view.planning = { jobId: planJob.id, status: "queued", correctionCount: 0 };
+    await waitFor(`${planningReply}?.dataset.planningStage === 'queued' && ${planningReply}.textContent.includes('Request received.')`);
+    assert.equal(await js(spinner(planningReply)), null);
+    await js(`Object.defineProperty(${planningReply}, 'fixtureIdentity', { value: 'same-role-reply' })`);
+    view.planning = { ...view.planning, status: "drafting" };
+    await waitFor(`${planningReply}?.textContent.includes('Planning started drafting the execution contract.') && !${planningStatus}`);
+    await assertRotating(planningReply);
+    view.rolesActivity = { planning: false, verification: false };
+    view.planning = { ...view.planning, status: "correcting", correctionCount: 1,
+      issue: { kind: "format", fields: ["workItems[0].roleId"] } };
+    await waitFor(`${planningReply}?.dataset.planningStage === 'correcting'
+      && ${planningReply}.textContent.includes('Correction round 1') && ${planningReply}.textContent.includes('workItems[0].roleId')`);
+    assert.equal(await js(spinner(planningReply)), null, "A queued format correction is static");
+    view.rolesActivity = { planning: true, verification: false };
+    await assertRotating(planningReply);
+    assert.equal(await js(`${planningReply}.fixtureIdentity`), "same-role-reply");
+    assert.equal(await js(`${planningContractDetails} ?? null`), null);
+    assert.equal(await js(`${planningReply}.textContent.includes('Private fixture draft working note')`), false);
+    view.planning = { ...view.planning, status: "attention" };
+    view.approval = { id: "planning-format-fixture", jobId: planJob.id, kind: "issue", summary: "The format failed", options: [] };
+    await waitFor(`${planningReply}?.dataset.planningStage === 'attention'
+      && ${planningReply}.querySelector('[data-planning-issue="format"]')
+      && ${activity}?.querySelector('[data-current-status="issue"] button')`);
+    assert.equal(await js(spinner(planningReply)), null);
+
+    assert.equal(await js(drawerClosed), true);
     view.jobs = [{ ...planJob, status: "done" }];
     view.rolesActivity = { planning: false, verification: false };
     view.activity = [...view.activity, { id: "plan-completed", kind: "planning-completed" }, { id: "contract-ui", kind: "contract-approval" }];
     view.approval = contractApproval;
+    view.planning = { ...approvedPlanning, status: "awaiting-approval" };
     await waitForActivity("contract-approval", "The execution contract is awaiting approval.", false);
-    await waitFor(`${planningRow}?.dataset.status === 'awaiting-confirm' && ${executionRow}?.dataset.status === 'awaiting-confirm'`);
-    await click("#planning-delivery-activity button");
+    await waitFor(`${activity}?.querySelector('[data-current-status="contract-approval"]')`);
+    await waitFor(`${planningReply}.dataset.planningStage === 'awaiting-approval' && ${planningContractDetails}?.open === false`);
+    await click('#chat details[data-planning-contract] summary');
+    assert.equal(await js(`${planningContractDetails}.open
+      && ${planningReply}.querySelector('[data-planning-objectives]').textContent.includes('Preserve the original sales records.')
+      && ${planningReply}.querySelector('[data-planning-work-items]').textContent.includes('report-owner')
+      && ${planningReply}.querySelector('[data-planning-criteria]').textContent.includes('Summarize sales by month.')`), true);
+    await click("#planning-delivery-status button");
     await waitFor(`document.querySelector('#right-drawer[data-open="true"] .direct-delivery')?.textContent.includes('Worker may write src/report.ts')`);
     await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
     await waitForActivity("contract-approval", "The execution contract is awaiting approval.", false);
     delete view.approval;
+    view.planning = approvedPlanning;
     const baseline = { id: "prepare-files", kind: "baseline", role: "执行", title: "准备角色权限和项目基线", status: "active" } as const;
     view.jobs = [...view.jobs, baseline];
-    view.rolesActivity = { planning: false, execution: true, verification: false };
-    await waitFor(`${executionRow}?.dataset.status === 'working' && !${executionRow}.hasAttribute('data-active-workers')`);
-    assert.equal(await js(`Boolean(${roleWorkingChip})`), false, "Planning does not show Execution's own work in its header");
-    await click('[data-role-id="convener"]');
-    await waitFor(`${roleWorkingChip}?.textContent.includes('Working') && !${badge}
-      && ${executionWorkspace}?.querySelector('[data-work-order="prepare-files"]') && ${drawerClosed}`);
+    view.rolesActivity = { planning: true, execution: true, verification: false };
+    const executionStatus = `${activity}?.querySelector('[data-current-status="execution-active"]')`;
+    await waitFor(`${executionStatus}?.textContent.includes('Execution · Working')`);
+    await waitFor(`${planningReply}.dataset.planningStage === 'complete' && ${phaseBadge}?.textContent.includes('Execution · Working')`);
+    assert.equal(await js(`(${planningSurface}) && ${phaseBadge}.closest('.session-title-row') === ${projectDirectory}.closest('.session-title-row')
+      && Math.abs(${projectDirectory}.getBoundingClientRect().left - ${rail}.getBoundingClientRect().right - 12) <= 1
+      && ${phaseBadge}.getBoundingClientRect().right <= ${phaseBadge}.closest('.head-inner').getBoundingClientRect().right + 1`), true);
+    await assertRotating(executionStatus);
+    await assertRotating(phaseBadge);
+    assert.equal(await js(spinner(planningReply)), null, "A completed Planning reply stays static during Execution");
+    await setMotion("reduce");
+    await waitFor(`${spinner(executionStatus)}?.dataset.reducedMotion === 'true' && ${spinner(phaseBadge)}?.dataset.reducedMotion === 'true'`);
+    const reducedTransforms = `[${rotation(executionStatus)}, ${rotation(phaseBadge)}]`;
+    assert.deepEqual(await js(reducedTransforms), ["none", "none"]);
+    await delay(160);
+    assert.deepEqual(await js(reducedTransforms), ["none", "none"]);
+    await setMotion("no-preference");
+    await assertRotating(phaseBadge);
+    assert.equal(await js(`${planningContractDetails}.open && !${planningStatus} && ${planningReply}.fixtureIdentity === 'same-role-reply'`), true);
+    await openWorkspace("execution");
+    await waitFor(`!${workerCount} && ${executionWorkspace}?.querySelector('[data-work-order="prepare-files"]')`);
     if (visualDir) {
       window.webContents.send("preferences:locale-changed", { locale: "zh-CN" });
-      await waitFor(`${roleWorkingChip}?.textContent.includes('工作中') && !${badge}`);
+      await waitFor(`${executionStatus}?.textContent.includes('工作中') && !${workerCount}`);
       await capture("execution-own-work-zh-narrow");
       window.webContents.send("preferences:locale-changed", { locale: "en-US" });
     }
     statusReadFailed = true;
-    await waitFor(`!${roleWorkingChip} && ${executionRow}?.dataset.status !== 'working'`);
+    await waitFor(`!${executionStatus} && ${executionWorkspace}?.querySelector('[data-status="unknown"]')`);
+    await waitFor(`!${phaseBadge} && !${spinner(activity)}`);
     statusReadFailed = false;
-    view.approval = { id: "execution-issue", jobId: baseline.id, kind: "issue", summary: "Processing needs review.", options: [] };
-    await waitFor(`!${roleWorkingChip} && ${executionRow}?.dataset.status === 'awaiting-confirm'`);
-    await click('[data-role-id="chief"]');
+    view.approval = { id: "execution-issue", jobId: baseline.id, kind: "issue", summary: "Processing needs review.",
+      details: "The baseline could not read source files.", options: [] };
+    await waitFor(`${activity}?.querySelector('[data-current-status="issue"]') && ${executionWorkspace}?.querySelector('[data-workspace-approval="issue"]')`);
+    assert.equal(await js(`${outcome("issue")}?.querySelector('[data-delivery-avatar="execution"]') !== null
+      && ${outcome("issue")}?.textContent.includes('The baseline could not read source files.')`), true);
+    await closeWorkspace();
     delete view.approval;
     const firstWorker = { id: "worker-terminal", role: "terminal-owner" };
     const secondWorker = { id: "worker-report", role: "report-owner" };
@@ -533,72 +803,63 @@ if (!process.versions.electron) {
       paths: ["src/bin/report.ts"], detail: "Private fixture provider output" } as const;
     const secondWorkOrder = { ...secondWorker, kind: "worker", title: "Aggregate the monthly totals", status: "queued",
       paths: ["src/report.ts"] } as const;
-    view.jobs = [...view.jobs, firstWorkOrder, secondWorkOrder];
+    view.jobs = [...view.jobs.map((job) => job.id === baseline.id ? { ...job, status: "done" as const } : job), firstWorkOrder, secondWorkOrder];
+    view.rolesActivity = { planning: false, execution: false, verification: false };
     view.activeWorkers = [firstWorker];
     view.activity = [...view.activity, { id: firstWorker.id + ":assigned", kind: "worker-assigned", role: firstWorker.role }];
-    await waitForActivity("worker-assigned", "Execution assigned a work order to terminal-owner.");
-    await waitFor(`${executionRow}?.dataset.activeWorkers === '1' && ${executionRow}.dataset.status === 'working'
-      && ${executionRow}.getAttribute('aria-label').includes('1 worker running')
-      && !${executionRow}.classList.contains('active') && document.querySelector('#tab-tasks').getAttribute('aria-expanded') === 'false'`);
-    assert.equal(await js(`Boolean(${badge})`), false, "Planning does not show worker activity in its header");
-    assert.equal(await js(`document.querySelectorAll('#role-tree [data-active-workers]').length`), 1);
-    await click('[data-role-id="convener"]');
-    await waitFor(`${badge}?.textContent.includes('1 worker running') && ${badge}.textContent.includes('terminal-owner')
-      && ${badge}.getAttribute('aria-expanded') === 'false' && document.querySelector('#chat-role')?.textContent === '执行'`);
-    assert.equal(await js(`Boolean(${roleWorkingChip})`), false, "Worker activity takes precedence over a separate work chip");
-    view.rolesActivity = { planning: false, execution: false, verification: false };
+    await waitFor(`${executionStatus}?.textContent.includes('Execution · Working')`);
+    assert.equal(await js(`${outcome("worker")}`), null);
+    assert.equal(await js(`document.querySelectorAll('#role-tree [data-active-workers]').length`), 0);
+    await openWorkspace("execution");
+    await waitFor(`${workerCount}?.textContent.includes('1 worker running') && ${planningSurface}`);
     await waitFor(`${executionWorkspace}?.querySelector('[data-work-order="worker-terminal"]')?.textContent.includes('terminal-owner')
       && ${executionWorkspace}.textContent.includes('src/bin/report.ts')
-      && ${executionWorkspace}.querySelector('[data-work-order="worker-report"] [data-status="queued"]') && ${drawerClosed}`);
-    assert.equal(await js(`document.querySelector('#chat .chat-empty, #chat [data-work-order="plan-task"], #chat .chat-pane')`), null);
+      && ${executionWorkspace}.querySelector('[data-work-order="worker-report"] [data-status="queued"]')`);
+    assert.equal(await js(`document.querySelector('#chat [data-work-order], #chat [data-role-workspace]')`), null);
+    assert.equal(await js(`document.querySelectorAll('#chat .msg-user').length`), 2);
     assert.equal(await js(`${executionWorkspace}.textContent.includes('Private fixture provider output')`), false);
     statusReadFailed = true;
     await waitFor(`${executionWorkspace}.textContent.includes('Showing the last loaded records')
-      && ${executionWorkspace}.querySelector('[data-work-order="worker-terminal"] [data-status="unknown"]') && ${drawerClosed}`);
+      && ${executionWorkspace}.querySelector('[data-work-order="worker-terminal"] [data-status="unknown"]') && !${workerCount}`);
     statusReadFailed = false;
     await waitFor(`${executionWorkspace}.querySelector('[data-work-order="worker-terminal"] [data-status="active"]')`);
-    assert.equal(await js(`Boolean(${activity})`), false, "Execution keeps its existing worker header");
-    await click('[data-role-id="verifier"]');
-    await waitFor(`document.querySelector('#chat-role')?.textContent === '验收' && !${badge}
-      && ${executionRow}?.getAttribute('data-active-workers') === '1'`);
+    await openWorkspace("verification");
+    await waitFor(`${planningSurface} && ${activity} && !${executionWorkspace} && ${verificationWorkspace}`);
     assert.equal(await js(`${verificationWorkspace}.querySelector('[data-work-order]')`), null);
     assert.match(await js<string>(`${verificationWorkspace}.textContent`), /after Execution submits a candidate/);
-    assert.equal(await js(`Boolean(${activity})`), false, "Acceptance does not show the planning conversation");
-    await click('[data-role-id="convener"]');
-    await waitFor(`document.querySelector('#chat-role')?.textContent === '执行' && Boolean(${badge})`);
+    await openWorkspace("execution");
+    await waitFor(`!${verificationWorkspace} && ${workerCount}?.dataset.executionWorkers === '1'`);
     view.activeWorkers = [firstWorker, secondWorker];
     view.jobs = [{ ...planJob, status: "done" }, { id: "assign", kind: "assignment", role: "执行", title: "组织已批准的工作项",
       status: "done", result: "已按批准的契约派发两个工单。" }, firstWorkOrder, { ...secondWorkOrder, status: "active" }];
-    await waitFor(`${badge}?.textContent.includes('2 workers running') && ${badge}.textContent.includes('report-owner')
-      && ${executionRow}?.getAttribute('data-active-workers') === '2'`);
+    await waitFor(`${workerCount}?.textContent.includes('2 workers running') && ${executionWorkspace}.textContent.includes('report-owner')`);
     view.activeWorkers = [{ ...firstWorker, role: "CSV 核心" }, { ...secondWorker, role: "命令行" }];
     view.jobs = [view.jobs[0]!, view.jobs[1]!, { ...firstWorkOrder, title: "实现命令行导出", role: "命令行" },
       { ...secondWorkOrder, title: "实现 CSV 按月汇总", role: "CSV 核心", status: "active" }];
     window.webContents.send("preferences:locale-changed", { locale: "zh-CN" });
-    await waitFor(`${badge}?.textContent.includes('2 名 Worker 工作中')
-      && ${badge}.querySelector('.direct-worker-status-names')?.textContent === 'CSV 核心、命令行'
-      && ${executionRow}?.getAttribute('aria-label').includes('2 名 Worker 工作中')
-      && ${executionWorkspace}?.textContent.includes('实现 CSV 按月汇总') && ${drawerClosed}`);
-    assert.match(await js<string>(`${executionRow}.getAttribute('title')`), /按获批契约派发工单/);
+    await waitFor(`${workerCount}?.textContent.includes('2 名 Worker 工作中') && ${executionWorkspace}.textContent.includes('命令行')
+      && ${executionWorkspace}?.textContent.includes('实现 CSV 按月汇总')`);
     await waitFor("!document.querySelector('#chat .sys-loading, #runtime-config-notice:not([hidden]), #context-state')");
-    for (const [label, width] of [["narrow", 650], ["wide", 1160]] as const) {
+    for (const [label, width] of [["narrow", 960], ["wide", 1362]] as const) {
       window.setContentSize(width, 660);
       await waitFor(`window.innerWidth === ${width}`);
-      const measurements = await js<{ engineVisible: boolean; workerFits: boolean; toolsAbove: boolean }>(`(() => {
-        const engine = ${executionRow}.querySelector('.ti-runtime');
-        const chip = ${executionRow}.querySelector('.ti-status');
-        const rail = document.querySelector('.col-mid').getBoundingClientRect();
-        const status = ${badge}.getBoundingClientRect();
-        const tools = document.querySelector('.session-actions').getBoundingClientRect();
-        return { engineVisible: engine.textContent === 'Claude' && engine.scrollWidth <= engine.clientWidth,
-          workerFits: status.left >= rail.left && status.right <= rail.right && chip.scrollWidth <= chip.clientWidth,
-          toolsAbove: tools.bottom <= status.top };
+      const measurements = await js(`(() => {
+        const header = document.querySelector('.chat-head').getBoundingClientRect();
+        const actions = document.querySelector('#planning-execution').getBoundingClientRect();
+        const panel = ${workspacePanel};
+        const bounds = panel.getBoundingClientRect();
+        const chat = document.querySelector('#chat').getBoundingClientRect();
+        const input = document.querySelector('#inp-message').getBoundingClientRect();
+        return header.top <= actions.top && header.bottom >= actions.bottom && bounds.width > 300
+          && chat.height > 100 && input.bottom <= innerHeight && panel.scrollWidth <= panel.clientWidth
+          && document.querySelectorAll('#right-drawer').length === 1;
       })()`);
-      assert.deepEqual(measurements, { engineVisible: true, workerFits: true, toolsAbove: true }, label);
+      assert.equal(measurements, true, label);
       await capture(`execution-workbench-zh-${label}`);
     }
-    await click("#direct-worker-status");
-    await waitFor(`${badge}?.getAttribute('aria-expanded') === 'true' && !!document.querySelector('.direct-delivery')`);
+    await click("#right-drawer .direct-workspace-open-logs");
+    await waitFor(`document.querySelector('#right-drawer[data-open="true"][data-drawer-view="tasks"] .direct-delivery')
+      && document.activeElement.id === 'drawer-close'`);
     if (visualDir) {
       const approval = view.approval;
       view.approval = { id: "contract-ui", kind: "contract", summary: "月度 CSV 报表执行契约",
@@ -617,41 +878,74 @@ if (!process.versions.electron) {
       view.jobs = jobs;
     }
     await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
-    await waitFor(`${badge}?.getAttribute('aria-expanded') === 'false'`);
+    await waitFor(`${drawerClosed} && document.activeElement.id === 'planning-execution'`);
     if (visualDir) {
-      await click('[data-role-id="chief"]');
-      await waitFor(`document.querySelector('#chat-role')?.textContent === '规划'
+      await waitFor(`${planningSurface}
         && document.querySelectorAll('#chat .msg-user').length === 2 && !document.querySelector('#chat .sys-loading')
         && document.querySelector('#right-drawer[data-open="false"][aria-hidden="true"]')`);
-      await waitForActivity("worker-assigned", "执行已把工单派给 terminal-owner。");
+      await waitForActivity("execution-active", "执行 · 工作中");
       await capture("planning-workbench-zh-wide");
-      await click('[data-role-id="convener"]');
     }
+    await openWorkspace("execution");
     window.webContents.send("preferences:locale-changed", { locale: "en-US" });
     view.activeWorkers = [secondWorker];
-    await waitFor(`${badge}?.textContent.includes('1 worker running') && !${badge}.textContent.includes('terminal-owner')`);
+    await waitFor(`${workerCount}?.textContent.includes('1 worker running')`);
     view.activeWorkers = [];
     view.jobs = [{ ...planJob, status: "done" }, { ...firstWorkOrder, status: "done", result: "Export files were collected.",
       detail: "Export preserves the original data and sorts the report by month." },
-      { ...secondWorkOrder, status: "done", result: "Monthly totals were collected." }];
-    await waitFor(`!${badge} && !${executionRow}?.hasAttribute('data-active-workers') && ${executionRow}?.dataset.status !== 'working'`);
+      { ...secondWorkOrder, status: "done", title: "这是一个用于检查中文回执标题换行的正式工单。".repeat(9),
+        result: "Monthly totals were collected.", detail: "已核对原始记录并确认每个月的汇总金额准确。".repeat(8) }];
+    await waitFor(`${outcome("worker")}?.textContent.includes('Export preserves the original data')
+      && document.querySelectorAll('#chat [data-delivery-reply][data-kind="worker"]').length === 2`);
+    assert.equal(await js(`!!${outcome("worker")}.querySelector('[data-delivery-avatar="execution"]')`), true);
+    await waitFor(`!${workerCount} && !${executionStatus}`);
     await waitFor(`${executionWorkspace}.textContent.includes('Export files were collected.')
-      && ${executionWorkspace}.querySelector('[data-work-order="worker-terminal"] details:not([open])')?.textContent.includes('Export preserves the original data')
-      && ${drawerClosed}`);
-    await click('#chat [data-work-order="worker-terminal"] details summary');
-    await waitFor(`${executionWorkspace}.querySelector('[data-work-order="worker-terminal"] details[open]') && ${drawerClosed}`);
+      && ${executionWorkspace}.querySelector('[data-work-order="worker-terminal"] details:not([open])')?.textContent.includes('Export preserves the original data')`);
+    await click('#right-drawer [data-work-order="worker-terminal"] details summary');
+    await waitFor(`${executionWorkspace}.querySelector('[data-work-order="worker-terminal"] details[open]')`);
 
-    await click('[data-role-id="chief"]');
+    await closeWorkspace();
     view.activity = [...view.activity, { id: firstWorker.id + ":reported", kind: "worker-reported", role: firstWorker.role },
       { id: "verify-started", kind: "verification-started" }];
     const verificationJob = { id: "verify", kind: "verification", role: "验收", title: "核对候选及自测凭据", status: "active" } as const;
     view.jobs = [...view.jobs, verificationJob];
-    view.rolesActivity = { planning: false, verification: true };
-    await waitForActivity("worker-reported", "terminal-owner submitted a work report.");
-    await waitForActivity("verification-started", "Independent verification started.");
-    await waitFor(`${verificationRow}?.dataset.status === 'working' && ${planningRow}?.dataset.status !== 'working'`);
-    await click('[data-role-id="verifier"]');
-    await waitFor(`${verificationWorkspace}?.querySelector('[data-work-order="verify"] [data-status="active"]') && ${drawerClosed}`);
+    delete view.planning;
+    view.rolesActivity = { planning: true, verification: true };
+    view.changeMessages = [{ id: "earlier-revision", kind: "answer", text: "Planning's earlier reply." }];
+    await waitFor(`${activity}?.querySelector('[data-current-status="verification-active"]')?.textContent.includes('Independent acceptance · Working')
+      && document.querySelector('#chat [data-change-message="earlier-revision"]')?.textContent.includes("Planning's earlier reply.")`);
+    assert.equal(await js(`!!(document.querySelector('#chat [data-change-message="earlier-revision"]').compareDocumentPosition(${activity})
+      & Node.DOCUMENT_POSITION_FOLLOWING) && !document.querySelector('#chat [data-event-kind="verification-started"], #chat [data-change-notice]')`), true,
+      "The latest stage follows the real replies, with no system history rows");
+    await waitFor(`!${planningStatus}`);
+    await waitFor(`${phaseBadge}?.dataset.currentDeliveryPhase === 'verification'`);
+    await assertRotating(`${activity}?.querySelector('[data-current-status="verification-active"]')`);
+    await assertRotating(phaseBadge);
+    view.planning = approvedPlanning;
+    await waitFor(`${planningReply}?.dataset.planningStage === 'complete' && document.querySelector('#chat .delivery-outcome-messages')`);
+    for (const [width, height] of [[1360, 860], [960, 620]] as const) {
+      window.setContentSize(width, height);
+      await waitFor(`innerWidth === ${width} && innerHeight === ${height} && Math.abs(${rail}.getBoundingClientRect().width - 56) < 1`);
+      assert.equal(await js(`(() => {
+        const chat = document.querySelector('#chat');
+        const outcomes = chat.querySelector('.delivery-outcome-messages');
+        const changes = chat.querySelector('section:has(> .planning-change-messages)');
+        const blocks = [${planningReply}, outcomes, changes, ${activity}];
+        const gap = (first, second) => second.getBoundingClientRect().top - first.getBoundingClientRect().bottom;
+        const [firstOutcome, secondOutcome] = outcomes.children;
+        const body = secondOutcome.querySelector('.delivery-outcome-body');
+        const title = body.querySelector('.delivery-outcome-title');
+        const children = [...body.children];
+        return blocks.slice(1).every((block, index) => Math.abs(gap(blocks[index], block) - 16) <= 1)
+          && Math.abs(gap(firstOutcome, secondOutcome) - 14) <= 1
+          && children.slice(1).every((child, index) => Math.abs(gap(children[index], child) - 5) <= 1)
+          && title.getBoundingClientRect().height > Number.parseFloat(getComputedStyle(title).lineHeight) * 1.5
+          && outcomes.scrollWidth <= outcomes.clientWidth && ${activity}.querySelector('[data-spin-motion]') !== null
+          && getComputedStyle(chat).rowGap !== '16px';
+      })()`), true, `At ${width}px each business section, work report, and long title has its own readable spacing`);
+    }
+    await openWorkspace("verification");
+    await waitFor(`${verificationWorkspace}?.querySelector('[data-work-order="verify"] [data-status="active"]')`);
     assert.equal(await js(`${verificationWorkspace}.querySelector('[data-job-kind="worker"], [data-criterion]')`), null);
     view.jobs = view.jobs.map((job) => job.id === verificationJob.id
       ? { ...job, status: "done", result: "验收已提交两项结论。" } : job);
@@ -662,44 +956,62 @@ if (!process.versions.electron) {
     ] };
     view.approval = { id: "verification-issue", jobId: verificationJob.id, kind: "issue", summary: "需要处理空月份证据缺项。",
       options: [{ id: "retry", label: "补证" }] };
+    await waitFor(`${outcome("verification")}?.textContent.includes('空月份的实测证据尚未提交')
+      && ${outcome("verification")}.textContent.includes('需要处理空月份证据缺项')`);
+    assert.equal(await js(`!!${outcome("verification")}.querySelector('[data-delivery-avatar="verification"]')
+      && !${outcome("issue")} && !${outcome("verification")}.querySelector('[data-criterion]')`), true);
     await waitFor(`${verificationWorkspace}.querySelector('[data-criterion="AC-1"] [data-status="pass"]')
       && ${verificationWorkspace}.querySelector('[data-criterion="AC-2"] [data-status="missing"]')
-      && ${verificationWorkspace}.querySelector('[data-workspace-approval="issue"]') && ${drawerClosed}`);
-    assert.notEqual(await js(`${executionRow}?.dataset.status`), "awaiting-confirm", "A verification issue does not mark Execution as awaiting");
+      && ${verificationWorkspace}.querySelector('[data-workspace-approval="issue"]')`);
+    assert.equal(await js(`!!document.querySelector('#planning-execution[aria-expanded="false"]') && !${executionWorkspace}`), true);
     assert.equal(await js(`${verificationWorkspace}.querySelector('input, textarea, [data-job-kind="worker"]')`), null,
       "The verification workspace is read-only and contains only its own work orders");
     if (visualDir) {
       window.webContents.send("preferences:locale-changed", { locale: "zh-CN" });
       await waitFor(`${verificationWorkspace}.textContent.includes('独立验收报告') && ${verificationWorkspace}.textContent.includes('缺少证据')`);
-      for (const [label, width] of [["narrow", 650], ["wide", 1160]] as const) {
+      for (const [label, width] of [["narrow", 960], ["wide", 1362]] as const) {
         window.setContentSize(width, 660);
         await waitFor(`window.innerWidth === ${width}`);
         assert.equal(await js(`(() => {
           const button = ${verificationWorkspace}.querySelector('[data-workspace-approval] button').getBoundingClientRect();
-          const chat = document.querySelector('#chat');
-          const bounds = chat.getBoundingClientRect();
-          return button.top >= bounds.top && button.bottom <= bounds.bottom && chat.scrollWidth <= chat.clientWidth;
+          const panel = ${workspacePanel};
+          const bounds = panel.getBoundingClientRect();
+          return button.top >= bounds.top && button.bottom <= bounds.bottom && panel.scrollWidth <= panel.clientWidth;
         })()`), true, `The ${label} verification pane keeps the pending decision visible without overflow`);
         await capture(`verification-workbench-zh-${label}`);
       }
       window.webContents.send("preferences:locale-changed", { locale: "en-US" });
     }
-    await click('#chat [data-role-workspace="verification"] button');
-    await waitFor(`document.querySelector('#right-drawer[data-open="true"] .direct-delivery')?.textContent.includes('需要处理空月份证据缺项')`);
+    view.verification = { ...view.verification, rows: [...view.verification.rows, ...Array.from({ length: 12 }, (_, index) => ({
+      id: `AC-scroll-${index}`, behavior: "Check the details of the approved report.", status: "pass" as const, detail: "Verified from the candidate.",
+    }))] };
+    await waitFor(`${workspacePanel}.querySelector('[data-criterion="AC-scroll-11"]') && ${workspacePanel}.scrollHeight > ${workspacePanel}.clientHeight`);
+    assert.equal(await js(`(() => {
+      const chat = document.querySelector('#chat');
+      const initial = chat.scrollTop;
+      ${workspacePanel}.scrollTop = 70;
+      const independent = ${workspacePanel}.scrollTop > 0 && chat.scrollTop === initial;
+      ${workspacePanel}.scrollTop = 0;
+      return independent;
+    })()`), true);
+    await click('#right-drawer [data-workspace-approval="issue"] button');
+    await waitFor(`document.querySelector('#right-drawer[data-open="true"][data-drawer-view="tasks"] .direct-delivery')?.textContent.includes('需要处理空月份证据缺项')
+      && document.activeElement.id === 'drawer-close'`);
     assert.equal(decisions.length, 0, "Opening an inline pending decision leaves the ledger untouched");
     await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
-    await waitFor(drawerClosed);
+    await waitFor(`${drawerClosed} && document.activeElement.id === 'planning-verification'`);
     view.verification = { ...view.verification, rows: view.verification.rows.map((row) => row.status === "missing"
       ? { ...row, acceptedMissing: true } : row) };
+    await openWorkspace("verification");
     await waitFor(`${verificationWorkspace}.querySelector('[data-criterion="AC-2"] [data-status="missing"]')
       && ${verificationWorkspace}.querySelector('[data-criterion="AC-2"]').textContent.includes('Accepted as unverified')`);
-    await click('[data-role-id="chief"]');
+    await closeWorkspace();
     view.jobs = [{ ...planJob, status: "done" }];
     delete view.verification;
     view.rolesActivity = { planning: false, verification: false };
     view.approval = contractApproval;
     await waitForActivity("contract-approval", "The execution contract is awaiting approval.", false);
-    await click("#planning-delivery-activity button");
+    await click("#planning-delivery-status button");
     await waitFor(`document.querySelector('.direct-delivery')?.textContent.includes('Worker may write src/report.ts')`);
     assert.equal(await js(`document.querySelector('[data-durable-workflow]')`), null);
     assert.equal(await js(`document.querySelector('.direct-delivery-approval button[type=submit]').disabled`), true);
@@ -710,9 +1022,30 @@ if (!process.versions.electron) {
     const delegatedReason = "The acceptance ID can be corrected in place without changing the scope.";
     assert.ok(view);
     view.lastDecision = { id: "format-repair-ui", actor: "delegated", label: "Repair the same contract", detail: delegatedReason };
-    view.approval = { id: "issue-ui", kind: "issue", summary: "A clarification is needed",
+    const longReport = Array.from({length: 26}, (_, index) => `Verification details line ${index + 1}`).join("\n");
+    view.activity = [...view.activity,
+      { id: "old-customer-issue", kind: "issue" },
+      { id: "old-unmatched-issue", kind: "issue" },
+      { id: "old-delegated-issue", kind: "issue" },
+      { id: "old-customer-issue:decision", kind: "decision-customer" },
+      { id: "historical-verification-finding", kind: "verification-attention" },
+      { id: "issue-ui", kind: "issue" },
+      { id: "issue-ui:decision", kind: "decision-delegated" },
+      { id: "old-delegated-issue:decision", kind: "decision-delegated" },
+      { id: "old-unmatched-issue-later:decision", kind: "decision-delegated" },
+    ];
+    view.approval = { id: "issue-ui", kind: "issue", summary: "A clarification is needed " + "Long report summary. ".repeat(12), details: longReport,
       options: [{ id: "retry", label: "Retry" }, { id: "reply", label: "Write a reply", requiresDetail: true }] };
-    await waitFor(`document.querySelector('.direct-delivery')?.textContent.includes('A clarification is needed')`);
+    await waitFor(`document.querySelector('.direct-delivery-approval pre')?.textContent === ${JSON.stringify(longReport)}`);
+    const issueStatus = `${activity}?.querySelector('[data-current-status="issue"]')`;
+    await waitFor(`${issueStatus}?.dataset.eventId === 'issue-ui'`);
+    assert.equal(await js(`document.querySelector('#chat [data-event-id^="old-"], #chat [data-event-id="historical-verification-finding"]')`), null,
+      "Old issue and decision milestones are excluded from the conversation");
+    assert.equal(await js(`!!${issueStatus}?.querySelector('.lucide-circle-alert') && ${issueStatus}.dataset.tone === 'attention'`), true);
+    assert.equal(await js(`${issueStatus}?.querySelectorAll('button').length`), 1);
+    assert.equal(await js(`${activity}?.textContent.includes('Verification details line 26') || ${activity}?.textContent.includes('Long report summary')`), false,
+      "The Planning status bar stays compact and sends customers to the existing report in Tasks");
+    assert.equal(await js("document.querySelector('#chat')?.textContent.includes('Verification details line 26')"), false);
     await waitFor(`document.querySelector('[aria-label="Latest decision"]')?.textContent.includes(${JSON.stringify(delegatedReason)})
       && document.querySelector('[aria-label="Latest decision"]')?.textContent.includes('Delegated to Planning')`);
     assert.equal(decisions.length, 1);
@@ -726,15 +1059,15 @@ if (!process.versions.electron) {
     await click('.direct-delivery-approval button[type="submit"]');
     await waitFor(`document.querySelector('.direct-delivery')?.textContent.includes('Candidate ${candidateDigest}')`);
     await waitForActivity("delivery-approval", "The result is awaiting delivery approval.", true);
-    await waitFor(`${verificationRow}?.dataset.status === 'awaiting-confirm'`);
+    assert.equal(await js(`Boolean(${workspacePanel})`), false);
     await click('.direct-delivery-approval input[value="approve"]');
     await click('.direct-delivery-approval button[type="submit"]');
     await waitFor(`document.querySelector('.direct-delivery')?.textContent.includes('Written back and delivered')`);
     await waitFor(`document.querySelector('.direct-delivery')?.textContent.includes('${candidateDigest}')`);
     await waitForActivity("delivered", "The result was written back to the project and delivered.");
-    await waitFor(`${verificationRow}?.dataset.status !== 'awaiting-confirm'`);
-    assert.equal(await js(`${activity}.querySelectorAll('[data-event-kind="planning-started"]').length`), 1,
-      "Reading subsequent updates retains one historical planning event");
+    await waitFor(`${outcome("delivery")}?.textContent.includes('Written back and delivered')`);
+    assert.equal(await js(`document.querySelectorAll('#chat [data-delivery-reply][data-kind="delivery"]').length`), 1);
+    const persistedReceiptId = await js<string>(`${outcome("delivery")}.dataset.deliveryReply`);
     assert.equal(await js("document.querySelectorAll('.direct-delivery textarea').length"), 0);
     assert.deepEqual(decisions, [
       { projectRoot: root, deliveryId: "delivery-ui", approvalId: "contract-ui", option: "approve" },
@@ -745,10 +1078,10 @@ if (!process.versions.electron) {
 
     await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
     await waitFor(drawerClosed);
-    await click('[data-role-id="convener"]');
+    await openWorkspace("execution");
     await waitFor(`${executionWorkspace}?.querySelector('[data-work-order="publish"] [data-workspace-receipt]')?.textContent === 'Written back and delivered'`);
     assert.equal(await js(`${executionWorkspace}.textContent.split('Written back and delivered').length - 1`), 1);
-    await click('[data-role-id="verifier"]');
+    await openWorkspace("verification");
     await waitFor(`${verificationWorkspace}?.querySelector('[data-workspace-receipt]')?.textContent === 'Written back and delivered'`);
     const started = Promise.withResolvers<void>();
     const reply = Promise.withResolvers<DirectDeliveryView | null>();
@@ -756,29 +1089,35 @@ if (!process.versions.electron) {
     await started.promise;
     statusReadFailed = true;
     pickedRoot = otherRoot;
+    await closeWorkspace();
     await click("#btn-import");
-    await waitFor(`document.querySelector('#project-path')?.textContent === ${JSON.stringify(otherRoot)}`);
-    await click('[data-role-id="chief"]');
-    await waitFor("document.querySelector('#chat-role')?.textContent === '规划'");
+    await checkProjectInMenu(otherRoot);
+    await escapeMenu();
+    await waitFor(`${planningSurface} && ${drawerClosed} && !document.querySelector('#role-tree')`);
+    await checkProjectDirectory(otherRoot);
     heldStatusRead = undefined;
     reply.resolve({ ...view, receipt: undefined, activeWorkers: [firstWorker],
       rolesActivity: { planning: false, execution: true, verification: false } });
     await delay(150);
-    assert.equal(await js(`Boolean(${activity})`), false, "A previous project's delayed response cannot restore its project activity");
-    await click('[data-role-id="convener"]');
-    await waitFor("document.querySelector('#chat-role')?.textContent === '执行'");
+    assert.equal(await js(`Boolean(${activity}?.dataset.deliveryStatus
+      || ${activity}?.querySelector('[data-current-status]:not([data-current-status="stale"])')
+      || document.querySelector('#chat [data-delivery-reply]'))`), false,
+      "A previous project's delayed response cannot add its replies or current phase to the new project");
+    await openWorkspace("execution");
     await waitFor(`${executionWorkspace}?.textContent.includes('Project work orders could not be read')`);
     statusReadFailed = false;
     await waitFor(`${executionWorkspace}?.textContent.includes('after approval to start')`);
     assert.equal(await js(`${executionWorkspace}.querySelector('[data-work-order], [data-workspace-receipt]')`), null,
       "The new project never shows the previous project's work orders or receipt");
-    assert.equal(await js(`Boolean(${badge})`), false, "a previous project's delayed response cannot restore its workers");
-    assert.equal(await js(`${executionRow}?.hasAttribute('data-active-workers')`), false, "the new project's execution row stays idle");
-    assert.equal(await js(`Boolean(${roleWorkingChip})`), false, "A previous project cannot restore Execution's own work chip");
+    assert.equal(await js(`Boolean(${workerCount})`), false, "A previous project's delayed response cannot restore its workers");
     pickedRoot = root;
+    await closeWorkspace();
     await click("#btn-import");
-    await click('[data-role-id="chief"]');
-    await waitForActivity("request-received", "Request received.");
+    await checkProjectInMenu(root);
+    await escapeMenu();
+    await waitForActivity("delivered", "The result was written back to the project and delivered.");
+    assert.equal(await js(`${outcome("delivery")}?.dataset.deliveryReply`), persistedReceiptId);
+    assert.equal(await js(`${planningContractDetails}?.dataset.planningContract`), planningContract.digest);
     assert.equal(await js("window.receiptAnimations.length"), 1, "Importing the original project does not replay its receipt");
 
     await setMotion("reduce");

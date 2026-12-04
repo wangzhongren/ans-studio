@@ -4,6 +4,7 @@ import type { OperatorChannelFn, PromptImage, PromptTurnStartedMetadata, RoleSes
 import { openDirectDeliveryGovernanceSession, openDirectDeliveryWorkerSession, type DirectDeliveryWorkerScope, type DirectSyntaxCheck,
   type RuntimeAdapterFactoryOptions } from "../../src/pipeline/orchestration/run-role.ts";
 import type { DesktopShellArming } from "./operator-channel.ts";
+import { roleFailureDetail, roleFailureFacts, type DirectRoleFailureFacts } from "./direct-delivery-failure.ts";
 
 const roleIds = ["chief", "convener", "verifier"] as const;
 const maxReportBytes = 128 * 1024;
@@ -26,13 +27,27 @@ export interface DirectRoleInput {
 export class DirectRoleRunError extends Error {
   readonly code: string;
   readonly started: boolean;
+  readonly facts: DirectRoleFailureFacts;
 
-  constructor(code: string, started: boolean, message: string) {
-    super(message);
+  constructor(code: string, started: boolean, message: string, facts: DirectRoleFailureFacts = {}) {
+    const safeFacts = roleFailureFacts(facts);
+    super(roleFailureDetail(message, safeFacts));
     this.name = "DirectRoleRunError";
     this.code = code;
     this.started = started;
+    this.facts = safeFacts;
   }
+}
+
+function roleFailureSummary(facts: DirectRoleFailureFacts, started: boolean): string {
+  if (!started) return mainT("main.directDelivery.roleModelUnavailable");
+  if (facts.outcome === "aborted") return "本轮已中止";
+  if (facts.outcome === "timed_out") return "本轮运行超时";
+  if (facts.timeoutKind === "first-byte") return "本轮请求超时（首字节未返回）";
+  if (facts.timeoutKind === "idle") return "本轮请求超时（响应空闲超时）";
+  if (facts.errorCode === "network-offline-timeout") return "网络已断开，等待恢复超时，本轮已结束。";
+  if (facts.errorCode === "MODEL_REQUEST_RETRY_EXHAUSTED") return "本轮自动重试仍未成功，已结束。";
+  return mainT("main.directDelivery.roleModelInterrupted");
 }
 
 /** One role turn with an in-memory conversation and a delivery receipt owned by the caller. */
@@ -54,12 +69,12 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
       let text = "";
       for await (const event of events) {
         if (!turnId || event.turnId !== turnId || event.roleId !== roleId || event.runtime !== runtime) continue;
-        const detail = event.detail as { source?: unknown; outcome?: unknown; errorCode?: unknown } | undefined;
+        const detail = event.detail as { source?: unknown; outcome?: unknown } | undefined;
         if (event.kind === "message" && detail?.source === undefined && event.summary.trim()) text = event.summary;
         if (event.kind !== "settled") continue;
         if (detail?.outcome !== "completed") {
-          const code = typeof detail?.errorCode === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(detail.errorCode) ? detail.errorCode : "role-turn-failed";
-          throw new DirectRoleRunError(code, true, event.summary);
+          const facts = roleFailureFacts(detail);
+          throw new DirectRoleRunError(facts.errorCode ?? "role-turn-failed", true, roleFailureSummary(facts, true), facts);
         }
         if (text.trim() && Buffer.byteLength(text, "utf8") <= maxReportBytes) return text.trim();
         throw new DirectRoleRunError("invalid-role-report", true, mainT("main.directDelivery.roleReportInvalid"));
@@ -70,12 +85,27 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
       ...(images?.length ? { images: [...images] } : {}),
       onTurnStarted: metadata => { turnId = metadata.turnId; onStart?.(metadata); },
     });
-    const [text] = await Promise.all([report, sent]);
-    return text;
+    try {
+      const [text] = await Promise.all([report, sent]);
+      return text;
+    } catch (error) {
+      if (error instanceof DirectRoleRunError || !turnId) throw error;
+      // A rejected prompt and its settled event can arrive in the opposite order.
+      // Drain the already queued event without waiting on an unsettled session.
+      const reported = await Promise.race([
+        report.catch(failure => failure),
+        new Promise<undefined>(resolve => setImmediate(() => resolve(undefined))),
+      ]);
+      if (reported instanceof DirectRoleRunError) throw reported;
+      throw error;
+    }
   } catch (error) {
     if (error instanceof DirectRoleRunError) throw error;
-    throw new DirectRoleRunError("role-runtime-error", turnId !== undefined,
-      turnId ? mainT("main.directDelivery.roleModelInterrupted") : mainT("main.directDelivery.roleModelUnavailable"));
+    const failure = error instanceof Error ? error as Error & { code?: unknown; attempts?: unknown; replaySafe?: unknown; timeoutKind?: unknown } : undefined;
+    const facts = roleFailureFacts({ errorCode: failure?.code, attempts: failure?.attempts, replaySafe: failure?.replaySafe,
+      timeoutKind: failure?.timeoutKind, outcome: signal?.aborted ? "aborted" : failure?.code ? "failed" : undefined });
+    throw new DirectRoleRunError(facts.errorCode ?? "role-runtime-error", turnId !== undefined,
+      roleFailureSummary(facts, turnId !== undefined), facts);
   } finally {
     signal?.removeEventListener("abort", abort);
     await handle?.dispose();

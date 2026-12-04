@@ -5,6 +5,9 @@
   font-family: var(--font-sans);
 }
 
+.workbench-conversation > :is(.planning-delivery-changes, .planning-delivery-status)
+  + :is(.planning-delivery-changes, .planning-delivery-status) { margin-block-start: 16px; }
+
 .workbench-conversation:has(.chat-empty) > .chat-pane:empty {
   display: none;
 }

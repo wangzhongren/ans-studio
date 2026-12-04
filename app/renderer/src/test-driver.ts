@@ -15,7 +15,7 @@ import {
 import { switchRuntime } from "@/chat/ipc";
 import { saveSettingsFormFromDom } from "@/shell/SettingsPanel";
 import { useConfirmStore } from "@/stores/confirm-store";
-import { useDrawerStore, openSettingsDrawer } from "@/stores/drawer-store";
+import { useDrawerStore, openSettingsDrawer, type DrawerTab } from "@/stores/drawer-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import {
   RUNTIME_OPTIONS,
@@ -33,7 +33,7 @@ export interface AnsRendererStateSnapshot {
   selectedRoleId: string | null;
   runtime: RuntimeId;
   sessionOpenRoleId: string | null;
-  rightTab: "card" | "work" | "pi" | "document" | "decisions" | "tasks" | "trunk-version" | null;
+  rightTab: DrawerTab;
   roleBusy: Record<string, boolean>;
   roleMeta: Record<string, unknown>;
   hasRoles: boolean;

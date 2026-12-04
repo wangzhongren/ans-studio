@@ -107,7 +107,22 @@ function unchanged(a: Stats, b: Stats): boolean {
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 }
 
-export async function readRegular(file: string, allowHardlinks = false): Promise<FileBytes | undefined> {
+const privateFileOperations = new Map<string, Promise<unknown>>();
+
+async function withPrivateFileOperation<T>(file: string, operation: () => Promise<T>): Promise<T> {
+  const resolved = path.resolve(file);
+  const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  const previous = privateFileOperations.get(key);
+  const result = previous ? previous.then(operation, operation) : Promise.resolve().then(operation);
+  privateFileOperations.set(key, result);
+  try {
+    return await result;
+  } finally {
+    if (privateFileOperations.get(key) === result) privateFileOperations.delete(key);
+  }
+}
+
+async function readRegularUnlocked(file: string, allowHardlinks: boolean): Promise<FileBytes | undefined> {
   const original = await statIfPresent(file);
   if (!original) return undefined;
   requireFileCondition(original.isFile() && (allowHardlinks || original.nlink === 1) && original.size <= maxFileSize
@@ -131,10 +146,19 @@ export async function readRegular(file: string, allowHardlinks = false): Promise
   }
 }
 
+export function readRegular(file: string, allowHardlinks = false): Promise<FileBytes | undefined> {
+  return allowHardlinks ? withPrivateFileOperation(file, () => readRegularUnlocked(file, true)) : readRegularUnlocked(file, false);
+}
+
 /** A private record is published once. A concurrent writer can only reuse identical bytes. */
-export async function writePrivate(file: string, bytes: Buffer, mode = 0o600, staging = path.dirname(file)): Promise<void> {
+export function writePrivate(file: string, bytes: Buffer, mode = 0o600, staging = path.dirname(file)): Promise<void> {
+  // Link creation and cleanup change ctime. Only same-path private operations share this queue.
+  return withPrivateFileOperation(file, () => publishPrivate(file, bytes, mode, staging));
+}
+
+async function publishPrivate(file: string, bytes: Buffer, mode: number, staging: string): Promise<void> {
   const prefix = ".pending-" + fileDigest(file).slice(0, 24) + "-";
-  const actual = await readRegular(file, true);
+  const actual = await readRegularUnlocked(file, true);
   if (actual) {
     requireFileCondition(actual.bytes.equals(bytes), "delivery-record-drift", mainT("main.directDelivery.recordChanged"));
     if (actual.info.nlink > 1) {
@@ -153,7 +177,7 @@ export async function writePrivate(file: string, bytes: Buffer, mode = 0o600, st
   await writeFile(temporary, bytes, { flag: "wx", mode, flush: true });
   try {
     await link(temporary, file).catch(error => { if (!exclusiveConflict(error)) throw error; });
-    requireFileCondition((await readRegular(file, true))?.bytes.equals(bytes), "delivery-record-drift", mainT("main.directDelivery.fileContentsMismatch"));
+    requireFileCondition((await readRegularUnlocked(file, true))?.bytes.equals(bytes), "delivery-record-drift", mainT("main.directDelivery.fileContentsMismatch"));
   } finally {
     await unlink(temporary).catch(error => { if (!missing(error)) throw error; });
   }

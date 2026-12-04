@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { link, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createDirectFilePort, directContractPathAllowed, directFileDeliveryDigest } from "../../app/desktop/direct-delivery-files.ts";
-import { fileDigest, stable } from "../../app/desktop/direct-delivery-file-store.ts";
+import { fileDigest, readRegular, stable, writePrivate } from "../../app/desktop/direct-delivery-file-store.ts";
 import type { DurableResult } from "../../src/model/durable-workflow.ts";
 
 function unwrap<T>(result: DurableResult<T>): T {
@@ -19,6 +19,88 @@ const current = () => true;
 const fixturePort = (workRoot: string) => createDirectFilePort(workRoot, { windowsLocalAppData: path.dirname(workRoot) });
 const workerMetadata = (profileRoot: string, projectRoot: string, deliveryId: string, operationId: string) => path.join(
   profileRoot, "direct-files", fileDigest(stable([projectRoot, deliveryId])).slice(0, 24), "workers", fileDigest(operationId).slice(0, 24));
+
+test("concurrent Workers publish the same private blob without racing the verification read", async () => {
+  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), "ans-direct-blob-publication-"));
+  try {
+    const publish = async (group: number) => {
+      const bytes = Buffer.from(`// Snapshot evidence ${group}\n` + "shared module\n".repeat(512));
+      const destination = path.join(root, fileDigest(bytes));
+      const writes = Array.from({ length: 4 }, () => writePrivate(destination, bytes));
+      const [observed] = await Promise.all([Promise.all([readRegular(destination, true), readRegular(destination, true)]), ...writes]);
+      for (const record of observed) {
+        assert.deepEqual(record?.bytes, bytes);
+        assert.equal(record?.hash, fileDigest(bytes));
+      }
+      const conflicting = writePrivate(destination, Buffer.from("different content"));
+      const afterConflict = readRegular(destination, true);
+      await assert.rejects(conflicting, { code: "delivery-record-drift" });
+      assert.deepEqual((await afterConflict)?.bytes, bytes);
+    };
+    await Promise.all(Array.from({ length: 60 }, (_, group) => publish(group)));
+    assert.equal((await readdir(root)).length, 60, "temporary links are removed after publication");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("verification reserves bounded full text for criterion files and explicitly marks verified UTF-8 excerpts", async () => {
+  const parent = await realpath(os.tmpdir());
+  const root = await mkdtemp(path.join(parent, "ans-direct-candidate-text-"));
+  const projectRoot = path.join(root, "project");
+  const workRoot = path.join(root, "private");
+  try {
+    await Promise.all([mkdir(projectRoot), mkdir(workRoot)]);
+    const rules = "\uFEFF" + "a".repeat(28_422);
+    const testBody = "b".repeat(35_372);
+    const oversize = Buffer.from("\uFEFF" + "头".repeat(26_000) + "尾");
+    const bulkPaths = ["a.js", "b.js", "c.js", "d.js", "e.js"];
+    await Promise.all([
+      writeFile(path.join(projectRoot, "rules.js"), rules),
+      writeFile(path.join(projectRoot, "test.js"), testBody),
+      writeFile(path.join(projectRoot, "over.js"), oversize),
+      writeFile(path.join(projectRoot, "binary.js"), Buffer.from([0, 1, 2])),
+      ...bulkPaths.map(file => writeFile(path.join(projectRoot, file), "q".repeat(60 * 1024))),
+    ]);
+    const project = { projectRoot, deliveryId: "verification-content" };
+    const port = fixturePort(workRoot);
+    const snapshot = unwrap(await port.prepareBaseline({ ...project, operationId: "text-baseline" }, current));
+    const criterionPaths = ["rules.js", "test.js"];
+    const base = { ...project, snapshot };
+    const legacy = unwrap(await port.readCandidate({ ...base, paths: criterionPaths }));
+    assert.ok(legacy.every(file => file.text === undefined));
+
+    const preferred = unwrap(await port.readCandidate({ ...base, paths: [...bulkPaths, ...criterionPaths],
+      evidence: 'verification', prioritizePaths: criterionPaths }));
+    const rulesEntry = preferred.find(file => file.path === "rules.js")!;
+    assert.equal(rulesEntry.text, rules);
+    assert.equal(rulesEntry.size, 28_425);
+    assert.equal(createHash("sha256").update(rulesEntry.text!).digest("hex"), rulesEntry.sha256);
+    assert.equal(preferred.find(file => file.path === "test.js")!.text, testBody);
+    assert.ok(preferred.some(file => file.textOmission === 'request-limit'));
+    assert.ok(preferred.reduce((bytes, file) => bytes + Buffer.byteLength(file.text ?? "")
+      + (file.textExcerpts ?? []).reduce((partial, item) => partial + Buffer.byteLength(item.text), 0), 0) <= 256 * 1024);
+    assert.equal((await port.readCandidate({ ...base, paths: criterionPaths, evidence: 'verification', prioritizePaths: ["a.js"] })).ok, false);
+
+    const excerpted = unwrap(await port.readCandidate({ ...base, paths: ["binary.js", "over.js"], evidence: 'verification' }));
+    assert.equal(excerpted[0]!.textOmission, 'not-utf8');
+    assert.equal(excerpted[0]!.textExcerpts, undefined);
+    const entry = excerpted[1]!;
+    assert.equal(entry.sha256, createHash("sha256").update(oversize).digest("hex"));
+    assert.equal(entry.text, undefined);
+    assert.equal(entry.textOmission, 'file-limit');
+    assert.equal(entry.textExcerpts?.length, 2);
+    const [head, tail] = entry.textExcerpts!;
+    assert.equal(head!.fromByte, 0);
+    assert.ok(head!.toByte < tail!.fromByte);
+    assert.equal(tail!.toByte, oversize.length);
+    for (const excerpt of entry.textExcerpts!) {
+      assert.deepEqual(Buffer.from(excerpt.text), oversize.subarray(excerpt.fromByte, excerpt.toByte));
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("isolated file copies preserve dependencies, seal Worker evidence and resume the same approved delivery", async () => {
   const parent = await realpath(os.tmpdir());
