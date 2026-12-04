@@ -45,12 +45,15 @@ import { useUiStore } from "@/stores/ui-store";
 import { useConfirmStore } from "@/stores/confirm-store";
 import { judgeToggleView, JUDGE_GROUP_DECISION } from "@/chat/judge";
 import { EngineSelect } from "@/shell/EngineSelect";
+import { BusySpinner } from "@/chat/BusySpinner";
+import { PlanningDeliveryWorkspaceActions } from "@/chat/PlanningDeliveryWorkspace";
 import { useLocaleState, useT } from "@/i18n";
 import "@/shell/phase4b.css";
 export interface ChatHeaderProps {
   onOpenDrawer: () => void;
   activeWorkers: ActiveWorkers;
   executionWorking: boolean;
+  planningDeliveryPhase?: "execution" | "verification";
 }
 
 type ActiveWorkers = NonNullable<DirectDeliveryView["activeWorkers"]>;
@@ -84,7 +87,7 @@ function DirectWorkerStatus({ workers, expanded, openTasks }: {
   );
 }
 
-export function ChatHeader({ activeWorkers, executionWorking, onOpenDrawer }: ChatHeaderProps) {
+export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPhase, onOpenDrawer }: ChatHeaderProps) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const runtime = useUiStore((s) => s.runtime);
@@ -154,8 +157,15 @@ export function ChatHeader({ activeWorkers, executionWorking, onOpenDrawer }: Ch
 
   const role = findRole(roles, selectedRoleId);
   const roleName = roleDisplayName(role, locale);
-  const directExecution = !!projectRoot && role?.builtIn === true && selectedRoleId === "convener"
-    && typeof getDesktopBridge()?.directDeliveryStart === "function";
+  const directDelivery = typeof getDesktopBridge()?.directDeliveryStart === "function";
+  const directBuiltIn = directDelivery && !!projectRoot && role?.builtIn === true;
+  const directPlanning = directBuiltIn && selectedRoleId === "chief";
+  const directEmpty = directDelivery && !projectRoot;
+  const showDirectory = directPlanning || directEmpty;
+  const directExecution = directBuiltIn && selectedRoleId === "convener";
+  const phaseLabel = planningDeliveryPhase
+    ? `${t(planningDeliveryPhase === "execution" ? "ui.directDelivery.execution" : "ui.reportCard.independentAcceptance")} · ${t("shared.common.working")}`
+    : undefined;
   const selectedPane = selectedRoleId ? paneMeta[selectedRoleId] : undefined;
   const selectedMeta = selectedRoleId ? roleMeta[selectedRoleId] : undefined;
   const contextText =
@@ -166,7 +176,7 @@ export function ChatHeader({ activeWorkers, executionWorking, onOpenDrawer }: Ch
   const contextWarning = selectedMeta?.contextWarning || "";
   const quietContext = selectedPane && !selectedPane.error && !selectedPane.loading && !contextWarning
     && (!selectedMeta?.hadSession || (selectedMeta.contextSourceUnreported && contextText === selectedMeta.contextText));
-  const showContext = !(typeof getDesktopBridge()?.directDeliveryStart === "function" && quietContext);
+  const showContext = !directEmpty && !(directDelivery && quietContext);
   const contextWarningMatch = /恢复失败：(.+)）$/.exec(contextText);
   // P2：网络状态行（人话；在线常态隐藏；恢复行 8s 后收起——由 store 计时清理）。
   const networkStatus = networkStatusView(network, locale);
@@ -220,12 +230,21 @@ export function ChatHeader({ activeWorkers, executionWorking, onOpenDrawer }: Ch
     <>
       <header className="session-head chat-head">
         <div className="head-inner">
-          <div className="session-identity">
+          <div className={`session-identity${showDirectory ? " has-project-directory" : ""}`}>
             <div className="session-title-row">
-              <span id="chat-role" className="chat-role">
-                {role ? roleName : t("ui.role.noneSelected")}
-              </span>
-              {workingChip.visible ? (
+              {showDirectory ? (
+                <span className="chat-project-directory" data-project-directory={directPlanning || undefined}
+                  data-project-directory-placeholder={directEmpty || undefined} title={projectRoot ?? undefined}>
+                  {directEmpty ? t("ui.chatHeader.noWorkingDirectory") : projectRoot}
+                </span>
+              ) : <span id="chat-role" className="chat-role">{role ? roleName : t("ui.role.noneSelected")}</span>}
+              {directPlanning && phaseLabel ? (
+                <span data-current-delivery-phase={planningDeliveryPhase}>
+                  <RoleStatusChip className="chat-role-working role-status-chip is-working" label={phaseLabel}
+                    title={phaseLabel} icon={<BusySpinner />} status="working" />
+                </span>
+              ) : null}
+              {!showDirectory && workingChip.visible ? (
                 <RoleStatusChip
                   className="chat-role-working role-status-chip is-working"
                   label={workingChip.label}
@@ -234,10 +253,13 @@ export function ChatHeader({ activeWorkers, executionWorking, onOpenDrawer }: Ch
                   status="working"
                 />
               ) : null}
-              <span id="chat-role-sub" className="chat-role-sub" hidden={!!role}>
+              {!showDirectory ? <span id="chat-role-sub" className="chat-role-sub" hidden={!!role}>
                 {role ? "" : t("ui.chatHeader.selectRoleHint")}
-              </span>
+              </span> : null}
             </div>
+            {directEmpty ? <span className="chat-role-sub" data-project-directory-hint>
+              {t("ui.chatHeader.chooseWorkingDirectory")}
+            </span> : null}
             {showContext ? <span
               id="context-state"
               className="context-state"
@@ -267,6 +289,7 @@ export function ChatHeader({ activeWorkers, executionWorking, onOpenDrawer }: Ch
                 </span>
               </div>
             ) : null}
+            {directPlanning ? <PlanningDeliveryWorkspaceActions /> : null}
             <EngineSelect
               value={runtime}
               disabled={!projectRoot}
@@ -330,7 +353,7 @@ export function ChatHeader({ activeWorkers, executionWorking, onOpenDrawer }: Ch
             >
               {t("ui.taskCenter.panelEntry")}
             </Button>
-            <Button
+            {!directDelivery ? <Button
               id="tab-card"
               variant="ghost"
               size="sm"
@@ -346,7 +369,7 @@ export function ChatHeader({ activeWorkers, executionWorking, onOpenDrawer }: Ch
                   {badgeText(roleCount)}
                 </span>
               ) : null}
-            </Button>
+            </Button> : null}
           </div>
           {projectRoot && role?.builtIn === true && selectedRoleId === "convener" ? <DirectWorkerStatus workers={activeWorkers}
             expanded={drawerOpen && drawerTab === "tasks"} openTasks={openTasks} /> : null}

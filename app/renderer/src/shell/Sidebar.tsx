@@ -15,6 +15,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { WorkspaceRail } from "@/shell/WorkspaceRail";
 import ansIcon from "@/assets/ans-studio-ans-icon.png";
 import { getDesktopBridge, type DirectDeliveryView } from "@/lib/platform";
 import { useChatStore } from "@/chat/chat-store";
@@ -24,6 +25,7 @@ import {
   governanceView,
   groupRoles,
   roleDisplayName,
+  type ProjectNavigation,
 } from "@/chat/role-view";
 import { deriveRoleStatus, statusBadge, type RoleStatus } from "@/chat/status";
 import {
@@ -211,9 +213,10 @@ function RoleRow({
   );
 }
 
-export function Sidebar({ activeWorkerCount, directDelivery }: {
+export function Sidebar({ activeWorkerCount, directDelivery, navigation }: {
   activeWorkerCount: number;
   directDelivery?: DirectDeliveryView | null;
+  navigation: ProjectNavigation;
 }) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
@@ -225,7 +228,7 @@ export function Sidebar({ activeWorkerCount, directDelivery }: {
   const selectRole = useChatStore((s) => s.selectRole);
   const loadProject = useChatStore((s) => s.loadProject);
   const projectRoot = useChatStore((s) => s.projectRoot);
-  const roles = useChatStore((s) => s.roles);
+  const { conversationRoles } = navigation;
   const primaryRoleId = useChatStore((s) => s.primaryRoleId);
   const warnings = useChatStore((s) => s.warnings);
 
@@ -302,7 +305,7 @@ export function Sidebar({ activeWorkerCount, directDelivery }: {
   };
 
   // 组内组长在前（旧 roleGroups 同口径；只在渲染前排序，不改仓库数据）。
-  const groups = groupRoles(roles, primaryRoleId, locale).map((group) => ({
+  const groups = groupRoles(conversationRoles, primaryRoleId, locale).map((group) => ({
     ...group,
     roles: group.roles.slice().sort(
       // 「组长」是角色数据里的分组职责值（机器/用户数据），不是 UI 文案。
@@ -359,49 +362,34 @@ export function Sidebar({ activeWorkerCount, directDelivery }: {
     ? projectRoot.split(/[\\/]/).filter(Boolean).pop() || projectRoot
     : t("ui.sidebar.noProject");
   const pickAvailable = !!getDesktopBridge()?.pickProject;
+  if (navigation.workspaceRail) {
+    return <WorkspaceRail navigation={navigation} pickAvailable={pickAvailable} onImportProject={importProject} />;
+  }
 
   return (
     <aside className="col-left">
       <div className="sidebar-brand-row">
         <div className="workspace-brand">
-          <img
-            className="workspace-brand-mark"
-            src={ansIcon}
-            alt="ANS"
-            width={30}
-            height={30}
-          />
+          <img className="workspace-brand-mark" src={ansIcon} alt="ANS" width={30} height={30} />
           <span>AGENT WORKSPACE</span>
         </div>
-        <button
-          id="sidebar-collapse"
-          className="sidebar-toggle sidebar-collapse"
-          type="button"
-          aria-label={t("ui.sidebar.collapse")}
-          title={t("ui.sidebar.collapse")}
-          aria-expanded={!sidebarCollapsed}
-          onClick={collapse}
-        >
+        <button id="sidebar-collapse" className="sidebar-toggle sidebar-collapse" type="button"
+          aria-label={t("ui.sidebar.collapse")} title={t("ui.sidebar.collapse")} aria-expanded={!sidebarCollapsed} onClick={collapse}>
           <PanelLeftClose size={14} strokeWidth={1.5} aria-hidden="true" />
         </button>
       </div>
 
       <div className="project-summary">
-        <div className="project-icon" aria-hidden="true">
-          <Folder size={18} strokeWidth={1.75} />
-        </div>
-        <div className="project-identity">
-          <div id="project-name" className="project-name" title={projectName}>
-            {projectName}
-          </div>
-          <div
-            id="project-path"
-            className={"project-path" + (projectRoot ? "" : " is-empty")}
-            title={projectRoot || t("ui.sidebar.noProject")}
-          >
+        <span className="project-icon" aria-hidden="true">
+          <Folder size={18} strokeWidth={1.75} aria-hidden="true" />
+        </span>
+        <span className="project-identity">
+          <span id="project-name" className="project-name" title={projectName}>{projectName}</span>
+          <span id="project-path" className={"project-path" + (projectRoot ? "" : " is-empty")}
+            title={projectRoot || t("ui.sidebar.noProject")}>
             {projectRoot || t("ui.sidebar.noProject")}
-          </div>
-        </div>
+          </span>
+        </span>
       </div>
 
       <div className="tree-label-row">
@@ -497,7 +485,7 @@ export function Sidebar({ activeWorkerCount, directDelivery }: {
           {t("ui.sidebar.settings")}
         </Button>
         <div id="sidebar-role-count" className="sidebar-role-count">
-          {projectRoot ? t("ui.sidebar.roleCount", { count: roles.length }) : t("ui.sidebar.noProject")}
+          {projectRoot ? t("ui.sidebar.roleCount", { count: conversationRoles.length }) : t("ui.sidebar.noProject")}
         </div>
       </div>
 

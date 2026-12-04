@@ -1,0 +1,13 @@
+.delivery-role-avatar {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  inline-size: 22px;
+  block-size: 22px;
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--info);
+}
+
+.delivery-role-avatar[data-delivery-avatar="execution"] { color: var(--warning); }
+.delivery-role-avatar[data-delivery-avatar="verification"] { color: var(--working); }

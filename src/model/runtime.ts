@@ -727,6 +727,16 @@ export type ShellPostAuditFn = (
   outcome: ShellExecutionOutcome,
 ) => ShellPostAuditResult | Promise<ShellPostAuditResult>;
 
+export type DirectWorkerTestProfile = "worker-test/v1";
+export type DirectWorkerTestInput = { readonly path: string; readonly sha256: string };
+
+/** Prepared by the application after approval, never available as tool input. */
+export interface DirectWorkerTestLaunch {
+  readonly argv: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+  recheck(): Promise<boolean>;
+}
+
 /**
  * 单次 shell 审核结果。允许分支的可选 `grant`（2026-10-31 升级方案 v1.3 §6.3 加法）表示**本次放行来自
  * 客户升级授权**（由应用在客户卡回包后创建）；工具结果据此附「客户已允许一次/本会话」说明。
@@ -744,6 +754,7 @@ export type ShellReviewResult =
       directive?: { id: string; scope: "once" | "session" | "forever" };
       /** Host-confirmed pre-execution audit and a final check of the same retest binding. */
       implementationSelfTest?: { readonly strictAuditReady: true; isCurrent(): boolean };
+      directWorkerTest?: DirectWorkerTestLaunch;
     }
   | {
       allow: false;
@@ -4576,7 +4587,7 @@ export interface GovernedToolsOptions {
   /** Trusted direct-delivery sessions either read the project or use an application-provided snapshot. */
   directDeliveryReadOnly?: "project" | "snapshot";
   /** Per-turn application authority for a private file workspace with an approved write set. */
-  directDeliveryWorker?: { paths: readonly string[]; isCurrent(): boolean | Promise<boolean> };
+  directDeliveryWorker?: { paths: readonly string[]; isCurrent(): boolean | Promise<boolean>; selfTestProfile?: DirectWorkerTestProfile };
   /** The host supplies the profile of the actual active workflow definition. */
   executionContractProfile?: GovernanceRoleProfile;
   /** The host binds this capability only to the actual assigned Planner turn. */

@@ -4,13 +4,13 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createFsTrunkStore } from "../../src/provider/trunk/public/trunk-store.ts";
 import { createGuardFreezeRegistry, acquireVersionLock, readVersionBaselineState, writeVersionBaselineState, scanVersionedDocuments, readConfirmedIntentEvidence, completeSnapshotDigest } from "../../src/provider/version-change/public/version-change-store.ts";
 import { createTrunkService, type TrunkDirectApplyInput } from "../../src/service/trunk/public/trunk-service.ts";
 import { canonicalJson } from "../../src/service/trunk/impl/trunk-common.ts";
 import { createVersionChangeIntegration } from "../../src/service/version-change/public/version-change-integration.ts";
-import { prepareChiefDecisionEvidence, openRoleSession } from "../../src/pipeline/orchestration/run-role.ts";
+import { prepareChiefDecisionEvidence, openRoleSession, openDirectDeliveryWorkerSession, type DirectSyntaxCheck } from "../../src/pipeline/orchestration/run-role.ts";
 import { createDemoRuntimeAdapter } from "../../src/provider/runtime/tools.ts";
 import type { ProjectConfig } from "../../src/model/role.ts";
 import { createVersionChangeRuntime } from "../../src/pipeline/orchestration/version-change-runtime.ts";
@@ -27,6 +27,76 @@ const at = "2026-11-05T00:00:00.000Z";
 const sha = (b: string | Buffer) => createHash("sha256").update(b).digest("hex");
 // Existing successful Pipeline cases explicitly acknowledge notification enqueue.
 const createDirectRoleRuntime = (input: Parameters<typeof createDirectRoleRuntimeBase>[0]) => createDirectRoleRuntimeBase({ notifyDirect: async () => {}, ...input });
+
+test("direct Worker profile runs approved Node and Python tests and records only unchanged audited copies", async t => {
+  const local = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "ans-worker-self-test-")));
+  t.after(async () => { await fs.rm(local, { recursive: true, force: true }); });
+  const projectRoot = path.join(local, "project");
+  const root = path.join(local, "worker");
+  await Promise.all([fs.mkdir(projectRoot), fs.mkdir(root)]);
+  const valid = `import assert from 'node:assert/strict'; import { answer } from './dep.mjs'; assert.equal(answer, 42);\n`;
+  const dependency = "export const answer = 42;\n";
+  const python = `import pathlib\nassert pathlib.Path('dep.mjs').read_text().strip() == 'export const answer = 42;'\n`;
+  const writeScript = (file: string) => `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(file)}, 'ran');\n`;
+  const files = { "dep.mjs": dependency, "node.mjs": valid, "own.py": python, "outside.mjs": writeScript("outside.marker"),
+    "denied.mjs": writeScript("denied.marker"), "drift.mjs": writeScript("drift.marker"), "write.mjs": writeScript("changed.marker") };
+  await Promise.all(Object.entries(files).map(([file, bytes]) => fs.writeFile(path.join(root, file), bytes)));
+  const pythonPresent = (process.platform === "win32" ? ["python"] : ["python3", "python"])
+    .some(command => spawnSync(command, ["--version"], { windowsHide: true }).status === 0);
+  if (!pythonPresent) t.diagnostic("Python is not installed on PATH; the real Python branch runs on Python-enabled hosts.");
+  const commands = ["node --check node.mjs", "node --test outside.mjs", "node --test node.mjs", ...(pythonPresent ? ["python own.py"] : []),
+    "node --test denied.mjs", "node --test drift.mjs", "node --test write.mjs"];
+  const approvals: string[] = [];
+  const observed: DirectSyntaxCheck[] = [];
+  const project: ProjectConfig = { projectRoot, skillRoot: projectRoot, roles: {} };
+  const run = async (formal: boolean) => {
+    const session = await openDirectDeliveryWorkerSession({ project, roleId: "module-owner", runtime: "demo",
+      scope: { root, paths: ["dep.mjs"], testPaths: formal ? ["node.mjs", "own.py", "denied.mjs", "drift.mjs", "write.mjs"] : undefined,
+        duty: "Verify this module", selfTestProfile: formal ? "worker-test/v1" : undefined, isCurrent: () => true,
+        claimFileWrite: async () => ({ ok: false, code: "fixture-read-only", message: "No model writes in this fixture" }) },
+      shellOperatorChannel: async prompt => {
+        approvals.push(prompt.command);
+        assert.equal(prompt.cwd, root);
+        if (formal) {
+          const script = prompt.approvalContext?.scripts?.[0];
+          assert.ok(script?.path);
+          const expected = files[script.path as keyof typeof files];
+          assert.equal(script.content, expected);
+          assert.equal(script.sha256, sha(expected));
+        }
+        if (prompt.command.includes("denied.mjs")) return { outcome: "deny" };
+        if (prompt.command.includes("drift.mjs")) await fs.writeFile(path.join(root, "dep.mjs"), "export const answer = 2;\n");
+        return { outcome: "allow" };
+      }, onSelfTest: facts => { observed.push(facts); },
+    }, { providerFactories: { demo: options => createDemoRuntimeAdapter(options, (formal ? commands : ["node --check dep.mjs", "node --test node.mjs"])
+      .map((command, index) => ({ name: "run_shell", args: { command }, toolCallId: `self-test-${index}` }))) } });
+    try { await session.prompt("Execute fixture commands"); }
+    finally { await session.dispose(); }
+  };
+  await run(false);
+  assert.deepEqual(approvals, ["node --check dep.mjs"]);
+  assert.equal(observed.length, 1);
+  assert.equal(observed[0]!.profile, undefined);
+  assert.equal(observed[0]!.inputs, undefined);
+  assert.equal(observed[0]!.outcome.exitCode, 0);
+  approvals.length = 0;
+  observed.length = 0;
+  await run(true);
+  assert.deepEqual(approvals, commands.slice(2));
+  assert.deepEqual(observed.map(receipt => receipt.inputPath), pythonPresent ? ["node.mjs", "own.py"] : ["node.mjs"]);
+  for (const receipt of observed) {
+    assert.equal(receipt.profile, "worker-test/v1");
+    assert.equal(receipt.outcome.exitCode, 0);
+    assert.equal(receipt.writeAuditPassed, true);
+    assert.equal(receipt.strictAudit?.status, "passed");
+    assert.ok(path.isAbsolute(receipt.process?.transport?.executable ?? ""));
+    assert.equal(receipt.inputs?.length, Object.keys(files).length);
+    assert.ok(receipt.inputs?.some(file => file.path === "dep.mjs" && file.sha256 === sha(dependency)));
+  }
+  for (const marker of ["outside.marker", "denied.marker", "drift.marker"])
+    assert.equal(await fs.stat(path.join(root, marker)).then(() => true, () => false), false);
+  assert.equal(await fs.readFile(path.join(root, "changed.marker"), "utf8"), "ran", "post-audit must reject a result even if the approved command executed");
+});
 
 test("Chief hub ordinary preparation: five actual task reports close without future approvals and create no action authority", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ans-hub-ordinary-"));

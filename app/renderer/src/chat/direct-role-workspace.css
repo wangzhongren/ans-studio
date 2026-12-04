@@ -96,6 +96,11 @@
 .direct-workspace-notice > div { flex: 1 1 auto; min-width: 0; }
 .direct-workspace-notice p { margin: 3px 0 0; color: var(--text-2); }
 .direct-workspace-notice button { flex: 0 0 auto; align-self: center; }
+.direct-issue-job,
+.direct-issue-details { margin: 3px 0 0; color: var(--text-2); overflow-wrap: anywhere; }
+.direct-issue-job { font-weight: 600; }
+.direct-issue-details { white-space: pre-wrap; }
+.direct-issue-options { margin: 5px 0 0; padding-inline-start: 16px; color: var(--text-2); overflow-wrap: anywhere; }
 .direct-workspace-empty,
 .direct-workspace-receipt { margin: 0; color: var(--text-2); font-size: 13px; overflow-wrap: anywhere; }
 .direct-workspace-open-logs { justify-self: start; }

@@ -4,12 +4,13 @@ import { approvalLabels, jobLabels } from "@/chat/direct-delivery-labels";
 import { isExecutionJob } from "@/chat/direct-job-view";
 import { useT, type MessageKey } from "@/i18n";
 import type { DirectDeliveryView } from "@/lib/platform";
-import { openDrawerTab, useDrawerStore } from "@/stores/drawer-store";
+import { openDrawerTab, queueDrawerFocus, useDrawerStore } from "@/stores/drawer-store";
 import { useUiStore } from "@/stores/ui-store";
 import "@/chat/direct-role-workspace.css";
 
 type Job = DirectDeliveryView["jobs"][number];
 type Report = NonNullable<DirectDeliveryView["verification"]>;
+type Approval = NonNullable<DirectDeliveryView["approval"]>;
 export type DirectWorkspaceRole = "execution" | "verification";
 
 const criterionLabels = {
@@ -17,6 +18,21 @@ const criterionLabels = {
   defect: "ui.directDelivery.workspace.criterionDefect",
   missing: "ui.directDelivery.workspace.criterionMissing",
 } satisfies Record<Report["rows"][number]["status"], MessageKey>;
+
+function DirectIssueDetails({ approval, job }: { approval: Approval; job?: Job }) {
+  const details = approval.details?.trim();
+  return (
+    <>
+      {job ? <p className="direct-issue-job">{job.title} · {job.role}</p> : null}
+      {details && details !== approval.summary.trim() ? <p className="direct-issue-details">{details}</p> : null}
+      {approval.options.length ? (
+        <ul className="direct-issue-options">
+          {approval.options.map((option) => <li key={option.id}>{option.label}</li>)}
+        </ul>
+      ) : null}
+    </>
+  );
+}
 
 function WorkOrder({ job, role, stale, hasReceipt }: { job: Job; role: DirectWorkspaceRole; stale: boolean; hasReceipt: boolean }) {
   const t = useT();
@@ -75,27 +91,43 @@ function VerificationReport({ report }: { report: Report }) {
   );
 }
 
-export function DirectRoleWorkspace({ role, delivery, stale }: {
+export function DirectRoleWorkspace({ role, delivery, stale, insideDrawer = false }: {
   role: DirectWorkspaceRole;
   delivery?: DirectDeliveryView | null;
   stale: boolean;
+  insideDrawer?: boolean;
 }) {
   const t = useT();
   const drawerOpen = useUiStore((state) => state.drawerOpen);
   const tab = useDrawerStore((state) => state.tab);
   const execution = role === "execution";
+  const activeWorkerCount = execution && !stale ? delivery?.activeWorkers?.length ?? 0 : 0;
   const jobs = delivery?.jobs.filter((job) => execution ? isExecutionJob(job) : job.kind === "verification") ?? [];
   const report = execution ? undefined : delivery?.verification;
   const approval = delivery?.approval;
-  const pending = !!approval && approval.kind !== "change" && (jobs.some((job) => job.id === approval.jobId)
+  const approvalJob = jobs.find((job) => job.id === approval?.jobId);
+  const pending = !!approval && approval.kind !== "change" && (!!approvalJob
     || (execution ? approval.kind === "contract" : approval.kind === "delivery"));
   const tasksOpen = drawerOpen && tab === "tasks";
   const receipt = delivery?.receipt;
   const receiptJob = execution && receipt ? jobs.find((job) => job.kind === "delivery" && job.result === receipt.summary) : undefined;
+  const openTasks = (invoker: HTMLButtonElement) => {
+    if (insideDrawer) {
+      queueDrawerFocus("#drawer-close");
+      openDrawerTab("tasks");
+    } else {
+      openDrawerTab("tasks", invoker);
+    }
+  };
 
   return (
     <section className="direct-role-workspace" data-role-workspace={role}
       aria-label={t(execution ? "ui.directDelivery.workspace.executionOrders" : "ui.directDelivery.workspace.verificationOrders")}>
+      {activeWorkerCount > 0 ? (
+        <p className="direct-workspace-meta" data-execution-workers={activeWorkerCount} role="status">
+          {t("ui.directDelivery.activeWorkers", { count: activeWorkerCount })}
+        </p>
+      ) : null}
       {stale ? (
         <p className="direct-workspace-notice" role="status"><CircleAlert size={16} aria-hidden="true" />
           {t(delivery ? "ui.directDelivery.workspace.stale" : "ui.directDelivery.workspace.unavailable")}
@@ -109,10 +141,14 @@ export function DirectRoleWorkspace({ role, delivery, stale }: {
       {pending && approval ? (
         <div className="direct-workspace-notice" data-workspace-approval={approval.kind}>
           <CircleAlert size={16} aria-hidden="true" />
-          <div><strong>{t(approvalLabels[approval.kind])}</strong><p>{approval.summary}</p></div>
+          <div role={approval.kind === "issue" ? "status" : undefined}>
+            <strong>{t(approvalLabels[approval.kind])}</strong>
+            <p>{approval.summary}</p>
+            {approval.kind === "issue" && !stale ? <DirectIssueDetails approval={approval} job={approvalJob} /> : null}
+          </div>
           {!stale ? (
-            <Button type="button" size="sm" variant="outline" aria-haspopup="dialog" aria-expanded={tasksOpen}
-              onClick={(event) => openDrawerTab("tasks", event.currentTarget)}>
+            <Button type="button" size="sm" variant="outline" aria-haspopup={insideDrawer ? undefined : "dialog"} aria-expanded={tasksOpen}
+              onClick={(event) => openTasks(event.currentTarget)}>
               {t("ui.directDelivery.workspace.openDecision")}<ChevronRight size={14} aria-hidden="true" />
             </Button>
           ) : null}
@@ -133,7 +169,7 @@ export function DirectRoleWorkspace({ role, delivery, stale }: {
       ) : null}
       {!pending || stale ? (
         <Button className="direct-workspace-open-logs" type="button" size="sm" variant="ghost"
-          aria-haspopup="dialog" aria-expanded={tasksOpen} onClick={(event) => openDrawerTab("tasks", event.currentTarget)}>
+          aria-haspopup={insideDrawer ? undefined : "dialog"} aria-expanded={tasksOpen} onClick={(event) => openTasks(event.currentTarget)}>
           {t("ui.directDelivery.workspace.openLogs")}<ChevronRight size={14} aria-hidden="true" />
         </Button>
       ) : null}

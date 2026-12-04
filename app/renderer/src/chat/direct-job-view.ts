@@ -7,6 +7,13 @@ export function isExecutionJob(job: Job): boolean {
   return executionKinds.has(job.kind);
 }
 
+export function currentDeliveryRoleWork(delivery: DirectDeliveryView | null | undefined) {
+  const running = !!delivery && !delivery.canStart && !delivery.receipt;
+  const verification = running && delivery.rolesActivity?.verification === true;
+  const execution = running && (delivery.rolesActivity?.execution === true || !!delivery.activeWorkers?.length);
+  return { execution, verification };
+}
+
 export function deliveryExecutionStatus(delivery: DirectDeliveryView | null | undefined) {
   if (!delivery || delivery.canStart || delivery.receipt) return;
   const approval = delivery.approval;

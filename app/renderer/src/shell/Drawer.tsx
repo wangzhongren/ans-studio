@@ -12,12 +12,14 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { X } from "lucide-react";
 import { useChatStore } from "@/chat/chat-store";
+import { DirectRoleWorkspace } from "@/chat/DirectRoleWorkspace";
 import { findRole, roleDisplayName } from "@/chat/role-view";
 import { useUiStore } from "@/stores/ui-store";
 import {
   useDrawerStore,
   currentReadingKey,
   consumeDrawerFocus,
+  getDrawerInvoker,
 } from "@/stores/drawer-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { engineSettingsTitle, runtimeLabel } from "@/chat/runtime-config";
@@ -32,15 +34,20 @@ import { TrunkPanels } from "@/chat/TrunkPanels";
 import { DocumentView } from "@/shell/DocumentView";
 import { QueueSubview } from "@/shell/QueueSubview";
 import { useLocaleState, useT } from "@/i18n";
+import type { DirectDeliveryView } from "@/lib/platform";
 import "@/shell/phase4a.css";
 import "@/shell/workbench-panels.css";
 
-export function Drawer() {
+export function Drawer({ workspaceDelivery, workspaceStale = false }: {
+  workspaceDelivery?: DirectDeliveryView | null;
+  workspaceStale?: boolean;
+}) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const open = useUiStore((s) => s.drawerOpen);
   const selectedRoleId = useUiStore((s) => s.selectedRoleId);
   const runtime = useUiStore((s) => s.runtime);
+  const projectRoot = useChatStore((s) => s.projectRoot);
   const tab = useDrawerStore((s) => s.tab);
   const queueView = useDrawerStore((s) => s.queueView);
   const nonce = useDrawerStore((s) => s.nonce);
@@ -52,10 +59,13 @@ export function Drawer() {
   const bodyRef = useRef<HTMLDivElement>(null);
   const wasOpen = useRef(false);
   const lastScrollTarget = useRef("");
+  const workspaceScope = useRef({ projectRoot, runtime });
   // 关闭动画后再 display:none：transform 后的离屏抽屉不得撑大 body/.app 的 scrollWidth；
   // display:none 时 DOM（#pi-status 等）仍可按既有契约读取。
   const [rendered, setRendered] = useState(open);
   const effective = tab || "card";
+  const workspaceRole = effective === "delivery-execution" ? "execution"
+    : effective === "delivery-verification" ? "verification" : undefined;
   const roleKey = currentReadingKey(selectedRoleId);
 
   const role = findRole(roles, selectedRoleId);
@@ -67,7 +77,9 @@ export function Drawer() {
 
   const showingQueue =
     queueView !== null && (effective === "work" || effective === "card");
-  const title = showingQueue
+  const title = workspaceRole
+    ? t(workspaceRole === "execution" ? "ui.directDelivery.workspace.executionOrders" : "ui.directDelivery.workspace.report")
+    : showingQueue
     ? queueTitle(roleName, locale)
     : effective === "pi"
       ? engineSettingsTitle(runtimeLabel(settingsEngine, locale), locale)
@@ -99,6 +111,18 @@ export function Drawer() {
     wasOpen.current = open;
   }, [open]);
 
+  useLayoutEffect(() => {
+    const previous = workspaceScope.current;
+    if (previous.projectRoot === projectRoot && previous.runtime === runtime) return;
+    workspaceScope.current = { projectRoot, runtime };
+    const invoker = getDrawerInvoker()?.id;
+    const activeTab = useDrawerStore.getState().tab;
+    const fromWorkspace = activeTab === "tasks" && (invoker === "planning-execution" || invoker === "planning-verification");
+    if (useUiStore.getState().drawerOpen && (activeTab === "delivery-execution" || activeTab === "delivery-verification" || fromWorkspace)) {
+      useDrawerStore.getState().close({ restoreFocus: false });
+    }
+  }, [projectRoot, runtime]);
+
   // 背景 inert / aria-hidden（确认卡打开时抽屉让位；AlertDialog 自身带模态语义）。
   useEffect(() => {
     const left = document.querySelector<HTMLElement>(".col-left");
@@ -124,12 +148,12 @@ export function Drawer() {
     const target = (open ? "1" : "0") + "|" + roleKey + "|" + effective;
     const sameTarget = lastScrollTarget.current === target;
     lastScrollTarget.current = target;
-    const saved = useDrawerStore.getState().reading[roleKey]?.scrollTop || 0;
+    const saved = workspaceRole ? 0 : useDrawerStore.getState().reading[roleKey]?.scrollTop || 0;
     // 同一面板的 nonce 刷新不应把用户/脚本刚设置的滚动位置拉回旧值；
     // 真正切面/重开（target 变化）仍按阅读键恢复。
     if (sameTarget && element.scrollTop > 0) return;
     element.scrollTop = saved;
-  }, [open, effective, roleKey, nonce]);
+  }, [open, effective, roleKey, nonce, workspaceRole]);
 
   // 跨视图焦点（如「返回角色资料」→ 等价入口）。
   useEffect(() => {
@@ -210,6 +234,7 @@ export function Drawer() {
         aria-labelledby="drawer-title"
         tabIndex={-1}
         data-open={open ? "true" : "false"}
+        data-drawer-view={effective}
         initial={false}
         animate={{ x: open ? 0 : "100%" }}
         transition={{ duration: open ? 0.16 : 0.12, ease: open ? [0.2, 0, 0, 1] : [0.4, 0, 1, 1] }}
@@ -262,6 +287,7 @@ export function Drawer() {
           {!showingQueue && effective === "work" ? <WorkOverview roleId={selectedRoleId || null} /> : null}
           {effective === "decisions" ? <DecisionCenterPanel /> : null}
           {effective === "tasks" ? <TaskCenterPanel /> : null}
+          {workspaceRole ? <DirectRoleWorkspace role={workspaceRole} delivery={workspaceDelivery} stale={workspaceStale} insideDrawer /> : null}
           {effective === "trunk-version" ? <TrunkPanels /> : null}
           {effective === "document" ? <DocumentView /> : null}
         </div>

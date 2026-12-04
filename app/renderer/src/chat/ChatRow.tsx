@@ -31,7 +31,9 @@ import { clientProjectionFrom } from "@/chat/events";
 import { projectionStatusText } from "@/chat/projection-view";
 import type { ActivityItem, ChatRow } from "@/chat/types";
 import { useChatStore } from "@/chat/chat-store";
+import { DeliveryRoleAvatar } from "@/chat/DeliveryRoleAvatar";
 import { findRole, roleDisplayName } from "@/chat/role-view";
+import { getDesktopBridge } from "@/lib/platform";
 import { governanceCardMetaView, governanceMirrorBadge, governanceMirrorSourceLabel, governanceQueueNote } from "@/chat/card-meta";
 import {
   operatorQueued,
@@ -174,15 +176,16 @@ function AssistantRow({ row, roleId }: { row: ChatRow; roleId: string }) {
   const roles = useChatStore((s) => s.roles);
   const role = findRole(roles, roleId);
   const roleName = role ? roleDisplayName(role, locale) : "";
+  const planning = role?.builtIn && roleId === "chief" && typeof getDesktopBridge()?.directDeliveryStart === "function";
   const at = asString(data.at);
   const time = shortTime(at);
   return (
     <Folded row={row} roleId={roleId}>
       {roleName || time ? (
         <div className="msg-meta" data-turn-id={row.turnId || undefined}>
-          <span className="msg-avatar" aria-hidden="true">
-            {roleName.slice(0, 1)}
-          </span>
+          {planning ? <DeliveryRoleAvatar role="planning" /> : (
+            <span className="msg-avatar" aria-hidden="true">{roleName.slice(0, 1)}</span>
+          )}
           {roleName ? <span className="msg-role">{roleName}</span> : null}
           {time ? (
             <time className="msg-time" dateTime={at || undefined}>

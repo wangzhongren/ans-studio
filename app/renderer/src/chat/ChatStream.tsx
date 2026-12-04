@@ -13,10 +13,12 @@ import { ClipboardList, FolderOpen, MessageSquareText } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { getRowModel, useChatStore } from "@/chat/chat-store";
 import { BusySpinner } from "@/chat/BusySpinner";
+import { DeliveryOutcomeMessages, deliveryOutcomeReplies } from "@/chat/DeliveryOutcomeMessages";
 import { DirectRoleWorkspace } from "@/chat/DirectRoleWorkspace";
-import { PlanningDeliveryActivity, deliveryActivityLines } from "@/chat/PlanningDeliveryActivity";
 import { PlanningDeliveryChanges } from "@/chat/PlanningDeliveryChanges";
-import { VirtualPane } from "@/chat/VirtualPane";
+import { PlanningDeliveryReply } from "@/chat/PlanningDeliveryReply";
+import { PlanningDeliveryStatus, deliveryProgressKey } from "@/chat/PlanningDeliveryActivity";
+import { isConversationRow, VirtualPane } from "@/chat/VirtualPane";
 import { ViewImageLightbox } from "@/chat/ViewImageLightbox";
 import { useViewImageLightbox } from "@/chat/view-image-lightbox";
 import { roleDisplayName } from "@/chat/role-view";
@@ -141,6 +143,7 @@ export function ChatStream({ delivery, deliveryStale, enteringReceiptId }: {
   const hasRoles = useChatStore((s) => s.hasRoles);
   const roles = useChatStore((s) => s.roles);
   const selectedRoleId = useUiStore((s) => s.selectedRoleId);
+  const runtime = useUiStore((s) => s.runtime);
   const sessionOpenRoleId = useChatStore((s) => s.sessionOpenRoleId);
   const roleBusy = useChatStore((s) => s.roleBusy);
   const roleMeta = useChatStore((s) => s.roleMeta);
@@ -164,14 +167,19 @@ export function ChatStream({ delivery, deliveryStale, enteringReceiptId }: {
   const busy = selectedRoleId ? roleBusy[selectedRoleId] === true : false;
   const error = selectedRoleId ? roleMeta[selectedRoleId]?.error === true : false;
   const model = selectedRoleId ? getRowModel(selectedRoleId) : null;
-  const rowCount = model ? model.rows.length : 0;
   const sessionOpen = sessionOpenRoleId === selectedRoleId;
   const loading = meta?.loading === true;
   const directDelivery = typeof getDesktopBridge()?.directDeliveryStart === "function";
   const planning = selectedRoleId === "chief";
-  const activity = planning && delivery ? deliveryActivityLines(delivery) : undefined;
-  const trailingRevision = activity && delivery
-    ? [activity.at(-1)?.id, delivery.changeMessages?.at(-1)?.id, delivery.change?.status, deliveryStale].join(":") : undefined;
+  const planningConversation = directDelivery && planning;
+  const rowCount = planningConversation ? (model?.rows.filter(isConversationRow).length ?? 0) : (model?.rows.length ?? 0);
+  const currentDelivery = planningConversation && delivery?.runtime === runtime ? delivery : undefined;
+  const changeMessages = currentDelivery?.changeMessages?.filter((message) => message.kind !== "notice");
+  const outcomeReplies = deliveryOutcomeReplies(currentDelivery, deliveryStale === true);
+  const review = outcomeReplies.find(({ kind }) => kind === "verification");
+  const trailingRevision = currentDelivery ? [outcomeReplies.length, outcomeReplies.at(-1)?.id, review?.text, review?.detail,
+    changeMessages?.at(-1)?.id, deliveryProgressKey(currentDelivery, deliveryStale === true)].join("|") : undefined;
+  const hasDelivery = !!currentDelivery;
   if (projectRoot && directDelivery && role?.builtIn && (selectedRoleId === "convener" || selectedRoleId === "verifier")) {
     return (
       <div id="chat" className="chat workbench-conversation" data-state={error ? "err" : "idle"} key={selectedRoleId}>
@@ -186,7 +194,7 @@ export function ChatStream({ delivery, deliveryStale, enteringReceiptId }: {
   if (!projectRoot) {
     emptyTitle = t("ui.sidebar.noProject");
     emptySub = t(directDelivery ? "ui.chatStream.empty.directNoProject" : "ui.chatStream.empty.noProjectSub");
-  } else if (rowCount === 0 && !loading && !activity && directDelivery && role?.builtIn) {
+  } else if (rowCount === 0 && !loading && !hasDelivery && directDelivery && role?.builtIn) {
     emptyTitle = t(planning ? "ui.chatStream.empty.directPlanning" : "ui.taskCenter.title");
     emptySub = t(planning ? "ui.chatStream.empty.directPlanningSub" : "ui.chatStream.empty.directTasksSub");
     emptyAction = planning ? "message" : "tasks";
@@ -206,7 +214,7 @@ export function ChatStream({ delivery, deliveryStale, enteringReceiptId }: {
   } else if (!selectedRoleId) {
     emptyTitle = t("ui.chatStream.empty.selectRoleTitle");
     emptySub = t("ui.chatStream.empty.selectRoleSub");
-  } else if (rowCount === 0 && !loading && !activity) {
+  } else if (rowCount === 0 && !loading && !hasDelivery) {
     if (!sessionOpen) {
       emptyTitle = t("ui.chatStream.startConversation", {
         roleName: roleDisplayName(role, locale),
@@ -226,7 +234,7 @@ export function ChatStream({ delivery, deliveryStale, enteringReceiptId }: {
       data-state={busy ? "run" : error ? "err" : "idle"}
       ref={chatRef}
     >
-      {loading ? (
+      {loading && !planningConversation ? (
         <div className="sys sys-loading" role="status" aria-live="polite">
           <BusySpinner />
           <span className="sys-text">
@@ -280,15 +288,24 @@ export function ChatStream({ delivery, deliveryStale, enteringReceiptId }: {
           scrollNonce={scrollNonce}
           paneMeta={meta || { loading: false, emptyNote: true, contextText: "" }}
           trailingRevision={trailingRevision}
+          messagesOnly={planningConversation}
         />
       ) : null}
 
-      {delivery && activity ? <PlanningDeliveryActivity delivery={delivery} lines={activity} stale={deliveryStale === true}
-        animateReceipt={enteringReceiptId === delivery.id} /> : null}
-      {delivery && planning ? <PlanningDeliveryChanges delivery={delivery} stale={deliveryStale === true} /> : null}
+      {currentDelivery?.planning ? (
+        <PlanningDeliveryReply key={currentDelivery.id} deliveryId={currentDelivery.id} planning={currentDelivery.planning}
+          planningActive={currentDelivery.rolesActivity?.planning === true}
+          stale={deliveryStale === true} animateReceipt={enteringReceiptId === currentDelivery.id} />
+      ) : null}
+      <DeliveryOutcomeMessages replies={outcomeReplies} />
+      {changeMessages?.length ? <PlanningDeliveryChanges messages={changeMessages} /> : null}
+      {currentDelivery || (planningConversation && projectRoot && deliveryStale && !delivery) ? (
+        <PlanningDeliveryStatus delivery={currentDelivery} stale={deliveryStale === true}
+          animateReceipt={!!currentDelivery && enteringReceiptId === currentDelivery.id} />
+      ) : null}
 
-      {selectedRoleId ? <QueueRows roleId={selectedRoleId} /> : null}
-      {busy && selectedRoleId ? (
+      {selectedRoleId && !planningConversation ? <QueueRows roleId={selectedRoleId} /> : null}
+      {busy && selectedRoleId && !planningConversation ? (
         <div className="tool-current">
           <BusySpinner />
           <span className="sys-text">{t("ui.chatStream.working")}</span>

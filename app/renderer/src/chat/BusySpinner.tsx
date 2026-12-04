@@ -32,6 +32,7 @@ function useReducedMotionQuery(): boolean {
 
 export function BusySpinner({ className = "" }: { className?: string }) {
   const reduceMotion = useReducedMotionQuery();
+  const icon = <LoaderCircle size={12} strokeWidth={1.5} />;
   return (
     <span
       className={"ts-ico status-spinner" + (className ? " " + className : "")}
@@ -40,17 +41,14 @@ export function BusySpinner({ className = "" }: { className?: string }) {
       data-spin-duration="0.9"
       data-reduced-motion={reduceMotion ? "true" : "false"}
     >
-      <motion.span
-        className="status-spinner-motion"
-        animate={reduceMotion ? undefined : { rotate: 360 }}
-        transition={
-          reduceMotion
-            ? undefined
-            : { repeat: Number.POSITIVE_INFINITY, duration: 0.9, ease: "linear" }
-        }
-      >
-        <LoaderCircle size={12} strokeWidth={1.5} />
-      </motion.span>
+      {reduceMotion ? (
+        <span className="status-spinner-motion">{icon}</span>
+      ) : (
+        <motion.span className="status-spinner-motion" animate={{ rotate: 360 }}
+          transition={{ repeat: Number.POSITIVE_INFINITY, duration: 0.9, ease: "linear" }}>
+          {icon}
+        </motion.span>
+      )}
     </span>
   );
 }

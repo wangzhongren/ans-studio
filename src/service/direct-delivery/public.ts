@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { DIRECT_EXECUTION_JOB_KINDS, type DirectApproval, type DirectDelivery, type DirectDeliveryActivity, type DirectDeliveryView,
+import { DIRECT_EXECUTION_JOB_KINDS, type DirectApproval, type DirectDelivery, type DirectDeliveryActivity, type DirectDeliveryPlanning, type DirectDeliveryView,
   type DirectInput, type DirectJob, type DirectRoleRoster } from '../../model/direct-delivery.ts';
 import type { DurableExecutionContractWorkItem } from '../../model/durable-workflow.ts';
 import type { RuntimeKind } from '../../common/shared/runtime-shared.ts';
@@ -94,14 +94,79 @@ function jobOutcome(value: DirectDelivery, job: DirectJob): Pick<DirectDeliveryV
   return {};
 }
 
+const planningFields = [
+  /^(?:\$|schemaVersion|(?:objectives|outOfScope)(?:\[\d{1,2}\])?)$/,
+  /^roles(?:\[\d{1,2}\](?:\.(?:id|duty|writePaths(?:\[\d{1,2}\])?))?)?$/,
+  /^workItems(?:\[\d{1,2}\](?:\.(?:id|roleId|(?:paths|dependsOn)(?:\[\d{1,2}\])?))?)?$/,
+  /^acceptance(?:\[\d{1,2}\](?:\.(?:id|behavior|scope|capability|source|workItemId|(?:paths|evidence)(?:\[\d{1,2}\])?))?)?$/,
+];
+
+function primaryPlanningJob(job: DirectJob): boolean {
+  return job.kind === 'planning' && !job.changeId;
+}
+
+function planningIssue(job: DirectJob, correcting: boolean, interrupted: boolean): DirectDeliveryPlanning['issue'] {
+  const failure = job.failedPlans?.at(-1);
+  if (failure && (failure.attempt === job.attempt || correcting)) {
+    const fields = [...new Set(failure.issues.map(({ field }) => field)
+      .filter(field => planningFields.some(pattern => pattern.test(field))))].slice(0, 8);
+    return { kind: 'format', ...(fields.length ? { fields } : {}) };
+  }
+  if (interrupted) return { kind: 'interrupted' };
+  if (job.status === 'attention') return { kind: 'failed' };
+}
+
+function planningIssueDetail(issue: DirectDeliveryPlanning['issue']): string | undefined {
+  if (issue?.kind === 'format') return '执行契约格式校验未通过。' + (issue.fields ? ' 涉及字段 ' + issue.fields.join('、') + '。' : '');
+  if (issue?.kind === 'interrupted') return '未能核对仍在运行的规划回合。';
+  if (issue?.kind === 'failed') return '规划工单需要处理。';
+}
+
+function contractApprovalId(value: DirectDelivery, digest: string, jobId: string): string {
+  return receiptDigest([value.id, 'contract', digest, jobId, value.inputs.map(input => input.id),
+    ...(value.selfTestProfile ? [value.selfTestProfile] : [])]);
+}
+
+function planningView(value: DirectDelivery, isLive: (job: DirectJob) => boolean): DirectDeliveryPlanning | undefined {
+  const job = value.jobs.findLast(row => primaryPlanningJob(row) && row.revisionId === value.revisionId);
+  const count = job?.corrections ?? 0;
+  const corrections = Number.isSafeInteger(count) && count > 0 ? count : 0;
+  const basis = { ...(job ? { jobId: job.id } : {}), correctionCount: corrections };
+  const pending = !value.closed && job?.status === 'done' && value.draft && value.approval?.kind === 'contract'
+    && value.approval.id === contractApprovalId(value, value.draft.digest, job.id) ? value.draft : undefined;
+  const contract = value.contract?.value ?? pending?.contract;
+  if (contract) return { ...basis, status: value.contract ? 'complete' : 'awaiting-approval', contract: {
+    digest: value.contract?.digest ?? pending!.digest,
+    objectives: [...contract.objectives],
+    workItems: contract.workItems.map(({ id, roleId, dependsOn }) => ({ id, roleId, dependsOn: [...dependsOn] })),
+    acceptance: contract.acceptance.map(({ id, behavior }) => ({ id, behavior })),
+  } };
+  if (!job || value.closed || job.status === 'done') return;
+  const live = isLive(job);
+  const interrupted = !!job.sent && !job.response && !live
+    && (job.status === 'active' && !!job.turnId || job.status === 'attention' && !job.lease);
+  const correcting = !interrupted && job.status !== 'attention' && (corrections > 0 || job.recoveredPlan === true);
+  const issue = planningIssue(job, correcting, interrupted);
+  const status = job.status === 'attention' || interrupted ? 'attention' : correcting ? 'correcting'
+    : live ? 'drafting' : 'queued';
+  return { ...basis, status, ...(issue ? { issue } : {}) };
+}
+
 export function deliveryView(value: DirectDelivery, liveRoleLeases?: ReadonlySet<string>): DirectDeliveryView {
   const result = value.receipt ? '已写回项目并送达。' : value.closed ? '本次交付已结束。' : undefined;
   const decision = value.decisions.at(-1);
   const activeWorkers = value.closed ? [] : value.jobs.filter(job => job.kind === 'worker' && job.status === 'active')
     .map(({ id, role }) => ({ id, role }));
   const isLive = (job: DirectJob) => job.status === 'active' && !!job.lease && liveRoleLeases?.has(job.lease);
-  const roleActive = (kind: 'planning' | 'verification') => !value.closed && value.jobs.some(job => job.kind === kind
-    && !!job.turnId && !job.response && isLive(job));
+  const hasLiveTurn = (job: DirectJob) => !!job.turnId && !job.response && isLive(job) === true;
+  const verificationActive = !value.closed && value.jobs.some(job => job.kind === 'verification' && hasLiveTurn(job));
+  const planning = planningView(value, hasLiveTurn);
+  const planningActive = !value.closed && value.jobs.some(job => job.kind === 'planning' && hasLiveTurn(job)
+    && (job.changeId ? value.change?.jobId === job.id && value.change.status === 'reviewing'
+      : planning?.jobId === job.id && ['drafting', 'correcting'].includes(planning.status)));
+  const issueJob = value.approval?.kind === 'issue' && value.jobs.find(job => primaryPlanningJob(job) && job.id === value.approval?.jobId);
+  const approval = issueJob && value.approval ? { ...value.approval, details: planningIssueDetail(
+    planning?.jobId === issueJob.id ? planning.issue : planningIssue(issueJob, false, false)) } : value.approval;
   const executionActive = !value.closed && !value.approval && value.jobs.some(job => DIRECT_EXECUTION_JOB_KINDS.includes(job.kind) && isLive(job));
   const verification = verifiedCandidate(value);
   const change = changeView(value);
@@ -114,14 +179,17 @@ export function deliveryView(value: DirectDelivery, liveRoleLeases?: ReadonlySet
     ...(change ? { change } : {}),
     jobs: value.jobs.map(job => {
       const { id, kind, role, title, status, detail } = job;
-      return { id, kind, role, title, status, detail, ...jobOutcome(value, job),
+      const privatePlanningDetail = primaryPlanningJob(job) && (status !== 'done' || !!job.failures?.length || !!job.failedPlans?.length);
+      const shownDetail = privatePlanningDetail ? planningIssueDetail(planning?.jobId === id ? planning.issue : undefined) : detail;
+      return { id, kind, role, title, status, detail: shownDetail, ...jobOutcome(value, job),
         retryable: status === 'attention' && value.approval?.jobId === id && value.approval.options.some(option => option.id === 'retry') };
     }),
     activeWorkers,
-    rolesActivity: { planning: roleActive('planning'), execution: executionActive, verification: roleActive('verification') },
+    rolesActivity: { planning: planningActive, execution: executionActive, verification: verificationActive },
     activity: value.activity ?? knownLegacyActivity(value),
+    ...(planning ? { planning } : {}),
     ...(verification ? { verification } : {}),
-    approval: value.approval,
+    approval,
     receipt: value.receipt,
     ...(decision?.label ? { lastDecision: { id: decision.id, actor: decision.actor, label: decision.label, detail: decision.detail } } : {}),
     summary: result,
@@ -146,7 +214,7 @@ function contractApproval(value: DirectDelivery, draft: NonNullable<DirectDelive
     ...draft.contract.acceptance.map(row => row.id + ' · ' + row.behavior),
     '摘要 ' + draft.digest,
   ].join('\n');
-  return { id: receiptDigest([value.id, 'contract', draft.digest, jobId, value.inputs.map(input => input.id)]), kind: 'contract',
+  return { id: contractApprovalId(value, draft.digest, jobId), kind: 'contract',
     summary: '本次需要新增角色或调整写域。批准后，应用将保存项目角色并开始派工。', details,
     recommendedOption: 'approve',
     options: [
@@ -298,7 +366,8 @@ export class DirectDeliveryService {
     }
     const approvedRoleRoster = this.approvedRoles(projectRoot, identity);
     const value: DirectDelivery = { id: 'direct-' + randomUUID(), requestId: input.id, projectRoot, identity,
-      runtime, inputs: [input], jobs: [], activity: [], decisions: [], ...(approvedRoleRoster ? { approvedRoleRoster } : {}) };
+      runtime, selfTestProfile: 'worker-test/v1', inputs: [input], jobs: [], activity: [], decisions: [],
+      ...(approvedRoleRoster ? { approvedRoleRoster } : {}) };
     enqueue(value, 'planning', '规划', '起草执行契约');
     const stored = this.#ledger.create(projectRoot, input.id, value).value;
     if (stored.identity !== identity || stored.runtime !== runtime || receiptDigest(stored.inputs[0]) !== receiptDigest(input))

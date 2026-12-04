@@ -120,6 +120,21 @@ export interface RoleGroup {
   roles: RoleView[];
 }
 
+export interface ProjectNavigation {
+  workspaceRail: boolean;
+  hasProjectHome: boolean;
+  conversationRoles: RoleView[];
+}
+
+export function projectNavigation(roles: RoleView[], projectRoot: string | null, directDeliveryEnabled: boolean): ProjectNavigation {
+  const hasProjectHome = directDeliveryEnabled && !!projectRoot
+    && roles.some((role) => role.builtIn && role.roleId === "chief");
+  const conversationRoles = directDeliveryEnabled
+    ? roles.filter((role) => !role.builtIn || !["chief", "convener", "verifier"].includes(role.roleId))
+    : roles;
+  return { workspaceRail: directDeliveryEnabled, hasProjectHome, conversationRoles };
+}
+
 export function groupRoles(
   roles: RoleView[],
   primaryRoleId: string | null,
