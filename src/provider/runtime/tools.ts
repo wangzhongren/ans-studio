@@ -15,6 +15,7 @@ import type {
   WriteGateContext,
   WriteGateOperation,
   ClaimFileWriteFn, FileWriteClaim, FileWriteClaimOutcome, GovernedPackageLockGenerator,
+  ProjectDependencyInstallFn, ProjectDependencyRequest,
   FileGateStage, FileGateFacts, FileGateProtectionFacts, CanonicalWriteFacts, CurrentFileFacts,
   ShellGate,
   AcceptanceEnvironmentReviewScope,
@@ -152,7 +153,11 @@ import type { WriteDecision } from "../../model/decision.ts";
 import type { DiagnosticLog } from "../../model/runtime.ts";
 import { DEFAULT_LOCALE, translate } from "../../common/shared/i18n/index.ts";
 import type { MessageKey } from "../../common/shared/i18n/keys.ts";
-import { describeDurableChiefDecisionTool, describeTool, WORKFLOW_DEFINITION_DIGEST_PATTERN, WORKFLOW_DEFINITION_ID_PATTERN } from "./schema.ts";
+import {
+  describeDurableChiefDecisionTool, describeTool, PROJECT_DEPENDENCY_EXPORT_LIMIT, PROJECT_DEPENDENCY_MANAGER_PATTERN,
+  PROJECT_DEPENDENCY_PACKAGE_MAX_CHARS, PROJECT_DEPENDENCY_PATH_MAX_CHARS,
+  WORKFLOW_DEFINITION_DIGEST_PATTERN, WORKFLOW_DEFINITION_ID_PATTERN,
+} from "./schema.ts";
 // E2 X-R2/X-R4（rapporteur / convener）：requirement-change 动作前置的角色模块 public entry。
 // E0.3 §2 依赖方向：engines（含 Provider）只经角色模块 `index.ts` 只读消费；本前置不经 Service，
 // 也不 import 角色模块内部文件/门禁引擎私有 common。模块为纯数据/纯策略（无 I/O、无状态）。
@@ -884,6 +889,72 @@ function makeWriteFileTool(gate: WriteGate, writeRoot: string | undefined, onWri
 }
 
 const GENERATE_PACKAGE_LOCK_TOOL_NAME = "generate_package_lock";
+const INSTALL_PROJECT_DEPENDENCIES_TOOL_NAME = "install_project_dependencies";
+const projectDependencyManagerPattern = new RegExp(PROJECT_DEPENDENCY_MANAGER_PATTERN);
+
+function dependencyFilePath(value: unknown): value is string {
+  return typeof value === "string" && value.length <= PROJECT_DEPENDENCY_PATH_MAX_CHARS && value.normalize("NFC") === value
+    && value.split("/").every(part => part.length > 0 && part.trim() === part && !/[. ]$/.test(part)
+      && !/[\\:*?"<>|\x00-\x1f\x7f]/.test(part));
+}
+
+function projectDependencyRequest(raw: unknown): ProjectDependencyRequest | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const args = raw as Record<string, unknown>;
+  if (!Object.hasOwn(args, "manager") || typeof args.manager !== "string" || !projectDependencyManagerPattern.test(args.manager)
+    || Reflect.ownKeys(args).some(key => key !== "manager" && key !== "exports")) return undefined;
+  const manager = args.manager;
+  if (!Object.hasOwn(args, "exports")) return { manager };
+  if (!Array.isArray(args.exports) || args.exports.length > PROJECT_DEPENDENCY_EXPORT_LIMIT) return undefined;
+  const exports: NonNullable<ProjectDependencyRequest["exports"]>[number][] = [];
+  const targets = new Set<string>();
+  for (const entry of args.exports) {
+    if (!entry || typeof entry !== "object" || Reflect.ownKeys(entry).length !== 3
+      || !["package", "source", "target"].every(key => Object.hasOwn(entry, key))) return undefined;
+    const { package: packageName, source, target } = entry as Record<string, unknown>;
+    if (typeof packageName !== "string" || !packageName.length || packageName.length > PROJECT_DEPENDENCY_PACKAGE_MAX_CHARS
+      || packageName.trim() !== packageName || /[\x00-\x1f\x7f]/.test(packageName)
+      || !dependencyFilePath(source) || !dependencyFilePath(target)) return undefined;
+    const targetKey = target.toLowerCase();
+    if (targets.has(targetKey)) return undefined;
+    targets.add(targetKey);
+    exports.push({ package: packageName, source, target });
+  }
+  return { manager, exports };
+}
+
+function makeInstallProjectDependenciesTool(install: ProjectDependencyInstallFn, roleId: string,
+  currentTurnId: () => string | undefined, worker: { current: EvidenceAuditCurrent; write: ScopedWriteAuthority },
+  interactionGate?: InteractionGate): ExecutableTool {
+  const name = INSTALL_PROJECT_DEPENDENCIES_TOOL_NAME;
+  let inFlight = false;
+  return {
+    name,
+    async handler(call) {
+      const fail = (message: string) => ({ ok: false, message: name + ": " + message });
+      const request = projectDependencyRequest(call.args);
+      if (!request) return fail("Provide a supported manager and optional designated package files. Paths must be relative.");
+      const { toolCallId, signal } = call;
+      const turnId = currentTurnId();
+      if (!turnId || typeof toolCallId !== "string" || !toolCallId.trim() || signal?.aborted) return executionWorkerDenial(name);
+      if (inFlight) return fail("This work order already has an installation request in progress.");
+      inFlight = true;
+      try {
+        for (const entry of request.exports ?? []) {
+          if (!await worker.write(entry.target)) return evidenceScopeDenial(name);
+        }
+        if (!await worker.current() || currentTurnId() !== turnId || signal?.aborted) return executionWorkerDenial(name);
+        interactionGate?.begin();
+        try { return await install(request, { roleId, turnId, toolCallId, signal }); }
+        finally { interactionGate?.end(); }
+      } catch {
+        return fail("The application could not complete the installation request. Check the work order for its status.");
+      } finally {
+        inFlight = false;
+      }
+    },
+  };
+}
 
 function makeGeneratePackageLockTool(gate: WriteGate, writeRoot: string, host: FileGateHost,
   claimFileWrite: ClaimFileWriteFn, port: GovernedPackageLockGenerator, currentTurnId: () => string | undefined,
@@ -6332,6 +6403,10 @@ function makeOrdinaryGovernedTools(gate: WriteGate, options?: GovernedToolsOptio
     && resolve(writeRoot) === resolve(host.projectRoot)) {
     tools.push(makeGeneratePackageLockTool(gate, writeRoot, host, options.claimFileWrite, packageLock, options.currentTurnId, options.versionedDocAfterWrite));
   }
+  if (options?.directDeliveryWorker?.selfTestProfile === "worker-test/v1" && worker && options.installProjectDependencies
+    && options.roleId && options.currentTurnId) {
+    tools.push(makeInstallProjectDependenciesTool(options.installProjectDependencies, options.roleId, options.currentTurnId, worker, options.interactionGate));
+  }
 
   if (options?.durableFixedWorkflow === true && options.currentTurnId && options.roleId) {
     const { roleId, currentTurnId, requestDocumentRevision, submitDocumentRevision } = options;
@@ -6621,7 +6696,7 @@ export function buildGovernedTools(gate: WriteGate, options?: GovernedToolsOptio
     : options?.evidenceAuditAccess === undefined
       ? makeOrdinaryGovernedTools(gate, options, lifecycle, worker)
       : makeEvidenceAuditTools(gate, options, lifecycle);
-  const tools = direct ? activeTools.filter(({ name }) => ["read_file", LIST_DIR_TOOL_NAME, "write_file", "edit_file", "run_shell"].includes(name))
+  const tools = direct ? activeTools.filter(({ name }) => ["read_file", LIST_DIR_TOOL_NAME, "write_file", "edit_file", "run_shell", INSTALL_PROJECT_DEPENDENCIES_TOOL_NAME].includes(name))
     : profile !== EXECUTION_CONTRACT_GOVERNANCE_PROFILE ? activeTools
     : activeTools.filter(({ name }) => roleId !== undefined && !isRetiredGovernanceRoleId(roleId)
       && (worker ? EXECUTION_CONTRACT_WORKER_TOOLS.has(name)
@@ -6647,6 +6722,7 @@ export function buildGovernedTools(gate: WriteGate, options?: GovernedToolsOptio
       return call.signal?.aborted && result.ok && result.backgroundTask === undefined
         && !DIRECT_CAPABILITY_NAMES.has(tool.name) && tool.name !== SUBMIT_VERSION_CHANGE_TOOL_NAME
         && tool.name !== GENERATE_PACKAGE_LOCK_TOOL_NAME
+        && tool.name !== INSTALL_PROJECT_DEPENDENCIES_TOOL_NAME
         && tool.name !== RESTORE_ACCEPTANCE_ENVIRONMENT_TOOL_NAME
         && tool.name !== REQUEST_DOCUMENT_REVISION_TOOL_NAME && tool.name !== SUBMIT_DOCUMENT_REVISION_TOOL_NAME
         && !GIT_CAPABILITY_TOOL_NAMES.has(tool.name)

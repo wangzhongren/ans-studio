@@ -1697,6 +1697,7 @@ export const zhCN = {
   "main.operator.review.unavailable": "自动审核当前不可用（审读会话未接上）——按 fail-closed 交你确认。",
   "main.operator.review.unsure": "自动审核拿不准——按 fail-closed 交你确认。",
   "main.operator.review.fallback": "审核未能给出明确结论，按 fail-closed 交你确认。",
+  "main.operator.review.projectDependencyInstall": "请确认由应用在隔离目录中安装本工单的依赖。展开详情可核对依赖版本、命令和将写入的文件。",
   "main.operator.expiredTimeout": "操作者确认超时（>{ms}ms），未获放行——可让角色重新发起。",
   "main.operator.expiredTimeoutNoMs": "操作者确认超时，未获放行——可让角色重新发起。",
   "main.operator.expiredStopped": "本轮已结束、停止或会话已重建，旧 shell 确认失效。",

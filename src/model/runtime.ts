@@ -4582,12 +4582,38 @@ export interface ExecutionContractWorkerRuntimeScope {
   isCurrent: () => boolean | Promise<boolean>;
 }
 
+/** The interpreter of a dependency manifest is chosen by the application, never by shell arguments. */
+export interface ProjectDependencyRequest {
+  manager: string;
+  exports?: readonly { package: string; source: string; target: string }[];
+}
+
+/** The application binds the approved sources and actual outputs to the originating Worker call. */
+export interface ProjectDependencyReceipt {
+  manager: string;
+  manifestPath: string;
+  manifestSha256: string;
+  lockPath: string;
+  lockSha256: string;
+  approvedBy: string;
+  turnId: string;
+  toolCallId: string;
+  files: readonly { path: string; sha256: string; package?: string; version?: string; source?: string }[];
+}
+
+export type ProjectDependencyInstallFn = (
+  request: ProjectDependencyRequest,
+  context: { roleId: string; turnId: string; toolCallId: string; signal?: AbortSignal },
+) => Promise<{ ok: boolean; message: string }>;
+
 export interface GovernedToolsOptions {
   durableFixedWorkflow?: boolean;
   /** Trusted direct-delivery sessions either read the project or use an application-provided snapshot. */
   directDeliveryReadOnly?: "project" | "snapshot";
   /** Per-turn application authority for a private file workspace with an approved write set. */
   directDeliveryWorker?: { paths: readonly string[]; isCurrent(): boolean | Promise<boolean>; selfTestProfile?: DirectWorkerTestProfile };
+  /** Inject only for a live, authorized direct-delivery dependency owner. */
+  installProjectDependencies?: ProjectDependencyInstallFn;
   /** The host supplies the profile of the actual active workflow definition. */
   executionContractProfile?: GovernanceRoleProfile;
   /** The host binds this capability only to the actual assigned Planner turn. */

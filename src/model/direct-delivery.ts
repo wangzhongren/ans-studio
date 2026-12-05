@@ -1,5 +1,5 @@
 import type { DurableExecutionContract, DurableResult } from './durable-workflow.ts';
-import type { ImplementationSelfTestObservation, PromptImage, RuntimeKind } from './runtime.ts';
+import type { ImplementationSelfTestObservation, ProjectDependencyReceipt, PromptImage, RuntimeKind } from './runtime.ts';
 
 export type DirectInput = { id: string; text: string; images?: readonly PromptImage[] };
 export type DirectSelfTestProfile = 'worker-test/v1';
@@ -26,7 +26,8 @@ export type DirectJob = {
   failedPlans?: DirectPlanDraftFailure[];
   recoveredPlan?: boolean;
   verificationDraft?: { basis: string; rows: DirectVerification['rows'] };
-  verificationRecovery?: { sourceJobId: string; report: DirectVerification };
+  verificationRecovery?: { sourceJobId: string; report: DirectVerification;
+    dependencyEvidence?: { reason: 'dependency-provenance'; basis: string } };
   contractDigest?: string;
   detail?: string;
   itemId?: string;
@@ -38,6 +39,9 @@ export type DirectJob = {
   workerReceipt?: DirectFileWorkerReceipt;
   writes?: { id: string; path: string; digest: string; outcome?: string }[];
   tests?: DirectSelfTest[];
+  dependencyInstalls?: ProjectDependencyReceipt[];
+  dependencyFailures?: { manager: string; turnId: string; toolCallId: string; message: string;
+    resolvedBy?: { turnId: string; toolCallId: string } }[];
   sent?: boolean;
   turnId?: string;
   response?: string;

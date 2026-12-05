@@ -10,8 +10,9 @@ import { DesktopDirectDelivery, type DirectDeliveryProjectPorts, type DirectDeli
 import { createDirectFilePort } from '../../app/desktop/direct-delivery-files.ts';
 import { repairChoices } from '../../app/desktop/direct-delivery-repair.ts';
 import { DirectRoleRunError, type DirectRoleInput } from '../../app/desktop/direct-delivery-roles.ts';
+import { baselineReverificationScope } from '../../app/desktop/direct-delivery-verification.ts';
 import type { DirectDelivery, DirectDeliveryResult, DirectDeliveryView } from '../../src/model/direct-delivery.ts';
-import { deliveryView, deriveExecutionContract, enqueue, readPlan, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { candidateProofs, deliveryView, deriveExecutionContract, enqueue, readPlan, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { createDirectDeliveryLedger } from '../../src/provider/direct-delivery/public.ts';
 
 const roles = [
@@ -736,6 +737,7 @@ test('new delivery sends missing behavioral evidence to the original owner and b
     assert.ok(worker);
     assert.equal(input.roleId, roleId);
     assert.equal(worker.selfTestProfile, 'worker-test/v1');
+    assert.equal(input.installProjectDependencies, undefined);
     assert.deepEqual(new Set(worker.paths), new Set(paths));
     assert.match(input.prompt, /断言/);
     const first = ++workerTurns === 1;
@@ -806,6 +808,7 @@ test('planning corrects independent field errors together and preserves previous
     assert.match(input.prompt, /当前长度 257，允许 1–256/);
     assert.match(input.prompt, /只允许 self-test 或 verification/);
     assert.match(input.prompt, /roles 仅列实际写文件的实施 Worker/);
+    assert.match(input.prompt, /copy valid behavior text from the first parseable draft word for word/);
     if (attempts === 2) return JSON.stringify({ ...plan, acceptance: [{ ...plan.acceptance[0], behavior: 'Reduced scope.' }] });
     assert.match(input.prompt, /有效验收行为或取证能力被删改/);
     return JSON.stringify(plan);
@@ -999,4 +1002,214 @@ test('legacy cross-owner findings permit only the already approved related work 
   assert.deepEqual(findTargets(), { 'item-alpha': ['alpha-extra.js', 'alpha.js'], 'item-beta': ['beta.js'] });
   value.verification!.rows[0]!.repairPaths = ['alpha.js'];
   assert.deepEqual(findTargets(), { 'item-alpha': ['alpha.js'] });
+});
+
+test('a saved Worker response cannot settle a denied dependency request after restart', async t => {
+  const fx = await fixture(t, false);
+  const roleId = 'package-owner';
+  const itemId = 'item-packages';
+  const paths = ['package.json', 'package-lock.json'];
+  const dependencyPlan = { ...plan, roles: [{ id: roleId, duty: 'Prepare test dependencies', writePaths: paths }],
+    workItems: [{ id: itemId, roleId, dependsOn: [], paths }],
+    acceptance: [{ ...plan.acceptance[0]!, paths, behavior: 'The manifest and lockfile agree on installed package versions.' }] };
+  const decline = 'The customer declined installing this package.';
+  const completion = JSON.stringify({ summary: 'Completed the work order.' });
+  let reviews = 0;
+  const ports: DirectDeliveryProjectPorts = { ...fx.ports, shellOperatorChannel: async (_prompt, metadata) => {
+    assert.equal(metadata?.projectDependencyInstall, true);
+    reviews++;
+    return { outcome: 'deny', reason: decline };
+  } };
+  const host = fx.open(async input => {
+    const turnId = randomUUID();
+    input.onStart?.({ turnId, roleId: input.roleId, runtime: input.runtime });
+    if (input.roleId === 'chief') {
+      assert.match(input.prompt, /For dependency acceptance, use scope="verification", capability="module-inspection", source="candidate-file", evidence=\["file"\], and paths/);
+      return JSON.stringify(dependencyPlan);
+    }
+    if (input.roleId === 'convener') return JSON.stringify({ assignments: [{ itemId, instructions: 'Install the approved dependency.' }] });
+    assert.equal(input.roleId, roleId);
+    assert.ok(input.worker && input.installProjectDependencies);
+    const manifest = '{"name":"example","dependencies":{"demo":"1.0.0"}}';
+    const contentSha256 = createHash('sha256').update(manifest).digest('hex');
+    const targetPath = path.join(input.worker.root, 'package.json');
+    const claim = await input.worker.claimFileWrite({ targetPath, operation: 'write', operationId: randomUUID(),
+      contentSha256, signal: input.signal });
+    assert.ok(claim.ok);
+    await writeFile(targetPath, manifest);
+    await claim.value.finish('succeeded', contentSha256);
+    assert.deepEqual(await input.installProjectDependencies({ manager: 'npm' },
+      { roleId, turnId, toolCallId: randomUUID() }), { ok: false, message: decline });
+    return completion;
+  });
+  value(await host.start({ projectRoot: fx.projectRoot, requestId: 'install-restart', requirement: 'Install a project dependency.',
+    runtime: 'claude' }, ports));
+  const contract = await observe(host, fx.projectRoot, view => view.approval?.kind === 'contract');
+  value(await host.decide(fx.projectRoot, contract.id, contract.approval!.id, 'approve', '', ports));
+  const issue = await observe(host, fx.projectRoot, view => view.approval?.kind === 'issue');
+  assert.match(issue.approval!.details ?? '', /customer declined installing this package/);
+  assert.equal(reviews, 1);
+  await host.close();
+
+  const ledger = createDirectDeliveryLedger(fx.root);
+  try {
+    ledger.update<DirectDelivery>(fx.projectRoot, state => {
+      const job = state.jobs.find(row => row.id === issue.approval!.jobId)!;
+      assert.deepEqual(job.dependencyFailures?.map(failure => [failure.manager, failure.message, failure.resolvedBy]), [['npm', decline, undefined]]);
+      assert.equal(job.response, undefined);
+      // Recreate an interruption after the role response was saved and before work was settled.
+      job.status = 'active';
+      job.lease = randomUUID();
+      job.response = completion;
+      job.sent = true;
+      delete state.approval;
+      return state;
+    });
+  } finally { ledger.close(); }
+
+  let restartedTurns = 0;
+  const reopened = fx.open(async () => {
+    restartedTurns++;
+    return completion;
+  });
+  value(await reopened.resume(ports));
+  const resumed = await observe(reopened, fx.projectRoot, view => view.approval?.kind === 'issue');
+  assert.equal(resumed.approval!.jobId, issue.approval!.jobId);
+  assert.match(resumed.approval!.details ?? '', /customer declined installing this package/);
+  assert.equal(restartedTurns, 0);
+  value(await reopened.retry(fx.projectRoot, resumed.approval!.jobId!, ports));
+  const retried = await observe(reopened, fx.projectRoot, view => view.approval?.kind === 'issue'
+    && view.approval.id !== resumed.approval!.id);
+  assert.match(retried.approval!.details ?? '', /customer declined installing this package/);
+  assert.equal(restartedTurns, 1);
+  assert.equal(reviews, 1);
+  await assert.rejects(lstat(path.join(fx.projectRoot, 'package-lock.json')), { code: 'ENOENT' });
+});
+
+test('an existing candidate can reverify large installed exports once after ordinary baseline recovery', async t => {
+  const fx = await fixture(t, false);
+  const itemId = 'item-package';
+  const roleId = 'package-owner';
+  const vendor = 'third-party/library.js';
+  const license = 'third-party/LICENSE.md';
+  const scene = 'scene.js';
+  const files = {
+    'package.json': '{"dependencies":{"library":"1.0.0"}}',
+    'package-lock.json': '{"lockfileVersion":3}',
+    [vendor]: 'x'.repeat(128 * 1024),
+    [license]: 'Test package license',
+    [scene]: 'new Library.Scene();',
+  };
+  const paths = Object.keys(files);
+  const { scope, capability, source, evidence } = plan.acceptance[0]!;
+  const dependencyPlan = { ...plan, roles: [{ id: roleId, duty: 'Deliver a library and scene.', writePaths: paths }],
+    workItems: [{ id: itemId, roleId, dependsOn: [], paths }],
+    acceptance: [
+      { id: 'AC-1', behavior: 'The pinned library artifact is present.', scope, capability, source, evidence, paths: [vendor] },
+      { id: 'AC-2', behavior: 'The scene uses the delivered library.', scope, capability, source, evidence, paths: [vendor] },
+      { id: 'AC-3', behavior: 'The scene source creates a scene.', scope, capability, source, evidence, paths: [scene] },
+    ] };
+  const sha256 = (content: string) => createHash('sha256').update(content).digest('hex');
+  const candidateFrom = (input: DirectRoleInput) => /^实际 candidate：(.+)$/m.exec(input.prompt)![1]!;
+  const pendingFrom = (input: DirectRoleInput) => JSON.parse(/^本轮待补交的验收项：(.+)$/m.exec(input.prompt)![1]!) as string[];
+  let originalVerifications = 0;
+  const host = fx.open(async input => {
+    input.onStart?.({ turnId: randomUUID(), roleId: input.roleId, runtime: input.runtime });
+    if (input.roleId === 'chief') return JSON.stringify(dependencyPlan);
+    if (input.roleId === 'convener') return JSON.stringify({ assignments: [{ itemId, instructions: 'Build the candidate fixture.' }] });
+    if (input.roleId === 'verifier') {
+      originalVerifications++;
+      return JSON.stringify({ candidate: candidateFrom(input), summary: 'Independent check.',
+        rows: pendingFrom(input).map(id => ({ id, status: 'pass', detail: `Original review of ${id}.` })) });
+    }
+    assert.ok(input.worker);
+    for (const [file, content] of Object.entries(files)) {
+      const targetPath = path.join(input.worker.root, file);
+      const digest = sha256(content);
+      const claim = await input.worker.claimFileWrite({ operation: 'write', targetPath, operationId: randomUUID(),
+        contentSha256: digest, signal: input.signal });
+      assert.ok(claim.ok);
+      await mkdir(path.dirname(targetPath), { recursive: true });
+      await writeFile(targetPath, content);
+      await claim.value.finish('succeeded', digest);
+    }
+    return JSON.stringify({ summary: 'Candidate fixture written.' });
+  });
+  value(await host.start({ projectRoot: fx.projectRoot, requestId: 'dependency-reverification',
+    requirement: 'Use the verified package with the scene.', runtime: 'claude' }, fx.ports));
+  const contract = await observe(host, fx.projectRoot, view => view.approval?.kind === 'contract');
+  value(await host.decide(fx.projectRoot, contract.id, contract.approval!.id, 'approve', '', fx.ports));
+  const first = await observe(host, fx.projectRoot, view => view.approval?.recommendedOption === 'reverify-baseline');
+  value(await host.decide(fx.projectRoot, first.id, first.approval!.id, 'reverify-baseline', '', fx.ports));
+  const second = await observe(host, fx.projectRoot, view => view.approval?.kind === 'issue' && view.approval.id !== first.approval!.id);
+  assert.equal(second.approval?.options.some(option => option.id === 'reverify-baseline'), false);
+  assert.equal(originalVerifications, 2);
+  await host.close();
+
+  const ledger = createDirectDeliveryLedger(fx.root);
+  let previous: DirectDelivery;
+  try {
+    previous = ledger.update<DirectDelivery>(fx.projectRoot, state => {
+      const worker = state.jobs.find(job => job.kind === 'worker')!;
+      assert.equal(worker.status, 'done');
+      // Reproduce a prior desktop ledger that recorded installation but lacked export-proof support.
+      worker.dependencyInstalls = [{ manager: 'npm', approvedBy: 'test fixture', turnId: worker.turnId!, toolCallId: randomUUID(),
+        manifestPath: 'package.json', manifestSha256: sha256(files['package.json']),
+        lockPath: 'package-lock.json', lockSha256: sha256(files['package-lock.json']),
+        files: [
+          { path: vendor, sha256: sha256(files[vendor]), package: 'library', version: '1.0.0', source: 'dist/library.js' },
+          { path: license, sha256: sha256(files[license]), package: 'library', version: '1.0.0', source: 'LICENSE.md' },
+          { path: 'package-lock.json', sha256: sha256(files['package-lock.json']) },
+        ] }];
+      return state;
+    });
+  } finally { ledger.close(); }
+  const candidate = previous.integrated!.snapshot;
+  const readback = candidate.files.map(file => file.path === vendor ? { ...file, textOmission: 'file-limit' as const } : file);
+  const check = (state: DirectDelivery, observed = readback) =>
+    candidateProofs(state, candidate, observed, 'verified-file-port-readback').find(row => row.criterionId === 'AC-1')!;
+  assert.deepEqual(check(previous).missing, []);
+  assert.match(check(previous).proofs[0]!.detail, /library@1\.0\.0.*full bytes hashed/);
+  assert.equal(check(previous, readback.filter(file => file.path !== license)).missing.length, 1);
+  assert.equal(check(previous, readback.map(file => file.path === license ? { ...file, sha256: 'f'.repeat(64) } : file)).missing.length, 1);
+  const forged = structuredClone(previous);
+  const sourceJob = forged.jobs.find(job => job.kind === 'worker')!;
+  delete sourceJob.dependencyInstalls![0]!.files[0]!.source;
+  assert.equal(check(forged).missing.length, 1);
+  sourceJob.dependencyInstalls = previous.jobs.find(job => job.kind === 'worker')!.dependencyInstalls;
+  sourceJob.contractDigest = 'superseded';
+  assert.equal(check(forged).missing.length, 1);
+
+  let targetedVerifications = 0;
+  const reopened = fx.open(async input => {
+    assert.equal(input.roleId, 'verifier');
+    targetedVerifications++;
+    const pending = pendingFrom(input);
+    assert.deepEqual(pending, ['AC-1', 'AC-2']);
+    assert.equal(candidateFrom(input), candidate.id);
+    assert.match(input.prompt, /"text":"new Library\.Scene\(\);"/);
+    assert.match(input.prompt, /"textOmission":"file-limit"/);
+    assert.match(input.prompt, /Verified npm export library@1\.0\.0/);
+    return JSON.stringify({ candidate: candidate.id, summary: 'Independently reviewed the dependency and scene.',
+      rows: pending.map(id => ({ id, status: 'pass', detail: `Verified ${id} with the attached candidate and app receipt.` })) });
+  });
+  value(await reopened.resume(fx.ports));
+  const offered = await observe(reopened, fx.projectRoot, view => view.approval?.recommendedOption === 'reverify-baseline');
+  value(await reopened.decide(fx.projectRoot, offered.id, offered.approval!.id, 'reverify-baseline', '', fx.ports));
+  await observe(reopened, fx.projectRoot, view => view.approval?.kind === 'delivery');
+  assert.equal(targetedVerifications, 1);
+  const completed = createDirectDeliveryLedger(fx.root);
+  try {
+    const state = completed.get<DirectDelivery>(fx.projectRoot)!;
+    const latestAudit = state.jobs.findLast(job => job.kind === 'verification')!;
+    assert.equal(latestAudit.verificationRecovery?.dependencyEvidence?.reason, 'dependency-provenance');
+    assert.match(latestAudit.verificationRecovery?.dependencyEvidence?.basis ?? '', /^[a-f0-9]{64}$/);
+    assert.deepEqual(state.verification?.rows.map(row => row.status), ['pass', 'pass', 'pass']);
+    assert.deepEqual(state.verification?.rows[2], previous.verification?.rows[2]);
+    assert.equal(state.acceptedMissing, undefined);
+    assert.equal(state.integrated?.snapshot.id, candidate.id);
+    state.verification = previous.verification;
+    state.publication!.reportDigest = receiptDigest([previous.verification, null]);
+    assert.equal(baselineReverificationScope(state, latestAudit), undefined);
+  } finally { completed.close(); }
 });
