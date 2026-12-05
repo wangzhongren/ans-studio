@@ -124,6 +124,12 @@ export interface DirectDeliveryPlanningView {
   };
 }
 
+interface DirectDeliveryVerificationView {
+  candidate: string;
+  summary: string;
+  rows: readonly { id: string; behavior: string; status: "pass" | "defect" | "missing"; detail: string; acceptedMissing?: true }[];
+}
+
 export interface DirectDeliveryView {
   id: string;
   requirement: string;
@@ -135,6 +141,7 @@ export interface DirectDeliveryView {
   rolesActivity?: { planning: boolean; execution?: boolean; verification: boolean };
   activity?: readonly DirectDeliveryActivity[];
   planning?: DirectDeliveryPlanningView;
+  chatInitialPlanning?: DirectDeliveryPlanningView | null;
   changeMessages?: readonly DirectDeliveryChangeMessage[];
   change?: {
     id: string;
@@ -152,17 +159,16 @@ export interface DirectDeliveryView {
     status: "queued" | "active" | "done" | "attention";
     detail?: string;
     result?: string;
+    revisionInputId?: string | null;
     paths?: readonly string[];
     retryable?: boolean;
   }[];
-  verification?: {
-    candidate: string;
-    summary: string;
-    rows: readonly { id: string; behavior: string; status: "pass" | "defect" | "missing"; detail: string; acceptedMissing?: true }[];
-  };
+  verification?: DirectDeliveryVerificationView;
+  chatVerification?: readonly (DirectDeliveryVerificationView & { revisionInputId?: string | null })[];
   approval?: DirectDeliveryApproval;
   lastDecision?: { id: string; actor: "customer" | "delegated"; label: string; detail?: string };
   receipt?: { digest: string; summary: string; files?: readonly string[] };
+  receiptRevisionInputId?: string | null;
 }
 
 export type DirectDeliveryResult = { ok: true; value: DirectDeliveryView | null }

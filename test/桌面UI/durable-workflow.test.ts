@@ -677,6 +677,78 @@ if (!process.versions.electron) {
       await click("#runtime-option-claude");
       await watchReceiptAndHistory();
 
+      const savedActive = view;
+      const firstRevision = "first-applied-input";
+      const secondRevision = "second-applied-input";
+      const currentReport = { candidate: candidateDigest, summary: "Second revision acceptance", rows: [], revisionInputId: secondRevision };
+      const reports = [
+        { candidate: candidateDigest, summary: "Original acceptance", rows: [] },
+        { candidate: candidateDigest, summary: "First unassigned acceptance", rows: [], revisionInputId: null },
+        { candidate: candidateDigest, summary: "First revision acceptance", rows: [], revisionInputId: firstRevision },
+        { candidate: candidateDigest, summary: "Second unassigned acceptance", rows: [], revisionInputId: null },
+        currentReport,
+      ];
+      const firstJob = firstCompleted.jobs.find((job) => job.kind === "worker")!;
+      Object.assign(firstCompleted, {
+        planning: { ...approvedPlanning, contract: { ...planningContract, digest } },
+        chatInitialPlanning: approvedPlanning,
+        inputs: [...firstCompleted.inputs!, { id: firstRevision, text: "First applied revision" }],
+        changeMessages: [...firstCompleted.changeMessages!,
+          { id: "refinement-answer", inputId: "refinement-request", kind: "answer", text: "Ordinary Planning answer" },
+          { id: firstRevision, kind: "input", text: "First applied revision" },
+          { id: secondRevision, kind: "input", text: "Second applied revision" },
+          { id: "first-proposal", inputId: firstRevision, kind: "proposal", text: "First revision plan" },
+          { id: "second-proposal", inputId: secondRevision, kind: "proposal", text: "Second revision plan" },
+        ],
+        jobs: [firstJob,
+          { ...firstJob, id: "first-revision-worker", result: "First revision execution", revisionInputId: firstRevision },
+          { ...firstJob, id: "second-revision-worker", result: "Second revision execution", revisionInputId: secondRevision },
+          { ...firstJob, id: "unmatched-revision-worker", result: "Older unassigned execution", revisionInputId: null },
+          { id: "second-revision-verification", kind: "verification", status: "done", role: "验收", title: "Second revision review",
+            revisionInputId: secondRevision },
+        ],
+        chatVerification: reports,
+        verification: currentReport,
+        receiptRevisionInputId: secondRevision,
+      } satisfies Partial<DirectDeliveryView>);
+      const assertRevisionTimeline = async () => {
+        const timeline = await js(`Array.from(${first}.querySelectorAll('[data-delivery-input], [data-planning-contract], [data-change-message], [data-delivery-reply]'),
+          node => node.dataset.deliveryInput ?? node.dataset.planningContract ?? node.dataset.changeMessage
+            ?? node.querySelector('.delivery-outcome-summary')?.textContent)`);
+        assert.deepEqual(timeline, ["first-request", planningContract.digest, "Saved worker report 0", "Original acceptance",
+          "refinement-log", "refinement-answer", firstRevision, secondRevision, "first-proposal",
+          "First revision execution", "First revision acceptance", "second-proposal", "Second revision execution", "Second revision acceptance", "Saved completion receipt",
+          "Older unassigned execution", "First unassigned acceptance", "Second unassigned acceptance"]);
+        const reportIds = await js<string[]>(`Array.from(${first}.querySelectorAll('[data-delivery-reply][data-kind="verification"]'),
+          node => node.dataset.deliveryReply)`);
+        assert.equal(new Set(reportIds).size, 5);
+        assert.equal(await js(`${first}.querySelector('[data-revision-input="${firstRevision}"]').children.length`), 2);
+        assert.equal(await js(`${first}.querySelector('[data-revision-input="${secondRevision}"]').children.length`), 3);
+      };
+      view = firstCompleted;
+      await waitFor(`${first}.querySelector('[data-revision-input="${secondRevision}"]') && !${first}.dataset.historicalDelivery`);
+      await assertRevisionTimeline();
+      firstCompleted.approval = { id: "second-revision-issue", kind: "issue", jobId: "second-revision-verification",
+        summary: "Only the second revision needs more evidence", options: [{ id: "retry", label: "Retry" }] };
+      await waitFor(`${first}.querySelector('[data-revision-input="${secondRevision}"]').textContent.includes('Only the second revision needs more evidence')`);
+      assert.equal(await js(`Array.from(${first}.querySelectorAll('[data-delivery-reply]')).filter(node =>
+        node.textContent.includes('Only the second revision needs more evidence')).length`), 1);
+      delete firstCompleted.approval;
+      const latestPlanning = firstCompleted.planning;
+      firstCompleted.planning = { status: "drafting", correctionCount: 0 };
+      await waitFor(`${first}.querySelector('[data-planning-stage="drafting"]')`);
+      assert.deepEqual(await js(`Array.from(${first}.querySelectorAll('[data-planning-stage]'), node => node.dataset.planningStage)`),
+        ["complete", "drafting"], "New work in Planning leaves the original contract in the timeline");
+      firstCompleted.planning = latestPlanning;
+
+      view = savedActive;
+      await window.loadFile(rendererFile);
+      await js(trackReceiptAnimations);
+      await loadProject(root);
+      await waitFor(`${first}?.dataset.historicalDelivery && ${first}.querySelector('[data-revision-input="${secondRevision}"]')`);
+      await assertRevisionTimeline();
+      assert.equal(await js(`${first}.querySelector('[data-current-status]')`), null);
+
       const samePathWait = Promise.withResolvers<void>();
       const samePathReply = Promise.withResolvers<DirectDeliveryHistoryResult>();
       heldHistory = { began: samePathWait.resolve, result: samePathReply.promise };
