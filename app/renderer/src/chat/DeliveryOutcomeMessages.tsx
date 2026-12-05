@@ -9,6 +9,7 @@ type Reply = {
   role: "execution" | "verification";
   kind: "worker" | "issue" | "verification" | "delivery";
   text: string;
+  revisionInputId?: string | null;
   title?: string;
   detail?: string;
   verdicts?: ("pass" | "defect" | "missing")[];
@@ -35,7 +36,7 @@ export function deliveryOutcomeReplies(delivery: DirectDeliveryView | null | und
     if (!result) continue;
     const id = `${delivery.id}:worker:${job.id}`;
     const detail = shortText(job.detail);
-    replies.set(id, { id, role: "execution", kind: "worker", title: job.title, text: result,
+    replies.set(id, { id, role: "execution", kind: "worker", title: job.title, text: result, revisionInputId: job.revisionInputId,
       detail: detail !== result ? detail : undefined });
   }
 
@@ -43,42 +44,58 @@ export function deliveryOutcomeReplies(delivery: DirectDeliveryView | null | und
   const issueJob = approval && delivery.jobs.find((job) => job.id === approval.jobId);
   const issueRole = issueJob?.kind === "verification" ? "verification"
     : issueJob && isExecutionJob(issueJob) ? "execution" : undefined;
-  const report = delivery.verification;
-  const reportText = shortText(report?.summary);
-  const reportOwnsIssue = !!reportText && issueRole === "verification" && issueJob?.status === "done";
-  if (approval && issueRole && !reportOwnsIssue) {
+  const reports: NonNullable<DirectDeliveryView["chatVerification"]> = delivery.chatVerification
+    ?? (delivery.verification ? [delivery.verification] : []);
+  const issueReports = issueRole === "verification" && issueJob?.status === "done" && issueJob.revisionInputId !== null
+    ? reports.filter((report) => report.candidate === delivery.verification?.candidate && shortText(report.summary)
+      && report.revisionInputId === issueJob.revisionInputId) : [];
+  const owner = issueReports.length === 1 ? issueReports[0] : undefined;
+  if (approval && issueRole && !owner) {
     const text = shortText(approval.summary);
     const detail = shortText(approval.details) ?? shortText(issueJob?.detail);
     if (text) {
       const id = `${delivery.id}:issue:${approval.id}`;
-      replies.set(id, { id, role: issueRole, kind: "issue", title: issueJob?.title, text,
+      replies.set(id, { id, role: issueRole, kind: "issue", title: issueJob?.title, text, revisionInputId: issueJob?.revisionInputId,
         detail: detail !== text ? detail : undefined });
     }
   }
 
-  if (report && reportText) {
-    const id = `${delivery.id}:verification:${report.candidate}`;
-    const reason = reportOwnsIssue ? shortText(approval?.details) ?? shortText(approval?.summary) : undefined;
+  const unassignedOccurrences = new Map<string, number>();
+  for (const report of reports) {
+    const reportText = shortText(report.summary);
+    if (!reportText) continue;
+    const suffix = typeof report.revisionInputId === "string" ? `:revision:${report.revisionInputId}`
+      : report.revisionInputId === null ? ":unassigned" : "";
+    const reportId = `${delivery.id}:verification:${report.candidate}${suffix}`;
+    let id = reportId;
+    if (report.revisionInputId === null) {
+      // Unassigned reports may come from separate replans with the same candidate.
+      const occurrence = (unassignedOccurrences.get(reportId) ?? 0) + 1;
+      unassignedOccurrences.set(reportId, occurrence);
+      if (occurrence > 1) id = `${reportId}:${occurrence}`;
+    }
+    const reason = report === owner ? shortText(approval?.details) ?? shortText(approval?.summary) : undefined;
     const statuses = new Set(report.rows.map((row) => row.status));
     if (statuses.size > 1) statuses.delete("pass");
-    replies.set(id, { id, role: "verification", kind: "verification", text: reportText,
+    replies.set(id, { id, role: "verification", kind: "verification", text: reportText, revisionInputId: report.revisionInputId,
       detail: reason !== reportText ? reason : undefined, verdicts: [...statuses] });
   }
 
   const receiptText = shortText(delivery.receipt?.summary);
   if (delivery.receipt && receiptText) {
     const id = `${delivery.id}:delivery:${delivery.receipt.digest}`;
-    replies.set(id, { id, role: "execution", kind: "delivery", text: receiptText });
+    replies.set(id, { id, role: "execution", kind: "delivery", text: receiptText, revisionInputId: delivery.receiptRevisionInputId });
   }
   return [...replies.values()];
 }
 
-export function DeliveryOutcomeMessages({ replies }: { replies: readonly Reply[] }) {
+export function DeliveryOutcomeMessages({ replies, revisionInputId }: { replies: readonly Reply[]; revisionInputId?: string }) {
   const t = useT();
   if (!replies.length) return null;
 
   return (
-    <ol className="planning-delivery-changes planning-change-messages delivery-outcome-messages" aria-label={t("ui.directDelivery.delivery")}>
+    <ol className="planning-delivery-changes planning-change-messages delivery-outcome-messages"
+      aria-label={t("ui.directDelivery.delivery")} data-revision-input={revisionInputId}>
       {replies.map((reply) => (
         <li key={reply.id} className="planning-change-response" data-delivery-reply={reply.id}
           data-role={reply.role} data-kind={reply.kind}>

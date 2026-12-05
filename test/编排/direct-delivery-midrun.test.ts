@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { DirectDelivery, DirectFileSnapshot, DirectSelfTest } from '../../src/model/direct-delivery.ts';
-import { deliveryView, DirectDeliveryService, enqueue, readyItems, settlePlanningContract } from '../../src/service/direct-delivery/public.ts';
+import { deliveryVerificationDigest, deliveryView, DirectDeliveryService, enqueue, readyItems, recordDeliveryActivity, reviseApprovedContract, settlePlanningContract }
+  from '../../src/service/direct-delivery/public.ts';
 import { compareChangeScope, completeChangeApply, directChangeAllowsJob, directChangeFenced, reusableChangeJobIds, settleChangeFailure, settleChangeReview }
   from '../../src/service/direct-delivery/midrun-change.ts';
 import { candidateProofs, criterionFingerprints, DirectVerificationReportError, readPlan, reusableVerificationRows, verificationReport }
@@ -242,6 +243,100 @@ test('same-digest revision admits only unaffected source receipts and rechecks h
   assert.equal(proofs.find(row => row.criterionId === 'AC-2')?.proofs.length, 1);
   const changedBytes = { ...candidate, files: [file('alpha'), { ...file('beta'), sha256: '3'.repeat(64) }] };
   assert.equal(candidateProofs(changed, changedBytes, changedBytes.files).find(row => row.criterionId === 'AC-2')?.proofs.length, 0);
+});
+
+test('chat projects each executed round from its ledger and leaves ambiguous archived findings unassigned', t => {
+  const fx = fixture(t, true);
+  const snapshot: DirectFileSnapshot = { id: 'unchanged-candidate', operationId: 'capture', files: [] };
+  const recordRound = (value: DirectDelivery, summary: string, finding: string) => {
+    value.base = snapshot;
+    value.integrated = { snapshot, itemIds: [] };
+    const worker = enqueue(value, 'worker', 'alpha-worker', 'Alpha work', { itemId: 'alpha-task', baseId: snapshot.id });
+    worker.status = 'done';
+    worker.workerReceipt = { id: worker.id + '-receipt', changes: [], binding: { projectRoot: fx.project, deliveryId: value.id,
+      operationId: worker.id, taskId: worker.id, workspaceRoot: fx.project + '-sandbox', paths: ['alpha.js'], baseId: snapshot.id } };
+    const verifier = enqueue(value, 'verification', '验收', 'Independent verification', { baseId: snapshot.id });
+    Object.assign(verifier, { status: 'done', attempt: 1, detail: summary });
+    value.verification = { candidate: snapshot.id, summary,
+      rows: value.contract!.value.acceptance.map(({ id }) => ({ id, status: 'pass', detail: finding })) };
+    value.publication = { digest: 'publication', reportDigest: deliveryVerificationDigest(value.verification, null),
+      snapshot: { candidateId: snapshot.id, baselineId: snapshot.id, digest: 'snapshot', changes: [] } };
+  };
+  const apply = (inputId: string, draft: typeof fx.draft, summary: string, finding: string) => {
+    const proposed = fx.answer(fx.send(inputId, inputId), { kind: 'change', draft, summary: 'Review ' + inputId, affectedItemIds: ['alpha-task'] });
+    const applying = proposed.approval?.kind === 'change' ? fx.decide(proposed, 'approve-change') : proposed;
+    return fx.service.modify(applying, value => {
+      const task = value.jobs.find(job => job.id === value.change!.jobId)!;
+      Object.assign(task, { status: 'done', attempt: 1 });
+      completeChangeApply(value, task, { base: snapshot, snapshot, sourceJobIds: [], itemIds: [] });
+      recordRound(value, summary, finding);
+    });
+  };
+
+  fx.service.modify(fx.approved, value => {
+    recordRound(value, 'Repeated report', 'Original findings');
+    enqueue(value, 'delivery', '执行', 'Old writeback never started');
+  });
+  const first = apply('first-revision', fx.draft, 'Repeated report', 'First findings');
+  const replanned = fx.service.modify(first, value => {
+    reviseApprovedContract(value, 'Rebuild contract from an issue');
+    const planner = value.jobs.at(-1)!;
+    planner.status = 'done';
+    assert.equal(settlePlanningContract(value, fx.draft, planner.id), true);
+    recordRound(value, 'Repeated report', 'Replanned findings');
+  });
+  const finalDraft = readPlan(JSON.stringify({ ...plan, objectives: [...plan.objectives, 'Include the final request'] }), () => true, true);
+  const final = apply('last-revision', finalDraft, 'Final report', 'Final findings');
+  const delivered = fx.service.close(final, 'delivered', value => {
+    const job = enqueue(value, 'delivery', '执行', 'Actual writeback');
+    Object.assign(job, { status: 'done', attempt: 1 });
+    value.receipt = { digest: 'written-files', summary: 'Delivery complete', files: ['alpha.js'] };
+  });
+  const view = fx.service.view(fx.project)!;
+  assert.deepEqual(fx.service.history(fx.project, delivered.identity, delivered.runtime).deliveries, [view]);
+  assert.equal(view.chatInitialPlanning?.contract?.digest, fx.draft.digest);
+  assert.equal(view.planning?.contract?.digest, finalDraft.digest);
+  assert.deepEqual(view.jobs.filter(job => job.kind === 'worker').map(job => [job.revisionInputId, job.result]), [
+    [undefined, '已核对 0 个文件的变更回交。'], ['first-revision', '已核对 0 个文件的变更回交。'],
+    [null, '已核对 0 个文件的变更回交。'], ['last-revision', '已核对 0 个文件的变更回交。'],
+  ]);
+  assert.equal(view.jobs.find(job => job.title === 'Old writeback never started')?.result, undefined);
+  const reportRounds = (value: ReturnType<typeof deliveryView>) => value.chatVerification?.map(report => [report.revisionInputId, report.rows[0]?.detail]);
+  assert.deepEqual(reportRounds(view), [
+    [undefined, 'Original findings'], ['first-revision', 'First findings'], [null, 'Replanned findings'], ['last-revision', 'Final findings'],
+  ]);
+  assert.equal(view.receiptRevisionInputId, 'last-revision');
+
+  const incomplete = structuredClone(delivered);
+  incomplete.jobs = incomplete.jobs.filter(job => job.revisionId !== undefined && job.revisionId !== replanned.revisionId);
+  assert.deepEqual(reportRounds(deliveryView(incomplete)), [
+    [null, 'Original findings'], [null, 'Replanned findings'], ['last-revision', 'Final findings'],
+  ]);
+  assert.equal(deliveryView(incomplete).receiptRevisionInputId, 'last-revision');
+
+  const survivingVerifier = incomplete.jobs.find(job => job.kind === 'verification' && job.revisionId === first.revisionId)!;
+  survivingVerifier.detail = 'Completed verification';
+  recordDeliveryActivity(incomplete, 'verification-passed', survivingVerifier.id);
+  assert.deepEqual(reportRounds(deliveryView(incomplete)), [
+    [null, 'Original findings'], [null, 'Replanned findings'], ['last-revision', 'Final findings'],
+  ]);
+
+  // The first revision was archived by a replan without publication. A unique job summary still binds that report.
+  survivingVerifier.detail = 'Unique first report';
+  incomplete.superseded![1]!.verification!.summary = 'Unique first report';
+  assert.deepEqual(reportRounds(deliveryView(incomplete)), [
+    [null, 'Original findings'], ['first-revision', 'First findings'], [null, 'Replanned findings'], ['last-revision', 'Final findings'],
+  ]);
+
+  const writebackMissing = structuredClone(delivered);
+  writebackMissing.jobs = writebackMissing.jobs.filter(job => job.revisionId !== writebackMissing.revisionId);
+  assert.equal(deliveryView(writebackMissing).receiptRevisionInputId, null);
+
+  const retired = structuredClone(delivered);
+  retired.jobs.findLast(job => job.kind === 'verification' && job.revisionId === undefined)!.detail = 'Archived without completing';
+  assert.deepEqual(reportRounds(deliveryView(retired)), [
+    [null, 'Original findings'], ['first-revision', 'First findings'], [null, 'Replanned findings'], ['last-revision', 'Final findings'],
+  ]);
 });
 
 for (const runtime of ['node', 'python'] as const) test(`an approved ${runtime} behavior test stays bound to the current worker and candidate inputs`, t => {

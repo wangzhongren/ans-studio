@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { DIRECT_EXECUTION_JOB_KINDS, type DirectApproval, type DirectDelivery, type DirectDeliveryActivity, type DirectDeliveryPlanning, type DirectDeliveryView,
-  type DirectInput, type DirectJob, type DirectRoleRoster } from '../../model/direct-delivery.ts';
+  type DirectInput, type DirectJob, type DirectRoleRoster, type DirectVerification } from '../../model/direct-delivery.ts';
 import type { DurableExecutionContractWorkItem } from '../../model/durable-workflow.ts';
 import type { RuntimeKind } from '../../common/shared/runtime-shared.ts';
 import { createDirectDeliveryLedger, type DirectDeliveryLedger } from '../../provider/direct-delivery/public.ts';
@@ -61,10 +61,14 @@ function verifiedCandidate(value: DirectDelivery): DirectDeliveryView['verificat
   const { contract, integrated, publication, verification } = value;
   if (!contract || !verification || !publication || verification.candidate !== integrated?.snapshot.id || verification.candidate !== publication.snapshot.candidateId
     || publication.reportDigest !== deliveryVerificationDigest(verification, value.acceptedMissing, publication.artifacts)) return;
+  return verificationView(value, contract, verification, value.acceptedMissing);
+}
+
+function verificationView(value: DirectDelivery, contract: NonNullable<DirectDelivery['contract']>, verification: DirectVerification,
+  waiver?: DirectDelivery['acceptedMissing']): DirectDeliveryView['verification'] {
   const requirements = new Map(contract.value.acceptance.map(row => [row.id, row.behavior]));
   if (verification.rows.length !== requirements.size || new Set(verification.rows.map(row => row.id)).size !== requirements.size
     || verification.rows.some(row => !requirements.has(row.id))) return;
-  const waiver = value.acceptedMissing;
   const acceptedMissing = waiver?.candidate === verification.candidate && value.decisions.some(decision =>
     decision.id === waiver.approvalId && decision.actor === 'customer' && decision.option === 'accept-missing') ? waiver.ids : [];
   return { candidate: verification.candidate, summary: verification.summary,
@@ -72,10 +76,53 @@ function verifiedCandidate(value: DirectDelivery): DirectDeliveryView['verificat
       ...(status === 'missing' && acceptedMissing.includes(id) ? { acceptedMissing: true as const } : {}) })) };
 }
 
+type RevisionInput = (revisionId: string | undefined) => string | null | undefined;
+
+function chatVerification(value: DirectDelivery, current: DirectDeliveryView['verification'], revisionInput: RevisionInput):
+  NonNullable<DirectDeliveryView['chatVerification']> {
+  const superseded = value.superseded ?? [];
+  const revisions = value.jobs.map(job => job.revisionId).filter((id, index, all) => index === 0 || id !== all[index - 1]);
+  // Both ways of superseding a contract append an archive and then begin a new job revision.
+  // A complete job timeline can disambiguate identical candidates and contract digests across rounds.
+  const completeTimeline = revisions[0] === undefined && revisions.length === superseded.length + 1
+    && new Set(revisions).size === revisions.length && revisions.at(-1) === value.revisionId;
+  const activityIds = new Set(value.activity?.map(({ id }) => id));
+  const reports: NonNullable<DirectDeliveryView['chatVerification']>[number][] = [];
+  for (const [index, entry] of superseded.entries()) {
+    const { contract, verification, candidateId, publication, acceptedMissing } = entry;
+    if (!verification || candidateId !== undefined && candidateId !== verification.candidate) continue;
+    if (publication && (publication.snapshot.candidateId !== verification.candidate
+      || publication.reportDigest !== deliveryVerificationDigest(verification, acceptedMissing, publication.artifacts))) continue;
+    const kind = verification.rows.every(row => row.status === 'pass') ? 'verification-passed' : 'verification-attention';
+    const jobs = value.jobs.filter(job => job.kind === 'verification' && job.status === 'done' && job.revisionId !== value.revisionId
+      && (!completeTimeline || job.revisionId === revisions[index]) && job.contractDigest === contract.digest && job.baseId === verification.candidate
+      && (job.detail === verification.summary || activityIds.has(receiptDigest([value.id, kind, job.id]))));
+    const exact = jobs.filter(job => job.detail === verification.summary);
+    // In a partial timeline, surviving jobs can be equally plausible for several archives.
+    const competingArchives = completeTimeline ? [] : superseded.filter((row, offset) => offset !== index && row.contract.digest === contract.digest
+      && (row.verification?.candidate ?? row.candidateId) === verification.candidate);
+    const matches = exact.length ? (competingArchives.some(row => row.verification?.summary === verification.summary) ? [] : exact)
+      : competingArchives.length ? [] : jobs;
+    const matched = matches[0];
+    const unambiguous = matched && matches.every(job => job.revisionId === matched.revisionId);
+    if (!unambiguous && !publication) continue;
+    const report = verificationView(value, contract, verification, acceptedMissing);
+    if (report) reports.push({ ...report, revisionInputId: unambiguous ? revisionInput(matched.revisionId) : null });
+  }
+  if (current) reports.push({ ...current, revisionInputId: revisionInput(value.revisionId) });
+  return reports;
+}
+
+function completedWriteback(value: DirectDelivery, job: DirectJob): boolean {
+  return job.kind === 'delivery' && job.status === 'done' && job.attempt > 0
+    && job.revisionId === value.revisionId && !!value.contract && job.contractDigest === value.contract.digest;
+}
+
 function jobOutcome(value: DirectDelivery, job: DirectJob): Pick<DirectDeliveryView['jobs'][number], 'paths' | 'result'> {
-  const { contract } = value;
-  if (!contract || job.contractDigest !== contract.digest) return {};
+  const current = job.contractDigest === value.contract?.digest ? value.contract : undefined;
   if (job.kind === 'worker') {
+    const contract = current ?? value.superseded?.find(row => row.contract.digest === job.contractDigest)?.contract;
+    if (!contract) return {};
     const item = contract.value.workItems.find(row => row.id === job.itemId && row.roleId === job.role);
     if (!item) return {};
     const belongsToJob = (binding: NonNullable<DirectJob['binding']>) => binding.projectRoot === value.projectRoot
@@ -85,12 +132,13 @@ function jobOutcome(value: DirectDelivery, job: DirectJob): Pick<DirectDeliveryV
     const paths = scope.filter(file => item.paths.some(root => file === root || root.endsWith('/') && file.startsWith(root)));
     const receipt = job.status === 'done' && job.workerReceipt && belongsToJob(job.workerReceipt.binding) ? job.workerReceipt : undefined;
     const result = receipt ? job.evidenceOnly ? '补证工单已回交，验收可复核凭据。' : `已核对 ${receipt.changes.length} 个文件的变更回交。` : undefined;
-    return { ...(paths.length ? { paths } : {}), ...(result ? { result } : {}) };
+    return { ...(current && paths.length ? { paths } : {}), ...(result ? { result } : {}) };
   }
-  if (job.status !== 'done') return {};
+  if (!current || job.status !== 'done') return {};
   if (job.kind === 'baseline' && job.id === value.base?.operationId) return { result: '角色权限与项目基线已核对。' };
   if (job.kind === 'integration' && job.id === value.integrated?.snapshot.operationId) return { result: '文件回交已整合为验收候选。' };
-  if (job.kind === 'delivery' && value.closed === 'delivered' && value.receipt) return { result: value.receipt.summary };
+  if (job.kind === 'delivery' && value.closed === 'delivered' && value.receipt
+    && (value.revisionId === undefined || completedWriteback(value, job))) return { result: value.receipt.summary };
   return {};
 }
 
@@ -127,20 +175,29 @@ function contractApprovalId(value: DirectDelivery, digest: string, jobId: string
     ...(value.selfTestProfile ? [value.selfTestProfile] : [])]);
 }
 
+function planningContract(contract: NonNullable<DirectDelivery['contract']>['value'], digest: string) {
+  return {
+    digest,
+    objectives: [...contract.objectives],
+    workItems: contract.workItems.map(({ id, roleId, dependsOn }) => ({ id, roleId, dependsOn: [...dependsOn] })),
+    acceptance: contract.acceptance.map(({ id, behavior }) => ({ id, behavior })),
+  };
+}
+
+function correctionCount(job: DirectJob | undefined): number {
+  const count = job?.corrections ?? 0;
+  return Number.isSafeInteger(count) && count > 0 ? count : 0;
+}
+
 function planningView(value: DirectDelivery, isLive: (job: DirectJob) => boolean): DirectDeliveryPlanning | undefined {
   const job = value.jobs.findLast(row => primaryPlanningJob(row) && row.revisionId === value.revisionId);
-  const count = job?.corrections ?? 0;
-  const corrections = Number.isSafeInteger(count) && count > 0 ? count : 0;
+  const corrections = correctionCount(job);
   const basis = { ...(job ? { jobId: job.id } : {}), correctionCount: corrections };
   const pending = !value.closed && job?.status === 'done' && value.draft && value.approval?.kind === 'contract'
     && value.approval.id === contractApprovalId(value, value.draft.digest, job.id) ? value.draft : undefined;
   const contract = value.contract?.value ?? pending?.contract;
-  if (contract) return { ...basis, status: value.contract ? 'complete' : 'awaiting-approval', contract: {
-    digest: value.contract?.digest ?? pending!.digest,
-    objectives: [...contract.objectives],
-    workItems: contract.workItems.map(({ id, roleId, dependsOn }) => ({ id, roleId, dependsOn: [...dependsOn] })),
-    acceptance: contract.acceptance.map(({ id, behavior }) => ({ id, behavior })),
-  } };
+  if (contract) return { ...basis, status: value.contract ? 'complete' : 'awaiting-approval',
+    contract: planningContract(contract, value.contract?.digest ?? pending!.digest) };
   if (!job || value.closed || job.status === 'done') return;
   const live = isLive(job);
   const interrupted = !!job.sent && !job.response && !live
@@ -150,6 +207,14 @@ function planningView(value: DirectDelivery, isLive: (job: DirectJob) => boolean
   const status = job.status === 'attention' || interrupted ? 'attention' : correcting ? 'correcting'
     : live ? 'drafting' : 'queued';
   return { ...basis, status, ...(issue ? { issue } : {}) };
+}
+
+function initialPlanningView(value: DirectDelivery): DirectDeliveryPlanning | null {
+  const contract = value.superseded?.[0]?.contract;
+  const job = value.jobs.findLast(row => primaryPlanningJob(row) && row.revisionId === undefined);
+  if (!contract || job?.status !== 'done') return null;
+  return { jobId: job.id, status: 'complete', correctionCount: correctionCount(job),
+    contract: planningContract(contract.value, contract.digest) };
 }
 
 export function deliveryView(value: DirectDelivery, liveRoleLeases?: ReadonlySet<string>): DirectDeliveryView {
@@ -170,6 +235,11 @@ export function deliveryView(value: DirectDelivery, liveRoleLeases?: ReadonlySet
   const executionActive = !value.closed && !value.approval && value.jobs.some(job => DIRECT_EXECUTION_JOB_KINDS.includes(job.kind) && isLive(job));
   const verification = verifiedCandidate(value);
   const change = changeView(value);
+  const appliedChanges = new Map(value.changeHistory?.filter(row => row.outcome === 'applied').map(row => [row.id, row.input.id]));
+  const revisionInput: RevisionInput = revisionId => revisionId === undefined ? undefined : appliedChanges.get(revisionId) ?? null;
+  const receiptRevisionInputId = value.receipt && value.revisionId !== undefined
+    ? value.closed === 'delivered' && value.jobs.some(job => completedWriteback(value, job)) ? revisionInput(value.revisionId) : null
+    : undefined;
   return {
     id: value.id,
     requirement: value.inputs[0]!.text,
@@ -181,16 +251,21 @@ export function deliveryView(value: DirectDelivery, liveRoleLeases?: ReadonlySet
       const { id, kind, role, title, status, detail } = job;
       const privatePlanningDetail = primaryPlanningJob(job) && (status !== 'done' || !!job.failures?.length || !!job.failedPlans?.length);
       const shownDetail = privatePlanningDetail ? planningIssueDetail(planning?.jobId === id ? planning.issue : undefined) : detail;
+      const revisionInputId = revisionInput(job.revisionId);
       return { id, kind, role, title, status, detail: shownDetail, ...jobOutcome(value, job),
+        ...(revisionInputId === undefined ? {} : { revisionInputId }),
         retryable: status === 'attention' && value.approval?.jobId === id && value.approval.options.some(option => option.id === 'retry') };
     }),
     activeWorkers,
     rolesActivity: { planning: planningActive, execution: executionActive, verification: verificationActive },
     activity: value.activity ?? knownLegacyActivity(value),
     ...(planning ? { planning } : {}),
+    ...(appliedChanges.size ? { chatInitialPlanning: initialPlanningView(value) } : {}),
     ...(verification ? { verification } : {}),
+    chatVerification: chatVerification(value, verification, revisionInput),
     approval,
     receipt: value.receipt,
+    ...(receiptRevisionInputId === undefined ? {} : { receiptRevisionInputId }),
     ...(decision?.label ? { lastDecision: { id: decision.id, actor: decision.actor, label: decision.label, detail: decision.detail } } : {}),
     summary: result,
     canStart: !!value.closed,

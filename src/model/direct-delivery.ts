@@ -198,15 +198,18 @@ export type DirectDeliveryView = {
     affectedItemIds?: readonly string[]; retainedItemIds?: readonly string[] };
   summary?: string;
   jobs: (Pick<DirectJob, 'id' | 'kind' | 'role' | 'title' | 'status' | 'detail'> & {
-    retryable?: boolean; paths?: readonly string[]; result?: string;
+    retryable?: boolean; paths?: readonly string[]; result?: string; revisionInputId?: string | null;
   })[];
   activeWorkers: readonly Pick<DirectJob, 'id' | 'role'>[];
   rolesActivity?: { planning: boolean; execution: boolean; verification: boolean };
   planning?: DirectDeliveryPlanning;
+  chatInitialPlanning?: DirectDeliveryPlanning | null;
   activity?: readonly DirectDeliveryActivity[];
   verification?: DirectVerificationView;
+  chatVerification?: readonly (DirectVerificationView & { revisionInputId?: string | null })[];
   approval?: DirectApproval;
   receipt?: DirectDelivery['receipt'];
+  receiptRevisionInputId?: string | null;
   lastDecision?: { id: string; actor: 'customer' | 'delegated'; label: string; detail?: string };
   canStart: boolean;
 };
