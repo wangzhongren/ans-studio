@@ -1,7 +1,12 @@
 import type { DirectDelivery, DirectFileDeliverySnapshot, DirectFileSnapshot, DirectJob } from '../../src/model/direct-delivery.ts';
-import { candidateProofs, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import type { ProjectDependencyReceipt } from '../../src/model/runtime.ts';
+import { candidateDependencyInstalls, candidateProofs, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
 
 export const baselineReverificationOption = 'reverify-baseline';
+
+export function dependencyReceiptPaths(receipts: readonly ProjectDependencyReceipt[]): string[] {
+  return receipts.flatMap(receipt => [receipt.manifestPath, ...receipt.files.map(file => file.path)]);
+}
 
 export function baselineReverificationScope(value: DirectDelivery, job: DirectJob) {
   const { base, contract, publication, verification } = value;
@@ -10,8 +15,7 @@ export function baselineReverificationScope(value: DirectDelivery, job: DirectJo
     || !base || !contract || !candidate || !publication || publication.decisionId || value.acceptedMissing || !verification
     || job.contractDigest !== contract.digest || job.baseId !== candidate.id || verification.candidate !== candidate.id
     || publication.snapshot.baselineId !== base.id || publication.snapshot.candidateId !== candidate.id
-    || publication.reportDigest !== receiptDigest([verification, null])
-    || value.jobs.some(row => row.verificationRecovery && row.baseId === candidate.id && row.contractDigest === contract.digest)) return;
+    || publication.reportDigest !== receiptDigest([verification, null])) return;
 
   const unresolved = verification.rows.filter(row => row.status !== 'pass');
   if (!unresolved.length || unresolved.some(row => row.status !== 'missing')) return;
@@ -22,7 +26,18 @@ export function baselineReverificationScope(value: DirectDelivery, job: DirectJo
   const checks = candidateProofs(value, candidate, candidate.files).filter(check => pendingIds.has(check.criterionId));
   if (checks.some(check => check.missing.length || !check.proofs.length)) return;
   const paths = [...new Set(checks.flatMap(check => check.paths ?? []))];
-  return { base, candidate, paths, report: verification, preview: publication.snapshot };
+  const recoveries = value.jobs.filter(row => row.verificationRecovery && row.baseId === candidate.id
+    && row.contractDigest === contract.digest);
+  if (recoveries.some(row => row.verificationRecovery?.dependencyEvidence)) return;
+  const receipts = recoveries.length ? candidateDependencyInstalls(value, candidate).filter(receipt =>
+    receipt.files.some(file => file.path !== receipt.lockPath && file.package && file.version && file.source && paths.includes(file.path))) : [];
+  if (recoveries.length && !receipts.length) return;
+  const dependencyEvidence = receipts.length ? {
+    reason: 'dependency-provenance' as const,
+    basis: receiptDigest(['dependency-provenance', candidate.id, contract.digest, receipts]),
+  } : undefined;
+  return { base, candidate, paths: [...new Set([...paths, ...dependencyReceiptPaths(receipts)])],
+    report: verification, preview: publication.snapshot, dependencyEvidence };
 }
 
 function boundedEntries<T>(rows: readonly T[], bytes: number): T[] {

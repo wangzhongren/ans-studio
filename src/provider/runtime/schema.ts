@@ -30,6 +30,10 @@ import { GIT_QUERY_TEMPLATES, GIT_CAPABILITY_PATHS_MAX, GIT_CAPABILITY_CANDIDATE
 
 export const WORKFLOW_DEFINITION_ID_PATTERN = "^[a-z][a-z0-9-]{0,63}$";
 export const WORKFLOW_DEFINITION_DIGEST_PATTERN = "^[a-f0-9]{64}$";
+export const PROJECT_DEPENDENCY_MANAGER_PATTERN = "^[a-z][a-z0-9-]{0,31}$";
+export const PROJECT_DEPENDENCY_EXPORT_LIMIT = 16;
+export const PROJECT_DEPENDENCY_PACKAGE_MAX_CHARS = 214;
+export const PROJECT_DEPENDENCY_PATH_MAX_CHARS = 420;
 /** describeTool 的返回：Pi 侧参数 schema、说明与可选的提示/执行模式（均按工具名分派）。 */
 export interface ToolDescription {
   parameters: Record<string, unknown>;
@@ -388,6 +392,27 @@ function describeSharedTool(name: string, durableFixedWorkflow: boolean, taskGit
       parameters: { type: "object", properties: {}, additionalProperties: false },
       description: "从根目录 package.json 解析公共 npm registry 依赖，生成当前 A11 实施子任务有权写入的 package-lock.json。调用无需参数。应用在隔离目录解析，不运行项目脚本。成功回执表示实际文件已按任务写权限落盘。",
       promptGuidelines: ["需要 package-lock.json 且此工具可用时，先写好根目录 package.json，再调用 generate_package_lock({})。根据真实回执继续暂存与回交。"],
+      executionMode: "sequential",
+    };
+  }
+  if (name === "install_project_dependencies") {
+    return {
+      parameters: {
+        type: "object", additionalProperties: false, required: ["manager"],
+        properties: {
+          manager: { type: "string", pattern: PROJECT_DEPENDENCY_MANAGER_PATTERN, description: "An application-supported dependency manager. Use npm for an npm project." },
+          exports: { type: "array", maxItems: PROJECT_DEPENDENCY_EXPORT_LIMIT, items: {
+            type: "object", additionalProperties: false, required: ["package", "source", "target"],
+            properties: {
+              package: { type: "string", minLength: 1, maxLength: PROJECT_DEPENDENCY_PACKAGE_MAX_CHARS, description: "A package declared in the approved project manifest." },
+              source: { type: "string", minLength: 1, maxLength: PROJECT_DEPENDENCY_PATH_MAX_CHARS, description: "A file relative to the installed package, including the license where required." },
+              target: { type: "string", minLength: 1, maxLength: PROJECT_DEPENDENCY_PATH_MAX_CHARS, description: "An approved work-order output file, relative to the project root." },
+            },
+          } },
+        },
+      },
+      description: "Request application approval to install declared project dependencies in isolation, generate or verify the lockfile, and export selected files to approved work-order paths.",
+      promptGuidelines: ["Prepare the project manifest in the approved work order before requesting installation. Use '/' separators in source and target paths. The application chooses the installation command and reports the actual outcome."],
       executionMode: "sequential",
     };
   }

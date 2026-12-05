@@ -151,12 +151,15 @@ export function readRegular(file: string, allowHardlinks = false): Promise<FileB
 }
 
 /** A private record is published once. A concurrent writer can only reuse identical bytes. */
-export function writePrivate(file: string, bytes: Buffer, mode = 0o600, staging = path.dirname(file)): Promise<void> {
+export function writePrivate(file: string, bytes: Buffer, mode = 0o600, staging = path.dirname(file),
+  authorize?: () => Promise<boolean>): Promise<void> {
   // Link creation and cleanup change ctime. Only same-path private operations share this queue.
-  return withPrivateFileOperation(file, () => publishPrivate(file, bytes, mode, staging));
+  return withPrivateFileOperation(file, () => publishPrivate(file, bytes, mode, staging, authorize));
 }
 
-async function publishPrivate(file: string, bytes: Buffer, mode: number, staging: string): Promise<void> {
+async function publishPrivate(file: string, bytes: Buffer, mode: number, staging: string,
+  authorize?: () => Promise<boolean>): Promise<void> {
+  if (authorize) requireFileCondition(await authorize(), "delivery-write-out-of-scope", mainT("main.directDelivery.writeNotAuthorized"));
   const prefix = ".pending-" + fileDigest(file).slice(0, 24) + "-";
   const actual = await readRegularUnlocked(file, true);
   if (actual) {
@@ -176,6 +179,7 @@ async function publishPrivate(file: string, bytes: Buffer, mode: number, staging
   const temporary = path.join(staging, prefix + randomUUID());
   await writeFile(temporary, bytes, { flag: "wx", mode, flush: true });
   try {
+    if (authorize) requireFileCondition(await authorize(), "delivery-write-out-of-scope", mainT("main.directDelivery.writeNotAuthorized"));
     await link(temporary, file).catch(error => { if (!exclusiveConflict(error)) throw error; });
     requireFileCondition((await readRegularUnlocked(file, true))?.bytes.equals(bytes), "delivery-record-drift", mainT("main.directDelivery.fileContentsMismatch"));
   } finally {

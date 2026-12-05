@@ -1916,6 +1916,8 @@ export const enUS = {
     "Automatic review was unsure — fail-closed: handed to you for confirmation.",
   "main.operator.review.fallback":
     "The review could not produce a clear conclusion; fail-closed: handed to you for confirmation.",
+  "main.operator.review.projectDependencyInstall":
+    "Approve the application installing this work order's dependencies in isolation. Expand the details to review the versions, commands and output files.",
   "main.operator.expiredTimeout":
     "Operator confirmation timed out (>{ms}ms) and was not approved — the role may initiate it again.",
   "main.operator.expiredTimeoutNoMs":

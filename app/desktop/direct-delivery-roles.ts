@@ -1,6 +1,6 @@
 import { mainT } from "./i18n.ts";
 import type { ProjectConfig } from "../../src/model/role.ts";
-import type { OperatorChannelFn, PromptImage, PromptTurnStartedMetadata, RoleSession, RuntimeKind } from "../../src/model/runtime.ts";
+import type { OperatorChannelFn, ProjectDependencyInstallFn, PromptImage, PromptTurnStartedMetadata, RoleSession, RuntimeKind } from "../../src/model/runtime.ts";
 import { openDirectDeliveryGovernanceSession, openDirectDeliveryWorkerSession, type DirectDeliveryWorkerScope, type DirectSyntaxCheck,
   type RuntimeAdapterFactoryOptions } from "../../src/pipeline/orchestration/run-role.ts";
 import type { DesktopShellArming } from "./operator-channel.ts";
@@ -19,6 +19,7 @@ export interface DirectRoleInput {
   onStart?: (metadata: PromptTurnStartedMetadata) => void;
   signal?: AbortSignal;
   worker?: DirectDeliveryWorkerScope;
+  installProjectDependencies?: ProjectDependencyInstallFn;
   onSelfTest?: (observation: DirectSyntaxCheck) => void | Promise<void>;
   shellOperatorChannel?: OperatorChannelFn;
   shellArming?: DesktopShellArming;
@@ -62,7 +63,9 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
     { outcome: "aborted" }, { cause: signal?.reason });
   try {
     if (signal?.aborted) throw aborted();
-    handle = worker ? await openDirectDeliveryWorkerSession({ roleId, project, runtime, scope: worker, onSelfTest, shellOperatorChannel, shellArming }, runtimeOptions)
+    handle = worker ? await openDirectDeliveryWorkerSession({ roleId, project, runtime, scope: worker, onSelfTest, shellOperatorChannel, shellArming }, {
+      ...runtimeOptions, installProjectDependencies: input.installProjectDependencies,
+    })
       : await openDirectDeliveryGovernanceSession({ project, runtime, roleId }, runtimeOptions);
     if (signal?.aborted) throw aborted();
     signal?.addEventListener("abort", abort, { once: true });

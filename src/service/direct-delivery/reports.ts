@@ -2,6 +2,7 @@ import { isAbsolute } from 'node:path';
 import { normalizeAcId } from '../../common/编排/evidence-check.ts';
 import type { DirectCandidateEvidence, DirectChangeReview, DirectDelivery, DirectFileSnapshot, DirectJob, DirectPlanDiagnostic, DirectPlanDraftFailure,
   DirectSelfTest, DirectSelfTestProfile, DirectVerification } from '../../model/direct-delivery.ts';
+import type { ProjectDependencyReceipt } from '../../model/runtime.ts';
 import { DEFAULT_EVIDENCE_COLLECTOR, type DurableExecutionContract, type DurableExecutionContractAcceptance } from '../../model/durable-workflow.ts';
 import { executionContractPathIssue, isExecutionContractId, isReservedExecutionContractWorkerId, parseExecutionContract,
   type ExecutionContractPathUse, type ExecutionContractValidationContext } from '../durable-workflow/execution-contract.ts';
@@ -350,10 +351,52 @@ function collectWorkerTestProof(check: DirectCriterionProof, candidate: DirectFi
   if (!check.proofs.length) check.missing.push('缺少原属主测试脚本在当前候选上的有效执行凭据。');
 }
 
-export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnapshot, checked: readonly DirectCandidateEvidence[]): DirectCriterionProof[] {
+export function candidateDependencyInstalls(value: DirectDelivery, candidate: DirectFileSnapshot): ProjectDependencyReceipt[] {
+  if (value.integrated?.snapshot.id !== candidate.id || !value.contract) return [];
+  const { workItems, roles } = value.contract.value;
+  const hashes = new Map(candidate.files.map(file => [file.path, file.sha256]));
+  const digest = /^[a-f0-9]{64}$/;
+  return value.jobs.flatMap(job => {
+    if (!sourceWorkerJob(value, job) || job.evidenceOnly || !value.integrated!.itemIds.includes(job.itemId ?? '')) return [];
+    const item = workItems.find(item => item.id === job.itemId && item.roleId === job.role);
+    const role = roles.find(role => role.id === job.role);
+    if (!item || !role) return [];
+    const approved = (file: string) => [item.paths, role.writePaths, job.workerReceipt!.binding.paths]
+      .every(paths => paths.some(scope => covers(scope, file)));
+    return (job.dependencyInstalls ?? []).filter(receipt => {
+      if (!receipt.manager || !receipt.approvedBy?.trim() || !receipt.turnId || !receipt.toolCallId
+        || typeof receipt.manifestPath !== 'string' || typeof receipt.lockPath !== 'string'
+        || receipt.manifestPath === receipt.lockPath || !approved(receipt.manifestPath)
+        || !digest.test(receipt.manifestSha256) || hashes.get(receipt.manifestPath) !== receipt.manifestSha256
+        || !digest.test(receipt.lockSha256) || hashes.get(receipt.lockPath) !== receipt.lockSha256
+        || !Array.isArray(receipt.files)
+        || !receipt.files.every(file => file && typeof file.path === 'string' && approved(file.path)
+          && digest.test(file.sha256) && hashes.get(file.path) === file.sha256)) return false;
+      const targets = new Set(receipt.files.map(file => file.path));
+      return targets.size === receipt.files.length && !targets.has(receipt.manifestPath)
+        && receipt.files.some(file => file.path === receipt.lockPath && file.sha256 === receipt.lockSha256);
+    });
+  }).slice(-16);
+}
+
+export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnapshot, checked: readonly DirectCandidateEvidence[],
+  mode?: 'verified-file-port-readback'): DirectCriterionProof[] {
   const original = new Map(candidate.files.map(file => [file.path, file.sha256]));
   const observed = new Map(checked.filter(file => original.get(file.path) === file.sha256).map(file => [file.path, file]));
   const jobs = value.jobs.filter(job => sourceWorkerJob(value, job));
+  const dependencyExports = new Map<string, Evidence>();
+  for (const receipt of mode ? candidateDependencyInstalls(value, candidate) : []) {
+    if (!observed.has(receipt.manifestPath) || receipt.files.some(file => !observed.has(file.path))) continue;
+    for (const file of receipt.files) {
+      const readback = observed.get(file.path);
+      if (file.path === receipt.lockPath || !file.package?.trim() || !file.version?.trim() || !file.source?.trim()
+        || readback?.text !== undefined || readback?.textOmission !== 'file-limit') continue;
+      dependencyExports.set(file.path, {
+        id: receiptDigest([receipt, file.path]),
+        detail: `${file.path} · Verified ${receipt.manager} export ${file.package}@${file.version} (${file.source}); full bytes hashed, source text omitted at the file limit · SHA-256 ${file.sha256}`,
+      });
+    }
+  }
   return (value.contract?.value.acceptance ?? []).map(row => {
     const item = value.contract?.value.workItems.find(item => item.id === row.workItemId);
     const workerTest = value.selfTestProfile === 'worker-test/v1' && row.capability === 'module-shell';
@@ -407,6 +450,11 @@ export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnap
     for (const file of paths) {
       const observedFile = observed.get(file);
       if (!observedFile) { check.missing.push(`${file} 缺当前候选文件。`); continue; }
+      const provenance = row.source === 'candidate-file' && dependencyExports.get(file);
+      if (provenance) {
+        check.proofs.push({ id: receiptDigest([candidate.id, row.id, provenance.id]), detail: provenance.detail });
+        continue;
+      }
       if (observedFile.textOmission && observedFile.text === undefined) {
         check.missing.push(`${file} ${textOmissionDetails[observedFile.textOmission]}，${observedFile.textExcerpts?.length
           ? '已附候选片段，尚缺完整正文' : '当前仅有文件摘要'}。`);

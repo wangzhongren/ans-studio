@@ -285,6 +285,7 @@ export interface DesktopOperatorMetadata {
   projectRoot: string;
   /** Host-bound private direct-delivery workspace, used only to scope Shell review. */
   directWorkerRoot?: string;
+  projectDependencyInstall?: true;
   runtime: RuntimeKind;
   signal: AbortSignal;
   /** 当前轮投递给该角色的文本（≤4KB，内存内）；仅用于判断，不展示、不入审计。 */
@@ -952,6 +953,7 @@ export interface ShellConfirmOperatorFacts {
   entry?: "run_shell" | "start_background_task";
   roleId?: string;
   protectedScope?: boolean;
+  projectDependencyInstall?: true;
 }
 
 export function buildShellConfirmRequest(
@@ -967,7 +969,8 @@ export function buildShellConfirmRequest(
     operator?.entry === "run_shell" || operator?.entry === "start_background_task" ? operator.entry : undefined;
   const roleId =
     typeof operator?.roleId === "string" && operator.roleId !== "" ? operator.roleId : undefined;
-  const reasonPlain = plainReasonFor(reasonRaw, roleDisplayName);
+  const reasonPlain = operator?.projectDependencyInstall === true ? mainT("main.operator.review.projectDependencyInstall")
+    : plainReasonFor(reasonRaw, roleDisplayName);
   const scope = display.acceptanceEnvironmentScope;
   return {
     kind: "approval",
@@ -1069,6 +1072,7 @@ export function createShellConfirmPresenter(opts: CreateShellConfirmPresenterOpt
               ...(_prompt.entry !== undefined ? { entry: _prompt.entry } : {}),
               ...(listedRoleId !== undefined ? { roleId: listedRoleId } : {}),
               ...(_prompt.protectedScope === true ? { protectedScope: true as const } : {}),
+              ...(metadata?.projectDependencyInstall === true ? { projectDependencyInstall: true as const } : {}),
             });
             if (metadata) {
               request.roleId = listedRoleId ?? metadata.roleId;

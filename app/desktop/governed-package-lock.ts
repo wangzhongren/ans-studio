@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DurableResult } from "../../src/model/durable-workflow.ts";
+import { readPackageManifest } from "../../src/common/runtime-core/governed-package-lock.ts";
+import { readRegular } from "./direct-delivery-file-store.ts";
 import { acceptanceDependencyParent } from "./workflow-git.ts";
 import roleText from "./durable-workflow-role-text.json" with { type: "json" };
 
@@ -13,6 +15,9 @@ const npmRoot = fileURLToPath(new URL("../../node_modules/npm/", import.meta.url
 const npmEntry = path.join(npmRoot, "bin", "npm-cli.js");
 const maxLockBytes = 4 * 1024 * 1024;
 const npmDeadlineMs = 55_000;
+const npmFetchTimeoutMs = 20_000;
+const directNpmInstallDeadlineMs = 120_000;
+const directNpmInstallFetchTimeoutMs = 45_000;
 
 function lockFailure(code: string, message: string): DurableResult<never> {
   return { ok: false, code, message };
@@ -36,10 +41,10 @@ function npmEnvironment(root: string): NodeJS.ProcessEnv {
   };
 }
 
-function isolatedNpmArgv(root: string, args: readonly string[]): readonly string[] {
+function isolatedNpmArgv(root: string, args: readonly string[], fetchTimeoutMs = npmFetchTimeoutMs): readonly string[] {
   return Object.freeze(["npm", ...args, "--ignore-scripts", "--no-audit", "--no-fund", "--no-update-notifier",
     "--workspaces=false", "--allow-directory=none", "--allow-file=none", "--allow-git=none", "--allow-remote=none",
-    "--registry=https://registry.npmjs.org/", "--fetch-retries=1", "--fetch-retry-mintimeout=1000", "--fetch-timeout=20000",
+    "--registry=https://registry.npmjs.org/", "--fetch-retries=1", "--fetch-retry-mintimeout=1000", `--fetch-timeout=${fetchTimeoutMs}`,
     "--logs-max=0", "--color=false", "--progress=false", `--prefix=${root}`, `--userconfig=${path.join(root, "user.npmrc")}`,
     `--globalconfig=${path.join(root, "global.npmrc")}`, `--cache=${path.join(root, "cache")}`]);
 }
@@ -53,7 +58,7 @@ interface IsolatedNpmOutcome {
   transientNetworkFailure: boolean;
 }
 
-function runBundledNpm(root: string, argv: readonly string[], signal?: AbortSignal): Promise<IsolatedNpmOutcome> {
+function runBundledNpm(root: string, argv: readonly string[], signal?: AbortSignal, deadlineMs = npmDeadlineMs): Promise<IsolatedNpmOutcome> {
   return new Promise(resolve => {
     const output = createHash("sha256");
     if (signal?.aborted) {
@@ -74,7 +79,7 @@ function runBundledNpm(root: string, argv: readonly string[], signal?: AbortSign
     let stderrBytes = 0;
     let diagnostic = "";
     const cancel = () => { child.kill(); };
-    const timer = setTimeout(() => { timedOut = true; cancel(); }, npmDeadlineMs);
+    const timer = setTimeout(() => { timedOut = true; cancel(); }, deadlineMs);
     signal?.addEventListener("abort", cancel, { once: true });
     if (signal?.aborted) cancel();
     child.stderr?.on("data", (chunk: Buffer) => {
@@ -215,6 +220,94 @@ export async function prepareAcceptanceNpm(projectRoot: string, manifest: Buffer
     if (root) await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 }).catch(() => undefined);
     return lockFailure("workflow-environment-npm-isolation-failed", roleText.packageLock.isolatedNpmPreparationFailed);
   }
+}
+
+export interface PreparedDirectNpm {
+  readonly cwd: string;
+  readonly commands: readonly (readonly string[])[];
+  isCurrent(): Promise<boolean>;
+  execute(signal?: AbortSignal): Promise<DurableResult<Buffer>>;
+  dispose(): Promise<void>;
+}
+
+function directNpmFailure(outcome: IsolatedNpmOutcome, operation: string): DurableResult<never> {
+  if (outcome.status !== "exited") {
+    const detail = {
+      unavailable: "Bundled npm could not start.",
+      "timed-out": "Bundled npm timed out.",
+      cancelled: "The dependency request was cancelled.",
+      "output-limit": "Bundled npm exceeded the diagnostic output limit.",
+    }[outcome.status];
+    return lockFailure("dependency-npm-" + outcome.status, `${operation}: ${detail}`);
+  }
+  const detail = outcome.npmErrorCode ?? `exit code ${outcome.exitCode ?? "unknown"}`;
+  return lockFailure(outcome.transientNetworkFailure ? "dependency-npm-network" : "dependency-npm-failed", `${operation} failed (${detail}).`);
+}
+
+/** Prepare immutable inputs so the caller can review the actual npm commands before either one runs. */
+export async function prepareDirectNpm(manifest: Buffer, lock: Buffer | undefined,
+  verifyLock: (bytes: Buffer) => void): Promise<DurableResult<PreparedDirectNpm>> {
+  if (!await npmAvailable()) return lockFailure("dependency-npm-unavailable", `Bundled npm ${npmVersion} is unavailable.`);
+  let cwd: string;
+  try {
+    cwd = await fs.mkdtemp(path.join(await fs.realpath(tmpdir()), "ans-project-npm-"));
+  } catch {
+    return lockFailure("dependency-npm-isolation-failed", "Could not create a private installation directory.");
+  }
+  let identity: DirectoryIdentity | undefined;
+  const isCurrent = async () => {
+    try { return identity !== undefined && sameIdentity(await installDirectoryIdentity(cwd), identity); } catch { return false; }
+  };
+  const dispose = async () => {
+    if (!await isCurrent()) return;
+    await fs.rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  };
+  try {
+    identity = await installDirectoryIdentity(cwd);
+    await writeNpmInputs(cwd, manifest, lock);
+  } catch {
+    await dispose().catch(() => undefined);
+    return lockFailure("dependency-npm-isolation-failed", "Could not stage isolated npm inputs.");
+  }
+  const resolveLock = lock ? undefined : isolatedNpmArgv(cwd, ["install", "--package-lock-only", "--lockfile-version=3"]);
+  const install = isolatedNpmArgv(cwd, ["ci", "--include=dev", "--include=optional", "--bin-links=false"], directNpmInstallFetchTimeoutMs);
+  const commands = Object.freeze(resolveLock ? [resolveLock, install] : [install]);
+  let executed = false;
+  const lockPath = path.join(cwd, "package-lock.json");
+  const inputsMatch = async (expected?: Buffer) => {
+    if (!await isCurrent() || !manifest.equals(await readPackageManifest(cwd))) return false;
+    const actual = await readRegular(lockPath);
+    if (expected ? !actual?.bytes.equals(expected) : actual !== undefined) return false;
+    for (const config of ["user.npmrc", "global.npmrc"]) {
+      if ((await readRegular(path.join(cwd, config)))?.bytes.length !== 0) return false;
+    }
+    return !await readRegular(path.join(cwd, ".npmrc")) && await isCurrent();
+  };
+  return { ok: true, value: { cwd, commands, isCurrent, dispose, async execute(signal) {
+    const stale = () => lockFailure("dependency-npm-inputs-changed", "Approved npm inputs changed or this installation has already been used.");
+    if (executed) return stale();
+    executed = true;
+    if (signal?.aborted) return lockFailure("dependency-npm-cancelled", "The dependency request was cancelled.");
+    try {
+      if (!await inputsMatch(lock)) return stale();
+      if (resolveLock) {
+        const outcome = await runBundledNpm(cwd, resolveLock, signal);
+        if (outcome.status !== "exited" || outcome.exitCode !== 0) return directNpmFailure(outcome, "npm lock resolution");
+      }
+      if (!await isCurrent()) return stale();
+      const resolved = (await readRegular(lockPath))?.bytes;
+      if (!resolved || resolved.length === 0 || resolved.length > maxLockBytes || (lock && !lock.equals(resolved))) return stale();
+      verifyLock(resolved);
+      if (!await inputsMatch(resolved)) return stale();
+      const outcome = await runBundledNpm(cwd, install, signal, directNpmInstallDeadlineMs);
+      if (outcome.status !== "exited" || outcome.exitCode !== 0) return directNpmFailure(outcome, "npm ci");
+      if (!await inputsMatch(resolved)) return stale();
+      if (signal?.aborted) return lockFailure("dependency-npm-cancelled", "The dependency request was cancelled.");
+      return { ok: true, value: resolved };
+    } catch (error) {
+      return lockFailure("dependency-npm-verification-failed", error instanceof Error ? error.message : "Could not validate isolated npm inputs or output.");
+    }
+  } } };
 }
 
 /** Runs npm only on the effective tool's sanitized manifest. The actual project is not passed to this runner. */
