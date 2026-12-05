@@ -53,7 +53,7 @@ export function makeDirectDependencyInstaller(
       return { ok: false, message };
     };
     try {
-      const prepared = await prepare(scope.root, request, scope.paths);
+      const prepared = await prepare(scope.root, request, scope.paths, scope.projectRoot);
       if (!prepared.ok) return fail(prepared.message);
       const stage = prepared.value;
       try {

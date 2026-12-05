@@ -1359,16 +1359,17 @@ async function directWorkerTestTree(root: string) {
   return { inputs, digest: tree.digest("hex") };
 }
 
-async function directTestRuntime(command: "node" | "python", excludedRoots: readonly string[]) {
+/** Resolve the same host executable identity for direct-delivery setup and self-tests. */
+export async function directTestRuntime(command: "node" | "python", excludedRoots: readonly string[]) {
   const pythonNames = process.platform === "win32" ? ["python.exe"] : ["python3", "python"];
   const search = command === "node" ? [process.execPath] : (process.env.PATH ?? "").split(path.delimiter)
     .filter(dir => path.isAbsolute(dir) && !/(?:^|[\\/])WindowsApps(?:[\\/]|$)/i.test(dir))
     .flatMap(dir => pythonNames.map(name => path.join(dir, name)));
   for (const executable of search) {
-    if (!path.isAbsolute(executable) || excludedRoots.some(root => isUnderOrEqual(root, executable))) continue;
+    if (!path.isAbsolute(executable) || excludedRoots.some(root => absRel(executable, root) !== null)) continue;
     try {
       const resolved = await realpath(executable);
-      if (excludedRoots.some(root => isUnderOrEqual(root, resolved))) continue;
+      if (excludedRoots.some(root => absRel(resolved, root) !== null)) continue;
       const info = await lstat(resolved);
       if (!info.isFile() || !info.size || process.platform !== "win32" && !(info.mode & 0o111)) continue;
       return { path: resolved, stamp: [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":") };
