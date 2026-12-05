@@ -6,6 +6,7 @@ import type { ProjectDependencyRequest } from "../../src/model/runtime.ts";
 import { checkedDirectory, checkedFile, checkedRoot, checkInventory, coversFile, fileDigest, localFilePathAllowed,
   missing, portableFilePath, readRegular } from "./direct-delivery-file-store.ts";
 import { prepareDirectNpm } from "./governed-package-lock.ts";
+import { pipManifest, pipLock, preparePipDependencies } from "./direct-delivery-python.ts";
 
 export interface ProjectDependencyFile {
   path: string;
@@ -28,7 +29,7 @@ interface DirectDependencyManagerSpec {
 
 type ManagerBinding = Pick<DirectDependencyManagerSpec, "manager" | "manifestPath" | "lockPath" | "automaticApproval">;
 
-interface PreparedDependencyFiles {
+export interface PreparedDependencyFiles {
   readonly manifestSha256: string;
   readonly packages: readonly string[];
   readonly cwd: string;
@@ -41,7 +42,7 @@ interface PreparedDependencyFiles {
 export type PreparedDirectProjectDependencies = ManagerBinding & PreparedDependencyFiles;
 
 type PrepareDependencies = (root: string, request: ProjectDependencyRequest,
-  paths: readonly string[]) => Promise<DurableResult<PreparedDependencyFiles>>;
+  paths: readonly string[], projectRoot: string) => Promise<DurableResult<PreparedDependencyFiles>>;
 type DirectDependencyManager = DirectDependencyManagerSpec & { prepare: PrepareDependencies };
 type RequestedExport = NonNullable<ProjectDependencyRequest["exports"]>[number];
 
@@ -63,7 +64,24 @@ const npmRegistration: DirectDependencyManager = {
   ],
   prepare: prepareNpmDependencies,
 };
-const managers: readonly DirectDependencyManager[] = [npmRegistration];
+const pipRegistration: DirectDependencyManager = {
+  manager: "pip",
+  manifestPath: pipManifest,
+  lockPath: pipLock,
+  automaticApproval: {
+    reviewNotes: ["Only explicit, exact requirements and pure Python wheels from public PyPI are allowed. No source builds, dependency resolution outside the approved pins, or user configuration are used."],
+  },
+  planningInstructions: [
+    'For third-party Python libraries, authorize one dependency owner for requirements.txt, requirements.lock, and the exact Python package files and licenses it will hand back. Make consumers depend on that work item. Choose pure Python wheels on public PyPI, list exact versions for all needed distributions, and put the selected module files at importable paths in the project root.',
+    'The dependency owner writes requirements.txt and calls install_project_dependencies with manager pip. ANS Studio uses a host Python with pip to lock and download the declared wheels in isolation and export approved files. Consumers can import the delivered modules during the existing Python self-tests.',
+  ],
+  workerInstructions: [
+    'Write one exact project-name==version pin per line in requirements.txt, including any needed transitive distributions. Call install_project_dependencies({manager:"pip",exports:[{package:"six",source:"six.py",target:"six.py"}]}) with the approved exports, including licenses for the redistributed files. source is the exact path inside that distribution’s wheel. Let the app produce requirements.lock.',
+    'Use pure Python wheels from public PyPI. Successful exports are ordinary package files; Python self-tests can import a delivered root-level module or package without a new installation. Report actual installation or approval failures instead of substituting files or writing a lock yourself.',
+  ],
+  prepare: preparePipDependencies,
+};
+const managers: readonly DirectDependencyManager[] = [npmRegistration, pipRegistration];
 const { manifestPath: npmManifest, lockPath: npmLock } = npmRegistration;
 const lockLimit = 4 * 1024 * 1024;
 const exportLimit = 24;
@@ -232,14 +250,14 @@ export function availableDirectDependencyManagers(paths?: readonly string[]): re
 }
 
 export async function prepareDirectProjectDependencies(root: string, request: ProjectDependencyRequest,
-  paths: readonly string[]): Promise<DurableResult<PreparedDirectProjectDependencies>> {
+  paths: readonly string[], projectRoot = root): Promise<DurableResult<PreparedDirectProjectDependencies>> {
   const registration = managers.find(manager => manager.manager === request.manager);
   if (!registration) return failure("dependency-manager-unsupported",
     `This build supports ${managers.map(manager => manager.manager).join(", ")} project dependencies.`);
   if (!coversManagerFiles(registration, paths)) {
     return failure("dependency-input-invalid", "The manifest and lockfile must be inside this work order's approved write paths.");
   }
-  const prepared = await registration.prepare(root, request, paths);
+  const prepared = await registration.prepare(root, request, paths, projectRoot);
   if (!prepared.ok) return prepared;
   const { manager, manifestPath, lockPath, automaticApproval } = registration;
   return { ok: true, value: Object.freeze({ ...prepared.value, manager, manifestPath, lockPath, automaticApproval }) };

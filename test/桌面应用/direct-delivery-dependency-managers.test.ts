@@ -67,8 +67,10 @@ test("npm approval preparation fixes commands and stages only sanitized inputs",
 
 test("unsupported managers, aliases and out-of-scope outputs fail before approval", async t => {
   const root = await workspace(t);
-  const unsupported = await prepareDirectProjectDependencies(root, { manager: "pip" }, ownerPaths);
+  const unsupported = await prepareDirectProjectDependencies(root, { manager: "unregistered" }, ownerPaths);
   assert.equal(!unsupported.ok && unsupported.code, "dependency-manager-unsupported");
+  const unowned = await prepareDirectProjectDependencies(root, { manager: "pip" }, ownerPaths);
+  assert.equal(!unowned.ok && unowned.code, "dependency-input-invalid");
   for (const [changes, paths] of [
     [{}, ["package-lock.json", "third-party/phaser/"]],
     [{}, ["package.json", "third-party/phaser/"]],
@@ -87,6 +89,67 @@ test("unsupported managers, aliases and out-of-scope outputs fail before approva
     assert.equal(!denied.ok && denied.code, "dependency-input-invalid", selector);
   }
   assert.deepEqual(await readdir(root), ["package.json"]);
+});
+
+const pipOwnerPaths = ["requirements.txt", "requirements.lock", "six.py", "licenses/six.txt"];
+const pipRequest = { manager: "pip", exports: [
+  { package: "six", source: "six.py", target: "six.py" },
+  { package: "six", source: "six-1.17.0.dist-info/LICENSE", target: "licenses/six.txt" },
+] };
+
+async function pythonWorkspace(t: TestContext, pins = "six==1.17.0\n"): Promise<string> {
+  const root = await mkdtemp(path.join(await realpath(tmpdir()), "ans-pip-project-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(path.join(root, "requirements.txt"), pins);
+  return root;
+}
+
+test("pip registration scopes the Python manifest and lock to their owner", () => {
+  assert.deepEqual(availableDirectDependencyManagers(["requirements.txt"]), []);
+  assert.deepEqual(availableDirectDependencyManagers(["requirements.lock"]), []);
+  const [pip] = availableDirectDependencyManagers(pipOwnerPaths);
+  assert.equal(pip?.manager, "pip");
+  assert.equal(pip?.manifestPath, "requirements.txt");
+  assert.equal(pip?.lockPath, "requirements.lock");
+  assert.ok(pip?.automaticApproval);
+});
+
+test("pip rejects unsupported requirements, unsafe exports, and drifted locks before approval", async t => {
+  const root = await pythonWorkspace(t);
+  for (const line of ["--index-url https://example.invalid/simple", "-r other.txt", "six>=1.17.0", "six[extra]==1.17.0",
+    "six @ https://example.invalid/package.whl", "git+https://example.invalid/repo", "./local-pkg", "six==1.17.0; platform_system=='Windows'",
+    "six==1.17.0\nsix==1.17.0"]) {
+    await writeFile(path.join(root, "requirements.txt"), line);
+    const result = await prepareDirectProjectDependencies(root, pipRequest, pipOwnerPaths);
+    assert.equal(!result.ok && result.code, "dependency-pip-input-invalid", line);
+  }
+  await writeFile(path.join(root, "requirements.txt"), "six==1.17.0\n");
+  for (const entry of [{ ...pipRequest.exports[0]!, source: "../six.py" }, { ...pipRequest.exports[0]!, target: "unapproved.py" },
+    { ...pipRequest.exports[0]!, package: "other" }, { ...pipRequest.exports[0]!, source: "local.pth" }]) {
+    const result = await prepareDirectProjectDependencies(root, { manager: "pip", exports: [entry] }, pipOwnerPaths);
+    assert.equal(!result.ok && result.code, "dependency-pip-input-invalid", entry.source);
+  }
+  await writeFile(path.join(root, "requirements.lock"), "six==1.16.0 --hash=sha256:" + "0".repeat(64));
+  const mismatched = await prepareDirectProjectDependencies(root, pipRequest, pipOwnerPaths);
+  assert.equal(!mismatched.ok && mismatched.code, "dependency-pip-input-invalid");
+  if (!mismatched.ok) assert.match(mismatched.message, /does not match the pinned requirements/);
+});
+
+test("pip refuses a Python executable inside the actual project and worker copy", async t => {
+  const project = await pythonWorkspace(t);
+  const worker = await pythonWorkspace(t);
+  const executable = process.platform === "win32" ? "python.exe" : "python3";
+  await writeFile(path.join(project, executable), "untrusted", { mode: 0o755 });
+  await writeFile(path.join(worker, executable), "untrusted", { mode: 0o755 });
+  const prior = process.env.PATH;
+  process.env.PATH = [project, worker].join(path.delimiter);
+  try {
+    const result = await prepareDirectProjectDependencies(worker, pipRequest, pipOwnerPaths, project);
+    assert.equal(!result.ok && result.code, "dependency-pip-unavailable");
+  } finally {
+    if (prior === undefined) delete process.env.PATH;
+    else process.env.PATH = prior;
+  }
 });
 
 test("a lockfile cannot redirect a pinned package to a different public archive", async t => {
