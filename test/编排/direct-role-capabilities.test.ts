@@ -12,6 +12,7 @@ import { canonicalJson } from "../../src/service/trunk/impl/trunk-common.ts";
 import { createVersionChangeIntegration } from "../../src/service/version-change/public/version-change-integration.ts";
 import { prepareChiefDecisionEvidence, openRoleSession, openDirectDeliveryWorkerSession, type DirectSyntaxCheck } from "../../src/pipeline/orchestration/run-role.ts";
 import { createDemoRuntimeAdapter } from "../../src/provider/runtime/tools.ts";
+import { resolveApprovedCommandTransport } from "../../src/common/runtime-core/approved-command-transport.ts";
 import type { ProjectConfig } from "../../src/model/role.ts";
 import { createVersionChangeRuntime } from "../../src/pipeline/orchestration/version-change-runtime.ts";
 import { createDirectRoleRuntime as createDirectRoleRuntimeBase, readRunRoleContext, prepareCreatedTaskClose, recordTaskObservation, freezeExecutionRun, prepareRoleDispatch, prepareAssignedTaskWriteScope, inspectAssignedTask, prepareParentTaskRef, resolveDeliveryAssignment, classifyClosedTaskNotice } from "../../src/pipeline/orchestration/trunk-runtime.ts";
@@ -28,7 +29,7 @@ const sha = (b: string | Buffer) => createHash("sha256").update(b).digest("hex")
 // Existing successful Pipeline cases explicitly acknowledge notification enqueue.
 const createDirectRoleRuntime = (input: Parameters<typeof createDirectRoleRuntimeBase>[0]) => createDirectRoleRuntimeBase({ notifyDirect: async () => {}, ...input });
 
-test("direct Worker profile runs approved Node and Python tests and records only unchanged audited copies", async t => {
+test("direct Worker runs approved project commands in a disposable copy and records results and outputs", async t => {
   const local = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "ans-worker-self-test-")));
   t.after(async () => { await fs.rm(local, { recursive: true, force: true }); });
   const projectRoot = path.join(local, "project");
@@ -36,41 +37,80 @@ test("direct Worker profile runs approved Node and Python tests and records only
   await Promise.all([fs.mkdir(projectRoot), fs.mkdir(root)]);
   const valid = `import assert from 'node:assert/strict'; import { answer } from './dep.mjs'; assert.equal(answer, 42);\n`;
   const dependency = "export const answer = 42;\n";
-  const python = `import pathlib\nassert pathlib.Path('dep.mjs').read_text().strip() == 'export const answer = 42;'\n`;
+  const python = `import pathlib, unittest\nclass WorkOrderTests(unittest.TestCase):\n    def test_dependency(self):\n        self.assertEqual(pathlib.Path('dep.mjs').read_text().strip(), 'export const answer = 42;')\n`;
   const writeScript = (file: string) => `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(file)}, 'ran');\n`;
+  const outputScript = `import { writeFileSync } from 'node:fs'; import {join} from 'node:path';
+    writeFileSync('generated.marker', 'build intermediate');
+    writeFileSync(join(process.env.ANS_COMMAND_OUTPUT_DIR, 'game.zip'), 'checked bytes');
+    console.log('built in disposable copy');`;
   const files = { "dep.mjs": dependency, "node.mjs": valid, "own.py": python, "outside.mjs": writeScript("outside.marker"),
-    "denied.mjs": writeScript("denied.marker"), "drift.mjs": writeScript("drift.marker"), "write.mjs": writeScript("changed.marker") };
+    "denied.mjs": writeScript("denied.marker"), "drift.mjs": writeScript("drift.marker"), "write.mjs": writeScript("dep.mjs"),
+    "package.json": JSON.stringify({ scripts: { test: "node node.mjs", build: "node build.mjs", fail: "node fail.mjs" } }),
+    "build.mjs": outputScript, "fail.mjs": "console.log('test failure'); process.exitCode = 7;" };
   await Promise.all(Object.entries(files).map(([file, bytes]) => fs.writeFile(path.join(root, file), bytes)));
   const pythonPresent = (process.platform === "win32" ? ["python"] : ["python3", "python"])
     .some(command => spawnSync(command, ["--version"], { windowsHide: true }).status === 0);
   if (!pythonPresent) t.diagnostic("Python is not installed on PATH; the real Python branch runs on Python-enabled hosts.");
-  const commands = ["node --check node.mjs", "node --test outside.mjs", "node --test node.mjs", ...(pythonPresent ? ["python own.py"] : []),
-    "node --test denied.mjs", "node --test drift.mjs", "node --test write.mjs"];
+  const npmPresent = "argv" in await resolveApprovedCommandTransport(["npm", "--version"], { PATH: process.env.PATH ?? "" }, undefined, undefined, true);
+  if (!npmPresent) t.diagnostic("The app has no physical bundled npm in this layout; use an unpacked app layout for the npm case.");
+  const buildCommand = npmPresent ? "npm run build" : "node build.mjs";
+  const failCommand = npmPresent ? "npm run fail" : "node fail.mjs";
+  const commands = ["node --check node.mjs", "node --test outside.mjs", "node --test node.mjs", ...(npmPresent ? ["npm test"] : []),
+    buildCommand, failCommand, ...(pythonPresent ? ["python -m unittest own.py"] : []),
+    "node --test denied.mjs", "node --test write.mjs", "node --test drift.mjs", buildCommand];
   const approvals: string[] = [];
   const observed: DirectSyntaxCheck[] = [];
+  const outputRoots: string[] = [];
+  const commandResults: string[] = [];
+  let outputCollections = 0;
   const project: ProjectConfig = { projectRoot, skillRoot: projectRoot, roles: {} };
   const run = async (formal: boolean) => {
     const session = await openDirectDeliveryWorkerSession({ project, roleId: "module-owner", runtime: "demo",
-      scope: { root, paths: ["dep.mjs"], testPaths: formal ? ["node.mjs", "own.py", "denied.mjs", "drift.mjs", "write.mjs"] : undefined,
+      scope: { root, paths: ["dep.mjs"], testPaths: formal ? ["node.mjs", "own.py", "denied.mjs", "drift.mjs", "write.mjs", "build.mjs", "fail.mjs"] : undefined,
         duty: "Verify this module", selfTestProfile: formal ? "worker-test/v1" : undefined, isCurrent: () => true,
-        claimFileWrite: async () => ({ ok: false, code: "fixture-read-only", message: "No model writes in this fixture" }) },
+        claimFileWrite: async () => ({ ok: false, code: "fixture-read-only", message: "No model writes in this fixture" }),
+        commandOutputs: {
+          async prepare() {
+            const output = await fs.mkdtemp(path.join(local, "approved-output-"));
+            outputRoots.push(output);
+            return output;
+          },
+          async collect({ outputRoot, argv, outputs, entries, roleId, transport }) {
+            assert.deepEqual(argv, buildCommand.split(" "));
+            assert.deepEqual(outputs, ["game.zip"]);
+            assert.equal(roleId, "module-owner");
+            assert.equal(path.basename(transport.cwd), "project");
+            assert.notEqual(transport.cwd, root);
+            assert.ok(entries.some(entry => entry.path === "package.json" && entry.sha256 === sha(files["package.json"])));
+            assert.equal(await fs.readFile(path.join(outputRoot, "game.zip"), "utf8"), "checked bytes");
+            if (++outputCollections === 2) throw new Error("fixture receipt failed");
+            return [{ path: "game.zip", sha256: sha("checked bytes"), size: 13, receiptId: "fixture-game-receipt" }];
+          },
+          async dispose(output) { await fs.rm(output, { recursive: true, force: true }); },
+        } },
       shellOperatorChannel: async prompt => {
         approvals.push(prompt.command);
         assert.equal(prompt.cwd, root);
         if (formal) {
-          const script = prompt.approvalContext?.scripts?.[0];
+          const script = prompt.approvalContext?.scripts?.find(candidate => !candidate.label.startsWith("package.json#scripts."));
           assert.ok(script?.path);
           const expected = files[script.path as keyof typeof files];
           assert.equal(script.content, expected);
           assert.equal(script.sha256, sha(expected));
+          if (prompt.command === buildCommand) {
+            assert.match(prompt.approvalContext?.note ?? "", /ANS_COMMAND_OUTPUT_DIR.*game\.zip/);
+            assert.equal(outputRoots.length, approvals.filter(command => command === buildCommand).length - 1);
+          }
         }
         if (prompt.command.includes("denied.mjs")) return { outcome: "deny" };
-        if (prompt.command.includes("drift.mjs")) await fs.writeFile(path.join(root, "dep.mjs"), "export const answer = 2;\n");
+        if (prompt.command.includes("drift.mjs")) await fs.writeFile(path.join(root, "drift.mjs"), writeScript("unexpected.marker"));
         return { outcome: "allow" };
       }, onSelfTest: facts => { observed.push(facts); },
     }, { providerFactories: { demo: options => createDemoRuntimeAdapter(options, (formal ? commands : ["node --check dep.mjs", "node --test node.mjs"])
-      .map((command, index) => ({ name: "run_shell", args: { command }, toolCallId: `self-test-${index}` }))) } });
-    try { await session.prompt("Execute fixture commands"); }
+      .map((command, index) => ({ name: "run_shell", args: { command, ...(command === buildCommand ? { outputs: ["game.zip"] } : {}) }, toolCallId: `self-test-${index}` }))) } });
+    try {
+      await session.prompt("Execute fixture commands");
+    }
     finally { await session.dispose(); }
   };
   await run(false);
@@ -82,20 +122,31 @@ test("direct Worker profile runs approved Node and Python tests and records only
   approvals.length = 0;
   observed.length = 0;
   await run(true);
-  assert.deepEqual(approvals, commands.slice(2));
-  assert.deepEqual(observed.map(receipt => receipt.inputPath), pythonPresent ? ["node.mjs", "own.py"] : ["node.mjs"]);
-  for (const receipt of observed) {
+  assert.deepEqual(approvals, commands, JSON.stringify(observed.filter(receipt => receipt.failure).map(receipt => [receipt.argv, receipt.failure])));
+  assert.deepEqual(observed.map(receipt => receipt.argv.join(" ")), commands);
+  const passed = observed.filter(receipt => receipt.strictAudit?.status === "passed");
+  assert.deepEqual(passed.map(receipt => receipt.inputPath), ["", "", "node.mjs", ...(npmPresent ? ["node.mjs"] : []), "build.mjs", "fail.mjs", ...(pythonPresent ? ["own.py"] : [])],
+    JSON.stringify(observed.map(receipt => [receipt.argv, receipt.outcome, receipt.output?.stderr])));
+  for (const receipt of passed) {
     assert.equal(receipt.profile, "worker-test/v1");
-    assert.equal(receipt.outcome.exitCode, 0);
+    assert.equal(receipt.outcome.exitCode, receipt.argv.join(" ") === failCommand ? 7 : 0);
     assert.equal(receipt.writeAuditPassed, true);
     assert.equal(receipt.strictAudit?.status, "passed");
     assert.ok(path.isAbsolute(receipt.process?.transport?.executable ?? ""));
     assert.equal(receipt.inputs?.length, Object.keys(files).length);
     assert.ok(receipt.inputs?.some(file => file.path === "dep.mjs" && file.sha256 === sha(dependency)));
   }
-  for (const marker of ["outside.marker", "denied.marker", "drift.marker"])
+  if (npmPresent) assert.ok(passed.some(receipt => receipt.argv.join(" ") === "npm test" && receipt.process?.transport?.kind === "bundled-npm"));
+  assert.deepEqual(passed.find(receipt => receipt.inputPath === "build.mjs")?.commandEvidence?.artifacts,
+    [{ path: "game.zip", sha256: sha("checked bytes"), size: 13, receiptId: "fixture-game-receipt" }]);
+  const failures = observed.filter(receipt => !passed.includes(receipt));
+  assert.deepEqual(failures.map(receipt => receipt.process?.started), [false, true, false, true]);
+  assert.ok(failures.every(receipt => receipt.failure && receipt.commandEvidence?.entries.length === 0));
+  for (const marker of ["outside.marker", "denied.marker", "drift.marker", "unexpected.marker", "generated.marker"])
     assert.equal(await fs.stat(path.join(root, marker)).then(() => true, () => false), false);
-  assert.equal(await fs.readFile(path.join(root, "changed.marker"), "utf8"), "ran", "post-audit must reject a result even if the approved command executed");
+  assert.equal(await fs.readFile(path.join(root, "dep.mjs"), "utf8"), dependency);
+  assert.equal(outputCollections, 2);
+  for (const output of outputRoots) assert.equal(await fs.stat(output).then(() => true, () => false), false);
 });
 
 test("Chief hub ordinary preparation: five actual task reports close without future approvals and create no action authority", async () => {

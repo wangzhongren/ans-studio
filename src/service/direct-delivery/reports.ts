@@ -164,12 +164,10 @@ function diagnosePlan(raw: Record<string, unknown>, context: ExecutionContractVa
     if (selfTest || Object.hasOwn(row, 'workItemId')) {
       if (typeof row.workItemId !== 'string' || !workItems.has(row.workItemId))
         add(`${field}.workItemId`, `收到 ${shown(row.workItemId)}。须引用已声明的工作项 ID。`);
-      else if (commandTest) {
+      else if (commandTest && !selfTestProfile) {
         const work = workItems.get(row.workItemId)!;
-        const fileExtension = selfTestProfile ? /\.(?:js|mjs|cjs|py)$/i : /\.(?:js|mjs|cjs)$/i;
-        if (!Array.isArray(work.paths) || !work.paths.some(path => typeof path === 'string' && (path.endsWith('/') || fileExtension.test(path))))
-          add(`${field}.workItemId`, selfTestProfile ? '工单须有可由原属主编写测试的 JavaScript、Python 文件或目录。'
-            : '用于语法检查的工作项至少需要一个 JavaScript 文件或目录。');
+        if (!Array.isArray(work.paths) || !work.paths.some(path => typeof path === 'string' && (path.endsWith('/') || /\.(?:js|mjs|cjs)$/i.test(path))))
+          add(`${field}.workItemId`, '用于语法检查的工作项至少需要一个 JavaScript 文件或目录。');
       }
     }
     if (selfTest && Object.hasOwn(row, 'paths')) add(`${field}.paths`, '自测沿用工作项路径，删除此字段。');
@@ -261,7 +259,7 @@ export function workerReport(text: string): string {
   return row.summary.trim();
 }
 
-type Evidence = { id: string; detail: string };
+type Evidence = { id: string; detail: string; output?: { stdout: string; stdoutTruncated: boolean } };
 export type DirectCriterionProof = {
   criterionId: string;
   proofs: Evidence[];
@@ -303,6 +301,11 @@ function criterionDependencyPaths(value: DirectDelivery, row: DurableExecutionCo
 function workerTestInvocation(test: DirectSelfTest): string | undefined {
   if (test.profile !== 'worker-test/v1') return;
   const { argv, inputPath } = test;
+  if (test.commandEvidence) {
+    if (!argv[0] || !test.commandEvidence.entries.length
+      || argv[0] === 'node' && argv.some(part => part === '--check' || part === '-c')) return;
+    return `项目行为测试 · ${JSON.stringify(argv).slice(0, 500)}`;
+  }
   if (argv.length === 3 && argv[0] === 'node' && argv[1] === '--test' && argv[2] === inputPath && /\.(?:js|mjs|cjs)$/i.test(inputPath))
     return 'Node 行为测试';
   if (argv.length === 2 && argv[0] === 'python' && argv[1] === inputPath && /\.py$/i.test(inputPath)) return 'Python 行为测试';
@@ -313,6 +316,8 @@ function workerTestInputsMatch(test: DirectSelfTest, original: ReadonlyMap<strin
   const observed = new Map(test.inputs.map(({ path, sha256 }) => [path, sha256]));
   return observed.size === test.inputs.length && observed.get(test.inputPath) === test.inputSha256
     && test.inputs.every(({ path, sha256 }) => /^[a-f0-9]{64}$/.test(sha256) && original.get(path) === sha256)
+    && (!test.commandEvidence || test.commandEvidence.entries.length > 0
+      && test.commandEvidence.entries.every(({ path, sha256 }) => observed.get(path) === sha256))
     && requiredFiles.every(file => observed.has(file));
 }
 
@@ -320,35 +325,59 @@ function actualWorkerTestPassed(test: DirectSelfTest): boolean {
   const transport = test.process?.transport;
   const argv = test.argv[0] === 'python' ? ['-B', '-S', test.inputPath] : ['--test', test.inputPath];
   return !!test.reviewedBy?.trim() && test.process?.started === true && !!transport && isAbsolute(transport.executable)
-    && transport.argv.length === argv.length && argv.every((part, index) => transport.argv[index] === part)
+    && (test.commandEvidence || transport.argv.length === argv.length && argv.every((part, index) => transport.argv[index] === part))
     && test.outcome.exitCode === 0 && !test.outcome.error && !test.outcome.timedOut && !test.outcome.signal
     && test.writeAuditPassed && test.strictAudit?.status === 'passed' && /^[a-f0-9]{64}$/.test(test.strictAudit.digest);
+}
+
+function workerTestFailure(test: DirectSelfTest): string | undefined {
+  const reason = test.failure || test.outcome.error
+    || (test.strictAudit?.status === 'failed' ? test.strictAudit.reason : undefined)
+    || (test.outcome.timedOut ? '命令执行超时。' : undefined)
+    || (test.outcome.signal ? `命令被信号 ${test.outcome.signal} 中止。` : undefined)
+    || (typeof test.outcome.exitCode === 'number' && test.outcome.exitCode !== 0 ? `命令实际退出码 ${test.outcome.exitCode}。` : undefined);
+  if (!reason) return;
+  const output = test.output?.stderr.trim();
+  return `${reason.trim()}${output ? ` ${output}` : ''}`.replace(/\s+/g, ' ').slice(0, 420);
 }
 
 function collectWorkerTestProof(check: DirectCriterionProof, candidate: DirectFileSnapshot, jobs: readonly DirectJob[],
   observed: ReadonlyMap<string, DirectCandidateEvidence>, original: ReadonlyMap<string, string>,
   ownerPaths: readonly string[], requiredFiles: readonly string[]): void {
+  const failures = new Set<string>();
   for (const job of jobs) {
     const binding = job.workerReceipt!.binding;
     for (const test of job.tests ?? []) {
+      if (test.roleId !== job.role || test.cwd !== binding.workspaceRoot || !test.turnId || !test.toolCallId) continue;
+      const failure = workerTestFailure(test);
+      if (failure) failures.add(failure);
       const runner = workerTestInvocation(test);
-      const file = test.inputPath;
-      if (!runner || !original.has(file) || !ownerPaths.some(scope => covers(scope, file))
-        || test.roleId !== job.role || test.cwd !== binding.workspaceRoot || !test.turnId || !test.toolCallId
-        || !binding.paths.some(scope => covers(scope, file)) && !job.testPaths?.includes(file)) continue;
-      const script = observed.get(file);
-      const authored = jobs.some(owner => owner.workerReceipt!.changes.some(change => change.path === file && change.after === test.inputSha256));
-      if (!script || script.text === undefined && script.textOmission || !authored || !actualWorkerTestPassed(test)
-        || !workerTestInputsMatch(test, original, requiredFiles)) {
-        if (!check.retestPaths.includes(file)) check.retestPaths.push(file);
-        continue;
+      if (!runner) continue;
+      const entries = test.commandEvidence?.entries ?? [{ path: test.inputPath, sha256: test.inputSha256 }];
+      const inputsMatch = workerTestInputsMatch(test, original, requiredFiles) && actualWorkerTestPassed(test);
+      for (const { path: file, sha256 } of entries) {
+        if (!original.has(file) || !ownerPaths.some(scope => covers(scope, file))
+          || !binding.paths.some(scope => covers(scope, file)) && !job.testPaths?.includes(file)) continue;
+        const script = observed.get(file);
+        const authored = jobs.some(owner => owner.workerReceipt!.changes.some(change => change.path === file && change.after === sha256));
+        if (!script || script.text === undefined && script.textOmission || !authored || !inputsMatch) {
+          if (!check.retestPaths.includes(file)) check.retestPaths.push(file);
+          continue;
+        }
+        const id = receiptDigest([candidate.id, check.criterionId, job.id, test.turnId, test.toolCallId,
+          ...(test.commandEvidence ? [file] : [])]);
+        const stdout = test.commandEvidence && test.output?.stdout.trim();
+        if (!check.proofs.some(row => row.id === id)) check.proofs.push({ id,
+          detail: `${runner} · ${file} · 实际退出 0 · SHA-256 ${sha256}`,
+          ...(stdout ? { output: { stdout: stdout.slice(-1200), stdoutTruncated: test.output!.stdoutTruncated || stdout.length > 1200 } } : {}),
+        });
       }
-      const id = receiptDigest([candidate.id, check.criterionId, job.id, test.turnId, test.toolCallId]);
-      if (!check.proofs.some(row => row.id === id)) check.proofs.push({ id,
-        detail: `${runner} · ${file} · 实际退出 0 · SHA-256 ${test.inputSha256}` });
     }
   }
-  if (!check.proofs.length) check.missing.push('缺少原属主测试脚本在当前候选上的有效执行凭据。');
+  if (!check.proofs.length) {
+    check.missing.push('缺少原属主测试脚本在当前候选上的有效执行凭据。');
+    check.missing.push(...[...failures].slice(-3).map(reason => `工单命令失败：${reason}`));
+  }
 }
 
 export function candidateDependencyInstalls(value: DirectDelivery, candidate: DirectFileSnapshot): ProjectDependencyReceipt[] {
@@ -413,7 +442,8 @@ export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnap
     const finish = () => {
       // Proof IDs change with the candidate and command execution. Equivalent evidence should not count as progress.
       check.fingerprint = receiptDigest([value.contract?.digest, row.id, relevantFiles,
-        check.proofs.map(proof => proof.detail).sort(), [...check.missing].sort(), [...check.retestPaths].sort(),
+        check.proofs.map(proof => proof.output ? JSON.stringify([proof.detail, proof.output]) : proof.detail).sort(),
+        [...check.missing].sort(), [...check.retestPaths].sort(),
         ...(workerTest ? [value.selfTestProfile] : [])]);
       return check;
     };
@@ -509,8 +539,10 @@ function verificationRow(row: Record<string, unknown>, check: DirectCriterionPro
   const unjustified = status === 'pass' && (check.missing.length > 0 || !admissible.size);
   if (status === 'pass' && !unjustified && claimed.length !== admissible.size)
     return '通过须引用该项的全部实际证据。可省略 evidence，由应用绑定。';
+  const applicationFindings = (unjustified ? check.missing : check.missing.filter(reason => reason.startsWith('工单命令失败：')))
+    .filter(reason => !detail.includes(reason));
   return { id: check.criterionId, status: unjustified ? 'missing' : status, evidence: claimed,
-    detail: unjustified ? [...check.missing, detail].join('\n') : detail,
+    detail: [...applicationFindings, detail].join('\n'),
     ...(identifiedPaths ? { repairPaths: identifiedPaths } : {}),
     ...((unjustified || status === 'missing') && check.retestPaths.length ? { retestPaths: check.retestPaths } : {}),
   };
@@ -523,7 +555,7 @@ export function verificationReport(text: string, candidate: string, checks: read
   for (const row of retained) {
     const check = expected.get(row.id);
     if (!check) continue;
-    const detailLimit = 4000 + (row.status === 'missing' ? check.missing.join('\n').length + 1 : 0);
+    const detailLimit = 4000 + (row.status !== 'pass' ? check.missing.join('\n').length + 1 : 0);
     const validated = verificationRow(row, check, detailLimit);
     if (typeof validated !== 'string') accepted.set(row.id, validated);
   }

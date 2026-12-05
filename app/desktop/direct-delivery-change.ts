@@ -60,7 +60,9 @@ export function directSelfTestPlanPrompt(value: DirectDelivery, shellAvailable: 
   }
   return [
     '每个需要行为自测的实施工单由原模块属主编写测试脚本并运行。把具体测试文件同时列入这个工单的 paths 和原属主的 writePaths；优先沿用已批准的测试目录，新目录可建议 test/<roleId>/。所有文件须有唯一属主。',
-    '应用只支持经 Shell 审批执行 node --test <相对测试文件> 或 python <相对测试脚本>。脚本用真实断言验证模块行为；单纯的语法检查不是行为证据。',
+    '由属主选择适合项目的实际测试命令，经 Shell 审批执行。脚本用真实断言验证模块行为。语法检查、构建和进程单纯成功退出不足以证明行为。',
+    '如需证明多个模块共同运行、成品打包或交付入口可用，设最终集成工单，dependsOn 包含所有被测模块的工单，列出集成测试入口并交给具备写权限的属主。执行会在相关模块合入候选后派发这项工作，由它用实际启动及行为断言取证。',
+    '正式成品（例如便携 ZIP、安装包）只由受审命令的 outputs 交付，授权写域仅列源码、构建配置和可核验的脚本。不要在 roles.writePaths、workItems.paths 或验收 paths 声明生成的成品、构建目录或运行回执文件。验收行为可提到成品名称，绑定实际集成工单的命令回执；把实际断言结果写入 stdout，由应用采集。若同时需要文件型独立验收，用候选中的实际源码或测试入口作为 paths。',
     '需要脚本执行凭据的验收条目用 scope=self-test、capability=module-shell、source=task-command、evidence=["command-receipt"] 和 workItemId，不填 paths。行为只叙述可验证结果，命令和脚本内容不写入验收条目。',
   ].join('\n');
 }

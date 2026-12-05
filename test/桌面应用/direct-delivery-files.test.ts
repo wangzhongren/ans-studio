@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createDirectFilePort, directContractPathAllowed, directFileDeliveryDigest } from "../../app/desktop/direct-delivery-files.ts";
-import { fileDigest, readRegular, stable, writePrivate } from "../../app/desktop/direct-delivery-file-store.ts";
+import { fileDigest, maxFileSize, readRegular, stable, writePrivate } from "../../app/desktop/direct-delivery-file-store.ts";
 import type { DurableResult } from "../../src/model/durable-workflow.ts";
 
 function unwrap<T>(result: DurableResult<T>): T {
@@ -19,6 +19,57 @@ const current = () => true;
 const fixturePort = (workRoot: string) => createDirectFilePort(workRoot, { windowsLocalAppData: path.dirname(workRoot) });
 const workerMetadata = (profileRoot: string, projectRoot: string, deliveryId: string, operationId: string) => path.join(
   profileRoot, "direct-files", fileDigest(stable([projectRoot, deliveryId])).slice(0, 24), "workers", fileDigest(operationId).slice(0, 24));
+
+test('approved command artifacts are sealed separately from source and exported only for matching candidate bytes', async () => {
+  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), 'ans-direct-artifacts-'));
+  try {
+    const projectRoot = path.join(root, 'project');
+    const workRoot = path.join(root, 'private');
+    const project = { projectRoot, deliveryId: 'artifact-delivery' };
+    await Promise.all([mkdir(projectRoot), mkdir(workRoot)]);
+    await writeFile(path.join(projectRoot, 'build.js'), 'const version = 1;');
+    const port = fixturePort(workRoot);
+    const candidate = unwrap(await port.prepareBaseline({ ...project, operationId: 'artifact-base' }, current));
+    const binding = unwrap(await port.prepareWorker({ ...project, base: candidate, taskId: 'packager-job',
+      operationId: 'packager-job', paths: ['build.js'] }, current));
+    let permitted = true;
+    const output = port.commandOutputs({ ...binding, roleId: 'packager' }, () => permitted);
+    const outputRoot = await output.prepare();
+    const artifact = 'portable.zip';
+    const staged = path.join(outputRoot, artifact);
+    const size = maxFileSize + 4096;
+    const file = await open(staged, 'wx');
+    try { await file.truncate(size); } finally { await file.close(); }
+    const command = { outputRoot, outputs: [artifact], entries: candidate.files.map(({ path, sha256 }) => ({ path, sha256 })),
+      argv: ['node', 'build.js'], transport: { argv: ['build.js'], cwd: binding.workspaceRoot }, roleId: 'packager',
+      turnId: 'packager-turn', toolCallId: 'build-command', reviewedBy: 'operator', auditDigest: fileDigest('runtime-audit') };
+    permitted = false;
+    await assert.rejects(output.collect(command), { code: 'delivery-artifact-authorization-changed' });
+    permitted = true;
+    await assert.rejects(output.collect({ ...command, outputs: ['../portable.zip'] }), { code: 'delivery-artifact-scope-invalid' });
+    const unexpected = path.join(outputRoot, 'unapproved.zip');
+    await link(staged, unexpected);
+    await assert.rejects(output.collect(command), { code: 'delivery-artifact-output-mismatch' });
+    await assert.rejects(output.collect({ ...command, outputs: [artifact, 'unapproved.zip'] }), { code: 'delivery-artifact-file-unsafe' });
+    await unlink(unexpected);
+    const artifacts = await output.collect(command);
+    assert.equal(artifacts[0]?.size, size);
+    await output.dispose(outputRoot);
+    assert.equal(existsSync(staged), false);
+    const restarted = fixturePort(workRoot);
+    const request = { ...project, candidate, artifacts };
+    assert.deepEqual(unwrap(await restarted.readCommandArtifacts(request, current)), { artifacts, unavailable: [] });
+    const stale = { ...request, candidate: { ...candidate, files: candidate.files.map(entry => ({ ...entry, sha256: fileDigest('stale') })) } };
+    assert.deepEqual(unwrap(await restarted.readCommandArtifacts(stale, current)).artifacts, []);
+    assert.equal((await restarted.publishCommandArtifacts(stale, current)).ok, false);
+    const published = unwrap(await restarted.publishCommandArtifacts(request, current));
+    assert.deepEqual(unwrap(await restarted.publishCommandArtifacts(request, current)), published);
+    assert.equal((await stat(path.join(projectRoot, published[0]!))).size, size);
+    assert.deepEqual(unwrap(await restarted.prepareBaseline({ ...project, operationId: 'after-publish' }, current)).files, candidate.files);
+    await writeFile(path.join(projectRoot, published[0]!), 'unexpected replacement');
+    assert.equal((await restarted.publishCommandArtifacts(request, current)).ok, false);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 test("concurrent Workers publish the same private blob without racing the verification read", async () => {
   const root = await mkdtemp(path.join(await realpath(os.tmpdir()), "ans-direct-blob-publication-"));

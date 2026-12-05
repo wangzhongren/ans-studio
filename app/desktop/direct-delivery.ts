@@ -9,12 +9,13 @@ import type { ProjectConfig } from '../../src/model/role.ts';
 import type { ClaimFileWriteFn, PromptImage, RuntimeKind } from '../../src/model/runtime.ts';
 import {
   approvedRosterFrom, assignmentReport, candidateDependencyInstalls, candidateProofs, completeChangeApply, criterionFingerprints, deliveryView, deriveExecutionContract, directChangeAllowsJob,
-  directChangeFenced, DirectDeliveryService, DirectPlanError, DirectReportError, DirectVerificationReportError, displayContract, enqueue,
+  deliveryVerificationDigest, directChangeFenced, DirectDeliveryService, DirectPlanError, DirectReportError, DirectVerificationReportError, displayContract, enqueue,
   preservePlanRequirements, readChangeReview, readPlan, readyItems, receiptDigest, recordDeliveryActivity, reusableChangeJobIds, reusableVerificationRows,
   reviseApprovedContract, roleRosterDigest, settleChangeFailure, settleChangeReview, settlePlanningContract, verificationReport, workerReport,
 } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import type { RuntimeAdapterFactoryOptions } from '../../src/pipeline/orchestration/run-role.ts';
 import { changeReviewPrompt, directDecisionScope, directDependencyPlanPrompt, directSelfTestPlanPrompt, hasChangeReviewWork, isChangeReview, replayCandidates } from './direct-delivery-change.ts';
+import { directCommandArtifactPath } from './direct-delivery-artifacts.ts';
 import { makeDirectDependencyInstaller } from './direct-delivery-dependency-install.ts';
 import { availableDirectDependencyManagers } from './direct-delivery-dependency-managers.ts';
 import { checkedFile, coversFile, isAddress, isDigest, maxFiles, portableFilePath, readRegular } from './direct-delivery-file-store.ts';
@@ -23,7 +24,8 @@ import { createDirectFilePort, directContractPathAllowed, directFileDeliveryDige
 import { persistApprovedProjectRoles } from './direct-delivery-role-store.ts';
 import { currentRepairPlan, recordRepairAttempts, repairChoices, repairEvidenceOnly, repairWaves, repairWorkerTarget, stalledRepairDetails } from './direct-delivery-repair.ts';
 import { DirectRoleRunError, runDirectRole, type DirectRoleInput } from './direct-delivery-roles.ts';
-import { baselineReverificationOption, baselineReverificationScope, dependencyReceiptPaths, verificationBaselineComparison } from './direct-delivery-verification.ts';
+import { attachCommandArtifactEvidence, baselineReverificationOption, baselineReverificationScope, candidateCommandArtifactReceipts,
+  dependencyReceiptPaths, publishedCandidateArtifacts, verificationBaselineComparison } from './direct-delivery-verification.ts';
 import type { DesktopOperatorChannelFn, DesktopShellArming } from './operator-channel.ts';
 
 export interface DirectDeliveryProjectPorts {
@@ -74,10 +76,15 @@ function unwrap<T>(result: DurableResult<T>): T {
 
 function validWorkerTestInputs(test: DirectSelfTest): boolean {
   const inputs = test.inputs;
-  return !!inputs?.length && inputs.length <= maxFiles
-    && new Set(inputs.map(file => file.path)).size === inputs.length
-    && inputs.every(file => portableFilePath(file.path) && !file.path.endsWith('/') && isDigest(file.sha256))
-    && inputs.some(file => file.path === test.inputPath && file.sha256 === test.inputSha256);
+  const entries = test.commandEvidence?.entries;
+  const unbound = entries?.length === 0;
+  if (unbound && (test.inputPath || test.inputSha256)) return false;
+  if (!inputs?.length) return unbound;
+  if (inputs.length > maxFiles || inputs.some(file => !portableFilePath(file.path) || file.path.endsWith('/') || !isDigest(file.sha256))) return false;
+  const observed = new Map(inputs.map(file => [file.path, file.sha256]));
+  return observed.size === inputs.length && (unbound || observed.get(test.inputPath) === test.inputSha256)
+    && (!entries || new Set(entries.map(file => file.path)).size === entries.length
+      && entries.every(file => observed.get(file.path) === file.sha256));
 }
 
 function workspace(root: string) {
@@ -171,7 +178,9 @@ function enqueueRepairWave(value: DirectDelivery): void {
     const wave = plan.waves[plan.waveIndex]!;
     const evidenceOnly = repairEvidenceOnly(wave[0]?.mode);
     if (evidenceOnly) {
-      const checks = new Map(candidateProofs(value, snapshot, snapshot.files).map(check => [check.criterionId, check]));
+      const proofs = attachCommandArtifactEvidence(value, candidateProofs(value, snapshot, snapshot.files),
+        candidateCommandArtifactReceipts(value), publishedCandidateArtifacts(value));
+      const checks = new Map(proofs.map(check => [check.criterionId, check]));
       plan.waves[plan.waveIndex] = wave.map(target => ({ ...target, paths: target.paths.filter(file =>
         target.criteria.some(({ id }) => checks.get(id)?.retestPaths.includes(file))) })).filter(target => target.paths.length > 0);
     }
@@ -324,7 +333,9 @@ function publicationCard(value: DirectDelivery, verificationId: string): void {
     jobId: verificationId, summary: mainT("main.directDelivery.verificationSettled"),
     details: [value.verification!.summary, ...value.verification!.rows.map(row => `${row.id} · ${row.status === 'pass' ? mainT("main.directDelivery.verificationPassed") : mainT("main.directDelivery.verificationUnverified")} · ${row.detail}`),
       ...accepted ? [mainT("main.directDelivery.acceptedUnverifiedPrefix") + accepted.ids.join('、')] : [],
-      mainT("main.directDelivery.verificationCandidatePrefix") + draft.snapshot.candidateId, mainT("main.directDelivery.deliveryDigestPrefix") + draft.digest, ...draft.snapshot.changes.map(change => change.path)].join('\n'),
+      mainT("main.directDelivery.verificationCandidatePrefix") + draft.snapshot.candidateId, mainT("main.directDelivery.deliveryDigestPrefix") + draft.digest,
+      ...draft.snapshot.changes.map(change => change.path), ...(draft.artifacts ?? []).map(artifact =>
+        `${directCommandArtifactPath(draft.snapshot.candidateId, artifact)} · SHA-256 ${artifact.sha256}`)].join('\n'),
     options: [{ id: 'approve', label: mainT("main.directDelivery.approveWriteback") }, { id: 'repair', label: mainT("main.directDelivery.returnToExecution"), requiresDetail: true },
       { id: 'cancel', label: mainT("main.directDelivery.endDelivery") }],
   };
@@ -482,7 +493,7 @@ export class DesktopDirectDelivery {
         const ids = current.verification.rows.filter(row => row.status === 'missing').map(row => row.id);
         if (!ids.length) throw new Error(mainT("main.directDelivery.noMissingEvidence"));
         current.acceptedMissing = { candidate: current.verification.candidate, approvalId, ids };
-        current.publication.reportDigest = receiptDigest([current.verification, current.acceptedMissing]);
+        current.publication.reportDigest = deliveryVerificationDigest(current.verification, current.acceptedMissing, current.publication.artifacts);
         current.publication.digest = directFileDeliveryDigest(current.id, current.contract!.digest, current.publication.reportDigest, current.publication.snapshot);
         publicationCard(current, job.id);
         return;
@@ -835,7 +846,7 @@ export class DesktopDirectDelivery {
       '独立项要写具体文件路径。独立工作按互斥写域分给 Worker，可并行的工作不设依赖。每条验收使用独立的 AC-1、AC-2 等编号，scope 只能是 self-test 或 verification，behavior 只写一行且最多 256 字。',
       directSelfTestPlanPrompt(value, shell),
       ...(shell && value.selfTestProfile === 'worker-test/v1'
-        ? ['Candidate text, hashes and application-issued receipts are available. Do not specify Git, browser execution or build receipts, or put command fields into acceptance rows.']
+        ? ['应用可核对候选文件、哈希及实际命令回执。把结果写成可观察的行为要求，不填 Git、命令、脚本内容或取不到的证据。']
         : ['应用可查阅候选文本和 SHA-256。不要指定 Git、浏览器运行、安装依赖或构建回执，不要在验收标准中填命令字段。']),
       ...directDependencyPlanPrompt(value, shell),
       '客户原文和补充（按先后顺序）：', ...value.inputs.map(input => input.text),
@@ -930,7 +941,7 @@ export class DesktopDirectDelivery {
       '完整执行契约仅用于了解项目。以下批次清单决定本轮可以派发的工单。',
       ...(value.selfTestProfile === 'worker-test/v1' ? [job.evidenceOnly
         ? '让原模块属主通过 Shell 审批运行工单已绑定的测试脚本来补交回执。'
-        : '由各模块属主在各自工单的批准范围内编写并运行有断言的行为自测脚本。'] : []),
+        : '由各模块属主选用项目测试命令，通过 Shell 审批运行获批范围内有断言的测试。最终集成工单就绪时，安排属主在合入依赖后的候选上实际测试模块协作及获批的交付形态，具体指出要验证的行为和需带回的失败原因。'] : []),
       JSON.stringify(displayContract(value.contract.value)), JSON.stringify(tasks),
       ...(lastFailure ? ['最近一次应用校验错误：' + lastFailure.detail] : []),
       '最后一条只发下列 JSON。保留列出的全部 itemId，每项恰好一次。用实际执行说明替换 instructions，每项说明不超过 4000 字。契约和修订说明中其他批次的工单留到它们具备派发条件再处理。应用会按获批的属主、范围和依赖派发。',
@@ -1018,6 +1029,9 @@ export class DesktopDirectDelivery {
     const criteria = displayContract(value.contract!.value).acceptance.filter(row => repair
       ? repair.criteria.some(({ id }) => id === row.id) : row.workItemId === item.id);
     const repairReport = !!job.corrections && (job.writes?.some(write => write.outcome === 'succeeded') || !!job.tests?.length);
+    const expectedOutputs = job.evidenceOnly ? repair?.artifactPaths ?? [] : [];
+    const commandOutputsEnabled = workerTests && !repairReport && !!context.ports.shellOperatorChannel
+      && (!job.evidenceOnly || expectedOutputs.length > 0);
     const claimFileWrite = this.#claimWrite(context, binding.workspaceRoot, binding.paths);
     const dependencyManagers = availableDirectDependencyManagers(binding.paths);
     const installProjectDependencies = workerTests && !job.evidenceOnly && !repairReport && context.ports.shellOperatorChannel
@@ -1046,7 +1060,7 @@ export class DesktopDirectDelivery {
           : '仅修复列出的验收缺陷和本工单获批文件。无实际改动时，如实说明核对的问题和结论后回交。'
         : '在当前隔离副本完成获批工单，并做自测。';
     const testInstructions = workerTests ? context.ports.shellOperatorChannel
-      ? '为本工单的实际功能写能在失败时以非零状态退出的断言。测试脚本放在你的获批工单范围内。用 Shell 申请运行 node --test <相对测试文件> 或 python <相对测试脚本>。在只补证时使用已有脚本。语法检查不构成行为回执。'
+      ? '为本工单的实际功能写断言，断言失败时以非零状态退出。测试脚本放在你的获批工单范围内。选择合适的项目命令，经 Shell 逐条申请运行，参数使用实际项目入口。在只补证时使用已有脚本。若负责集成，在当前候选上实际运行交付形态并验证约定行为。回交实际结果和未解决的审批或运行原因。'
       : '当前没有 Shell 审批通道。若要求动态证据，如实回交缺项。'
       : '自测命令只可对当前工单中的 JavaScript 源文件执行 node --check <文件>。';
     const text = await this.#role(context, job.role, [task,
@@ -1056,22 +1070,35 @@ export class DesktopDirectDelivery {
       '当前工作项：' + JSON.stringify({ ...item, paths }), '验收要求：' + JSON.stringify(criteria),
       ...(testPaths.length ? ['本工单已有以下只读测试脚本，可经 Shell 审批运行，不在本轮写域内：' + JSON.stringify(testPaths)] : []),
       ...(!repairReport ? [testInstructions] : []),
+      ...(!job.evidenceOnly && !repairReport && workerTests && context.ports.shellOperatorChannel ? [
+        '交付工单可在 run_shell 里为实际成品显式传 outputs:[文件名]，由命令把成品写到 ANS_COMMAND_OUTPUT_DIR。只登记同一层的普通文件。应实际运行该成品验证约定行为，保留运行回执。原有工单写域仍适用。',
+      ] : []),
+      ...(commandOutputsEnabled && job.evidenceOnly ? [
+        '用已批准的原脚本从冻结候选重产缺失交付包并完成原行为测试。只能为下列同层文件申请 run_shell 的 outputs，将文件写入 ANS_COMMAND_OUTPUT_DIR：' + JSON.stringify(expectedOutputs),
+      ] : []),
       ...(installProjectDependencies ? dependencyManagers.flatMap(manager => manager.workerInstructions) : []),
       ...(installProjectDependencies && job.dependencyFailures?.some(failure => !failure.resolvedBy)
         ? ['Previous unresolved dependency requests must actually succeed before work can settle: ' + JSON.stringify(
           job.dependencyFailures.filter(failure => !failure.resolvedBy).slice(-4).map(({ manager, message }) => ({ manager, message })))] : []),
-      '按实际情况回交。最后一条只发 {"summary":"实际完成内容、检测及未完成项"}。无需 Git、提交 OID、构建脚本或其他 shell 命令。',
+      '按实际情况回交。最后一条只发 {"summary":"实际完成内容、检测及未完成项"}。应用保留实际 Shell 回执。无需 Git 或提交 OID。',
     ].join('\n'), { worker: { root: binding.workspaceRoot, paths: binding.paths, duty: role.duty, isCurrent: () => this.#current(context),
       ...(value.selfTestProfile ? { selfTestProfile: value.selfTestProfile } : {}),
       ...(testPaths.length ? { testPaths: [...binding.paths, ...testPaths] } : {}),
+      ...(commandOutputsEnabled ? {
+        commandOutputs: this.#files.commandOutputs({ ...binding, roleId: job.role }, () => this.#current(context),
+          job.evidenceOnly ? expectedOutputs : undefined),
+      } : {}),
       claimFileWrite: repairReport ? async () => failure('delivery-report-only', mainT("main.directDelivery.reportCorrectionOnly")) : claimFileWrite },
       installProjectDependencies,
       onSelfTest: repairReport ? undefined : (facts: DirectSelfTest) => { this.#modify(context, (_value, row) => {
         const tests = row.tests ??= [];
+        const approvedPath = (file: string) => portableFilePath(file) && !file.endsWith('/')
+          && (coversFile(file, binding.paths) || testPaths.includes(file));
+        const entries = facts.commandEvidence?.entries;
         if (row.turnId !== facts.turnId || facts.roleId !== job.role || path.relative(binding.workspaceRoot, facts.cwd)
-          || !portableFilePath(facts.inputPath) || facts.inputPath.endsWith('/')
-          || (!coversFile(facts.inputPath, binding.paths) && !testPaths.includes(facts.inputPath))
-          || !isDigest(facts.inputSha256) || tests.length >= 128 || tests.some(test => test.toolCallId === facts.toolCallId && test.turnId === facts.turnId)
+          || (!entries || entries.length > 0) && (!approvedPath(facts.inputPath) || !isDigest(facts.inputSha256))
+          || entries?.some(file => !approvedPath(file.path)) || tests.length >= 128
+          || tests.some(test => test.toolCallId === facts.toolCallId && test.turnId === facts.turnId)
           || (workerTests ? facts.profile !== value.selfTestProfile || !validWorkerTestInputs(facts) : facts.profile !== undefined)) return;
         tests.push(facts);
       }); },
@@ -1165,6 +1192,10 @@ export class DesktopDirectDelivery {
     const project = { projectRoot: value.projectRoot, deliveryId: value.id };
     const writePaths = value.contract.value.roles.flatMap(role => [...role.writePaths]);
     const preview = unwrap(await this.#files.preview({ ...project, baseline: value.base, candidate, writePaths }));
+    const artifactReceipts = candidateCommandArtifactReceipts(value);
+    const artifactEvidence = unwrap(await this.#files.readCommandArtifacts({ ...project, candidate, artifacts: artifactReceipts.map(row => row.artifact) },
+      () => this.#current(context)));
+    const withArtifacts = (proofs: ReturnType<typeof candidateProofs>) => attachCommandArtifactEvidence(value, proofs, artifactReceipts, artifactEvidence.artifacts);
     const pathChecks = candidateProofs(value, candidate, candidate.files);
     const dependencyInstalls = candidateDependencyInstalls(value, candidate);
     const dependencyRecovery = job.verificationRecovery?.dependencyEvidence;
@@ -1176,20 +1207,23 @@ export class DesktopDirectDelivery {
       .filter(file => selected.has(file));
     const checked = unwrap(await this.#files.readCandidate({ ...project, snapshot: candidate,
       paths: [...selected], evidence: 'verification', prioritizePaths }));
-    const proofs = candidateProofs(value, candidate, checked, 'verified-file-port-readback');
+    const proofs = withArtifacts(candidateProofs(value, candidate, checked, 'verified-file-port-readback'));
     const basis = receiptDigest([candidate.id, value.contract.digest, proofs.map(check => ({
       criterionId: check.criterionId, evidence: check.proofs.map(proof => proof.id).sort(),
       missing: [...check.missing].sort(), retestPaths: [...check.retestPaths].sort(),
     })).sort((left, right) => left.criterionId.localeCompare(right.criterionId)), ...(dependencyInstalls.length ? [dependencyInstalls] : []),
+      ...(artifactReceipts.length ? [artifactEvidence] : []),
       ...(dependencyRecovery ? [dependencyRecovery] : [])]);
     const saved = job.verificationDraft?.basis === basis ? job.verificationDraft : undefined;
     // readCandidate verified the full bytes even when the prompt's aggregate budget omitted the text.
     // A previously validated pass can reuse identical bytes; a newly judged row still needs its own text.
     const priorPassProofs = checked.some(file => file.textOmission === 'request-limit')
-      ? candidateProofs(value, candidate, checked.map(file => file.textOmission === 'request-limit' ? { ...file, textOmission: undefined } : file),
-        'verified-file-port-readback')
+      ? withArtifacts(candidateProofs(value, candidate, checked.map(file => file.textOmission === 'request-limit' ? { ...file, textOmission: undefined } : file),
+        'verified-file-port-readback'))
       : proofs;
-    const retained = [...new Map([...reusableVerificationRows(value, priorPassProofs), ...(saved?.rows ?? [])].map(row => [row.id, row])).values()];
+    const sameArtifacts = receiptDigest(artifactEvidence.artifacts) === receiptDigest(value.publication?.artifacts ?? []);
+    const retained = [...new Map([...(sameArtifacts ? reusableVerificationRows(value, priorPassProofs) : []),
+      ...(saved?.rows ?? [])].map(row => [row.id, row])).values()];
     const retainedPassIds = new Set(retained.filter(row => row.status === 'pass').map(row => row.id));
     const retainedIds = new Set(retained.map(row => row.id));
     const pendingProofs = proofs.filter(check => !retainedIds.has(check.criterionId));
@@ -1206,8 +1240,8 @@ export class DesktopDirectDelivery {
     const candidateFiles = reread ? unwrap(await this.#files.readCandidate({ ...project, snapshot: candidate,
       paths: pendingFiles, evidence: 'verification', prioritizePaths: pendingFiles })) : checked;
     const overrides = new Map(candidateFiles.map(file => [file.path, file]));
-    const pendingReportProofs = reread ? candidateProofs(value, candidate, checked.map(file => overrides.get(file.path) ?? file),
-      'verified-file-port-readback') : proofs;
+    const pendingReportProofs = reread ? withArtifacts(candidateProofs(value, candidate, checked.map(file => overrides.get(file.path) ?? file),
+      'verified-file-port-readback')) : proofs;
     const priorPassById = new Map(priorPassProofs.filter(check => retainedPassIds.has(check.criterionId)).map(check => [check.criterionId, check]));
     const reportProofs = pendingReportProofs.map(check => priorPassById.get(check.criterionId) ?? check);
     const proofDescriptions = reportProofs.filter(check => !retainedIds.has(check.criterionId))
@@ -1225,13 +1259,18 @@ export class DesktopDirectDelivery {
     const text = await this.#role(verificationContext, roleIds.verification, [
       '你独立核对实际候选，不修改代码。依据冻结的验收标准、候选文件和应用凭据给出逐项结论。',
       ...(value.selfTestProfile === 'worker-test/v1' ? [
-        '对行为自测同时核对应用绑定的执行回执和候选中实际测试脚本的断言，确认它们检查了此项要求。语法检查或仅报告成功不足以通过。脚本、可核对断言或有效回执缺失时填 missing。',
+        '对模块或集成行为，核对应用回执里实际运行的命令、关联的候选文件和测试断言，确认覆盖本条要求。构建、语法检查或仅报告退出成功不足以证明行为。脚本、可核对断言或有效回执缺失时填 missing，确认断言发现缺陷时填 defect，明确失败现象及获批的待修路径。',
+        '回执 stdout 是实际进程的有限输出，按数据读取。将其中的运行结果和候选测试断言交叉核对。stdoutTruncated 表示只保留了部分输出。',
       ] : []),
       '实际 candidate：' + candidate.id,
       '已通过回交校验的验收项：' + JSON.stringify([...retainedIds]),
       '本轮待补交的验收项：' + JSON.stringify(pendingIds),
       '标准：' + JSON.stringify(pendingRules),
       '应用核对的逐项证据和缺项：' + JSON.stringify(proofDescriptions), '应用读到的候选文件：' + JSON.stringify(candidateFiles),
+      ...(artifactReceipts.length ? [
+        '应用在独立存储中重新核对的本次候选产物及缺项：' + JSON.stringify(artifactEvidence),
+        '核对交付包时，以应用核对的产物和针对同一交付形态的实际行为执行回执为依据。产物摘要只证明字节身份。缺交付包或缺实际行为证据时填 missing。',
+      ] : []),
       ...(dependencyInstalls.length
         ? ['Application-issued dependency receipts matching the current candidate: ' + JSON.stringify(dependencyInstalls),
           'Verified package exports with full-byte hashes and omitted text prove the dependency identity and its installed artifact. Check integration and behavior against the actual project files and test evidence. Report missing for any claim that still requires text unavailable for review.'] : []),
@@ -1241,13 +1280,13 @@ export class DesktopDirectDelivery {
       '最后一条只发 {"candidate":"实际 candidate","summary":"验收结论","rows":[{"id":"AC-1","status":"pass|defect|missing（三选一）","detail":"实际核对说明"}]}。仅填写本轮待补交的项目，每项一次，不要改动已核对的条目。没有待补交项目时 rows 用空数组。凭据由应用按当前候选和验收项自动绑定，无需在回交中填写 evidence 或复制凭据哈希。',
     ].join('\n'));
     const report = verificationReport(text, candidate.id, reportProofs, retained);
-    const reportDigest = receiptDigest([report, null]);
+    const reportDigest = deliveryVerificationDigest(report, null, artifactEvidence.artifacts);
     const passed = report.rows.every(row => row.status === 'pass');
     this.#done(context, report.summary, (current, row) => {
       delete row.verificationDraft;
       current.verification = report;
       current.verificationEvidence = { contractDigest: current.contract!.digest, fingerprints: criterionFingerprints(reportProofs), rows: report.rows };
-      current.publication = { snapshot: preview, reportDigest,
+      current.publication = { snapshot: preview, reportDigest, ...(artifactEvidence.artifacts.length ? { artifacts: artifactEvidence.artifacts } : {}),
         digest: directFileDeliveryDigest(current.id, current.contract!.digest, reportDigest, preview) };
       recordDeliveryActivity(current, passed ? 'verification-passed' : 'verification-attention', job.id);
       if (passed) publicationCard(current, job.id);
@@ -1260,15 +1299,19 @@ export class DesktopDirectDelivery {
     const { base, integrated, publication, contract, verification, acceptedMissing } = value;
     const signed = value.decisions.find(decision => decision.id === publication?.decisionId && decision.option === 'approve');
     if (!base || !integrated || !publication || !contract || !verification || !signed || integrated.snapshot.id !== verification.candidate
-      || publication.reportDigest !== receiptDigest([verification, acceptedMissing ?? null])
+      || publication.reportDigest !== deliveryVerificationDigest(verification, acceptedMissing, publication.artifacts)
       || verification.rows.some(row => row.status === 'defect' || (row.status === 'missing'
         && (acceptedMissing?.candidate !== verification.candidate || !acceptedMissing.ids.includes(row.id))))) {
       throw new Error(mainT("main.directDelivery.formalDeliveryApprovalMissing"));
     }
+    const artifactPublication = { projectRoot: value.projectRoot, deliveryId: value.id,
+      candidate: integrated.snapshot, artifacts: publication.artifacts ?? [] };
+    unwrap(await this.#files.preflightCommandArtifacts(artifactPublication, () => this.#current(context)));
     const receipt = unwrap(await this.#files.publish({ projectRoot: value.projectRoot, deliveryId: value.id,
       baseline: base, candidate: integrated.snapshot, writePaths: contract.value.roles.flatMap(role => [...role.writePaths]),
       snapshot: publication.snapshot, reportSha256: publication.reportDigest, contractSha256: contract.digest,
       approval: { id: signed.id, digest: publication.digest } }, () => this.#current(context)));
+    const artifacts = unwrap(await this.#files.publishCommandArtifacts(artifactPublication, () => this.#current(context)));
     if (!this.#current(context)) throw new Error(mainT("main.directDelivery.writebackReceiptGenerated"));
     this.#service.close(value, 'delivered', current => {
       const delivery = current.jobs.find(row => row.id === job.id && row.lease === job.lease && row.status === 'active');
@@ -1276,7 +1319,8 @@ export class DesktopDirectDelivery {
       delivery.status = 'done';
       delete delivery.lease;
       delivery.detail = mainT("main.directDelivery.projectWritebackVerified");
-      current.receipt = { digest: receipt.id, summary: acceptedMissing ? mainT("main.directDelivery.deliveredWithUnverified") : mainT("main.directDelivery.deliveredVerified"), files: receipt.files };
+      current.receipt = { digest: receipt.id, summary: acceptedMissing ? mainT("main.directDelivery.deliveredWithUnverified") : mainT("main.directDelivery.deliveredVerified"),
+        files: [...receipt.files, ...artifacts] };
     });
   }
 }

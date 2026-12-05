@@ -1,4 +1,4 @@
-export { DirectDeliveryService, deliveryView, enqueue, readyItems, receiptDigest, recordDeliveryActivity, reviseApprovedContract,
+export { DirectDeliveryService, deliveryVerificationDigest, deliveryView, enqueue, readyItems, receiptDigest, recordDeliveryActivity, reviseApprovedContract,
   roleRosterDigest, settlePlanningContract } from '../../service/direct-delivery/public.ts';
 export { DirectPlanError, DirectReportError, DirectVerificationReportError, assignmentReport, candidateDependencyInstalls, candidateProofs, criterionFingerprints, displayContract,
   preservePlanRequirements, readChangeReview, readPlan, reusableVerificationRows, verificationReport, workerReport } from '../../service/direct-delivery/reports.ts';

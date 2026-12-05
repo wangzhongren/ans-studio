@@ -690,6 +690,8 @@ export interface ShellReviewRequest {
   readonly acceptanceEnvironmentScope?: AcceptanceEnvironmentReviewScope;
   /** Verified host facts for the dedicated A12b build and static loopback preview. */
   readonly acceptanceWorkspaceScope?: AcceptanceWorkspaceReviewScope;
+  /** Optional names of files the approved direct Worker command may hand back. */
+  readonly directWorkerOutputs?: readonly string[];
   /**
    * 2026-10-29（方案 v2.1 §6.4，Q1 A）：不透明执行类（`node <脚本>`/解释器脚本/构建包脚本等无法静态
    * 界定写范围）——**「替我审批」不得代批**，必须由客户本人确认。仅由 shell 写目标守卫置位。
@@ -729,12 +731,12 @@ export type ShellPostAuditFn = (
 
 export type DirectWorkerTestProfile = "worker-test/v1";
 export type DirectWorkerTestInput = { readonly path: string; readonly sha256: string };
+export type DirectCommandArtifact = { readonly receiptId: string; readonly path: string; readonly size: number; readonly sha256: string };
 
 /** Prepared by the application after approval, never available as tool input. */
 export interface DirectWorkerTestLaunch {
-  readonly argv: readonly string[];
-  readonly env: Readonly<Record<string, string>>;
-  recheck(): Promise<boolean>;
+  prepare(): Promise<{ argv: string[]; env: Record<string, string>; cwd: string } | undefined>;
+  release(): Promise<void>;
 }
 
 /**

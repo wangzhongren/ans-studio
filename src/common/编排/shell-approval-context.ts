@@ -104,6 +104,8 @@ export interface BuildShellApprovalContextInput {
   projectRoot: string;
   /** 与写区同一判定（同一 resolveWrite 闭包）；用于标注脚本路径是否在写区内。 */
   checkWrite?: (relPath: string) => { allowed: boolean; reason?: string };
+  /** Include inspectable project entries of a direct Worker command. */
+  captureCommandEntries?: boolean;
   readFileFn?: typeof fs.readFile;
   statFn?: typeof fs.stat;
 }
@@ -239,6 +241,18 @@ export async function buildShellApprovalContext(
 
   // 1) 解释器/壳：内联代码优先；否则脚本文件。
   if (INTERPRETERS.has(program) || SHELLS.has(program)) {
+    const pythonModule = args.indexOf("-m");
+    if (input.captureCommandEntries && /^python[23]?$/.test(program) && pythonModule >= 0) {
+      const module = args[pythonModule + 1];
+      const targets = module === "unittest"
+        ? args.slice(pythonModule + 2).filter(arg => /\.py$/i.test(arg) && !arg.startsWith("-"))
+        : typeof module === "string" && /^[\w.]+$/.test(module) ? [module.replaceAll(".", "/") + ".py"] : [];
+      for (const target of targets) {
+        const rejected = await addFile(target, "Python 模块执行入口", module === "unittest");
+        if (rejected !== undefined) return rejected;
+      }
+      return { ok: true, context: { scripts, scriptPaths, note: "Python 模块及可核对的显式项目入口。" } };
+    }
     // node --test <file...>：内容为测试文件（可多个，最多 3 个）。
     if (program === "node" && args.some((arg) => arg === "--test" || arg === "--test-only")) {
       const files = args.filter((arg) => arg !== "--test" && arg !== "--test-only" && !arg.startsWith("-"));
@@ -353,11 +367,16 @@ export async function buildShellApprovalContext(
         },
       };
     }
-    const bounded = boundedContent(`package.json#scripts.${scriptName ?? ""}`, scriptText);
-    if ("error" in bounded) return fail(bounded.error);
-    const overflow = pushScript({ ...bounded, path: "package.json" });
-    if (overflow !== undefined) return fail(overflow);
-    if (!scriptPaths.includes("package.json")) scriptPaths.push("package.json");
+    if (input.captureCommandEntries) {
+      const rejected = await addFile("package.json", "包命令使用的项目清单", true);
+      if (rejected !== undefined) return rejected;
+    } else {
+      const bounded = boundedContent(`package.json#scripts.${scriptName ?? ""}`, scriptText);
+      if ("error" in bounded) return fail(bounded.error);
+      const overflow = pushScript({ ...bounded, path: "package.json" });
+      if (overflow !== undefined) return fail(overflow);
+      if (!scriptPaths.includes("package.json")) scriptPaths.push("package.json");
+    }
     // 展开脚本中引用的项目内文件（深度 ≤2；有界）。引用文件超限/不可读不单列 fail（可选引用），
     // 但直达脚本本身不可读/超限已在上面 fail-closed。
     const seenRefs = new Set<string>();

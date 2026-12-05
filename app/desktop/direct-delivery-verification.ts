@@ -1,11 +1,50 @@
 import type { DirectDelivery, DirectFileDeliverySnapshot, DirectFileSnapshot, DirectJob } from '../../src/model/direct-delivery.ts';
-import type { ProjectDependencyReceipt } from '../../src/model/runtime.ts';
-import { candidateDependencyInstalls, candidateProofs, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import type { DirectCommandArtifact, ProjectDependencyReceipt } from '../../src/model/runtime.ts';
+import { candidateDependencyInstalls, candidateProofs, deliveryVerificationDigest, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
 
 export const baselineReverificationOption = 'reverify-baseline';
 
 export function dependencyReceiptPaths(receipts: readonly ProjectDependencyReceipt[]): string[] {
   return receipts.flatMap(receipt => [receipt.manifestPath, ...receipt.files.map(file => file.path)]);
+}
+
+export function candidateCommandArtifactReceipts(value: DirectDelivery) {
+  return value.jobs.filter(job => job.kind === 'worker' && job.status === 'done' && job.workerReceipt && job.itemId
+    && (job.contractDigest === value.contract?.digest || value.retainedWorkerJobIds?.includes(job.id)))
+    .flatMap(job => (job.tests ?? []).flatMap(test => test.outcome.exitCode === 0 && test.writeAuditPassed && test.strictAudit?.status === 'passed'
+      ? (test.commandEvidence?.artifacts ?? []).map(artifact => ({ itemId: job.itemId!, artifact,
+        entryPaths: (test.commandEvidence?.entries ?? []).map(entry => entry.path) })) : []));
+}
+
+export function publishedCandidateArtifacts(value: DirectDelivery): readonly DirectCommandArtifact[] {
+  return value.publication?.snapshot.candidateId === value.integrated?.snapshot.id ? value.publication?.artifacts ?? [] : [];
+}
+
+export function missingCommandArtifactReceipts(value: DirectDelivery, itemId: string) {
+  const verified = publishedCandidateArtifacts(value);
+  const received = candidateCommandArtifactReceipts(value).filter(row => row.itemId === itemId);
+  const present = new Set(verified.filter(file => received.some(({ artifact }) => artifact.receiptId === file.receiptId
+    && artifact.path === file.path)).map(file => file.path.toLowerCase()));
+  return received.filter(({ artifact }) => !present.has(artifact.path.toLowerCase()));
+}
+
+export function attachCommandArtifactEvidence(value: DirectDelivery, proofs: ReturnType<typeof candidateProofs>,
+  receipts: ReturnType<typeof candidateCommandArtifactReceipts>, verified: readonly DirectCommandArtifact[]) {
+  if (!receipts.length) return proofs;
+  return proofs.map(check => {
+    const item = value.contract?.value.acceptance.find(row => row.id === check.criterionId)?.workItemId;
+    const matching = receipts.filter(receipt => receipt.itemId === item);
+    const names = [...new Set(matching.map(({ artifact }) => artifact.path.toLowerCase()))];
+    if (!names.length) return check;
+    const available = verified.filter(file => matching.some(({ artifact }) => artifact.path === file.path && artifact.receiptId === file.receiptId));
+    const missing = names.filter(name => !available.some(file => file.path.toLowerCase() === name));
+    const artifactProofs = available.map(file => ({ id: receiptDigest(['command-artifact/v1', file.receiptId, file.path, file.sha256]),
+      detail: `应用已核对执行产物 ${file.path} · ${file.size} 字节 · SHA-256 ${file.sha256}` }));
+    return { ...check, proofs: [...check.proofs, ...artifactProofs],
+      missing: [...check.missing, ...missing.map(name => `工单产物 ${name} 缺少与当前候选匹配的可复核回执。`)],
+      retestPaths: missing.length ? [...new Set([...check.retestPaths, ...matching.flatMap(receipt => receipt.entryPaths)])] : check.retestPaths,
+      fingerprint: receiptDigest([check.fingerprint, artifactProofs.map(proof => proof.id), missing]) };
+  });
 }
 
 export function baselineReverificationScope(value: DirectDelivery, job: DirectJob) {
@@ -15,7 +54,7 @@ export function baselineReverificationScope(value: DirectDelivery, job: DirectJo
     || !base || !contract || !candidate || !publication || publication.decisionId || value.acceptedMissing || !verification
     || job.contractDigest !== contract.digest || job.baseId !== candidate.id || verification.candidate !== candidate.id
     || publication.snapshot.baselineId !== base.id || publication.snapshot.candidateId !== candidate.id
-    || publication.reportDigest !== receiptDigest([verification, null])) return;
+    || publication.reportDigest !== deliveryVerificationDigest(verification, null, publication.artifacts)) return;
 
   const unresolved = verification.rows.filter(row => row.status !== 'pass');
   if (!unresolved.length || unresolved.some(row => row.status !== 'missing')) return;

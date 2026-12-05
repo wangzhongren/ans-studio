@@ -122,6 +122,52 @@ test("other command names and non-Windows npm retain the original transport", as
   }
 });
 
+test("the formal Worker npm shim reads and copies a real ASAR as an ordinary file", windowsOnly, async t => {
+  const root = await fixture(t);
+  const electron = process.env.ANS_APPROVED_COMMAND_TEST_ELECTRON
+    ?? fileURLToPath(new URL("../../node_modules/electron/dist/electron.exe", import.meta.url));
+  const shippedArchive = fileURLToPath(new URL("../../node_modules/electron/dist/resources/default_app.asar", import.meta.url));
+  const npmCli = await realpath(fileURLToPath(new URL("../../node_modules/npm/bin/npm-cli.js", import.meta.url)));
+  const transport = new URL("../../src/common/runtime-core/approved-command-transport.ts", import.meta.url);
+  const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+  const systemBin = path.join(systemRoot, "System32");
+  const childEnv = { PATH: systemBin, SystemRoot: systemRoot, TEMP: root, TMP: root, ELECTRON_RUN_AS_NODE: "1" };
+  await copyFile(shippedArchive, path.join(root, "official.asar"));
+  await writeFile(path.join(root, "package.json"), JSON.stringify({ scripts: { test: "node archive-check.cjs" } }));
+  await writeFile(path.join(root, "archive-check.cjs"), [
+    'const assert = require("node:assert/strict");',
+    'const fs = require("node:fs");',
+    'assert.ok(process.versions.electron);',
+    'assert.equal(process.env.ELECTRON_NO_ASAR, "1");',
+    'assert.ok(fs.statSync("official.asar").isFile());',
+    'assert.throws(() => fs.readdirSync("official.asar"), { code: "ENOTDIR" });',
+    'const bytes = fs.readFileSync("official.asar");',
+    'fs.mkdirSync("extracted");',
+    'fs.writeFileSync("extracted/default_app.asar", bytes);',
+    'assert.deepEqual(fs.readFileSync("extracted/default_app.asar"), bytes);',
+    'fs.rmSync("extracted", { recursive: true });',
+    'console.log("archive bytes verified");',
+  ].join("\n"));
+  const driver = path.join(root, "verify-archive.mjs");
+  await writeFile(driver, [
+    'import assert from "node:assert/strict";',
+    'import { execFileSync } from "node:child_process";',
+    'import { statSync } from "node:fs";',
+    `import { resolveApprovedCommandTransport } from ${JSON.stringify(transport.href)};`,
+    'assert.equal(statSync("official.asar").isFile(), false);',
+    'const env = { ...process.env, electron_no_asar: "0" };',
+    `const cli = async () => ${JSON.stringify(npmCli)};`,
+    'const legacy = await resolveApprovedCommandTransport(["npm", "test"], process.env, cli);',
+    'assert.equal(legacy.env.ELECTRON_NO_ASAR, undefined);',
+    'const formal = await resolveApprovedCommandTransport(["npm", "test"], env, cli, undefined, true);',
+    'assert.equal(formal.env.ELECTRON_NO_ASAR, "1");',
+    'assert.equal(formal.env.electron_no_asar, undefined);',
+    'const text = execFileSync(formal.argv[0], formal.argv.slice(1), { env: formal.env, encoding: "utf8", timeout: 15000, windowsHide: true });',
+    'assert.match(text, /archive bytes verified/);',
+  ].join("\n"));
+  execFileSync(await realpath(electron), [driver], { cwd: root, env: childEnv, windowsHide: true, timeout: 20_000, encoding: "utf8" });
+});
+
 test("Windows Electron runs an approved literal A11 self-test on a system-only PATH", windowsOnly, async t => {
   const root = await fixture(t);
   const electron = process.env.ANS_APPROVED_COMMAND_TEST_ELECTRON

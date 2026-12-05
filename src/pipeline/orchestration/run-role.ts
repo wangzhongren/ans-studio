@@ -53,8 +53,10 @@ import type { BoundaryEntry } from "../../model/boundary.ts";
 import { isValidConditionSlug } from "../../model/boundary.ts";
 import type { ShellRules, TaskScope, WriteDecision } from "../../model/decision.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, realpathSync } from "node:fs";
-import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { constants, lstatSync, realpathSync, type Stats } from "node:fs";
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 // C 批（方案 §6.4.1/C-06）：appointment-write 预览的 role-card 必填章节单一来源。
@@ -98,6 +100,7 @@ import {
 import { createShellPostAudit } from "../../common/编排/shell-post-audit.ts";
 import { createMemoryAuditSink } from "../../common/编排/shell-audit.ts";
 import { buildShellApprovalContext } from "../../common/编排/shell-approval-context.ts";
+import { resolveApprovedCommandTransport } from "../../common/runtime-core/approved-command-transport.ts";
 import {
   stableWriteDecision,
   stableWritePathOf,
@@ -106,6 +109,7 @@ import {
   versionedDocOverwriteDecision,
 } from "../../common/门禁引擎/versioned-doc-guard.ts";
 import type { StableWritePermit } from "../../model/version-change.ts";
+import type { DirectSelfTest } from "../../model/direct-delivery.ts";
 import {
   builtInRoleModuleOf,
   listProject,
@@ -174,6 +178,7 @@ import type {
   ShellReviewRequest,
   ShellPostAuditFn,
   DirectWorkerTestInput,
+  DirectCommandArtifact,
   DirectWorkerTestProfile,
   ReadonlyGitCapability,
   CustomerInputFn,
@@ -1322,15 +1327,23 @@ export interface DirectDeliveryWorkerScope {
   isCurrent(): boolean | Promise<boolean>;
   claimFileWrite: ClaimFileWriteFn;
   selfTestProfile?: DirectWorkerTestProfile;
+  commandOutputs?: {
+    validateOutputs?(outputs: readonly string[]): void;
+    prepare(): Promise<string>;
+    collect(input: { outputRoot: string; roleId: string; turnId: string; toolCallId: string; argv: readonly string[];
+      transport: { argv: readonly string[]; cwd: string }; reviewedBy: string; auditDigest: string; outputs: readonly string[];
+      entries: readonly DirectWorkerTestInput[] }): Promise<readonly DirectCommandArtifact[]>;
+    dispose(outputRoot: string): Promise<void>;
+  };
 }
 
-export type DirectSyntaxCheck = Parameters<NonNullable<RuntimeSessionOptions["observeImplementationSelfTest"]>>[0]
-  & { inputPath: string; inputSha256: string; profile?: DirectWorkerTestProfile; inputs?: readonly DirectWorkerTestInput[] };
+export type DirectSyntaxCheck = DirectSelfTest;
 
 const directTestSnapshotLimit = 128 * 1024 * 1024;
 
 async function directWorkerTestTree(root: string) {
   const inputs: DirectWorkerTestInput[] = [];
+  const directories: string[] = [];
   const tree = createHash("sha256");
   let entries = 0;
   let bytes = 0;
@@ -1342,6 +1355,7 @@ async function directWorkerTestTree(root: string) {
     const stamp = identity(before);
     tree.update(JSON.stringify([relative, stamp, before.isDirectory()]));
     if (before.isDirectory()) {
+      directories.push(relative);
       for (const name of (await readdir(file)).sort()) await walk(relative ? `${relative}/${name}` : name);
     } else {
       if (!before.isFile() || before.nlink !== 1 || before.size > 32 * 1024 * 1024 || (bytes += before.size) > directTestSnapshotLimit)
@@ -1356,25 +1370,118 @@ async function directWorkerTestTree(root: string) {
       throw new Error("自测副本在核对时发生变化。");
   };
   await walk("");
-  return { inputs, digest: tree.digest("hex") };
+  return { inputs, directories, digest: tree.digest("hex") };
 }
 
-/** Resolve the same host executable identity for direct-delivery setup and self-tests. */
-export async function directTestRuntime(command: "node" | "python", excludedRoots: readonly string[]) {
-  const pythonNames = process.platform === "win32" ? ["python.exe"] : ["python3", "python"];
-  const search = command === "node" ? [process.execPath] : (process.env.PATH ?? "").split(path.delimiter)
-    .filter(dir => path.isAbsolute(dir) && !/(?:^|[\\/])WindowsApps(?:[\\/]|$)/i.test(dir))
-    .flatMap(dir => pythonNames.map(name => path.join(dir, name)));
-  for (const executable of search) {
+async function directWorkerPath(excludedRoots: readonly string[]): Promise<string[]> {
+  const bundledNode = process.versions.electron ? [] : [path.dirname(process.execPath)];
+  const dirs = [...bundledNode, ...(process.env.PATH ?? "").split(path.delimiter)];
+  const resolved = await Promise.all(dirs.map(async dir => {
+    if (!path.isAbsolute(dir) || /(?:^|[\\/])WindowsApps(?:[\\/]|$)/i.test(dir)) return;
+    try {
+      const actual = await realpath(dir);
+      if (excludedRoots.some(root => absRel(dir, root) !== null || absRel(actual, root) !== null) || actual.includes(path.delimiter)) return;
+      if ((await lstat(actual)).isDirectory()) return actual;
+    } catch { /* Host PATH can contain uninstalled tools. */ }
+  }));
+  return [...new Set(resolved.filter((dir): dir is string => dir !== undefined))];
+}
+
+function directWorkerProgram(command: string): string | undefined {
+  if (!/^[a-z0-9][a-z0-9_+.\-]{0,127}$/i.test(command)) return;
+  const logical = command.toLowerCase().replace(/\.exe$/, "");
+  if (/^(?:git|cmd|powershell|pwsh|sh|bash|zsh|dash|fish|wsl|wslhost|env|start|exec|cscript|wscript)(?:\.(?:cmd|bat|com))?$/.test(logical)) return;
+  return logical;
+}
+
+async function directWorkerExecutable(candidates: readonly string[], excludedRoots: readonly string[], requireExecutable = true) {
+  for (const executable of candidates) {
     if (!path.isAbsolute(executable) || excludedRoots.some(root => absRel(executable, root) !== null)) continue;
     try {
       const resolved = await realpath(executable);
       if (excludedRoots.some(root => absRel(resolved, root) !== null)) continue;
       const info = await lstat(resolved);
-      if (!info.isFile() || !info.size || process.platform !== "win32" && !(info.mode & 0o111)) continue;
+      if (!info.isFile() || !info.size || requireExecutable && process.platform !== "win32" && !(info.mode & 0o111)) continue;
       return { path: resolved, stamp: [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":") };
     } catch { /* Try the next host toolchain entry. */ }
   }
+}
+
+/** Resolve the same host executable identity for direct-delivery setup and self-tests. */
+export async function directTestRuntime(command: "node" | "python", excludedRoots: readonly string[]) {
+  const pythonNames = process.platform === "win32" ? ["python.exe"] : ["python3", "python"];
+  const search = command === "node" ? [process.execPath]
+    : (await directWorkerPath(excludedRoots)).flatMap(dir => pythonNames.map(name => path.join(dir, name)));
+  return directWorkerExecutable(search, excludedRoots);
+}
+
+async function directWorkerCommand(argv: readonly string[], excludedRoots: readonly string[]) {
+  const command = argv[0];
+  const program = command && directWorkerProgram(command);
+  if (!program) return;
+  const hostPath = await directWorkerPath(excludedRoots);
+  const node = program === "node";
+  const npm = program === "npm";
+  const python = program === "python" || program === "python3";
+  const env = { PATH: hostPath.join(path.delimiter), ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+    // Project scripts can read, copy and hash ASAR archives as ordinary files.
+    ...(node && process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1", ELECTRON_NO_ASAR: "1" } : {}),
+    ...(python ? { PYTHONDONTWRITEBYTECODE: "1", PYTHONNOUSERSITE: "1" } : {}) };
+  if (npm) {
+    const transport = await resolveApprovedCommandTransport(["npm", ...argv.slice(1)], env, undefined, undefined, true);
+    if ("error" in transport) return;
+    const [executable, npmCli] = transport.argv;
+    const bin = await directWorkerExecutable(executable ? [executable] : [], excludedRoots);
+    const npmEntry = npmCli && await directWorkerExecutable([npmCli], excludedRoots, false);
+    if (!bin || !npmEntry) return;
+    return { ...transport, argv: [bin.path, npmCli, ...argv.slice(1)], files: [bin, npmEntry], npm };
+  }
+  const nativeName = process.platform === "win32" && !command.toLowerCase().endsWith(".exe") ? command + ".exe" : command;
+  const bin = node || python ? await directTestRuntime(node ? "node" : "python", excludedRoots)
+    : await directWorkerExecutable(hostPath.map(dir => path.join(dir, nativeName)), excludedRoots);
+  if (!bin) return;
+  return { argv: [bin.path, ...argv.slice(1)], env, files: [bin], npm };
+}
+
+async function directWorkerInputDigest(root: string, relative: string) {
+  const abs = path.join(root, relative);
+  try {
+    const facts = await lstat(abs);
+    if (!facts.isFile() || facts.nlink !== 1 || facts.size > 32 * 1024 * 1024 || path.relative(await realpath(abs), abs)) return;
+    return createHash("sha256").update(await readFile(abs)).digest("hex");
+  } catch { return; }
+}
+
+async function directWorkerCopy(root: string, cwd: string, tree: Awaited<ReturnType<typeof directWorkerTestTree>>) {
+  for (const directory of tree.directories) await mkdir(path.join(cwd, directory));
+  for (const input of tree.inputs) await copyFile(path.join(root, input.path), path.join(cwd, input.path), constants.COPYFILE_EXCL);
+}
+
+async function checkDirectWorkerCopy(cwd: string, inputs: readonly DirectWorkerTestInput[]) {
+  for (const file of inputs) {
+    if (await directWorkerInputDigest(cwd, file.path) !== file.sha256) return false;
+  }
+  return true;
+}
+
+type DirectWorkerTemporaryDirectory = { parent: string; path: string; info: Stats };
+
+async function releaseDirectWorkerDirectory(directory: DirectWorkerTemporaryDirectory) {
+  const observed = await lstat(directory.path);
+  if (observed.isDirectory() && observed.dev === directory.info.dev && observed.ino === directory.info.ino
+    && path.dirname(directory.path) === directory.parent && !path.relative(directory.path, await realpath(directory.path))) {
+    // Electron's main process can otherwise recurse into a generated ASAR as a directory.
+    const remove = process.versions.electron
+      ? (createRequire(import.meta.url)("original-fs") as typeof import("node:fs")).promises.rm : rm;
+    await remove(directory.path, { recursive: true, force: true });
+  }
+}
+
+function directWorkerArtifactFailure(error: unknown) {
+  const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+  if (error instanceof Error && typeof code === "string" && /^delivery-artifact-[a-z-]+$/.test(code)) return error.message.slice(0, 500);
+  if (code === "ENOENT") return "应用未找到声明的命令产物文件。";
+  return "应用未能验证或保存已批准的命令产物。";
 }
 
 /** Bind a new app-owned role to its private copy. No project-role lookup or legacy task is implied. */
@@ -1416,7 +1523,7 @@ export async function openDirectDeliveryWorkerSession(input: {
     return facts.stage === "final-write" ? resolveWriteFinal(target, role.boundary, permissions, facts)
       : resolveWriteReadPreflight(target, role.boundary, permissions, facts);
   };
-  const receipts = new Map<string, Pick<DirectSyntaxCheck, "inputPath" | "inputSha256" | "profile" | "inputs">>();
+  const receipts = new Map<string, Pick<DirectSyntaxCheck, "inputPath" | "inputSha256" | "profile" | "inputs" | "commandEvidence">>();
   const digestFile = async (relative: string) => {
     const abs = path.join(root, relative);
     try {
@@ -1439,67 +1546,128 @@ export async function openDirectDeliveryWorkerSession(input: {
       auditSink: createMemoryAuditSink(), ...(formal ? {} : { snapshotBefore: audit.snapshotBefore }),
     });
     if (formal) {
-      type ApprovedTest = { argv: string[]; cwd: string; roleId: string; turnId: string; input: DirectWorkerTestInput;
-        before: Awaited<ReturnType<typeof directWorkerTestTree>>; runtime: { path: string; stamp: string };
-        executableArgv: string[]; env: Record<string, string>; ready: boolean };
+      type ApprovedTest = { argv: string[]; turnId: string; reviewedBy: string; outputs?: readonly string[];
+        before: Awaited<ReturnType<typeof directWorkerTestTree>>; runtime: NonNullable<Awaited<ReturnType<typeof directWorkerCommand>>>;
+        entries: readonly DirectWorkerTestInput[]; approvedInputs: readonly DirectWorkerTestInput[];
+        cwd?: string; temp?: DirectWorkerTemporaryDirectory; outputRoot?: string; ready: boolean };
       const pending = new Map<string, ApprovedTest>();
       const isTestPath = (file: string) => testPaths.some(approved => approved === file || approved.endsWith("/") && file.startsWith(approved));
       const deny = (reason: string) => ({ allow: false as const, by: "application", reason });
+      const excludedRoots = [root, projectRoot];
+      const save = (id: string, entry: ApprovedTest, valid: boolean, artifacts?: readonly DirectCommandArtifact[]) => {
+        const evidence = valid ? entry.entries : [];
+        const primary = evidence[0];
+        receipts.set(id, { inputPath: primary?.path ?? "", inputSha256: primary?.sha256 ?? "", profile: "worker-test/v1",
+          ...(valid ? { inputs: entry.before.inputs } : {}), commandEvidence: { entries: evidence, ...(artifacts ? { artifacts } : {}) } });
+      };
       shellGate = async request => {
-        const [command, flag, target] = request.argv;
-        const node = command === "node" && request.argv.length === 3 && flag === "--test";
-        const python = command === "python" && request.argv.length === 2;
-        const file = node ? target : flag;
-        if ((!node && !python) || !file || !entryName(file) || !isTestPath(file)
-          || !(node ? /\.(?:js|mjs|cjs)$/i : /\.py$/i).test(file) || path.relative(root, request.cwd)
-          || request.entry !== "run_shell" || request.roleId !== roleId || !request.turnId || !request.toolCallId || !await scope.isCurrent()) {
-          return deny("只允许在当前工单副本中用 node --test 或 python 执行一份获批的相对路径自测脚本。");
+        if (path.relative(root, request.cwd) || request.entry !== "run_shell" || request.roleId !== roleId
+          || !request.turnId || !request.toolCallId || !await scope.isCurrent()) return deny("命令缺少有效的工单副本或回合。");
+        if (request.directWorkerOutputs && !scope.commandOutputs) return deny("当前工单没有配置命令产物回交。");
+        if (request.directWorkerOutputs) {
+          try { scope.commandOutputs?.validateOutputs?.(request.directWorkerOutputs); }
+          catch (error) { return deny(directWorkerArtifactFailure(error)); }
         }
+        if (request.argv.slice(1).some(arg => {
+          const value = arg.startsWith("-") && arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : arg;
+          return path.isAbsolute(value) && excludedRoots.some(base => isUnderOrEqual(value, base));
+        })) return deny("命令引用了原始项目的绝对路径，请使用工单副本内的相对路径。");
         if (pending.has(request.toolCallId) || pending.size >= 32) return deny("当前自测审计记录已存在或已达到容量。");
         try {
-          const executionRuntime = await directTestRuntime(node ? "node" : "python", [root, projectRoot]);
-          if (!executionRuntime) return deny("应用未找到可信的自测解释器。");
+          const executionRuntime = await directWorkerCommand(request.argv, excludedRoots);
+          if (!executionRuntime) return deny("应用未找到可用于此命令的可信前台程序。");
           const before = await directWorkerTestTree(root);
-          const checked = before.inputs.find(candidate => candidate.path === file);
-          if (!checked) return deny("当前副本没有可核对的自测脚本。");
-          const approval = await buildShellApprovalContext({ request, projectRoot: root, checkWrite: name => ({ allowed: isTestPath(name) }) });
-          if (!approval.ok || !approval.context.scripts?.some(script => script.path === file && script.sha256 === checked.sha256))
-            return deny("无法读取与当前候选完全一致的自测脚本审批内容。");
-          const decision = await operatorGate({ ...request, approvalContext: approval.context });
-          if (!decision.allow) return decision;
+          const approval = await buildShellApprovalContext({ request, projectRoot: root, captureCommandEntries: true,
+            checkWrite: name => ({ allowed: isTestPath(name) }) });
+          if (!approval.ok) return deny(approval.reason);
+          const byPath = new Map(before.inputs.map(file => [file.path, file]));
+          const approvedInputs = new Map<string, DirectWorkerTestInput>();
+          for (const script of approval.context.scripts ?? []) {
+            if (!script.path) continue;
+            const file = byPath.get(script.path);
+            if (!file || file.sha256 !== script.sha256) return deny("审批所用的文件与工单副本快照不一致。");
+            approvedInputs.set(file.path, file);
+          }
+          const outputs = request.directWorkerOutputs;
+          const approvalContext = outputs ? { ...approval.context, note: [approval.context.note,
+            "本次命令可通过 ANS_COMMAND_OUTPUT_DIR 回交 " + JSON.stringify(outputs)].filter(Boolean).join("\n") } : approval.context;
+          const decision = await operatorGate({ ...request, approvalContext });
+          if (!decision.allow || !decision.by?.trim()) return decision;
           if (!await scope.isCurrent()) return deny("批准时原自测工单已变更。");
-          const argv = node ? [executionRuntime.path, "--test", file] : [executionRuntime.path, "-B", "-S", file];
-          const env = { ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
-            ...(node && process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}), ...(!node ? { PYTHONPATH: root } : {}) };
-          const entry: ApprovedTest = { argv: [...request.argv], cwd: request.cwd, roleId, turnId: request.turnId,
-            input: checked, before, runtime: executionRuntime, executableArgv: argv, env, ready: false };
-          pending.set(request.toolCallId, entry);
-          return { ...decision, directWorkerTest: { argv, env, recheck: async () => {
-            const currentRuntime = await directTestRuntime(node ? "node" : "python", [root, projectRoot]);
-            entry.ready = !entry.ready && await scope.isCurrent() && currentRuntime?.path === executionRuntime.path
-              && currentRuntime.stamp === executionRuntime.stamp && (await directWorkerTestTree(root)).digest === before.digest;
-            return entry.ready;
-          } } };
-        } catch { return deny("自测前无法完整核对工作副本或脚本，命令未执行。"); }
+          const checked = [...approvedInputs.values()].sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
+          const syntaxOnly = directWorkerProgram(request.argv[0] ?? "") === "node" && request.argv.some(arg => arg === "--check" || arg === "-c");
+          const entry: ApprovedTest = { argv: [...request.argv], turnId: request.turnId, before, runtime: executionRuntime, ready: false,
+            reviewedBy: decision.by, approvedInputs: checked, entries: syntaxOnly ? [] : checked.filter(file => isTestPath(file.path)), outputs };
+          return { ...decision, directWorkerTest: {
+            async prepare() {
+              if (pending.has(request.toolCallId) || pending.size >= 32) return;
+              pending.set(request.toolCallId, entry);
+              if (entry.temp || !await scope.isCurrent() || (await directWorkerTestTree(root)).digest !== before.digest) return;
+              const parent = await realpath(tmpdir());
+              if (excludedRoots.some(protectedRoot => isUnderOrEqual(parent, protectedRoot))) return;
+              const tempRoot = await mkdtemp(path.join(parent, "ans-worker-command-"));
+              entry.temp = { parent, path: tempRoot, info: await lstat(tempRoot) };
+              entry.cwd = path.join(tempRoot, "project");
+              await directWorkerCopy(root, entry.cwd, before);
+              const env: Record<string, string> = { ...executionRuntime.env, TEMP: tempRoot, TMP: tempRoot, TMPDIR: tempRoot };
+              if (executionRuntime.npm) {
+                env.npm_config_cache = path.join(tempRoot, "npm-cache");
+                env.npm_config_userconfig = path.join(tempRoot, "npm-userconfig");
+                env.npm_config_globalconfig = path.join(tempRoot, "npm-globalconfig");
+              }
+              if (outputs) {
+                const outputRoot = await scope.commandOutputs!.prepare();
+                entry.outputRoot = outputRoot;
+                if (!path.isAbsolute(outputRoot) || path.relative(await realpath(outputRoot), outputRoot)
+                  || [...excludedRoots, tempRoot].some(base => isUnderOrEqual(outputRoot, base) || isUnderOrEqual(base, outputRoot))) return;
+                env.ANS_COMMAND_OUTPUT_DIR = outputRoot;
+              }
+              const currentRuntime = await directWorkerCommand(request.argv, excludedRoots);
+              entry.ready = JSON.stringify(currentRuntime) === JSON.stringify(executionRuntime)
+                && await checkDirectWorkerCopy(entry.cwd, before.inputs) && (await directWorkerTestTree(root)).digest === before.digest
+                && await scope.isCurrent();
+              return entry.ready ? { argv: executionRuntime.argv, env, cwd: entry.cwd } : undefined;
+            },
+            async release() {
+              if (pending.get(request.toolCallId) === entry) pending.delete(request.toolCallId);
+              await Promise.allSettled([
+                entry.temp ? releaseDirectWorkerDirectory(entry.temp) : undefined,
+                entry.outputRoot ? scope.commandOutputs?.dispose(entry.outputRoot) : undefined,
+              ]);
+            },
+          } };
+        } catch { return deny("命令审批前无法完整核对工作副本或入口。"); }
       };
       shellPostAudit = async (request, outcome) => {
         const entry = pending.get(request.toolCallId);
-        pending.delete(request.toolCallId);
-        const failed = (reason: string) => ({ violations: [], strictAudit: { status: "failed" as const, reason } });
-        if (!entry?.ready || entry.cwd !== request.cwd || entry.roleId !== request.roleId || entry.turnId !== request.turnId
+        const failed = (reason: string) => {
+          if (entry) save(request.toolCallId, entry, false);
+          return { violations: [], strictAudit: { status: "failed" as const, reason } };
+        };
+        if (!entry?.ready || !entry.cwd || root !== request.cwd || roleId !== request.roleId || entry.turnId !== request.turnId
+          || JSON.stringify(entry.outputs) !== JSON.stringify(request.directWorkerOutputs)
           || JSON.stringify(entry.argv) !== JSON.stringify(request.argv) || !await scope.isCurrent()) {
           return failed("缺少与批准一致的自测执行前审计记录。");
         }
         try {
           const after = await directWorkerTestTree(root);
-          const runtimeAfter = await directTestRuntime(entry.argv[0] === "node" ? "node" : "python", [root, projectRoot]);
-          if (after.digest !== entry.before.digest || runtimeAfter?.path !== entry.runtime.path
-            || runtimeAfter.stamp !== entry.runtime.stamp || !await scope.isCurrent())
-            return failed("自测执行期间副本或执行器发生了未获批准的变化。");
+          const runtimeAfter = await directWorkerCommand(entry.argv, excludedRoots);
+          if (after.digest !== entry.before.digest || JSON.stringify(runtimeAfter) !== JSON.stringify(entry.runtime)
+            || !await checkDirectWorkerCopy(entry.cwd, entry.before.inputs) || !await scope.isCurrent()) {
+            return failed("执行期间源文件或执行器发生变化，无法证明结果属于原候选。");
+          }
           const digest = createHash("sha256").update(JSON.stringify(["worker-test/v1", root, roleId, request.turnId, request.toolCallId,
-            request.argv, entry.executableArgv, entry.env, entry.runtime, entry.before.digest, after.digest, outcome])).digest("hex");
-          receipts.set(request.toolCallId, { inputPath: entry.input.path, inputSha256: entry.input.sha256,
-            profile: "worker-test/v1", inputs: after.inputs });
+            request.argv, entry.reviewedBy, entry.runtime, entry.approvedInputs, entry.outputs, entry.before.digest, after.digest, outcome])).digest("hex");
+          let artifacts: readonly DirectCommandArtifact[] | undefined;
+          if (entry.outputs && entry.outputRoot && outcome.exitCode === 0 && !outcome.timedOut && !outcome.error && !outcome.signal) {
+            try {
+              artifacts = await scope.commandOutputs!.collect({ outputRoot: entry.outputRoot, roleId, turnId: entry.turnId,
+                toolCallId: request.toolCallId, argv: entry.argv, transport: { argv: entry.runtime.argv, cwd: entry.cwd }, reviewedBy: entry.reviewedBy,
+                auditDigest: digest, outputs: entry.outputs, entries: after.inputs });
+              if (!await scope.isCurrent()) return failed("产物回交期间工单已变更。");
+            } catch (error) { return failed(directWorkerArtifactFailure(error)); }
+          }
+          save(request.toolCallId, entry, true, artifacts);
           return { violations: [], strictAudit: { status: "passed", digest } };
         } catch { return failed("自测结束后无法完整核对副本，无法签发成功回执。"); }
       };
@@ -1528,8 +1696,10 @@ export async function openDirectDeliveryWorkerSession(input: {
     shellGate, shellPostAudit, observeImplementationSelfTest: async facts => {
       const tested = receipts.get(facts.toolCallId);
       receipts.delete(facts.toolCallId);
-      if (tested && await scope.isCurrent() && tested.inputSha256 === await digestFile(tested.inputPath))
+      if (tested && await scope.isCurrent() && (tested.commandEvidence || tested.inputSha256 === await digestFile(tested.inputPath)))
         await input.onSelfTest?.({ ...facts, ...tested });
+      else if (!tested && scope.selfTestProfile === "worker-test/v1" && facts.process?.started === false && facts.failure && await scope.isCurrent())
+        await input.onSelfTest?.({ ...facts, inputPath: "", inputSha256: "", profile: "worker-test/v1", commandEvidence: { entries: [] } });
     },
   });
   return bindPreparedRuntimeRole(adapter, role, root);

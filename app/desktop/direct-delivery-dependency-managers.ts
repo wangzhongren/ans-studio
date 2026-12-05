@@ -55,7 +55,7 @@ const npmRegistration: DirectDependencyManager = {
   },
   planningInstructions: [
     'When the customer requires an npm dependency, appoint one dependency work item. Its owner and item must both include package.json, package-lock.json and the exact deliverable dependency asset and license paths. Make consumers depend on that work item.',
-    'The dependency owner writes the manifest using exact public npm package versions and calls install_project_dependencies. ANS Studio requests command approval, installs in its private directory, and publishes only the verified lockfile and selected assets. Never require workers to use npm or a build command through run_shell.',
+    'The dependency owner writes the manifest using exact public npm package versions and calls install_project_dependencies. ANS Studio requests command approval, installs in its private directory, and publishes only the verified lockfile and selected assets. Use this dedicated entry point for dependency installation. Workers choose project-specific test or build commands and request their execution through the Shell approval channel.',
     'For an offline browser delivery, select local browser-ready package assets and licenses, serve them through relative scripts, and leave actual browser testing as separate evidence when unavailable.',
   ],
   workerInstructions: [
@@ -73,7 +73,7 @@ const pipRegistration: DirectDependencyManager = {
   },
   planningInstructions: [
     'For third-party Python libraries, authorize one dependency owner for requirements.txt, requirements.lock, and the exact Python package files and licenses it will hand back. Make consumers depend on that work item. Choose pure Python wheels on public PyPI, list exact versions for all needed distributions, and put the selected module files at importable paths in the project root.',
-    'The dependency owner writes requirements.txt and calls install_project_dependencies with manager pip. ANS Studio uses a host Python with pip to lock and download the declared wheels in isolation and export approved files. Consumers can import the delivered modules during the existing Python self-tests.',
+    'The dependency owner writes requirements.txt and calls install_project_dependencies with manager pip. ANS Studio uses a host Python with pip to lock and download the declared wheels in isolation and export approved files. Consumers can import the delivered modules in tests they run through Shell approval.',
   ],
   workerInstructions: [
     'Write one exact project-name==version pin per line in requirements.txt, including any needed transitive distributions. Call install_project_dependencies({manager:"pip",exports:[{package:"six",source:"six.py",target:"six.py"}]}) with the approved exports, including licenses for the redistributed files. source is the exact path inside that distribution’s wheel. Let the app produce requirements.lock.',

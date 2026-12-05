@@ -2009,10 +2009,10 @@ function sameShellArgv(left: readonly string[], right: readonly string[]): boole
 }
 
 /** Classify the result of the existing approved-command resolver, using the original argv for comparison. */
-function describeSelfTestTransport(approved: readonly string[], spawned: readonly string[]): ImplementationSelfTestTransport {
+function describeSelfTestTransport(approved: readonly string[], spawned: readonly string[], directWorker = false): ImplementationSelfTestTransport {
   const [executable, ...argv] = spawned;
   let kind: ImplementationSelfTestTransport["kind"] = "direct";
-  if (process.platform === "win32" && executable === process.execPath) {
+  if ((directWorker || process.platform === "win32") && executable === process.execPath) {
     if (approved[0] === "node" && sameShellArgv(approved.slice(1), argv)) kind = "bundled-node";
     if (approved[0] === "npm" && isAbsolute(argv[0] ?? "") && sameShellArgv(approved.slice(1), argv.slice(1))) kind = "bundled-npm";
   }
@@ -2052,8 +2052,21 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
       const cwd = shellCwd;
       const toolCallId = typeof call.toolCallId === "string" ? call.toolCallId : "";
       const turnId = currentTurnId?.();
+      const requestedOutputs = call.args.outputs;
+      let directWorkerOutputs: readonly string[] | undefined;
+      if (directMode === "worker-test/v1" && requestedOutputs !== undefined) {
+        if (!Array.isArray(requestedOutputs) || requestedOutputs.length < 1 || requestedOutputs.length > 8
+          || !requestedOutputs.every((file): file is string => typeof file === "string"
+            && /^[a-z0-9_][a-z0-9_.-]{0,119}$/i.test(file) && !file.endsWith(".")
+            && !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(file))
+          || new Set(requestedOutputs.map(file => file.toLowerCase())).size !== requestedOutputs.length) {
+          return { ok: false, message: "run_shell：outputs 应列出 1 至 8 个唯一的输出文件名。" };
+        }
+        directWorkerOutputs = Object.freeze([...requestedOutputs]);
+      }
       const request: ShellReviewRequest = { command, argv, cwd, toolCallId, entry: "run_shell",
-        ...(roleId !== undefined ? { roleId } : {}), ...(turnId !== undefined ? { turnId } : {}) };
+        ...(roleId !== undefined ? { roleId } : {}), ...(turnId !== undefined ? { turnId } : {}),
+        ...(directWorkerOutputs ? { directWorkerOutputs } : {}) };
       const observesNpmScript = argv[0] === "npm" && (
         ((argv[1] === "run" || argv[1] === "run-script") && !!argv[2]) || argv[1] === "start" || argv[1] === "test"
       );
@@ -2084,7 +2097,7 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
         catch (error) { diagnostics?.error("shell.implementation-observation.failed", error, { turnId, toolCallId, toolName: name }); }
       };
       const reportUnstartedRetest = async (failure: string) => {
-        if (review?.implementationSelfTest === undefined) return;
+        if (review?.implementationSelfTest === undefined && directMode !== "worker-test/v1") return;
         await publishSelfTest({ reviewedBy: review?.allow === true ? review.by : "", outcome: Object.freeze({ error: failure }),
           process: Object.freeze({ started: false }), writeAuditPassed: false, failure });
       };
@@ -2175,7 +2188,9 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
       // 审核抛错 / 超时 → **绝不 spawn**（fail-closed；超时 = 拒绝，§7.5.2）。
       if (reviewFailure) {
         if (observe) await observe({ decision: "unavailable" });
-        return { ok: false, message: `${name} 未执行：审核未通过（${reasonOf(reviewFailure.error)}）` };
+        const message = `${name} 未执行：审核未通过（${reasonOf(reviewFailure.error)}）`;
+        await reportUnstartedRetest(message);
+        return { ok: false, message };
       }
       if (call.signal?.aborted) {
         if (observe) await observe({ decision: "unavailable", ...(review?.by ? { reviewedBy: review.by } : {}) });
@@ -2195,7 +2210,7 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
       const retest = review.implementationSelfTest;
       const directTest = review.directWorkerTest;
       if (directMode === "worker-test/v1" && (!directTest || !shellPostAudit || !observeImplementationSelfTest
-        || !observedCall || !review.by?.trim() || !currentObservation() || !isAbsolute(directTest.argv[0] ?? ""))) {
+        || !observedCall || !review.by?.trim() || !currentObservation())) {
         return { ok: false, message: "run_shell：当前自测缺少可信执行器、审批或完整审计，未执行。" };
       }
       if (directTest && directMode !== "worker-test/v1") return { ok: false, message: "run_shell：自测执行配置不匹配，未执行。" };
@@ -2216,6 +2231,7 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
       //     观测（F-1-d）：`shell.exec.start` 携带**生效**的时限值，供观测与测试快速断言解析链（不必真等分钟级）。
       const execBegan = Date.now();
       diagnostics?.record("shell.exec.start", { turnId, toolCallId, toolName: name, timeoutMs: execTimeoutMs });
+      try {
       // 2026-11-08（W4-R，设计 P1.3 §2.4.3 / I0-4）：只读 Git 固定传输路由。审核已 allow，但程序名为
       // `git` 时**不得**回退通用 spawn（N12）：有能力且 `match(argv)` 命中 ⇒ `execute`；无能力/未命中
       // ⇒ `readonly-git-runner-unavailable` 且零执行。非 git 命令维持现状 spawn。
@@ -2257,12 +2273,13 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
         processStarted = facts.exitCode !== undefined || facts.signal != null;
       } else {
         const selfTest = observeImplementationSelfTest && observedCall && observedArgv ? { cwd, isCurrent: currentObservation } : undefined;
-        const transport = directTest ? { argv: [...directTest.argv], env: { ...directTest.env } } : directSyntaxCheck
+        const launch = directTest && currentObservation() ? await directTest.prepare().catch(() => undefined) : undefined;
+        const transport = directTest ? launch ?? { error: "无法复核已批准的命令、工作副本或执行器。" } : directSyntaxCheck
           ? { argv: [process.execPath, ...argv.slice(1)], env: { ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
             ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}) } }
           : await resolveApprovedCommandTransport(argv, buildShellEnv(process.env, extraCredentialEnvVars), undefined, selfTest);
         let transportError = "error" in transport ? transport.error : undefined;
-        const observedTransport = observedArgv && "argv" in transport ? describeSelfTestTransport(observedArgv, transport.argv) : undefined;
+        const observedTransport = observedArgv && "argv" in transport ? describeSelfTestTransport(observedArgv, transport.argv, !!directTest) : undefined;
         if (retest && transportError === undefined) {
           try {
             if (!currentObservation() || retest.isCurrent() !== true) transportError = "补测的原任务回合已失效（implementation-self-test-stale）";
@@ -2271,12 +2288,8 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
             transportError ??= "补测的实际执行器或入口无法核验（implementation-self-test-transport-unverified）";
           }
         }
-        if (directTest && transportError === undefined) {
-          try {
-            if (!currentObservation() || !await directTest.recheck() || !currentObservation())
-              transportError = "自测脚本、工作副本或执行器在批准后发生变化。";
-          } catch { transportError = "无法复核已批准的自测执行环境。"; }
-        }
+        if (directTest && (!launch || !currentObservation() || !isAbsolute(launch.cwd) || !isAbsolute(launch.argv[0] ?? "")))
+          transportError ??= "已批准的命令、副本或回合无法核验。";
         if (transportError !== undefined || "error" in transport) {
           outcome = { stdout: "", stderr: "", error: "error" in transport ? transport.error : transportError };
         } else {
@@ -2285,7 +2298,7 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
             return { ok: false, message: "run_shell：取证工单已失效，未执行。" };
           }
           if (workerCurrent && (!await workerCurrent() || call.signal?.aborted)) return executionWorkerDenial(name);
-          outcome = await runShell(transport.argv, cwd, transport.env, call.signal, execTimeoutMs, lifecycle);
+          outcome = await runShell(transport.argv, launch?.cwd ?? cwd, transport.env, call.signal, execTimeoutMs, lifecycle);
           if (outcome.spawnAttempted) processTransport = observedTransport;
         }
         foregroundOutcome = outcome;
@@ -2329,6 +2342,9 @@ function makeRunShellTool(shellGate: ShellGate, shellCwd: string, reviewTimeoutM
           `${name} 已执行：${command}（exit ${code ?? "?"}${outcome.signal ? `，signal ${outcome.signal}` : ""}）` + implementationReference() +
           `\nstdout:\n${outcome.stdout}\nstderr:\n${outcome.stderr}` + audited.note + grantNote + transportNote,
       };
+      } finally {
+        if (directTest) await directTest.release().catch(() => undefined);
+      }
     },
   };
 }
@@ -6706,7 +6722,8 @@ export function buildGovernedTools(gate: WriteGate, options?: GovernedToolsOptio
   const viewImageDelivery = (options?.viewImagePolicy ?? VIEW_IMAGE_DEFAULT_POLICY).delivery;
   const taskGitAvailable = options?.taskGitAvailable === true && !!options.shellGate && !!options.readonlyGit;
   return tools.map((tool) => {
-    const { parameters, ...description } = describeTool(tool.name, options?.durableFixedWorkflow === true, taskGitAvailable, options?.evidenceAuditAccess, profile);
+    const { parameters, ...description } = describeTool(tool.name, options?.durableFixedWorkflow === true, taskGitAvailable,
+      options?.evidenceAuditAccess, profile, options?.directDeliveryWorker?.selfTestProfile === "worker-test/v1");
     // B17（2026-11-11，RR15 实测）：fixed activate 的 **MCP 可见 inputSchema** 也必须允许 path-only；
     // 否则模型按提示只传 path 时会在 MCP 输入校验层被 `sha256 expected string` 拒绝（工具 handler
     // 的 modeShapeSchema 放宽不足以覆盖 schema 暴露面）。legacy 注入面仍用共享 schema。

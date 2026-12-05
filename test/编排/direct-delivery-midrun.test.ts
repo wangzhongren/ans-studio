@@ -256,6 +256,10 @@ for (const runtime of ['node', 'python'] as const) test(`an approved ${runtime} 
   acceptance: [{ ...plan.acceptance[0]!, workItemId: 'feature-task', behavior: 'Reject invalid feature input' },
     { ...plan.acceptance[2]!, paths: [source] }] };
   if (runtime === 'python') assert.throws(() => readPlan(JSON.stringify(raw), () => true, true), /语法检查/);
+  if (runtime === 'node') {
+    const otherLanguage = JSON.stringify(raw).replaceAll(source, 'src/core.rs').replaceAll(script, 'tests/feature.rs');
+    assert.doesNotThrow(() => readPlan(otherLanguage, () => true, true, 'worker-test/v1'));
+  }
   const draft = readPlan(JSON.stringify(raw), () => true, true, 'worker-test/v1');
   const value: DirectDelivery = { ...approved, jobs: [], contract: { value: draft.contract, digest: draft.digest, decisionId: 'approved-test-contract' } };
   assert.equal(value.selfTestProfile, 'worker-test/v1');
@@ -294,6 +298,30 @@ for (const runtime of ['node', 'python'] as const) test(`an approved ${runtime} 
     { ...actual, profile: undefined, argv: ['node', '--check', script] },
   ]) {
     job.tests = [altered];
+    assert.equal(inspect(candidate).proofs.length, 0);
+  }
+  const selfChosen: DirectSelfTest = { ...actual, argv: ['npm', 'run', 'verify-project'],
+    commandEvidence: { entries: [files[1]!] },
+    output: { stdout: 'Import and export assertions observed.', stderr: '', stdoutTruncated: false, stderrTruncated: false },
+    process: { started: true, transport: { kind: 'direct', executable: join(project, 'node.exe'),
+      argv: [join(project, 'npm-cli.js'), 'run', 'verify-project'] } } };
+  job.tests = [selfChosen];
+  assert.match(inspect(candidate).proofs[0]!.detail, /verify-project/);
+  assert.equal(inspect(candidate).proofs[0]!.output?.stdout, 'Import and export assertions observed.');
+  job.tests = [{ ...selfChosen, outcome: { exitCode: 2 }, failure: 'Rejected invalid input unexpectedly' }];
+  const failed = inspect(candidate);
+  assert.equal(failed.proofs.length, 0);
+  assert.deepEqual(failed.retestPaths, [script]);
+  assert.match(failed.missing.join('\n'), /Rejected invalid input unexpectedly/);
+  const report = verificationReport(JSON.stringify({ candidate: candidate.id, summary: 'Reported findings',
+    rows: [{ id: failed.criterionId, status: 'missing', detail: 'The integration test failed.' }] }), candidate.id, [failed]);
+  assert.match(report.rows[0]!.detail, /Rejected invalid input unexpectedly/);
+  for (const unbound of [
+    { ...selfChosen, commandEvidence: { entries: [] }, inputPath: '', inputSha256: '' },
+    { ...selfChosen, commandEvidence: { entries: [{ ...files[1]!, sha256: 'f'.repeat(64) }] } },
+    { ...selfChosen, argv: ['node', '--check', script] },
+  ]) {
+    job.tests = [unbound];
     assert.equal(inspect(candidate).proofs.length, 0);
   }
   job.tests = [actual];

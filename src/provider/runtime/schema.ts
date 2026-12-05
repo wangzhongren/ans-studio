@@ -148,8 +148,18 @@ const executionContractToolPresentation: Record<string, Pick<ToolDescription, "d
 };
 
 export function describeTool(name: string, durableFixedWorkflow = false, taskGitAvailable = false,
-  evidenceAuditAccess?: "audit" | "collect", profile?: GovernanceRoleProfile): ToolDescription {
+  evidenceAuditAccess?: "audit" | "collect", profile?: GovernanceRoleProfile, directWorkerCommand = false): ToolDescription {
   const description = describeSharedTool(name, durableFixedWorkflow, durableFixedWorkflow && taskGitAvailable);
+
+  if (name === "run_shell" && directWorkerCommand) {
+    description.parameters = { ...description.parameters, properties: {
+      ...(description.parameters.properties as Record<string, unknown>),
+      outputs: { type: "array", minItems: 1, maxItems: 8, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 120 },
+        description: "Optional plain filenames this command will write to the application directory in ANS_COMMAND_OUTPUT_DIR, for handback after verification." },
+    } };
+    description.description = "Run one approved foreground project command in a disposable copy, such as npm test, npm run build or python -m unittest. With outputs, write only the named files under the directory in ANS_COMMAND_OUTPUT_DIR.";
+    description.promptGuidelines = ["Use the project's normal command and report the actual result and tool call ID. The application verifies project inputs and checks any outputs declared for handback."];
+  }
 
   if (evidenceAuditAccess !== undefined) {
     const guidance = evidenceAuditAccess === "audit"

@@ -2,6 +2,7 @@ import type { DirectDelivery, DirectJob, DirectRepairPlan, DirectRepairTarget } 
 import type { DurableExecutionContractWorkItem } from '../../src/model/durable-workflow.ts';
 import { candidateProofs, criterionFingerprints } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { coversFile, portableFilePath } from './direct-delivery-file-store.ts';
+import { missingCommandArtifactReceipts } from './direct-delivery-verification.ts';
 import { mainT } from './i18n.ts';
 
 type Finding = { id: string; detail: string; fingerprint?: string; targets: DirectRepairTarget[] };
@@ -60,7 +61,9 @@ export function repairChoices(value: DirectDelivery): { fresh: Finding[]; stalle
       || names.get(file.split('/').at(-1)!)?.length === 1 && mentioned.has(file.split('/').at(-1)!));
     // Legacy reports can name a cross-module interface without naming the source files.
     const legacyPaths = related.length > 1 ? linkedFiles : declared;
-    const canRetest = rule.capability === 'module-shell' && rule.source === 'task-command' && approvedOwner;
+    const missingArtifacts = workerTests && approvedOwner ? missingCommandArtifactReceipts(value, approvedOwner.id) : [];
+    const artifactRetest = missingArtifacts.some(({ entryPaths }) => entryPaths.some(file => row.retestPaths?.includes(file)));
+    const canRetest = approvedOwner && (rule.capability === 'module-shell' && rule.source === 'task-command' || artifactRetest);
     const paths = mode === 'write' ? explicit?.length ? explicit : directMention.length ? directMention : legacyPaths
       : canRetest
         ? (row.retestPaths ?? []).filter(file => files.includes(file) && coversFile(file, approvedOwner.paths)
@@ -69,7 +72,13 @@ export function repairChoices(value: DirectDelivery): { fresh: Finding[]; stalle
     const criterion = { id: row.id, detail: row.detail };
     const targets: DirectRepairTarget[] = workerTests && mode === 'syntax' && canRetest && !paths.length
       ? [{ itemId: approvedOwner.id, mode: 'test-write', paths: [...approvedOwner.paths], criteria: [criterion] }]
-      : groupTargets(paths.filter(permitted), ownerOf, workerTests && mode === 'syntax' ? 'self-test' : mode, criterion);
+      : groupTargets(paths.filter(permitted), ownerOf, workerTests && mode === 'syntax' ? 'self-test' : mode, criterion)
+        .map(target => {
+          if (target.mode !== 'self-test' || target.itemId !== approvedOwner?.id) return target;
+          const artifactPaths = [...new Set(missingArtifacts.filter(receipt => receipt.entryPaths.some(file => target.paths.includes(file)))
+            .map(({ artifact }) => artifact.path))].sort();
+          return artifactPaths.length ? { ...target, artifactPaths } : target;
+        });
     if (!targets.length) continue;
     const fingerprint = fingerprints[row.id];
     const attempts = (value.repairAttempts ?? []).filter(attempt => attempt.contractDigest === contract.digest
@@ -101,6 +110,7 @@ export function repairWaves(value: DirectDelivery, findings: readonly Finding[])
     const previous = merged.get(key);
     merged.set(key, previous ? { ...previous, paths: [...new Set([...previous.paths, ...target.paths])].sort(),
       mode: target.mode === 'write' ? target.mode : previous.mode,
+      ...(previous.artifactPaths || target.artifactPaths ? { artifactPaths: [...new Set([...(previous.artifactPaths ?? []), ...(target.artifactPaths ?? [])])].sort() } : {}),
       criteria: [...previous.criteria, ...target.criteria] } : target);
   }
   const items = value.contract?.value.workItems ?? [];
