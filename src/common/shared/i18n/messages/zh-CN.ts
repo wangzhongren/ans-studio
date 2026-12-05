@@ -2803,6 +2803,8 @@ export const zhCN = {
   "main.directDelivery.assignmentRetryExplanation": "选择重试后，应用会在原工单内纠正回交格式，只派发此批次。",
   "main.directDelivery.verificationRetryExplanation": "从原验收工单继续。应用核对已留存条目的候选、契约和凭据，只请原验收角色补交剩余条目。",
   "main.directDelivery.verificationFormatFailure": "应用校验验收回交失败：{detail}",
+  "main.directDelivery.commandArtifactVerified": "应用已核对执行产物 {path} · {size} 字节 · SHA-256 {sha256}",
+  "main.directDelivery.commandArtifactReceiptMissing": "工单产物 {path} 缺少与当前候选匹配的可复核回执。",
   "main.directDelivery.verificationInvestigateHint": "可在原批准范围内采用另一个具体做法调查一次。请说明改变哪项检查或修复办法。",
   "main.directDelivery.verificationBaselineHint": "应用已核对原基线和候选，可把文件差异补给验收复核一次。原有通过项与自测回执继续有效时直接沿用。",
   "main.directDelivery.verificationRecoveryUnavailable": "当前没有可自动派发的修复或补证工单。可返回规划修订，或结束并保留报告。",

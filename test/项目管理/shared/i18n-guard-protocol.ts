@@ -3,8 +3,8 @@
 // Digests cover the ordered literal source, with line endings normalized for native CI.
 export const PROTOCOL_LITERALS: Readonly<Record<string, { count: number; sha256: string; reason: string }>> = {
   "app/desktop/direct-delivery-change.ts": {
-    count: 13,
-    sha256: "74e02eaa72c75135d944a8a4e199e8eeda6eb3bfea82ac6a375af09a99355461",
+    count: 15,
+    sha256: "dd08e5771a9077cbf752f0baba256afcadbd2ffb25756f103e150180c336bdaf",
     reason: "Model instructions for supported self-test evidence and the answer, clarify, or change reply formats.",
   },
   "app/desktop/direct-delivery-file-store.ts": {
@@ -13,8 +13,8 @@ export const PROTOCOL_LITERALS: Readonly<Record<string, { count: number; sha256:
     reason: "Existing on-disk role-card directory excluded from project file delivery.",
   },
   "app/desktop/direct-delivery.ts": {
-    count: 70,
-    sha256: "0af3bedc0608fca017be68e6e1b6900738b2de18ed79f7cf390955dc21e4562e",
+    count: 76,
+    sha256: "580a29ff216d8080b75095e069e9d69117dda342d4b30017e77abb34ecb466de",
     reason: "Persisted dispatch role identifiers and deadline and verification recovery markers, plus model prompts and reply formats for planning, dispatch, self-tests, rework, and verification.",
   },
   "app/desktop/durable-acceptance-workspace.ts": {

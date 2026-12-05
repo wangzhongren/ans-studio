@@ -1,6 +1,7 @@
 import type { DirectDelivery, DirectFileDeliverySnapshot, DirectFileSnapshot, DirectJob } from '../../src/model/direct-delivery.ts';
 import type { DirectCommandArtifact, ProjectDependencyReceipt } from '../../src/model/runtime.ts';
 import { candidateDependencyInstalls, candidateProofs, deliveryVerificationDigest, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { mainT } from './i18n.ts';
 
 export const baselineReverificationOption = 'reverify-baseline';
 
@@ -39,9 +40,9 @@ export function attachCommandArtifactEvidence(value: DirectDelivery, proofs: Ret
     const available = verified.filter(file => matching.some(({ artifact }) => artifact.path === file.path && artifact.receiptId === file.receiptId));
     const missing = names.filter(name => !available.some(file => file.path.toLowerCase() === name));
     const artifactProofs = available.map(file => ({ id: receiptDigest(['command-artifact/v1', file.receiptId, file.path, file.sha256]),
-      detail: `应用已核对执行产物 ${file.path} · ${file.size} 字节 · SHA-256 ${file.sha256}` }));
+      detail: mainT('main.directDelivery.commandArtifactVerified', { path: file.path, size: file.size, sha256: file.sha256 }) }));
     return { ...check, proofs: [...check.proofs, ...artifactProofs],
-      missing: [...check.missing, ...missing.map(name => `工单产物 ${name} 缺少与当前候选匹配的可复核回执。`)],
+      missing: [...check.missing, ...missing.map(name => mainT('main.directDelivery.commandArtifactReceiptMissing', { path: name }))],
       retestPaths: missing.length ? [...new Set([...check.retestPaths, ...matching.flatMap(receipt => receipt.entryPaths)])] : check.retestPaths,
       fingerprint: receiptDigest([check.fingerprint, artifactProofs.map(proof => proof.id), missing]) };
   });

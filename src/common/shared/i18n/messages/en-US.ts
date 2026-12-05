@@ -3071,6 +3071,8 @@ export const enUS = {
   "main.directDelivery.assignmentRetryExplanation": "Retrying will correct the report format in the original work order and dispatch this batch.",
   "main.directDelivery.verificationRetryExplanation": "Resume the original verification work order. The app checks the candidate, contract, and receipts for retained items, then asks the original verification role to report the remaining items.",
   "main.directDelivery.verificationFormatFailure": "The verification report failed validation: {detail}",
+  "main.directDelivery.commandArtifactVerified": "The application verified command artifact {path} · {size} bytes · SHA-256 {sha256}",
+  "main.directDelivery.commandArtifactReceiptMissing": "Work item artifact {path} lacks a verifiable receipt matching the current candidate.",
   "main.directDelivery.verificationInvestigateHint": "You can investigate once more within the original approved scope. Specify which check or fix you would change.",
   "main.directDelivery.verificationBaselineHint": "The app checked the original baseline and candidate. Verification can review the file differences once more and reuse passed items and self-test receipts that are still valid.",
   "main.directDelivery.verificationRecoveryUnavailable": "No repair or evidence work order is available for automatic dispatch. Return to Planning for a revision or end the delivery and keep the report.",
