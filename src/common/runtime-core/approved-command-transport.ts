@@ -52,8 +52,9 @@ export async function resolveApprovedCommandTransport(
   env: Record<string, string>,
   findNpm = findBundledNpm,
   selfTest?: ImplementationSelfTestBinding,
+  portableNpm = false,
 ): Promise<Transport> {
-  if (process.platform !== "win32") return { argv, env };
+  if (process.platform !== "win32" && !(portableNpm && argv[0] === "npm")) return { argv, env };
   if (argv[0] !== "npm") {
     const files = process.versions.electron && selfTest ? literalNodeSelfTestFiles(argv) : undefined;
     if (!selfTest || !files) return { argv, env };
@@ -75,6 +76,10 @@ export async function resolveApprovedCommandTransport(
   }
   const npmArgv = [process.execPath, entry, ...argv.slice(1)];
   if (!process.versions.electron) return { argv: npmArgv, env };
+  if (process.platform !== "win32") {
+    if (!Object.hasOwn(env, "PATH")) return { error: "应用内 Node 命令入口不可用（bundled-node-unavailable）" };
+    return { argv: npmArgv, env: { ...env, ELECTRON_RUN_AS_NODE: "1", ELECTRON_NO_ASAR: "1" } };
+  }
 
   try {
     const shimDir = dirname(await findPackagedFile(nodeShim));
@@ -85,10 +90,12 @@ export async function resolveApprovedCommandTransport(
     const originalPath = pathName === undefined ? undefined : childEnv[pathName];
     for (const name of Object.keys(childEnv)) {
       const key = name.toUpperCase();
-      if (key === "PATH" || key === "ELECTRON_RUN_AS_NODE" || key === bundledNodeExeVar) delete childEnv[name];
+      if (key === "PATH" || key === "ELECTRON_RUN_AS_NODE" || key === bundledNodeExeVar
+        || portableNpm && key === "ELECTRON_NO_ASAR") delete childEnv[name];
     }
     childEnv.PATH = originalPath ? shimDir + delimiter + originalPath : shimDir;
     childEnv.ELECTRON_RUN_AS_NODE = "1";
+    if (portableNpm) childEnv.ELECTRON_NO_ASAR = "1";
     childEnv[bundledNodeExeVar] = process.execPath;
     return { argv: npmArgv, env: childEnv };
   } catch {

@@ -718,8 +718,9 @@ test('new delivery sends missing behavioral evidence to the original owner and b
     const turnId = randomUUID();
     input.onStart?.({ turnId, roleId: input.roleId, runtime: input.runtime });
     if (input.roleId === 'chief') {
-      assert.match(input.prompt, /node --test/);
-      assert.match(input.prompt, /python/);
+      assert.match(input.prompt, /选择适合项目的实际测试命令/);
+      assert.match(input.prompt, /最终集成工单/);
+      assert.doesNotMatch(input.prompt, /node --test|python <相对测试脚本>/);
       return JSON.stringify(modernPlan);
     }
     if (input.roleId === 'convener') return JSON.stringify({ assignments: [{ itemId, instructions: 'Confirm the discount with an assertion.' }] });
@@ -749,7 +750,7 @@ test('new delivery sends missing behavioral evidence to the original owner and b
     await writeFile(targetPath, content);
     await claim.value.finish('succeeded', 'fixture observed');
     const toolCallId = randomUUID();
-    const argv = ['node', first ? '--check' : '--test', relative];
+    const argv = first ? ['node', '--check', relative] : ['node', relative];
     if (!first) {
       const approval = await input.shellOperatorChannel?.({ command: argv.join(' '), argv, cwd: worker.root, toolCallId,
         approvalContext: { scripts: [{ path: scriptPath, label: scriptPath, content: script, bytes: Buffer.byteLength(script), sha256: sha256(script) }] } });
@@ -761,9 +762,10 @@ test('new delivery sends missing behavioral evidence to the original owner and b
     if (!first) assert.match(output, /^[#ℹ] pass 1\r?$/m);
     await input.onSelfTest?.({ turnId, roleId, toolCallId, cwd: worker.root, argv, reviewedBy: 'customer', outcome: { exitCode: 0 },
       writeAuditPassed: true, process: { started: true, transport: { kind: 'direct', executable: process.execPath, argv: argv.slice(1) } },
-      inputPath: relative, inputSha256: sha256(content),
-      ...(!first ? { profile: 'worker-test/v1', strictAudit: { status: 'passed', digest: sha256(content) },
-        inputs: [{ path: sourcePath, sha256: sha256(source) }, { path: scriptPath, sha256: sha256(script) }] } as const : {}) });
+      inputPath: first ? '' : relative, inputSha256: first ? '' : sha256(content),
+      profile: 'worker-test/v1', strictAudit: { status: 'passed', digest: sha256(content) },
+      inputs: [{ path: sourcePath, sha256: sha256(source) }, ...(!first ? [{ path: scriptPath, sha256: sha256(script) }] : [])],
+      commandEvidence: { entries: first ? [] : [{ path: scriptPath, sha256: sha256(script) }] } });
     return '{"summary":"Reported work and actual test evidence."}';
   });
   const started = value(await host.start({ projectRoot: fx.projectRoot, requestId: 'pricing-test', requirement: 'Implement pricing', runtime: 'claude' }, ports));
@@ -777,13 +779,115 @@ test('new delivery sends missing behavioral evidence to the original owner and b
   const ready = await observe(host, fx.projectRoot, view => view.approval?.kind === 'delivery');
   assert.equal(workerTurns, 2);
   assert.equal(ready.verification?.rows[0]?.status, 'pass');
-  assert.deepEqual(reviewed, [`node --test ${scriptPath}`]);
+  assert.deepEqual(reviewed, [`node ${scriptPath}`]);
   const ledger = createDirectDeliveryLedger(fx.root);
   try {
     const stored = ledger.get<DirectDelivery>(fx.projectRoot);
     assert.equal(stored?.selfTestProfile, 'worker-test/v1');
-    assert.deepEqual(stored?.jobs.flatMap(job => job.tests?.map(test => test.inputPath) ?? []), [scriptPath]);
+    assert.deepEqual(stored?.jobs.flatMap(job => job.tests?.map(test => test.inputPath) ?? []), ['', scriptPath]);
   } finally { ledger.close(); }
+});
+
+test('missing command artifacts return to the original owner with read-only source, and preflight protects source publication', async t => {
+  const fx = await fixture(t, false);
+  const roleId = 'package-owner';
+  const itemId = 'item-package';
+  const source = 'app.mjs';
+  const script = 'package-test.mjs';
+  const artifact = 'portable.zip';
+  const artifactContent = 'portable-package-fixture';
+  const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+  const files = {
+    [source]: 'export const result = 42;\n',
+    [script]: `import assert from 'node:assert/strict';\nimport { writeFile } from 'node:fs/promises';\nimport path from 'node:path';\nimport { result } from './${source}';\nassert.equal(result, 42);\nawait writeFile(path.join(process.env.ANS_COMMAND_OUTPUT_DIR, '${artifact}'), '${artifactContent}');\n`,
+  };
+  const entries = Object.entries(files).map(([path, content]) => ({ path, sha256: digest(content) }));
+  const paths = Object.keys(files);
+  const packagePlan = { ...plan, roles: [{ id: roleId, duty: 'Implement and test the portable package', writePaths: paths }],
+    workItems: [{ id: itemId, roleId, dependsOn: [], paths }],
+    acceptance: [{ ...plan.acceptance[0]!, paths: [source], workItemId: itemId, behavior: 'The Windows portable package is available.' },
+      { ...plan.acceptance[1]!, workItemId: itemId, behavior: 'The packaged source returns 42.' }] };
+  let workerTurns = 0;
+  let savedPayload = '';
+  const host = fx.open(async input => {
+    const turnId = randomUUID();
+    input.onStart?.({ turnId, roleId: input.roleId, runtime: input.runtime });
+    if (input.roleId === 'chief') return JSON.stringify(packagePlan);
+    if (input.roleId === 'convener') return JSON.stringify({ assignments: [{ itemId, instructions: 'Verify the approved package.' }] });
+    if (input.roleId === 'verifier') {
+      const candidate = /^实际 candidate：(.+)$/m.exec(input.prompt)![1];
+      const checks = JSON.parse(/^应用核对的逐项证据和缺项：(.+)$/m.exec(input.prompt)![1]!) as { criterionId: string; missing: string[] }[];
+      if (workerTurns === 1) assert.ok(checks.every(check => check.missing.some(reason => reason.includes(artifact))));
+      else assert.ok(checks.every(check => check.missing.length === 0));
+      return JSON.stringify({ candidate, summary: 'Verified candidate', rows: checks.map(check =>
+        ({ id: check.criterionId, status: 'pass', detail: 'Verified the evidence.' })) });
+    }
+    const worker = input.worker;
+    assert.ok(worker?.commandOutputs);
+    assert.equal(input.roleId, roleId);
+    if (++workerTurns === 1) {
+      for (const [name, content] of Object.entries(files)) {
+        const targetPath = path.join(worker.root, name);
+        const write = await worker.claimFileWrite({ targetPath, operation: 'write', operationId: randomUUID(), contentSha256: digest(content), signal: input.signal });
+        assert.ok(write.ok);
+        await writeFile(targetPath, content);
+        await write.value.finish('succeeded', 'fixture observed');
+      }
+    } else {
+      assert.equal(workerTurns, 2);
+      assert.deepEqual(worker.paths, [script]);
+      assert.match(input.prompt, /重产缺失交付包/);
+      assert.throws(() => worker.commandOutputs!.validateOutputs!(['unexpected.zip']), { code: 'delivery-artifact-retake-outside-scope' });
+      const write = await worker.claimFileWrite({ targetPath: path.join(worker.root, script), operation: 'write',
+        operationId: randomUUID(), contentSha256: digest(files[script]), signal: input.signal });
+      assert.equal(write.ok, false);
+    }
+    const argv = ['node', script];
+    const toolCallId = randomUUID();
+    const context = await input.shellOperatorChannel?.({ command: argv.join(' '), argv, cwd: worker.root, toolCallId });
+    assert.equal(context?.outcome, 'allow');
+    const outputRoot = await worker.commandOutputs.prepare();
+    const inputFacts = { turnId, roleId, toolCallId, argv, reviewedBy: 'test fixture' };
+    const auditDigest = digest(script);
+    let artifacts;
+    try {
+      const env = { ...process.env, ANS_COMMAND_OUTPUT_DIR: outputRoot };
+      execFileSync(process.execPath, [script], { cwd: worker.root, windowsHide: true, env });
+      artifacts = await worker.commandOutputs.collect({ ...inputFacts, outputRoot, outputs: [artifact], entries, auditDigest,
+        transport: { cwd: worker.root, argv: [script] } });
+    } finally { await worker.commandOutputs.dispose(outputRoot); }
+    const ledger = createDirectDeliveryLedger(fx.root);
+    try {
+      const value = ledger.get<DirectDelivery>(fx.projectRoot)!;
+      savedPayload = path.join(fx.root, 'direct-artifacts', digest(JSON.stringify([fx.projectRoot, value.id])).slice(0, 24),
+        artifacts[0]!.receiptId, 'files', artifact);
+    } finally { ledger.close(); }
+    if (workerTurns === 1) await unlink(savedPayload);
+    await input.onSelfTest?.({ ...inputFacts, cwd: worker.root, outcome: { exitCode: 0 }, writeAuditPassed: true,
+      process: { started: true, transport: { kind: 'direct', executable: process.execPath, argv: [script] } },
+      inputPath: script, inputSha256: digest(files[script]), profile: 'worker-test/v1', strictAudit: { status: 'passed', digest: auditDigest },
+      inputs: entries, commandEvidence: { entries: entries.filter(entry => entry.path === script), artifacts } });
+    return '{"summary":"Generated and tested the package."}';
+  });
+  const started = value(await host.start({ projectRoot: fx.projectRoot, requestId: 'package-repair', requirement: 'Deliver a portable package', runtime: 'claude' }, fx.ports));
+  const contract = await observe(host, fx.projectRoot, view => view.approval?.kind === 'contract');
+  value(await host.decide(fx.projectRoot, started.id, contract.approval!.id, 'approve', '', fx.ports));
+  const missing = await observe(host, fx.projectRoot, view => view.approval?.kind === 'issue');
+  assert.deepEqual(missing.verification?.rows.map(row => row.status), ['missing', 'missing']);
+  value(await host.decide(fx.projectRoot, started.id, missing.approval!.id, 'repair', '', fx.ports));
+  const ready = await observe(host, fx.projectRoot, view => view.approval?.kind === 'delivery');
+  assert.equal(workerTurns, 2);
+  await unlink(savedPayload);
+  value(await host.decide(fx.projectRoot, started.id, ready.approval!.id, 'approve', '', fx.ports));
+  const rejected = await observe(host, fx.projectRoot, view => view.approval?.kind === 'issue');
+  assert.match(rejected.approval?.details ?? '', /Artifact portable\.zip is missing/);
+  await assert.rejects(readFile(path.join(fx.projectRoot, source)), { code: 'ENOENT' });
+  await writeFile(savedPayload, artifactContent);
+  value(await host.decide(fx.projectRoot, started.id, rejected.approval!.id, 'retry', '', fx.ports));
+  const delivered = await observe(host, fx.projectRoot, view => !!view.receipt);
+  assert.equal(workerTurns, 2);
+  assert.equal(await readFile(path.join(fx.projectRoot, source), 'utf8'), files[source]);
+  assert.equal(await readFile(path.join(fx.projectRoot, delivered.receipt!.files.find(file => file.endsWith(`/${artifact}`))!), 'utf8'), artifactContent);
 });
 
 function invalidPlan() {

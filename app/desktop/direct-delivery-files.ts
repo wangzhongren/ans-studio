@@ -10,6 +10,8 @@ import {
 } from "./direct-delivery-file-store.ts";
 import { publishDirectFiles } from "./direct-delivery-file-publish.ts";
 import { prepareWorkerWorkspace, readWorkerWorkspace, verifyWorkerWorkspace } from "./direct-delivery-worker-workspace.ts";
+import { createDirectCommandArtifactOutput, preflightDirectCommandArtifacts, publishDirectCommandArtifacts, readDirectCommandArtifacts,
+  type ArtifactEvidence } from "./direct-delivery-artifacts.ts";
 
 type Project = { projectRoot: string; deliveryId: string };
 type Operation = Project & { operationId: string };
@@ -215,6 +217,12 @@ export function createDirectFilePort(workRoot: string, options: { windowsLocalAp
   };
 
   return {
+    commandOutputs: (binding: DirectFileBinding & { roleId: string }, current: Current, expectedOutputs?: readonly string[]) =>
+      createDirectCommandArtifactOutput(workRoot, binding, current, expectedOutputs),
+    readCommandArtifacts: (input: ArtifactEvidence, current: Current) => attempt(() => readDirectCommandArtifacts(workRoot, input, current)),
+    preflightCommandArtifacts: (input: ArtifactEvidence, current: Current) => attempt(() => preflightDirectCommandArtifacts(workRoot, input, current)),
+    publishCommandArtifacts: (input: ArtifactEvidence, current: Current) => attempt(() => publishDirectCommandArtifacts(workRoot, input, current)),
+
     prepareBaseline: (input: Operation, current: Current): Promise<DurableResult<DirectFileSnapshot>> => attempt(async () => {
       active(current);
       const ctx = await context(input);

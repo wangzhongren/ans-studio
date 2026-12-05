@@ -1,5 +1,5 @@
 import type { DurableExecutionContract, DurableResult } from './durable-workflow.ts';
-import type { ImplementationSelfTestObservation, ProjectDependencyReceipt, PromptImage, RuntimeKind } from './runtime.ts';
+import type { DirectCommandArtifact, DirectWorkerTestInput, ImplementationSelfTestObservation, ProjectDependencyReceipt, PromptImage, RuntimeKind } from './runtime.ts';
 
 export type DirectInput = { id: string; text: string; images?: readonly PromptImage[] };
 export type DirectSelfTestProfile = 'worker-test/v1';
@@ -7,7 +7,9 @@ export type DirectSelfTest = ImplementationSelfTestObservation & {
   inputPath: string;
   inputSha256: string;
   profile?: DirectSelfTestProfile;
-  inputs?: readonly { path: string; sha256: string }[];
+  inputs?: readonly DirectWorkerTestInput[];
+  /** Approved project entries captured by the application. Empty for command receipts without a bound test input. */
+  commandEvidence?: { entries: readonly DirectWorkerTestInput[]; artifacts?: readonly DirectCommandArtifact[] };
 };
 export type DirectPlanDiagnostic = { field: string; message: string };
 export type DirectPlanDraftFailure = { attempt: number; sha256: string; text?: string; issues: readonly DirectPlanDiagnostic[] };
@@ -69,7 +71,8 @@ export type DirectVerification = {
   rows: { id: string; status: 'pass' | 'defect' | 'missing'; detail: string; evidence?: string[]; retestPaths?: string[]; repairPaths?: string[] }[];
 };
 
-export type DirectRepairTarget = { itemId: string; mode: 'write' | 'syntax' | 'self-test' | 'test-write'; paths: string[]; criteria: { id: string; detail: string }[] };
+export type DirectRepairTarget = { itemId: string; mode: 'write' | 'syntax' | 'self-test' | 'test-write'; paths: string[];
+  criteria: { id: string; detail: string }[]; artifactPaths?: readonly string[] };
 export type DirectRepairPlan = {
   contractDigest: string;
   revisionId?: string;
@@ -166,7 +169,7 @@ export type DirectDelivery = {
   verificationEvidence?: { contractDigest: string; fingerprints: Record<string, string>; rows: DirectVerification['rows'] };
   repairPlan?: DirectRepairPlan;
   repairAttempts?: { revisionId?: string; contractDigest: string; criterionId: string; fingerprint: string; mode: 'repair' | 'investigate' }[];
-  publication?: { snapshot: DirectFileDeliverySnapshot; reportDigest: string; digest: string; decisionId?: string };
+  publication?: { snapshot: DirectFileDeliverySnapshot; reportDigest: string; digest: string; decisionId?: string; artifacts?: readonly DirectCommandArtifact[] };
   acceptedMissing?: { candidate: string; approvalId: string; ids: string[] };
   receipt?: { digest: string; summary: string; files: readonly string[] };
   closed?: 'canceled' | 'delivered';

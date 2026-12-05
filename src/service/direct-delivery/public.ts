@@ -5,10 +5,10 @@ import type { DurableExecutionContractWorkItem } from '../../model/durable-workf
 import type { RuntimeKind } from '../../common/shared/runtime-shared.ts';
 import { createDirectDeliveryLedger, type DirectDeliveryLedger } from '../../provider/direct-delivery/public.ts';
 import { alignTaskRoles, applyRosterChanges, approvedRosterFrom, reusesApprovedRoles, rosterChangeDetails } from './role-roster.ts';
-import { enqueue, receiptDigest } from './job-state.ts';
+import { deliveryVerificationDigest, enqueue, receiptDigest } from './job-state.ts';
 import { admitChangeInput, changeView, decideChange, directChangeFenced } from './midrun-change.ts';
 
-export { enqueue, receiptDigest } from './job-state.ts';
+export { deliveryVerificationDigest, enqueue, receiptDigest } from './job-state.ts';
 
 export const roleRosterDigest = (roster: DirectRoleRoster): string => receiptDigest(roster.roles);
 
@@ -60,7 +60,7 @@ export function recordDeliveryActivity(value: DirectDelivery, kind: DirectDelive
 function verifiedCandidate(value: DirectDelivery): DirectDeliveryView['verification'] {
   const { contract, integrated, publication, verification } = value;
   if (!contract || !verification || !publication || verification.candidate !== integrated?.snapshot.id || verification.candidate !== publication.snapshot.candidateId
-    || publication.reportDigest !== receiptDigest([verification, value.acceptedMissing ?? null])) return;
+    || publication.reportDigest !== deliveryVerificationDigest(verification, value.acceptedMissing, publication.artifacts)) return;
   const requirements = new Map(contract.value.acceptance.map(row => [row.id, row.behavior]));
   if (verification.rows.length !== requirements.size || new Set(verification.rows.map(row => row.id)).size !== requirements.size
     || verification.rows.some(row => !requirements.has(row.id))) return;
