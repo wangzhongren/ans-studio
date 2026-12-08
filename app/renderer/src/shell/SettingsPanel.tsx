@@ -10,12 +10,14 @@
  * - 面板只切换配置视图，不切换当前会话引擎；.env 写入全走主进程。
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChevronRight, CircleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
 import { useSettingsStore } from "@/stores/settings-store";
 import { useUiStore, type RuntimeId } from "@/stores/ui-store";
+import { useChatStore } from "@/chat/chat-store";
+import { getDesktopBridge, type ExternalAiAccessAction } from "@/lib/platform";
 import { languageOptions, useLocaleState, useT } from "@/i18n";
 import { translate } from "@/i18n";
 import type { Locale } from "@/i18n";
@@ -344,6 +346,117 @@ function LanguageSection() {
 }
 // ---- 语言区（B0）结束 ----
 
+function ExternalAiAccessSection({
+  projectRoot,
+  projectViewRevision,
+}: {
+  projectRoot: string | null;
+  projectViewRevision: number;
+}) {
+  const t = useT();
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [pending, setPending] = useState(Boolean(projectRoot));
+  const [feedback, setFeedback] = useState<"copied" | "failed" | "noProject" | null>(null);
+  const activeRequest = useRef<symbol | null>(null);
+  const bridgeAvailable = typeof getDesktopBridge()?.externalAiAccess === "function";
+
+  const request = useCallback(async (action: ExternalAiAccessAction) => {
+    const inCurrentProject = () => {
+      const current = useChatStore.getState();
+      return current.projectRoot === projectRoot && current.projectViewRevision === projectViewRevision;
+    };
+    if (!projectRoot || !inCurrentProject() || activeRequest.current !== null) return;
+
+    const requestId = Symbol();
+    activeRequest.current = requestId;
+    const isCurrent = () => activeRequest.current === requestId && inCurrentProject();
+    setPending(true);
+    setFeedback(null);
+    try {
+      const bridge = getDesktopBridge();
+      const input = action === "enable"
+        ? { action, projectRoot, runtime: useUiStore.getState().runtime }
+        : { action, projectRoot };
+      const reply = await bridge?.externalAiAccess?.(input);
+      if (!isCurrent()) return;
+      if (reply?.ok) {
+        setEnabled(reply.value.enabled);
+        if (action === "copy") setFeedback("copied");
+      } else if (reply?.code === "project-unselected") {
+        setEnabled(null);
+        setFeedback("noProject");
+      } else {
+        if (reply?.code === "access-disabled") setEnabled(false);
+        setFeedback("failed");
+      }
+    } catch {
+      if (isCurrent()) setFeedback("failed");
+    } finally {
+      if (isCurrent()) {
+        activeRequest.current = null;
+        setPending(false);
+      }
+    }
+  }, [projectRoot, projectViewRevision]);
+
+  useLayoutEffect(() => {
+    void request("status");
+    return () => { activeRequest.current = null; };
+  }, [request]);
+
+  let status = "";
+  if (!projectRoot || feedback === "noProject") status = t("ui.settings.externalAi.noProject");
+  else if (pending) status = t("ui.settings.statusChecking");
+  else if (enabled === true) status = t("ui.settings.externalAi.enabled");
+  else if (enabled === false) status = t("ui.settings.externalAi.disabled");
+
+  return (
+    <section
+      id="external-ai-access"
+      className="pi-panel-note pi-external-ai"
+      aria-labelledby="external-ai-title"
+      aria-describedby="external-ai-description"
+    >
+      <div className="pi-field">
+        <h3 className="pi-field-label" id="external-ai-title">{t("ui.settings.externalAi.title")}</h3>
+        <p className="runtime-field-help" id="external-ai-description">{t("ui.settings.externalAi.description")}</p>
+        <div id="external-ai-status" role="status">
+          {status}
+          {feedback === "copied" ? <div>{t("ui.settings.externalAi.copied")}</div> : null}
+        </div>
+        <div className="pi-input-wrap pi-external-ai-actions">
+          <Button id="external-ai-enable" size="sm" type="button"
+            disabled={!bridgeAvailable || pending || enabled !== false}
+            onClick={() => void request("enable")}>
+            {t("ui.settings.externalAi.enable")}
+          </Button>
+          <Button id="external-ai-copy" variant="outline" size="sm" type="button"
+            disabled={!bridgeAvailable || pending || enabled !== true}
+            onClick={() => void request("copy")}>
+            {t("ui.settings.externalAi.copy")}
+          </Button>
+          <Button id="external-ai-revoke" variant="destructive" size="sm" type="button"
+            disabled={!bridgeAvailable || pending || enabled !== true}
+            onClick={() => void request("disable")}>
+            {t("ui.settings.externalAi.revoke")}
+          </Button>
+        </div>
+        {feedback === "failed" ? (
+          <div className="pi-alert is-err" role="alert">
+            <CircleAlert size={14} strokeWidth={1.5} aria-hidden="true" />
+            <span>{t("ui.settings.externalAi.failed")}</span>
+            {bridgeAvailable && enabled === null ? (
+              <Button variant="ghost" size="sm" type="button" onClick={() => void request("status")}>
+                {t("shared.common.retryRead")}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
 export function SettingsPanel({ hidden }: { hidden: boolean }) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
@@ -353,6 +466,9 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
   const saving = useSettingsStore((s) => s.saving);
   const status = useSettingsStore((s) => s.status);
   const currentRuntime = useUiStore((s) => s.runtime);
+  const drawerOpen = useUiStore((s) => s.drawerOpen);
+  const projectRoot = useChatStore((s) => s.projectRoot);
+  const projectViewRevision = useChatStore((s) => s.projectViewRevision);
   const setEngine = useSettingsStore((s) => s.setEngine);
   const view = views[engine];
   const [drafts, setDrafts] = useState<Record<string, EngineDraft>>({});
@@ -460,6 +576,13 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
   return (
     <div id="pi-panel" className="pi-panel workbench-settings" hidden={hidden}>
       <LanguageSection />
+      {!hidden && drawerOpen ? (
+        <ExternalAiAccessSection
+          key={`${projectViewRevision}:${projectRoot ?? ""}`}
+          projectRoot={projectRoot}
+          projectViewRevision={projectViewRevision}
+        />
+      ) : null}
       <div
         className="pi-engine-tabs"
         role="tablist"

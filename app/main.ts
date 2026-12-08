@@ -16,7 +16,7 @@ import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, powerMonitor, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, powerMonitor, shell } from "electron";
 import type { IpcMainInvokeEvent } from "electron";
 
 import { createDesktopInterface, createShellJudgeSwitch, createDecisionDelegationSwitch, createShellSessionPauseState, isShellJudgeIpcSender, registerPreferencesIpc, type DesktopInterface } from "./desktop/interface.ts";
@@ -52,6 +52,7 @@ import {
 // 并取回客户裁决（per-window pending Map + **按请求快照校验回包**——渲染进程输入不可信）。
 import { createCustomerInputChannel, type AutoReworkCallbackInfo } from "./desktop/customer-input.ts";
 import { DesktopDirectDelivery } from "./desktop/direct-delivery.ts";
+import { createExternalAiAccess } from "./desktop/external-ai-access.ts";
 // 客户授权平面（C1，2026-11-03）：主进程侧指令控制器——每项目 B1 Pipeline 公共句柄、确认面板、
 // 指令 IPC 与 `directivesEnabled` 能力位；系统行复用既有 delivery-note（A3 文案）。
 import { createDirectiveInputController } from "./desktop/directive-input.ts";
@@ -310,6 +311,10 @@ function registerIpc(win: BrowserWindow): void {
   const registerHandler = createWindowIpcRegistrar(win, ipcMain, mainDiagnostic);
   const isCurrentMainFrame = (event: IpcMainInvokeEvent) => !win.isDestroyed() && event.sender === win.webContents
     && event.senderFrame !== null && event.senderFrame === win.webContents.mainFrame;
+  let mainDocumentEpoch = 0;
+  win.webContents.on("did-start-navigation", event => {
+    if (event.isMainFrame && !event.isSameDocument) mainDocumentEpoch++;
+  });
   let showingFailure = false;
   const showFailure = (): void => {
     if (showingFailure || win.isDestroyed()) return;
@@ -903,6 +908,15 @@ function registerIpc(win: BrowserWindow): void {
     },
   });
   iface = desktop;
+  const externalAiAccess = createExternalAiAccess({
+    selection: desktop.externalAiSelection,
+    dispatch: desktop.externalAiTask,
+    executable: process.execPath,
+    copyText: text => clipboard.writeText(text),
+    reportError: reason => mainDiagnostic.record("external-ai.access.failed", { reason }),
+  });
+  const closeExternalAiAccess = () => externalAiAccess.close();
+  app.prependListener("before-quit", closeExternalAiAccess);
   // P2：monitor 在 Interface 就绪后启动（首采样定初始状态；离线时经 applyNetworkState 立即生效）。
   desktopRef = desktop;
   const onPowerSuspend = (): void => networkMonitor.notePower("suspend");
@@ -940,6 +954,8 @@ function registerIpc(win: BrowserWindow): void {
   });
   desktop.startWatchdog(); // G-2/W1：看护周期 tick（默认 30s，仅 env 可调）——窗口注册后启动
   win.on("closed", () => {
+    closeExternalAiAccess();
+    app.removeListener("before-quit", closeExternalAiAccess);
     desktop.stopWatchdog(); // G-2/W1：窗关停 tick（看护绝不跨窗口残留）
     // P2：网络监听随窗口收口（采样定时器、powerMonitor 监听与稳定窗口计时全部释放）。
     networkMonitor.stop();
@@ -957,7 +973,17 @@ function registerIpc(win: BrowserWindow): void {
     ? customerChannel.respond(input && typeof input === "object" ? input : {})
     : { ok: false, error: "请求来源无效。" });
 
-  registerHandler("app:pick-project", (event) => isCurrentMainFrame(event) ? desktop.pickProject() : null);
+  registerHandler("app:pick-project", async (event) => {
+    if (!isCurrentMainFrame(event)) return null;
+    const selected = await desktop.pickProject();
+    externalAiAccess.syncSelection();
+    return selected;
+  });
+  registerHandler("ans:externalAiAccess", (event, input) => {
+    const documentEpoch = mainDocumentEpoch;
+    return externalAiAccess.request(input, recoveryRuntime === "demo" ? "pi" : recoveryRuntime,
+      () => isCurrentMainFrame(event) && documentEpoch === mainDocumentEpoch);
+  });
   registerHandler("project:document-read", (event, input) => desktop.readProjectDocument(isCurrentMainFrame(event) ? input : undefined));
   for (const channel of ["directDeliveryStart", "directDeliveryRead", "directDeliveryHistory", "directDeliveryRetry", "directDeliveryDecide"] as const) {
     registerHandler(`ans:${channel}`, (event, input) => desktop[channel](input, () => isCurrentMainFrame(event)));
@@ -971,6 +997,7 @@ function registerIpc(win: BrowserWindow): void {
   registerHandler("app:list-project", async (event, input: { projectRoot: string }) => {
     if (!isCurrentMainFrame(event)) throw new Error("请求来源无效。");
     const res = await desktop.listProject(input);
+    externalAiAccess.syncSelection();
     if (!isCurrentMainFrame(event)) throw new Error("项目窗口已切换。");
     if (recoveryProjectRoot !== res.projectRoot) recoveryRoleId = null;
     recoveryProjectRoot = res.projectRoot;

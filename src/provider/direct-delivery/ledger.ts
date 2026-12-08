@@ -137,10 +137,11 @@ export class DirectDeliveryLedger {
     return rows.map(row => snapshot<T>(row));
   }
 
-  create<T>(projectKey: string, requestId: string, value: T): { value: T; created: boolean } {
+  create<T>(projectKey: string, requestId: string, value: T, validate?: () => void): { value: T; created: boolean } {
     const key = projectIdentity(projectKey);
     if (!requestId.trim()) throw new TypeError('A request ID is required.');
     return this.#transaction(() => {
+      validate?.();
       const previous = this.#requestRow(key, requestId);
       if (previous) return { value: snapshot<T>(previous).value, created: false };
       if (this.#activeRow(key)) {

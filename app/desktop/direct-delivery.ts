@@ -27,6 +27,8 @@ import { DirectRoleRunError, runDirectRole, type DirectRoleInput } from './direc
 import { attachCommandArtifactEvidence, baselineReverificationOption, baselineReverificationScope, candidateCommandArtifactReceipts,
   dependencyReceiptPaths, publishedCandidateArtifacts, verificationBaselineComparison } from './direct-delivery-verification.ts';
 import type { DesktopOperatorChannelFn, DesktopShellArming } from './operator-channel.ts';
+import { externalAiFailure, type ExternalAiRuntime, type ExternalAiSelection, type ExternalAiTaskCall } from './external-ai-access.ts';
+import { externalAiTaskReceipt, externalAiTaskResult, externalAiTaskStatus } from './external-ai-task-view.ts';
 
 export interface DirectDeliveryProjectPorts {
   project: ProjectConfig;
@@ -87,7 +89,7 @@ function validWorkerTestInputs(test: DirectSelfTest): boolean {
       && entries.every(file => observed.get(file.path) === file.sha256));
 }
 
-function workspace(root: string) {
+export function directDeliveryWorkspace(root: string) {
   if (!path.isAbsolute(root)) throw new Error(mainT("main.directDelivery.selectProjectDirectory"));
   const selected = lstatSync(root);
   if (!selected.isDirectory() || selected.isSymbolicLink()) throw new Error(mainT("main.directDelivery.invalidProjectDirectory"));
@@ -97,8 +99,8 @@ function workspace(root: string) {
 }
 
 function identityFor(root: string, ports?: DirectDeliveryProjectPorts) {
-  const selected = workspace(root);
-  if (ports && (ports.isCurrent?.() === false || workspace(ports.project.projectRoot).identity !== selected.identity))
+  const selected = directDeliveryWorkspace(root);
+  if (ports && (ports.isCurrent?.() === false || directDeliveryWorkspace(ports.project.projectRoot).identity !== selected.identity))
     throw new Error(mainT("main.directDelivery.projectSwitched"));
   return selected;
 }
@@ -393,6 +395,49 @@ export class DesktopDirectDelivery {
       if (!value.closed) this.#kick(root, ports);
       return success(this.#view(value));
     } catch (error) { return failure('delivery-start-rejected', message(error)); }
+  }
+
+  externalAiTask(call: ExternalAiTaskCall, selection: ExternalAiSelection, runtime: ExternalAiRuntime, ports: DirectDeliveryProjectPorts) {
+    const { root, identity } = identityFor(selection.projectRoot, ports);
+    if (this.#closing || identity !== selection.identity) return externalAiFailure('project-unselected', 'The authorized project is no longer open.');
+    let result;
+    let requestId: string | undefined;
+    switch (call.name) {
+      case 'ans_submit_task': {
+        const { requestId: id, requirement: text } = call.arguments;
+        requestId = id;
+        result = this.#service.startExternal(root, identity, runtime, { id, text });
+        break;
+      }
+      case 'ans_revise_task': {
+        const { taskId, requestId: id, revision: text } = call.arguments;
+        requestId = id;
+        result = this.#service.reviseExternal(root, identity, taskId, { id, text });
+        break;
+      }
+      default: {
+        const { id, idType } = call.arguments;
+        if (idType === 'requestId') requestId = id;
+        result = this.#service.findExternal(root, identity, id, idType);
+      }
+    }
+    if (!result.ok) {
+      const messages: Record<string, string> = {
+        'active-task': 'This project already has an active task. Check its status in ANS Studio.',
+        'request-conflict': 'The request ID is already used or ambiguous. For lookup, use the task ID.',
+        'task-not-found': 'No task matched this exact ID in the authorized project.',
+        'task-closed': 'This task is closed and cannot accept a revision.',
+        'revision-unavailable': 'This task cannot accept a revision at its current stage. Check its status in ANS Studio.',
+      };
+      return externalAiFailure(result.code === 'active-task' ? 'project-busy' : result.code,
+        messages[result.code] ?? 'ANS Studio could not complete the task operation.');
+    }
+    const value = result.value;
+    requestId ??= value.requestId;
+    if (call.name === 'ans_get_task_status') return success(externalAiTaskStatus(value, requestId, this.#view(value)));
+    if (call.name === 'ans_get_task_result') return success(externalAiTaskResult(value, requestId, this.#view(value)));
+    if (!value.closed) this.#kick(root, ports);
+    return success(externalAiTaskReceipt(value, requestId));
   }
 
   async read(projectRoot: string, ports?: DirectDeliveryProjectPorts, options?: { wake?: boolean }): Promise<DirectDeliveryResult> {
@@ -698,7 +743,7 @@ export class DesktopDirectDelivery {
     const { signal, ports, value, job } = context;
     if (signal.aborted || ports.isCurrent?.() === false || this.#closing) return false;
     try {
-      if (workspace(value.projectRoot).identity !== value.identity) return false;
+      if (directDeliveryWorkspace(value.projectRoot).identity !== value.identity) return false;
       const current = this.#service.current(value.projectRoot);
       return current?.id === value.id && current.revisionId === job.revisionId
         && (job.kind !== 'delivery' || !directChangeFenced(current))
