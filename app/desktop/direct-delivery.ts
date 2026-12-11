@@ -1,6 +1,6 @@
 import { mainT } from "./i18n.ts";
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { DIRECT_EXECUTION_JOB_KINDS, type DirectApproval, type DirectDelivery, type DirectDeliveryResult, type DirectDeliveryView,
   type DirectJob, type DirectSelfTest } from '../../src/model/direct-delivery.ts';
@@ -28,6 +28,7 @@ import { attachCommandArtifactEvidence, baselineReverificationOption, baselineRe
   dependencyReceiptPaths, publishedCandidateArtifacts, verificationBaselineComparison } from './direct-delivery-verification.ts';
 import type { DesktopOperatorChannelFn, DesktopShellArming } from './operator-channel.ts';
 import { externalAiFailure, type ExternalAiRuntime, type ExternalAiSelection, type ExternalAiTaskCall } from './external-ai-access.ts';
+import { externalAiWorkspaceIdentity } from './external-ai-launch-protocol.ts';
 import { externalAiTaskReceipt, externalAiTaskResult, externalAiTaskStatus } from './external-ai-task-view.ts';
 
 export interface DirectDeliveryProjectPorts {
@@ -91,11 +92,9 @@ function validWorkerTestInputs(test: DirectSelfTest): boolean {
 
 export function directDeliveryWorkspace(root: string) {
   if (!path.isAbsolute(root)) throw new Error(mainT("main.directDelivery.selectProjectDirectory"));
-  const selected = lstatSync(root);
-  if (!selected.isDirectory() || selected.isSymbolicLink()) throw new Error(mainT("main.directDelivery.invalidProjectDirectory"));
-  const canonical = realpathSync(root);
-  const stat = lstatSync(canonical);
-  return { root: canonical, identity: receiptDigest([canonical, stat.dev, stat.ino, stat.birthtimeMs]) };
+  const workspace = externalAiWorkspaceIdentity(root);
+  if (!workspace) throw new Error(mainT("main.directDelivery.invalidProjectDirectory"));
+  return workspace;
 }
 
 function identityFor(root: string, ports?: DirectDeliveryProjectPorts) {
@@ -378,6 +377,18 @@ export class DesktopDirectDelivery {
     for (const pump of pumps) pump.abort.abort();
     await Promise.allSettled(pumps.map(pump => pump.promise));
     this.#service.dispose();
+  }
+
+  hasOpenWorkOrder(canonicalRoot: string): boolean {
+    const value = this.#service.latest(canonicalRoot);
+    return !!value && !value.closed;
+  }
+
+  suspendClosedWindowProject(canonicalRoot: string): void {
+    for (const pumps of [this.#pumps, this.#reviewPumps]) {
+      const pump = pumps.get(canonicalRoot);
+      if (pump?.ports.isCurrent?.() === false) pump.abort.abort();
+    }
   }
 
   async start(input: DirectDeliveryStart, ports: DirectDeliveryProjectPorts): Promise<DirectDeliveryResult> {

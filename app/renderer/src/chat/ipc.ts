@@ -2,7 +2,7 @@
  * 聊天流 / 确认卡 / 双开关 / 引擎设置 / 每引擎视图 IPC 接线（Phase 4A）。
  *
  * 只按 preload 契约消费：session:event(s)、session:role-state、session:history、
- * project:changed、operator-request/expired/queued/judge、shell:confirm-request、
+ * project:changed、app:project-changed、operator-request/expired/queued/judge、shell:confirm-request、
  * recovery:confirm-request、shell/decision judge 状态与结果行。
  * 所有订阅返回取消函数；StrictMode 双挂载由模块级 installed 防重。
  *
@@ -754,6 +754,9 @@ export function installChatRuntime(): void {
     lastProjectRoot = state.projectRoot;
     onProjectChanged(state.projectRoot, previous);
   });
+  bridge.onExternalAiProjectChanged?.((snapshot) => {
+    useChatStore.getState().applyProjectSnapshot(snapshot);
+  });
 
   // 角色/引擎切换使进行中的文档读取失效（迟到回包只丢弃）。
   let lastRole = useUiStore.getState().selectedRoleId;
@@ -771,18 +774,21 @@ export function installChatRuntime(): void {
 
   installExtensions(bridge);
 
-  if (bridge.getRecoveryState) {
+  const { projectRoot: initialRoot, projectViewRevision: initialRevision } = useChatStore.getState();
+  if (bridge.getRecoveryState && !initialRoot) {
     void bridge
       .getRecoveryState()
       .then(async (raw) => {
         const recovery = asRecord(raw);
         const projectRoot = asString(recovery.projectRoot);
-        if (!projectRoot) return;
+        if (!projectRoot || useChatStore.getState().projectViewRevision !== initialRevision) return;
         const runtime = asString(recovery.runtime);
         if (runtime === "pi" || runtime === "codex" || runtime === "claude") {
           useUiStore.getState().setRuntime(runtime as RuntimeId);
         }
-        await useChatStore.getState().loadProject(projectRoot);
+        const listing = await useChatStore.getState().loadProject(projectRoot);
+        const current = useChatStore.getState();
+        if (!listing || current.projectViewRevision !== initialRevision + 1) return;
         const roleId = asString(recovery.roleId);
         if (roleId) {
           await useChatStore.getState().selectRole(roleId);
@@ -791,6 +797,7 @@ export function installChatRuntime(): void {
             .getState()
             .selectRole(useChatStore.getState().primaryRoleId as string);
         }
+        if (useChatStore.getState().projectViewRevision !== current.projectViewRevision) return;
         if (bridge.recoveryReady) await bridge.recoveryReady();
         reportRendererDiagnostic("renderer.recovery", { state: "restored" });
       })

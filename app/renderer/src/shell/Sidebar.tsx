@@ -15,9 +15,10 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { OpenProjectButton } from "@/shell/OpenProjectButton";
 import { WorkspaceRail } from "@/shell/WorkspaceRail";
 import ansIcon from "@/assets/ans-studio-ans-icon.png";
-import { getDesktopBridge, type DirectDeliveryView } from "@/lib/platform";
+import type { DirectDeliveryView } from "@/lib/platform";
 import { useChatStore } from "@/chat/chat-store";
 import { deliveryExecutionStatus } from "@/chat/direct-job-view";
 import {
@@ -226,7 +227,6 @@ export function Sidebar({ activeWorkerCount, directDelivery, navigation }: {
   const selectedRoleId = useUiStore((s) => s.selectedRoleId);
   const setSidebarCollapsed = useUiStore((s) => s.setSidebarCollapsed);
   const selectRole = useChatStore((s) => s.selectRole);
-  const loadProject = useChatStore((s) => s.loadProject);
   const projectRoot = useChatStore((s) => s.projectRoot);
   const { conversationRoles } = navigation;
   const primaryRoleId = useChatStore((s) => s.primaryRoleId);
@@ -345,25 +345,11 @@ export function Sidebar({ activeWorkerCount, directDelivery, navigation }: {
     focusRole(roleId);
   };
 
-  const importProject = async () => {
-    const bridge = getDesktopBridge();
-    if (!bridge?.pickProject) return;
-    try {
-      const root = await bridge.pickProject();
-      if (typeof root === "string" && root !== "") {
-        await loadProject(root);
-      }
-    } catch {
-      useChatStore.getState().setHint(t("ui.sidebar.selectProjectFailed"));
-    }
-  };
-
   const projectName = projectRoot
     ? projectRoot.split(/[\\/]/).filter(Boolean).pop() || projectRoot
     : t("ui.sidebar.noProject");
-  const pickAvailable = !!getDesktopBridge()?.pickProject;
   if (navigation.workspaceRail) {
-    return <WorkspaceRail navigation={navigation} pickAvailable={pickAvailable} onImportProject={importProject} />;
+    return <WorkspaceRail navigation={navigation} />;
   }
 
   return (
@@ -449,22 +435,7 @@ export function Sidebar({ activeWorkerCount, directDelivery, navigation }: {
       />
 
       <div className="sidebar-foot">
-        <Button
-          id="btn-import"
-          variant="ghost"
-          className="w-full justify-start font-normal"
-          disabled={!pickAvailable}
-          title={
-            pickAvailable
-              ? projectRoot
-                ? t("ui.sidebar.switchProject")
-                : t("ui.sidebar.importProject")
-              : t("ui.sidebar.pickUnavailable")
-          }
-          onClick={() => void importProject()}
-        >
-          {projectRoot ? t("ui.sidebar.switchProject") : t("ui.sidebar.importProject")}
-        </Button>
+        <OpenProjectButton />
         <Button
           id="tab-pi"
           variant="ghost"

@@ -28,15 +28,26 @@ export const enUS = {
 
   "ui.settings.externalAi.title": "External AI access",
   "ui.settings.externalAi.description":
-    "Allow a local MCP client to submit, revise, and query work orders for the current project. Approvals stay in ANS Studio. Switching projects or closing this window revokes access. Keep the copied configuration secure.",
+    "Open each project folder and grant access in ANS Studio. A local MCP client can use the same connection to switch between authorized projects by project ID and submit, revise, and query work orders. Approvals stay in ANS Studio. Closing this window clears all access granted in it. Keep the copied configuration secure.",
   "ui.settings.externalAi.noProject": "Open a project using the folder picker first.",
   "ui.settings.externalAi.enable": "Grant access to current project",
   "ui.settings.externalAi.copy": "Copy MCP configuration",
-  "ui.settings.externalAi.revoke": "Revoke access",
+  "ui.settings.externalAi.revoke": "Revoke access for current project",
   "ui.settings.externalAi.enabled": "Access granted for the current project",
   "ui.settings.externalAi.disabled": "Access disabled for the current project",
   "ui.settings.externalAi.copied": "MCP configuration copied. You can paste it into your MCP client.",
   "ui.settings.externalAi.failed": "Could not complete the external AI access action. Please try again.",
+
+  "ui.settings.externalAiLaunch.title": "Allow MCP to launch this project",
+  "ui.settings.externalAiLaunch.description":
+    "Open the project using the folder picker first. This configuration connects to this project only. Calling an ANS Studio tool from an MCP client can start the app.",
+  "ui.settings.externalAiLaunch.enable": "Allow MCP to launch this project and copy configuration",
+  "ui.settings.externalAiLaunch.copy": "Regenerate and copy launch configuration",
+  "ui.settings.externalAiLaunch.revoke": "Revoke launch permission",
+  "ui.settings.externalAiLaunch.enabled": "MCP can launch this project. Regenerating the configuration invalidates the previous one.",
+  "ui.settings.externalAiLaunch.disabled": "MCP launch is disabled for this project.",
+  "ui.settings.externalAiLaunch.copied": "MCP launch configuration copied. You can paste it into your MCP client.",
+  "ui.settings.externalAiLaunch.failed": "Could not complete the MCP launch access action. Please try again.",
 
   // ---- Main process: window and dialog titles ----
   "main.window.title": "ANS Desktop (Governed Sessions)",
@@ -190,6 +201,8 @@ export const enUS = {
   "ui.sidebar.resizeTitle": "Drag to resize the sidebar; double-click to reset to 248px",
   "ui.sidebar.switchProject": "Switch project",
   "ui.sidebar.importProject": "Import project",
+  "ui.sidebar.openProjectInCurrentWindow": "Open in current window",
+  "ui.sidebar.openProjectInNewWindow": "Open in new window",
   "ui.sidebar.pickUnavailable": "Project picker is not available in this environment",
   "ui.sidebar.runtimeSettings": "{runtime} settings",
   "ui.sidebar.settingsDisabled": "Import a project to configure the engine",

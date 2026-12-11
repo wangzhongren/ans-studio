@@ -31,15 +31,26 @@ export const zhCN = {
 
   "ui.settings.externalAi.title": "外部 AI 接入",
   "ui.settings.externalAi.description":
-    "授权本机 MCP 客户端为当前项目提交、修订和查询工单。审批仍在 ANS Studio 中处理。切换项目或关闭窗口时会撤销授权。请妥善保管复制的配置。",
+    "请在 ANS Studio 中打开项目文件夹并逐个授权。本机 MCP 客户端可通过同一连接按项目 ID 切换已授权项目，并提交、修订和查询工单。审批仍在 ANS Studio 中处理。关闭此窗口会清除本窗口的全部授权。请妥善保管复制的配置。",
   "ui.settings.externalAi.noProject": "请先通过目录选择器打开项目。",
   "ui.settings.externalAi.enable": "授权当前项目",
   "ui.settings.externalAi.copy": "复制 MCP 配置",
-  "ui.settings.externalAi.revoke": "撤销授权",
+  "ui.settings.externalAi.revoke": "撤销当前项目授权",
   "ui.settings.externalAi.enabled": "当前项目已授权",
   "ui.settings.externalAi.disabled": "当前项目尚未授权",
   "ui.settings.externalAi.copied": "已复制 MCP 配置，可粘贴到 MCP 客户端。",
   "ui.settings.externalAi.failed": "外部 AI 接入操作失败，请重试。",
+
+  "ui.settings.externalAiLaunch.title": "允许 MCP 启动此项目",
+  "ui.settings.externalAiLaunch.description":
+    "请先通过目录选择器打开项目。此配置仅连接当前项目。MCP 客户端调用项目工具时会启动应用。",
+  "ui.settings.externalAiLaunch.enable": "允许 MCP 启动此项目并复制配置",
+  "ui.settings.externalAiLaunch.copy": "重新生成并复制启动配置",
+  "ui.settings.externalAiLaunch.revoke": "撤销启动授权",
+  "ui.settings.externalAiLaunch.enabled": "已允许 MCP 启动当前项目。重新生成配置会使旧配置失效。",
+  "ui.settings.externalAiLaunch.disabled": "尚未允许 MCP 启动当前项目。",
+  "ui.settings.externalAiLaunch.copied": "已复制 MCP 启动配置，可粘贴到 MCP 客户端。",
+  "ui.settings.externalAiLaunch.failed": "无法完成 MCP 启动授权操作，请重试。",
 
   // ---- 主进程：窗口与对话框标题（沿用现有原文）----
   "main.window.title": "ANS 桌面应用（受治理会话）",
@@ -192,6 +203,8 @@ export const zhCN = {
   "ui.sidebar.resizeTitle": "拖动调整左栏宽度；双击复位 248px",
   "ui.sidebar.switchProject": "切换项目",
   "ui.sidebar.importProject": "导入项目",
+  "ui.sidebar.openProjectInCurrentWindow": "在当前窗口打开",
+  "ui.sidebar.openProjectInNewWindow": "在新窗口打开",
   "ui.sidebar.pickUnavailable": "当前环境未提供项目选择通道",
   "ui.sidebar.runtimeSettings": "{runtime} 设置",
   "ui.sidebar.settingsDisabled": "导入项目后可配置引擎",

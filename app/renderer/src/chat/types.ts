@@ -50,6 +50,7 @@ export interface ActiveRunSummary {
 
 export interface Listing {
   projectRoot: string;
+  viewGeneration?: number;
   primaryRoleId: string | null;
   hasRoles: boolean;
   roles: RoleView[];
