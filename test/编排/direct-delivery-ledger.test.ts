@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { createDirectDeliveryLedger, DirectDeliveryLedgerError } from '../../src/provider/direct-delivery/public.ts';
 import type { DirectDeliveryLedger } from '../../src/provider/direct-delivery/public.ts';
@@ -27,11 +28,16 @@ function fixture(t: TestContext) {
     rmSync(dir, { recursive: true, force: true });
   });
   return {
+    dataDir,
     project: join(dir, 'workspace'),
     openService() {
       const service = new DirectDeliveryService(dataDir);
       openServices.add(service);
       return service;
+    },
+    closeService(service: DirectDeliveryService) {
+      service.dispose();
+      openServices.delete(service);
     },
     open() {
       const ledger = createDirectDeliveryLedger(dataDir);
@@ -66,6 +72,108 @@ test('stable request IDs keep original requirements and archived receipts while 
   assert.throws(() => ledger.update<Delivery>(project, () => assert.fail('Stale side effect updated the new delivery.'), 'request-one'),
     { code: 'stale-delivery' });
   assert.deepEqual(secondConnection.get(project), first);
+});
+
+test('direct delivery creation runs its validation under the SQLite writer lock and rolls back a rejection', t => {
+  const { project, dataDir, open } = fixture(t);
+  const ledger = open();
+  const competing = new DatabaseSync(join(dataDir, 'direct-delivery.sqlite'));
+  const draft = { requirement: 'original', jobs: ['plan'] };
+  try {
+    assert.throws(() => ledger.create(project, 'rejected', draft, () => {
+      assert.throws(() => competing.exec('BEGIN IMMEDIATE'), /database is locked/);
+      throw new Error('request conflict');
+    }), /request conflict/);
+    assert.equal(ledger.request(project, 'rejected'), undefined);
+    assert.equal(ledger.create(project, 'accepted', draft).created, true);
+  } finally {
+    competing.close();
+  }
+});
+
+test('external submission creates one task, keeps its runtime on replay and can find it after restart', t => {
+  const { project, openService, closeService, open } = fixture(t);
+  const first = openService();
+  const second = openService();
+  const ledger = open();
+  const request = { id: 'submitted', text: 'First external requirement' };
+  const started = first.startExternal(project, 'workspace', 'claude', request);
+  assert.ok(started.ok);
+  assert.deepEqual(started.value.inputs, [request]);
+  assert.equal(started.value.jobs.length, 1);
+  const original = ledger.snapshot(project);
+  assert.deepEqual(second.startExternal(project, 'workspace', 'codex', request), started);
+  assert.deepEqual(second.startExternal(project, 'workspace', 'claude', { ...request, text: 'Changed requirement' }),
+    { ok: false, code: 'request-conflict' });
+  assert.deepEqual(second.startExternal(project, 'workspace', 'claude', { ...request, id: 'new' }),
+    { ok: false, code: 'active-task' });
+  assert.throws(() => second.start(project, 'workspace', 'claude', request), /请求标识/);
+  assert.deepEqual(ledger.snapshot(project), original);
+  assert.deepEqual(second.findExternal(project, 'other-workspace', request.id, 'requestId'), { ok: false, code: 'task-not-found' });
+  assert.deepEqual(second.findExternal(project + '-other', 'workspace', started.value.id, 'taskId'), { ok: false, code: 'task-not-found' });
+
+  const closed = first.close(started.value, 'canceled');
+  closeService(first);
+  closeService(second);
+  const restarted = openService();
+  const next = restarted.startExternal(project, 'workspace', 'codex', { id: 'second-task', text: 'Second requirement' });
+  assert.ok(next.ok);
+  assert.notEqual(next.value.id, started.value.id);
+  assert.deepEqual(restarted.startExternal(project, 'workspace', 'codex', request), { ok: true, value: closed });
+  assert.deepEqual(restarted.findExternal(project, 'workspace', request.id, 'requestId'), { ok: true, value: closed });
+  assert.deepEqual(restarted.findExternal(project, 'workspace', started.value.id, 'taskId'), { ok: true, value: closed });
+  assert.deepEqual(restarted.current(project), next.value);
+});
+
+test('external revisions retain their original target and never feed a closed task request into the next task', t => {
+  const { project, openService, open } = fixture(t);
+  const service = openService();
+  const second = openService();
+  const ledger = open();
+  const original = service.start(project, 'workspace', 'claude', { id: 'desktop-original', text: 'Initial requirement' });
+  const addition = { id: 'revised', text: 'An updated requirement' };
+  assert.deepEqual(second.reviseExternal(project, 'other-workspace', original.id, addition),
+    { ok: false, code: 'task-not-found' });
+  assert.deepEqual(second.reviseExternal(project, 'workspace', original.id, original.inputs[0]!),
+    { ok: false, code: 'request-conflict' });
+  const revised = second.reviseExternal(project, 'workspace', original.id, addition);
+  assert.ok(revised.ok);
+  assert.deepEqual(revised.value.inputs, [...original.inputs, addition]);
+  assert.deepEqual(revised.value.jobs.map(({ status }) => status), ['done', 'queued']);
+  const snapshot = ledger.snapshot(project);
+  assert.deepEqual(service.reviseExternal(project, 'workspace', original.id, addition), revised);
+  assert.deepEqual(service.startExternal(project, 'workspace', 'claude', addition), { ok: false, code: 'request-conflict' });
+  assert.throws(() => service.start(project, 'workspace', 'claude', addition), /请求标识/);
+  assert.deepEqual(ledger.snapshot(project), snapshot);
+
+  const closed = service.close(original, 'canceled');
+  assert.throws(() => service.start(project, 'workspace', 'claude', addition), /请求标识/);
+  const next = second.start(project, 'workspace', 'claude', { id: 'desktop-next', text: 'New task' });
+  assert.deepEqual(second.reviseExternal(project, 'workspace', original.id, addition), { ok: true, value: closed });
+  assert.deepEqual(second.findExternal(project, 'workspace', addition.id, 'requestId'), { ok: true, value: closed });
+  assert.deepEqual(second.reviseExternal(project, 'workspace', original.id, { ...addition, text: 'Changed' }),
+    { ok: false, code: 'request-conflict' });
+  assert.deepEqual(second.reviseExternal(project, 'workspace', next.id, addition), { ok: false, code: 'request-conflict' });
+  assert.deepEqual(second.reviseExternal(project, 'workspace', original.id, { ...addition, id: 'never-used' }),
+    { ok: false, code: 'task-closed' });
+  assert.deepEqual(service.current(project), next);
+});
+
+test('external request lookup respects desktop history and reports IDs reused across legacy tasks as ambiguous', t => {
+  const { project, openService } = fixture(t);
+  const service = openService();
+  const first = service.start(project, 'workspace', 'claude', { id: 'first-desktop', text: 'First requirement' });
+  const duplicate = { id: 'desktop-supplement', text: 'Supplement' };
+  service.start(project, 'workspace', 'claude', duplicate);
+  const closed = service.close(first, 'canceled');
+  assert.deepEqual(service.findExternal(project, 'workspace', duplicate.id, 'requestId'), { ok: true, value: closed });
+  assert.deepEqual(service.startExternal(project, 'workspace', 'claude', duplicate), { ok: false, code: 'request-conflict' });
+  const second = service.start(project, 'workspace', 'claude', { id: 'second-desktop', text: 'Second requirement' });
+  const supplemented = service.start(project, 'workspace', 'claude', { ...duplicate, text: 'Second supplement' });
+  assert.deepEqual(service.findExternal(project, 'workspace', duplicate.id, 'requestId'), { ok: false, code: 'request-conflict' });
+  assert.deepEqual(service.reviseExternal(project, 'workspace', second.id, duplicate), { ok: false, code: 'request-conflict' });
+  assert.deepEqual(service.findExternal(project, 'workspace', first.id, 'taskId'), { ok: true, value: closed });
+  assert.deepEqual(service.current(project), supplemented);
 });
 
 test('approval and next jobs commit together, failed mutations roll back, and restored delivery resumes the latest revision', t => {

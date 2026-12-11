@@ -51,6 +51,7 @@ contextBridge.exposeInMainWorld("desktop", {
 
   /** B/2: only opaque current-project refs; no renderer filesystem paths. */
   readProjectDocument: (input) => ipcRenderer.invoke("project:document-read", input),
+  externalAiAccess: input => ipcRenderer.invoke("ans:externalAiAccess", input),
   directDeliveryStart: input => ipcRenderer.invoke("ans:directDeliveryStart", input),
   directDeliveryRead: input => ipcRenderer.invoke("ans:directDeliveryRead", input),
   directDeliveryHistory: input => ipcRenderer.invoke("ans:directDeliveryHistory", input),

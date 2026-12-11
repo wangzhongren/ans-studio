@@ -34,6 +34,12 @@ export interface DesktopWindowControls {
   onMaximizedChanged: (callback: (maximized: boolean) => void) => () => void;
 }
 
+export type ExternalAiAccessAction = "status" | "enable" | "disable" | "copy";
+
+type ExternalAiAccessReply =
+  | { ok: true; value: { enabled: boolean } }
+  | { ok: false; code: string; message: string };
+
 /** 「替我审批」shell 开关状态载荷（`shell:judge-get` / `shell:judge-state`；2026-10-31 加法 `paused`）。 */
 export interface ShellJudgeState {
   version: 1;
@@ -254,6 +260,11 @@ export interface DesktopBridge {
 
   // —— Phase 4A 引擎设置 / 文档只读（定义/实现属桌面窗口；这里只按名消费）——
   getRuntimeConfig?: (runtime: string) => Promise<unknown>;
+  externalAiAccess?: (input: {
+    action: ExternalAiAccessAction;
+    projectRoot: string;
+    runtime?: RuntimeId;
+  }) => Promise<ExternalAiAccessReply>;
   saveRuntimeConfig?: (input: unknown) => Promise<unknown>;
   /** 旧 Pi 面板兼容桥（只在 getRuntimeConfig 缺席时回退）。 */
   getPiConfig?: () => Promise<unknown>;

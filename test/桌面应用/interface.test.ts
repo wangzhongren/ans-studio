@@ -14,11 +14,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 import { DesktopDirectDelivery } from "../../app/desktop/direct-delivery.ts";
+import { createExternalAiAccess } from "../../app/desktop/external-ai-access.ts";
 import { createDirectFilePort, directFileDeliveryDigest } from "../../app/desktop/direct-delivery-files.ts";
 import {
   createDesktopInterface,
@@ -365,6 +369,153 @@ test("desktop direct delivery requires the native project and main frame and doe
     desktop.disposeProjectDocuments();
     first.cleanup();
     second.cleanup();
+  }
+});
+
+test("external AI MCP uses native project selection, exact IDs, and a revocable desktop-only grant", { timeout: 25_000 }, async () => {
+  const fixture = tempDir("ans-external-ai-");
+  const parent = fs.realpathSync(fixture.dir);
+  const projectRoot = fs.mkdirSync(path.join(parent, "one"), { recursive: true })!;
+  const otherRoot = fs.mkdirSync(path.join(parent, "two"), { recursive: true })!;
+  const replacementRoot = path.join(parent, "replaced");
+  const profileRoot = path.join(parent, "profile");
+  const stat = fs.statSync(projectRoot);
+  const identity = receiptDigest([projectRoot, stat.dev, stat.ino, stat.birthtimeMs]);
+  const ledger = createDirectDeliveryLedger(profileRoot);
+  const canceled: DirectDelivery = { id: "task-canceled", requestId: "request-canceled", projectRoot, identity, runtime: "claude",
+    inputs: [{ id: "request-canceled", text: "Canceled request" }], jobs: [], decisions: [] };
+  ledger.create(projectRoot, canceled.requestId, canceled);
+  ledger.finish<DirectDelivery>(projectRoot, canceled.requestId, value => ({ ...value, closed: "canceled" }));
+  const prior: DirectDelivery = { id: "task-historical", requestId: "request-historical", projectRoot, identity, runtime: "claude",
+    inputs: [{ id: "request-historical", text: "private request content" }], jobs: [], decisions: [],
+    integrated: { snapshot: { id: "candidate-historical", operationId: "integrate-1", files: [] }, itemIds: [] },
+    verification: { candidate: "candidate-historical", summary: "private reviewer notes", rows: [{ id: "criterion", status: "pass", detail: "private verifier detail" }] },
+  };
+  ledger.create(projectRoot, prior.requestId, prior);
+  ledger.finish<DirectDelivery>(projectRoot, prior.requestId, value => ({ ...value, closed: "delivered", receipt: {
+    digest: "delivery-receipt", summary: "Delivered to the project", files: ["app.js", "../internal", path.join(projectRoot, "internal.txt")],
+  } }));
+  let planning: AbortSignal | undefined;
+  const host = new DesktopDirectDelivery({ root: profileRoot, runRole: async ({ signal }) => {
+    assert.ok(signal);
+    planning = signal;
+    await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    return "{}";
+  } });
+  let picked: string | null = projectRoot;
+  const desktop = createDesktopInterface({ directDelivery: host, pickDirectory: async () => picked, emitEvent: () => {} });
+  let clipboard = "";
+  const access = createExternalAiAccess({ selection: desktop.externalAiSelection, dispatch: desktop.externalAiTask,
+    executable: createRequire(import.meta.url)("electron"), copyText: text => { clipboard = text; } });
+  const client = new Client({ name: "ans-test-client", version: "1" });
+  let currentSender = true;
+  const settings = (action: string, root = projectRoot, runtime?: string) =>
+    access.request({ action, projectRoot: root, ...(runtime ? { runtime } : {}) }, "pi", () => currentSender);
+  try {
+    assert.equal((await settings("enable")).ok, false);
+    await desktop.pickProject();
+    await desktop.listProject({ projectRoot });
+    assert.deepEqual(await settings("status"), { ok: true, value: { enabled: false } });
+    assert.equal((await settings("enable", otherRoot)).ok, false);
+    assert.equal((await settings("enable", projectRoot, "demo")).ok, false);
+    assert.equal((await access.request({ action: "enable", projectRoot, token: "unexpected" }, "pi", () => true)).ok, false);
+    const staleEnable = settings("enable");
+    currentSender = false;
+    assert.equal((await staleEnable).ok, false);
+    assert.equal((await settings("enable")).ok, false);
+    currentSender = true;
+    assert.deepEqual(await settings("enable", projectRoot, "claude"), { ok: true, value: { enabled: true } });
+    assert.deepEqual(await settings("copy"), { ok: true, value: { enabled: true } });
+    const configuration = JSON.parse(clipboard).mcpServers["ans-studio"];
+    assert.equal(configuration.env.ELECTRON_RUN_AS_NODE, "1");
+    assert.match(configuration.env.ANS_MCP_TOKEN, /^[\w-]{43}$/);
+    const post = (headers: Record<string, string>, method = "POST", pathname = "/v1/task", args: object = { id: prior.id, idType: "taskId" }) =>
+      new Promise<number | undefined>((resolve, reject) => {
+        const request = httpRequest({ hostname: "127.0.0.1", port: +configuration.env.ANS_MCP_PORT,
+          method, path: pathname, headers, agent: false }, response => {
+          response.resume();
+          response.on("end", () => resolve(response.statusCode));
+        });
+        request.on("error", reject);
+        request.end(JSON.stringify({ name: "ans_get_task_status", arguments: args }));
+      });
+    const auth = { Authorization: `Bearer ${configuration.env.ANS_MCP_TOKEN}` };
+    assert.equal(await post({}), 403);
+    assert.equal(await post({ ...auth, Host: `localhost:${configuration.env.ANS_MCP_PORT}` }), 403);
+    assert.equal(await post({ ...auth, Origin: "null" }), 403);
+    assert.equal(await post(auth, "GET"), 404);
+    assert.equal(await post(auth, "POST", "/v1/task?other=1"), 404);
+    assert.equal(await post(auth, "POST", "/v1/task", { id: projectRoot, idType: "taskId" }), 400);
+    assert.equal(await post(auth, "POST", "/v1/task", { id: prior.id, idType: "taskId", projectRoot }), 400);
+    assert.equal(await post(auth), 200);
+
+    await client.connect(new StdioClientTransport(configuration));
+    const listed = await client.listTools();
+    assert.deepEqual(listed.tools.map(tool => tool.name).sort(), ["ans_get_task_result", "ans_get_task_status", "ans_revise_task", "ans_submit_task"]);
+    for (const [task, status] of [[prior, "delivered"], [canceled, "canceled"]] as const) {
+      const terminal = await client.callTool({ name: "ans_get_task_status", arguments: { id: task.id, idType: "taskId" } });
+      assert.deepEqual(terminal.structuredContent, { ok: true, value: {
+        taskId: task.id, requestId: task.requestId, originalRequestId: task.requestId, status,
+        workOrder: { runtime: task.runtime, phase: status, jobs: { queued: 0, active: 0, done: 0, attention: 0 } },
+      } });
+    }
+    const historical = await client.callTool({ name: "ans_get_task_result", arguments: { id: prior.requestId, idType: "requestId" } });
+    assert.deepEqual(historical.structuredContent, { ok: true, value: {
+      taskId: prior.id, requestId: prior.requestId, originalRequestId: prior.requestId, status: "delivered",
+      candidate: { id: "candidate-historical" }, verification: { candidateId: "candidate-historical",
+        summary: "1 of 1 acceptance criteria passed.", rows: [{ id: "criterion", status: "pass" }] },
+      receipt: { digest: "delivery-receipt", summary: "Delivered to the project", files: ["app.js"] }, selfTests: [],
+    } });
+    const wrongType = await client.callTool({ name: "ans_get_task_status", arguments: { id: prior.id, idType: "requestId" } });
+    assert.equal(wrongType.isError, true);
+    assert.deepEqual(wrongType.structuredContent, { ok: false, code: "task-not-found", message: "No task matched this exact ID in the authorized project." });
+    const submission = { name: "ans_submit_task", arguments: { requestId: "request-active", requirement: "Build a sample." } };
+    const admitted = await client.callTool(submission);
+    assert.ok(admitted.structuredContent && typeof admitted.structuredContent === "object"
+      && "ok" in admitted.structuredContent && admitted.structuredContent.ok);
+    const duplicate = await client.callTool(submission);
+    assert.deepEqual(duplicate.structuredContent, admitted.structuredContent);
+    const busy = await client.callTool({ ...submission, arguments: { ...submission.arguments, requestId: "request-other" } });
+    assert.deepEqual(busy.structuredContent, { ok: false, code: "project-busy", message: "This project already has an active task. Check its status in ANS Studio." });
+    for (let tries = 0; planning === undefined && tries < 25; tries++) await tick();
+    assert.ok(planning);
+    assert.deepEqual(await settings("disable"), { ok: true, value: { enabled: false } });
+    assert.equal(planning.aborted, false, "revoking access keeps accepted desktop work running");
+    const rejected = await client.callTool(submission);
+    assert.equal(rejected.isError, true);
+    assert.equal((await settings("copy")).ok, false);
+
+    await settings("enable", projectRoot, "claude");
+    await settings("copy");
+    const next = JSON.parse(clipboard).mcpServers["ans-studio"];
+    assert.notEqual(next.env.ANS_MCP_TOKEN, configuration.env.ANS_MCP_TOKEN);
+    const selectionId = desktop.externalAiSelection(projectRoot)?.selectionId;
+    picked = null;
+    assert.equal(await desktop.pickProject(), null);
+    access.syncSelection();
+    assert.deepEqual(await settings("status"), { ok: true, value: { enabled: true } });
+    picked = otherRoot;
+    await desktop.pickProject();
+    access.syncSelection();
+    await desktop.listProject({ projectRoot: otherRoot });
+    picked = projectRoot;
+    await desktop.pickProject();
+    await desktop.listProject({ projectRoot });
+    assert.notEqual(desktop.externalAiSelection(projectRoot)?.selectionId, selectionId);
+    assert.deepEqual(await settings("status"), { ok: true, value: { enabled: false } });
+    assert.deepEqual(await settings("enable"), { ok: true, value: { enabled: true } });
+    fs.renameSync(projectRoot, replacementRoot);
+    fs.mkdirSync(projectRoot);
+    assert.equal((await settings("status")).ok, false);
+    access.close();
+    assert.equal((await settings("enable")).ok, false);
+  } finally {
+    access.close();
+    await client.close();
+    desktop.disposeProjectDocuments();
+    await host.close();
+    ledger.close();
+    fixture.cleanup();
   }
 });
 

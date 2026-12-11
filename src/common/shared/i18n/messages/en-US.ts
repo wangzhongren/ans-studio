@@ -26,6 +26,18 @@ export const enUS = {
   "ui.settings.language.saveFailed":
     "Could not save the language preference. Please try again.",
 
+  "ui.settings.externalAi.title": "External AI access",
+  "ui.settings.externalAi.description":
+    "Allow a local MCP client to submit, revise, and query work orders for the current project. Approvals stay in ANS Studio. Switching projects or closing this window revokes access. Keep the copied configuration secure.",
+  "ui.settings.externalAi.noProject": "Open a project using the folder picker first.",
+  "ui.settings.externalAi.enable": "Grant access to current project",
+  "ui.settings.externalAi.copy": "Copy MCP configuration",
+  "ui.settings.externalAi.revoke": "Revoke access",
+  "ui.settings.externalAi.enabled": "Access granted for the current project",
+  "ui.settings.externalAi.disabled": "Access disabled for the current project",
+  "ui.settings.externalAi.copied": "MCP configuration copied. You can paste it into your MCP client.",
+  "ui.settings.externalAi.failed": "Could not complete the external AI access action. Please try again.",
+
   // ---- Main process: window and dialog titles ----
   "main.window.title": "ANS Desktop (Governed Sessions)",
   "main.dialog.importProject.title": "Import Project (Select Project Root Folder)",

@@ -3,7 +3,7 @@ import { DIRECT_EXECUTION_JOB_KINDS, type DirectApproval, type DirectDelivery, t
   type DirectInput, type DirectJob, type DirectRoleRoster, type DirectVerification } from '../../model/direct-delivery.ts';
 import type { DurableExecutionContractWorkItem } from '../../model/durable-workflow.ts';
 import type { RuntimeKind } from '../../common/shared/runtime-shared.ts';
-import { createDirectDeliveryLedger, type DirectDeliveryLedger } from '../../provider/direct-delivery/public.ts';
+import { createDirectDeliveryLedger, DirectDeliveryLedgerError, type DirectDeliveryLedger } from '../../provider/direct-delivery/public.ts';
 import { alignTaskRoles, applyRosterChanges, approvedRosterFrom, reusesApprovedRoles, rosterChangeDetails } from './role-roster.ts';
 import { deliveryVerificationDigest, enqueue, receiptDigest } from './job-state.ts';
 import { admitChangeInput, changeView, decideChange, directChangeFenced } from './midrun-change.ts';
@@ -356,6 +356,51 @@ export function reviseApprovedContract(value: DirectDelivery, detail: string): v
   enqueue(value, 'planning', '规划', '修订执行契约', { instructions: detail + (prior ? '\n原契约供参考：' + JSON.stringify(prior) : '') });
 }
 
+type ExternalInput = Pick<DirectInput, 'id' | 'text'>;
+type ExternalRequest = { id: string; mode: 'submit' | 'revise'; textDigest: string };
+type LedgerDelivery = DirectDelivery & { externalRequests?: ExternalRequest[] };
+type ExternalDeliveryCode = 'active-task' | 'request-conflict' | 'task-not-found' | 'task-closed' | 'revision-unavailable';
+type ExternalDeliveryResult = { ok: true; value: DirectDelivery } | { ok: false; code: ExternalDeliveryCode };
+type RequestMatch = { value: LedgerDelivery; external?: ExternalRequest };
+
+class ExternalAdmissionHalted extends Error {
+  readonly result: ExternalDeliveryResult;
+
+  constructor(result: ExternalDeliveryResult) {
+    super();
+    this.result = result;
+  }
+}
+
+class SupplementLimit extends Error {}
+
+function externalRequest(value: LedgerDelivery, id: string): ExternalRequest | undefined {
+  return value.externalRequests?.find(request => request.id === id);
+}
+
+function rejectExternalRequest(value: LedgerDelivery, id: string): void {
+  if (externalRequest(value, id)) throw new Error('请求标识已用于外部工单。');
+}
+
+function addDeliveryInput(value: DirectDelivery, input: DirectInput): void {
+  const combined = [...value.inputs, ...(value.changeInputs ?? []), input].flatMap(row => row.images ?? []);
+  if (combined.length > 8 || combined.reduce((sum, image) => sum + image.data.length, 0) > 32 * 1024 * 1024)
+    throw new SupplementLimit('该交付的附图已超过总量上限。');
+  if (value.contract) {
+    admitChangeInput(value, input);
+    return;
+  }
+  if (value.inputs.length >= 16) throw new SupplementLimit('该交付的补充输入已达上限。');
+  value.inputs.push(input);
+  delete value.draft;
+  delete value.approval;
+  for (const job of value.jobs.filter(row => row.kind === 'planning' && row.status !== 'done')) {
+    job.status = 'done';
+    job.detail = '客户补充了需求，原草案已失效。';
+  }
+  enqueue(value, 'planning', '规划', '更新执行契约');
+}
+
 export class DirectDeliveryService {
   readonly #ledger: DirectDeliveryLedger;
 
@@ -394,9 +439,111 @@ export class DirectDeliveryService {
     return this.#ledger.active<DirectDelivery>().map(row => row.value);
   }
 
+  #newDelivery(projectRoot: string, identity: string, runtime: RuntimeKind, input: DirectInput): LedgerDelivery {
+    const approvedRoleRoster = this.approvedRoles(projectRoot, identity);
+    const value: LedgerDelivery = { id: 'direct-' + randomUUID(), requestId: input.id, projectRoot, identity,
+      runtime, selfTestProfile: 'worker-test/v1', inputs: [input], jobs: [], activity: [], decisions: [],
+      ...(approvedRoleRoster ? { approvedRoleRoster } : {}) };
+    enqueue(value, 'planning', '规划', '起草执行契约');
+    return value;
+  }
+
+  #findTask(projectRoot: string, identity: string, taskId: string): DirectDelivery | undefined {
+    return this.#ledger.latestValue<DirectDelivery, DirectDelivery>(projectRoot,
+      value => value.identity === identity && value.id === taskId ? value : undefined);
+  }
+
+  // Legacy desktop supplements did not reserve IDs after a task closed.
+  #findRequest(projectRoot: string, id: string, identity?: string): RequestMatch | 'ambiguous' | undefined {
+    let match: RequestMatch | undefined;
+    const duplicate = this.#ledger.latestValue<LedgerDelivery, true>(projectRoot, value => {
+      if (identity !== undefined && value.identity !== identity) return;
+      const external = externalRequest(value, id);
+      if (!external && value.requestId !== id && !value.inputs.some(input => input.id === id)
+        && !value.changeInputs?.some(input => input.id === id)) return;
+      if (match) return true;
+      match = { value, ...(external ? { external } : {}) };
+    });
+    return duplicate ? 'ambiguous' : match;
+  }
+
+  #rejectExternalRequest(projectRoot: string, id: string): void {
+    this.#ledger.latestValue<LedgerDelivery, never>(projectRoot, value => {
+      rejectExternalRequest(value, id);
+      return undefined;
+    });
+  }
+
+  #externalReplay(projectRoot: string, identity: string, request: ExternalRequest, taskId?: string): ExternalDeliveryResult | undefined {
+    const match = this.#findRequest(projectRoot, request.id);
+    if (!match) return;
+    if (match !== 'ambiguous' && match.value.identity === identity
+      && match.external?.mode === request.mode && match.external.textDigest === request.textDigest
+      && (request.mode === 'submit' || match.value.id === taskId))
+      return { ok: true, value: match.value };
+    return { ok: false, code: 'request-conflict' };
+  }
+
+  findExternal(projectRoot: string, identity: string, id: string, idType: 'taskId' | 'requestId'): ExternalDeliveryResult {
+    if (idType === 'taskId') {
+      const value = this.#findTask(projectRoot, identity, id);
+      return value ? { ok: true, value } : { ok: false, code: 'task-not-found' };
+    }
+    const match = this.#findRequest(projectRoot, id, identity);
+    if (match === 'ambiguous') return { ok: false, code: 'request-conflict' };
+    return match ? { ok: true, value: match.value } : { ok: false, code: 'task-not-found' };
+  }
+
+  startExternal(projectRoot: string, identity: string, runtime: RuntimeKind, input: ExternalInput): ExternalDeliveryResult {
+    const { id, text } = input;
+    const value = this.#newDelivery(projectRoot, identity, runtime, { id, text });
+    const request: ExternalRequest = { id, mode: 'submit', textDigest: receiptDigest(text) };
+    value.externalRequests = [request];
+    try {
+      const stored = this.#ledger.create(projectRoot, id, value, () => {
+        const replay = this.#externalReplay(projectRoot, identity, request);
+        if (replay?.ok === false) throw new ExternalAdmissionHalted(replay);
+      }).value;
+      return { ok: true, value: stored };
+    } catch (error) {
+      if (error instanceof ExternalAdmissionHalted) return error.result;
+      if (error instanceof DirectDeliveryLedgerError && error.code === 'active-delivery') return { ok: false, code: 'active-task' };
+      throw error;
+    }
+  }
+
+  reviseExternal(projectRoot: string, identity: string, taskId: string, input: ExternalInput): ExternalDeliveryResult {
+    const task = this.#findTask(projectRoot, identity, taskId);
+    if (!task) return { ok: false, code: 'task-not-found' };
+    const { id, text } = input;
+    const request: ExternalRequest = { id, mode: 'revise', textDigest: receiptDigest(text) };
+    const replay = () => this.#externalReplay(projectRoot, identity, request, taskId);
+    const previous = replay();
+    if (previous) return previous;
+    if (task.closed) return { ok: false, code: 'task-closed' };
+    try {
+      const value = this.modify(task, (current: LedgerDelivery) => {
+        const concurrent = replay();
+        if (concurrent) throw new ExternalAdmissionHalted(concurrent);
+        if (current.contract && current.jobs.some(job => job.kind === 'delivery' && job.attempt > 0))
+          throw new ExternalAdmissionHalted({ ok: false, code: 'revision-unavailable' });
+        addDeliveryInput(current, { id, text });
+        (current.externalRequests ??= []).push(request);
+      });
+      return { ok: true, value };
+    } catch (error) {
+      if (error instanceof ExternalAdmissionHalted) return error.result;
+      if (error instanceof SupplementLimit) return { ok: false, code: 'revision-unavailable' };
+      if (error instanceof DirectDeliveryLedgerError && (error.code === 'stale-delivery' || error.code === 'delivery-not-found'))
+        return replay() ?? { ok: false, code: 'task-closed' };
+      throw error;
+    }
+  }
+
   start(projectRoot: string, identity: string, runtime: RuntimeKind, input: DirectInput): DirectDelivery {
     const previous = this.#ledger.request<DirectDelivery>(projectRoot, input.id);
     if (previous?.identity === identity) {
+      rejectExternalRequest(previous, input.id);
       if (receiptDigest(previous.inputs[0]) !== receiptDigest(input) || previous.runtime !== runtime)
         throw new Error('请求标识已用于不同的输入。');
       return previous;
@@ -407,6 +554,7 @@ export class DirectDeliveryService {
       ?? this.#ledger.latestValue<DirectDelivery, DirectDelivery>(projectRoot,
         value => value.changeInputs?.some(row => row.id === input.id) ? value : undefined);
     if (existingChange) {
+      rejectExternalRequest(existingChange, input.id);
       const original = existingChange.changeInputs!.find(row => row.id === input.id);
       if (existingChange.identity !== identity || existingChange.runtime !== runtime || receiptDigest(original) !== receiptDigest(input))
         throw new Error('请求标识已用于不同的项目或输入。');
@@ -416,40 +564,23 @@ export class DirectDeliveryService {
       if (current.identity !== identity) throw new Error('原项目路径已指向另一个目录。');
       const previousInput = current.inputs.find(row => row.id === input.id);
       if (previousInput) {
+        rejectExternalRequest(current, input.id);
         if (receiptDigest(previousInput) !== receiptDigest(input)) throw new Error('请求标识已用于不同的输入。');
         return current;
       }
       if (current.runtime !== runtime) throw new Error('请切回本交付使用的运行时再补充。');
       return this.modify(current, value => {
+        this.#rejectExternalRequest(projectRoot, input.id);
         const duplicate = [...value.inputs, ...(value.changeInputs ?? [])].find(row => row.id === input.id);
         if (duplicate) {
           if (receiptDigest(duplicate) !== receiptDigest(input)) throw new Error('请求标识已用于不同的输入。');
           return;
         }
-        const combined = [...value.inputs, ...(value.changeInputs ?? []), input].flatMap(input => input.images ?? []);
-        if (combined.length > 8 || combined.reduce((sum, image) => sum + image.data.length, 0) > 32 * 1024 * 1024)
-          throw new Error('该交付的附图已超过总量上限。');
-        if (value.contract) {
-          admitChangeInput(value, input);
-          return;
-        }
-        if (value.inputs.length >= 16) throw new Error('该交付的补充输入已达上限。');
-        value.inputs.push(input);
-        delete value.draft;
-        delete value.approval;
-        for (const job of value.jobs.filter(row => row.kind === 'planning' && row.status !== 'done')) {
-          job.status = 'done';
-          job.detail = '客户补充了需求，原草案已失效。';
-        }
-        enqueue(value, 'planning', '规划', '更新执行契约');
+        addDeliveryInput(value, input);
       });
     }
-    const approvedRoleRoster = this.approvedRoles(projectRoot, identity);
-    const value: DirectDelivery = { id: 'direct-' + randomUUID(), requestId: input.id, projectRoot, identity,
-      runtime, selfTestProfile: 'worker-test/v1', inputs: [input], jobs: [], activity: [], decisions: [],
-      ...(approvedRoleRoster ? { approvedRoleRoster } : {}) };
-    enqueue(value, 'planning', '规划', '起草执行契约');
-    const stored = this.#ledger.create(projectRoot, input.id, value).value;
+    const value = this.#newDelivery(projectRoot, identity, runtime, input);
+    const stored = this.#ledger.create(projectRoot, input.id, value, () => this.#rejectExternalRequest(projectRoot, input.id)).value;
     if (stored.identity !== identity || stored.runtime !== runtime || receiptDigest(stored.inputs[0]) !== receiptDigest(input))
       throw new Error('请求标识已用于不同的项目或输入。');
     return stored;

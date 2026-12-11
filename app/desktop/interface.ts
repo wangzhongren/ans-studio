@@ -476,7 +476,8 @@ import type { DurableRequestWorkflowStartFn, DurableResult, DurableWorkflowRecov
 import { WorkflowChiefStart, type DesktopWorkflowStartProposal } from "./workflow-chief-start.ts";
 import { A11_STOP_COMMAND, BLOCKED_SCOPE_REPLY_COMMAND, EVIDENCE_FORMAL_RECOVERY_COMMAND, EVIDENCE_REVERIFICATION_COMMAND, openWorkflowBlockedScopeReply, openWorkflowStopConfirmation, requestDesktopEvidenceFormalRecovery, reverifyDesktopEvidenceCollection, submitDesktopA11BlockedReply } from "./durable-blocked-routing.ts";
 import { MERGE_MAIN_OPTION_IDS } from "./customer-input.ts";
-import type { DesktopDirectDelivery, DirectDeliveryHistoryResult, DirectDeliveryProjectPorts } from "./direct-delivery.ts";
+import { directDeliveryWorkspace, type DesktopDirectDelivery, type DirectDeliveryHistoryResult, type DirectDeliveryProjectPorts } from "./direct-delivery.ts";
+import { externalAiFailure, type ExternalAiRuntime, type ExternalAiSelection, type ExternalAiTaskCall } from "./external-ai-access.ts";
 import { parseDelegatedDecision } from "./direct-delivery-change.ts";
 import { runDirectRole } from "./direct-delivery-roles.ts";
 import type { DirectDeliveryResult } from "../../src/model/direct-delivery.ts";
@@ -786,6 +787,8 @@ export interface DesktopInterface {
   directDeliveryHistory(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryHistoryResult>;
   directDeliveryRetry(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryResult>;
   directDeliveryDecide(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryResult>;
+  externalAiSelection(projectRoot: string): ExternalAiSelection | undefined;
+  externalAiTask(call: ExternalAiTaskCall, selection: ExternalAiSelection, runtime: ExternalAiRuntime): DurableResult<unknown>;
   listDurableWorkflows(input: unknown): Promise<DurableResult<{ definitions: DesktopDurableDefinition[]; controlPlane: DesktopDurableView["controlPlane"] }>>;
   validateDurableWorkflow(input: unknown): Promise<DurableResult<DesktopDurableDefinition>>;
   copyDurableWorkflowPreset(input: unknown): Promise<DurableResult<DesktopDurableDefinition>>;
@@ -1112,7 +1115,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
   let importedProjectRoot: string | undefined;
   let importSequence = 0;
   let nativeSelectionSequence = 0;
-  let nativeSelection: { selectionId: string; root: string; selectedAt: string } | undefined;
+  let nativeSelection: { selectionId: string; root: string; selectedAt: string; deliveryIdentity?: string } | undefined;
   let registeredProjectLifecycle: { selectionId: string; selectedRoot: string; projectRoot: string; source: "native-directory-selection";
     selectedAt: string; listingGeneration: number } | undefined;
   let directProject: ProjectConfig | undefined;
@@ -2514,6 +2517,17 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
       directProject?.projectRoot === projectRoot ? { registered, project: directProject } : undefined;
   };
 
+  function externalAiSelection(projectRoot: string): ExternalAiSelection | undefined {
+    const selection = directSelection(projectRoot);
+    const picked = nativeSelection;
+    if (!selection || !picked?.deliveryIdentity || picked.selectionId !== selection.registered.selectionId) return;
+    try {
+      if (directDeliveryWorkspace(projectRoot).identity === picked.deliveryIdentity) {
+        return { projectRoot, selectionId: picked.selectionId, identity: picked.deliveryIdentity };
+      }
+    } catch { /* A removed or redirected directory invalidates the selection. */ }
+  }
+
   function directPorts(projectRoot: unknown, isFrameCurrent = () => true): DirectDeliveryProjectPorts | undefined {
     const selection = directSelection(projectRoot);
     if (!selection) return;
@@ -2616,6 +2630,14 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
   }
 
   return {
+    externalAiSelection,
+    externalAiTask(call, selection, runtime) {
+      const delivery = deps.directDelivery;
+      const ports = directPorts(selection.projectRoot);
+      if (!delivery || !ports) return externalAiFailure('project-unselected', 'The authorized project is no longer open.');
+      // Keep the existing desktop lifecycle on accepted work, independent of the MCP grant.
+      return delivery.externalAiTask(call, selection, runtime, ports);
+    },
     directDeliveryStart: (input, isCurrent) => directCall(input, isCurrent, async (delivery, request, ports) => {
       const { requestId, requirement, runtime, images } = request;
       if (!durableIdentifier(requestId) || typeof requirement !== "string" || !requirement.trim() || requirement.length > 32_000
@@ -2668,11 +2690,13 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
         const sequence = ++nativeSelectionSequence;
         const root = await deps.pickDirectory();
         if (!root || sequence !== nativeSelectionSequence) return null;
+        let deliveryIdentity: string | undefined;
+        try { deliveryIdentity = directDeliveryWorkspace(root).identity; } catch { /* Access stays unavailable. */ }
         await documentReader.grantNativeSelection(root);
         if (sequence !== nativeSelectionSequence) return null;
         registeredProjectLifecycle = undefined;
         directProject = undefined;
-        nativeSelection = { selectionId: randomUUID(), root, selectedAt: new Date().toISOString() };
+        nativeSelection = { selectionId: randomUUID(), root, selectedAt: new Date().toISOString(), deliveryIdentity };
         return root;
       }
       let selection = 0;

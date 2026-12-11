@@ -159,6 +159,34 @@ test('midrun questions hold old publication, preserve signed scope and deduplica
   assert.equal(fx.service.active().length, 0);
 });
 
+test('external revisions use midrun change review and reject new text during publication', t => {
+  const fx = fixture(t);
+  const awaiting = fx.service.modify(fx.approved, value => {
+    value.approval = { id: 'delivery-card', kind: 'delivery', summary: 'Release', options: [{ id: 'approve', label: 'Approve' }] };
+    enqueue(value, 'delivery', '执行', 'Write back');
+  });
+  const input = { id: 'external-midrun', text: 'Change a file' };
+  const send = (text: typeof input) => fx.service.reviseExternal(fx.project, 'project-one', awaiting.id, text);
+  const revised = send(input);
+  assert.ok(revised.ok);
+  assert.equal(revised.value.change?.status, 'reviewing');
+  assert.equal(revised.value.change?.suspendedApproval?.id, 'delivery-card');
+  assert.deepEqual(revised.value.changeInputs, [input]);
+  assert.deepEqual(revised.value.inputs, awaiting.inputs);
+  assert.deepEqual(send(input), revised);
+
+  const answered = fx.answer(revised.value, { kind: 'answer', text: 'The change needs more detail.' });
+  const publishing = fx.service.modify(answered, value => {
+    const job = value.jobs.find(row => row.kind === 'delivery')!;
+    job.status = 'active';
+    job.attempt = 1;
+  });
+  assert.deepEqual(send({ id: 'another-external', text: 'More changes' }), { ok: false, code: 'revision-unavailable' });
+  assert.deepEqual(send(input), { ok: true, value: publishing });
+  assert.deepEqual(fx.service.current(fx.project), publishing);
+  assert.deepEqual(fx.service.findExternal(fx.project, 'project-one', 'another-external', 'requestId'), { ok: false, code: 'task-not-found' });
+});
+
 test('clarification releases the hold and a targeted objective revision requires approval', t => {
   const fx = fixture(t);
   const pending = fx.send('ambiguous', 'Change the display');

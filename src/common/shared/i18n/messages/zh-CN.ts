@@ -29,6 +29,18 @@ export const zhCN = {
   "ui.settings.language.enUS": "English",
   "ui.settings.language.saveFailed": "语言偏好保存失败，请稍后重试。",
 
+  "ui.settings.externalAi.title": "外部 AI 接入",
+  "ui.settings.externalAi.description":
+    "授权本机 MCP 客户端为当前项目提交、修订和查询工单。审批仍在 ANS Studio 中处理。切换项目或关闭窗口时会撤销授权。请妥善保管复制的配置。",
+  "ui.settings.externalAi.noProject": "请先通过目录选择器打开项目。",
+  "ui.settings.externalAi.enable": "授权当前项目",
+  "ui.settings.externalAi.copy": "复制 MCP 配置",
+  "ui.settings.externalAi.revoke": "撤销授权",
+  "ui.settings.externalAi.enabled": "当前项目已授权",
+  "ui.settings.externalAi.disabled": "当前项目尚未授权",
+  "ui.settings.externalAi.copied": "已复制 MCP 配置，可粘贴到 MCP 客户端。",
+  "ui.settings.externalAi.failed": "外部 AI 接入操作失败，请重试。",
+
   // ---- 主进程：窗口与对话框标题（沿用现有原文）----
   "main.window.title": "ANS 桌面应用（受治理会话）",
   "main.dialog.importProject.title": "导入项目（选择项目根文件夹）",

@@ -209,6 +209,12 @@
   line-height: 1.5;
   color: var(--text-3);
 }
+.pi-external-ai {
+  padding-bottom: 8px;
+}
+.pi-external-ai-actions {
+  flex-wrap: wrap;
+}
 .pi-scroll {
   flex: 1 1 auto;
   min-height: 0;
