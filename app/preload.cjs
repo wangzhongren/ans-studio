@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld("desktop", {
   reloadInterface: () => ipcRenderer.invoke("app:reload-interface"),
   /** 调系统文件夹选择器导入项目，返回项目根路径或 null。 */
   pickProject: () => ipcRenderer.invoke("app:pick-project"),
+  pickProjectInNewWindow: (runtime, ...extra) => extra.length === 0
+    ? ipcRenderer.invoke("app:pick-project-in-new-window", runtime) : Promise.resolve(false),
 
   // —— i18n B0（2026-10-23）：应用级语言偏好（只读白名单；不暴露 Node/宽泛 ipcRenderer）——
   /**
@@ -47,11 +49,19 @@ contextBridge.exposeInMainWorld("desktop", {
   },
 
   /** 枚举项目下的角色（含角色卡正文、边界条目、文档与变更记录索引）。 */
-  listProject: (projectRoot) => ipcRenderer.invoke("app:list-project", { projectRoot }),
+  listProject: (projectRoot, options) => ipcRenderer.invoke("app:list-project", { projectRoot,
+    ...(options?.refresh === true ? { refresh: true } : {}),
+  }),
+  onExternalAiProjectChanged: (callback) => {
+    const listener = (_event, snapshot) => callback(snapshot);
+    ipcRenderer.on("app:project-changed", listener);
+    return () => ipcRenderer.removeListener("app:project-changed", listener);
+  },
 
   /** B/2: only opaque current-project refs; no renderer filesystem paths. */
   readProjectDocument: (input) => ipcRenderer.invoke("project:document-read", input),
   externalAiAccess: input => ipcRenderer.invoke("ans:externalAiAccess", input),
+  externalAiLaunchAccess: input => ipcRenderer.invoke("ans:externalAiLaunchAccess", input),
   directDeliveryStart: input => ipcRenderer.invoke("ans:directDeliveryStart", input),
   directDeliveryRead: input => ipcRenderer.invoke("ans:directDeliveryRead", input),
   directDeliveryHistory: input => ipcRenderer.invoke("ans:directDeliveryHistory", input),

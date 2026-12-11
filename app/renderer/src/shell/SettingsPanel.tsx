@@ -17,7 +17,8 @@ import { Slider } from "@/components/ui/slider";
 import { useSettingsStore } from "@/stores/settings-store";
 import { useUiStore, type RuntimeId } from "@/stores/ui-store";
 import { useChatStore } from "@/chat/chat-store";
-import { getDesktopBridge, type ExternalAiAccessAction } from "@/lib/platform";
+import { getDesktopBridge, type ExternalAiAccessAction, type ExternalAiAccessState } from "@/lib/platform";
+import { ExternalAiLaunchSection } from "./ExternalAiLaunchSection";
 import { languageOptions, useLocaleState, useT } from "@/i18n";
 import { translate } from "@/i18n";
 import type { Locale } from "@/i18n";
@@ -354,8 +355,8 @@ function ExternalAiAccessSection({
   projectViewRevision: number;
 }) {
   const t = useT();
-  const [enabled, setEnabled] = useState<boolean | null>(null);
-  const [pending, setPending] = useState(Boolean(projectRoot));
+  const [access, setAccess] = useState<ExternalAiAccessState | null>(null);
+  const [pending, setPending] = useState(false);
   const [feedback, setFeedback] = useState<"copied" | "failed" | "noProject" | null>(null);
   const activeRequest = useRef<symbol | null>(null);
   const bridgeAvailable = typeof getDesktopBridge()?.externalAiAccess === "function";
@@ -365,7 +366,8 @@ function ExternalAiAccessSection({
       const current = useChatStore.getState();
       return current.projectRoot === projectRoot && current.projectViewRevision === projectViewRevision;
     };
-    if (!projectRoot || !inCurrentProject() || activeRequest.current !== null) return;
+    if (!inCurrentProject() || activeRequest.current !== null) return;
+    if (!projectRoot && (action === "enable" || action === "disable")) return;
 
     const requestId = Symbol();
     activeRequest.current = requestId;
@@ -374,19 +376,23 @@ function ExternalAiAccessSection({
     setFeedback(null);
     try {
       const bridge = getDesktopBridge();
-      const input = action === "enable"
-        ? { action, projectRoot, runtime: useUiStore.getState().runtime }
-        : { action, projectRoot };
+      const input = {
+        action,
+        ...(projectRoot ? { projectRoot } : {}),
+        ...(action === "enable" ? { runtime: useUiStore.getState().runtime } : {}),
+      };
       const reply = await bridge?.externalAiAccess?.(input);
       if (!isCurrent()) return;
       if (reply?.ok) {
-        setEnabled(reply.value.enabled);
+        setAccess(reply.value);
         if (action === "copy") setFeedback("copied");
       } else if (reply?.code === "project-unselected") {
-        setEnabled(null);
+        setAccess(null);
         setFeedback("noProject");
       } else {
-        if (reply?.code === "access-disabled") setEnabled(false);
+        if (reply?.code === "access-disabled") {
+          setAccess((current) => current && { ...current, enabled: false, serverEnabled: false });
+        }
         setFeedback("failed");
       }
     } catch {
@@ -400,12 +406,15 @@ function ExternalAiAccessSection({
   }, [projectRoot, projectViewRevision]);
 
   useLayoutEffect(() => {
-    void request("status");
+    if (bridgeAvailable) void request("status");
     return () => { activeRequest.current = null; };
-  }, [request]);
+  }, [bridgeAvailable, request]);
 
+  const projectAvailable = access?.projectAvailable ?? Boolean(projectRoot);
+  const enabled = access?.enabled;
+  const serverEnabled = access?.serverEnabled ?? enabled;
   let status = "";
-  if (!projectRoot || feedback === "noProject") status = t("ui.settings.externalAi.noProject");
+  if (!projectAvailable || feedback === "noProject") status = t("ui.settings.externalAi.noProject");
   else if (pending) status = t("ui.settings.statusChecking");
   else if (enabled === true) status = t("ui.settings.externalAi.enabled");
   else if (enabled === false) status = t("ui.settings.externalAi.disabled");
@@ -426,17 +435,17 @@ function ExternalAiAccessSection({
         </div>
         <div className="pi-input-wrap pi-external-ai-actions">
           <Button id="external-ai-enable" size="sm" type="button"
-            disabled={!bridgeAvailable || pending || enabled !== false}
+            disabled={!bridgeAvailable || pending || !projectAvailable || enabled !== false}
             onClick={() => void request("enable")}>
             {t("ui.settings.externalAi.enable")}
           </Button>
           <Button id="external-ai-copy" variant="outline" size="sm" type="button"
-            disabled={!bridgeAvailable || pending || enabled !== true}
+            disabled={!bridgeAvailable || pending || serverEnabled !== true}
             onClick={() => void request("copy")}>
             {t("ui.settings.externalAi.copy")}
           </Button>
           <Button id="external-ai-revoke" variant="destructive" size="sm" type="button"
-            disabled={!bridgeAvailable || pending || enabled !== true}
+            disabled={!bridgeAvailable || pending || !projectAvailable || enabled !== true}
             onClick={() => void request("disable")}>
             {t("ui.settings.externalAi.revoke")}
           </Button>
@@ -445,7 +454,7 @@ function ExternalAiAccessSection({
           <div className="pi-alert is-err" role="alert">
             <CircleAlert size={14} strokeWidth={1.5} aria-hidden="true" />
             <span>{t("ui.settings.externalAi.failed")}</span>
-            {bridgeAvailable && enabled === null ? (
+            {bridgeAvailable && access === null ? (
               <Button variant="ghost" size="sm" type="button" onClick={() => void request("status")}>
                 {t("shared.common.retryRead")}
               </Button>
@@ -581,6 +590,14 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
           key={`${projectViewRevision}:${projectRoot ?? ""}`}
           projectRoot={projectRoot}
           projectViewRevision={projectViewRevision}
+        />
+      ) : null}
+      {!hidden && drawerOpen && typeof getDesktopBridge()?.externalAiLaunchAccess === "function" ? (
+        <ExternalAiLaunchSection
+          key={`${projectViewRevision}:${projectRoot ?? ""}:${currentRuntime}`}
+          projectRoot={projectRoot}
+          projectViewRevision={projectViewRevision}
+          runtime={currentRuntime}
         />
       ) : null}
       <div

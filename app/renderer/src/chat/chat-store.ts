@@ -331,6 +331,7 @@ function rowText(row: ChatRow): string {  const data = asDict(row.data);
 interface ChatStore {
   projectRoot: string | null;
   projectViewRevision: number;
+  projectViewGeneration: number | null;
   primaryRoleId: string | null;
   hasRoles: boolean;
   roles: RoleView[];
@@ -364,6 +365,7 @@ interface ChatStore {
   clearNetworkRecovered: (recoveredAt: number) => void;
   setHint: (hint: string, source?: HintSource | null) => void;
   loadProject: (projectRoot: string, fresh?: boolean) => Promise<Listing | null>;
+  applyProjectSnapshot: (raw: unknown, request?: { projectRoot: string; fresh: boolean }) => Listing | null;
   applyListing: (listing: Listing, fresh: boolean) => void;
   refreshProject: () => Promise<void>;
   refreshLiveRoles: () => Promise<void>;
@@ -708,6 +710,7 @@ function updateOperatorRows(
 export const useChatStore = create<ChatStore>((set, get) => ({
   projectRoot: null,
   projectViewRevision: 0,
+  projectViewGeneration: null,
   primaryRoleId: null,
   hasRoles: false,
   roles: [],
@@ -801,11 +804,16 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   loadProject: async (projectRoot, explicitFresh) => {
     const bridge = getDesktopBridge();
     if (!bridge?.listProject || !projectRoot) return null;
+    const { projectViewRevision, projectViewGeneration } = get();
+    const fresh = explicitFresh !== false;
     let raw: unknown;
     try {
-      raw = await bridge.listProject(projectRoot);
+      raw = fresh ? await bridge.listProject(projectRoot) : await bridge.listProject(projectRoot, { refresh: true });
     } catch (error) {
       const current = get();
+      if (current.projectViewRevision !== projectViewRevision || current.projectViewGeneration !== projectViewGeneration) {
+        return null;
+      }
       const selected = useUiStore.getState().selectedRoleId;
       const paneMeta = { ...current.paneMeta };
       if (selected) {
@@ -819,11 +827,25 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       set({ paneMeta });
       return null;
     }
+    return get().applyProjectSnapshot(raw, { projectRoot, fresh });
+  },
+
+  applyProjectSnapshot: (raw, request) => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
     const record = asDict(raw);
-    if (!raw || typeof raw !== "object") return null;
+    const projectRoot = asString(record.projectRoot) || request?.projectRoot;
+    const viewGeneration = typeof record.viewGeneration === "number" && Number.isSafeInteger(record.viewGeneration)
+      ? record.viewGeneration
+      : undefined;
+    const current = get();
+    if (!projectRoot || (!request && (viewGeneration === undefined || !Array.isArray(record.roles)))) return null;
+    if (current.projectViewGeneration !== null &&
+        (viewGeneration === undefined || viewGeneration <= current.projectViewGeneration)) return null;
+    if (request?.fresh === false && projectRoot !== current.projectRoot) return null;
     const roles = asArray<RoleView>(record.roles);
     const listing: Listing = {
-      projectRoot: asString(record.projectRoot) || projectRoot,
+      projectRoot,
+      viewGeneration,
       primaryRoleId:
         typeof record.primaryRoleId === "string" ? record.primaryRoleId : roles[0]?.roleId || null,
       hasRoles:
@@ -853,7 +875,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     };
     // 旧 loadProject 语义：显式导入/切换项目一律 fresh（停止旧会话、清空旧状态），
     // 即使路径与当前项目相同；只有 refreshProject 显式传 false 才保留当前会话/选择。
-    const fresh = explicitFresh !== false;
+    const fresh = request?.fresh !== false;
     get().applyListing(listing, fresh);
     // pending histories（项目不符时寄存）——bench 的 r1/r2 场景
     const remain: Array<Record<string, unknown>> = [];
@@ -897,6 +919,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     set({
       projectRoot: listing.projectRoot,
       projectViewRevision: fresh ? current.projectViewRevision + 1 : current.projectViewRevision,
+      projectViewGeneration: listing.viewGeneration ?? current.projectViewGeneration,
       primaryRoleId: listing.primaryRoleId,
       hasRoles: listing.hasRoles !== false,
       roles,
@@ -922,8 +945,10 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   refreshLiveRoles: async () => {
     const bridge = getDesktopBridge();
     if (!bridge?.listLiveSessionViews) return;
+    const projectViewRevision = get().projectViewRevision;
     try {
       const views = await bridge.listLiveSessionViews();
+      if (get().projectViewRevision !== projectViewRevision) return;
       const roleMeta = { ...get().roleMeta };
       for (const view of asArray<Record<string, unknown>>(views)) {
         const roleId = asString(view.roleId);
@@ -943,7 +968,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   selectRole: async (roleId) => {
     if (!roleId) return;
     useUiStore.getState().selectRole(roleId);
-    const projectRoot = get().projectRoot;
+    const { projectRoot, projectViewRevision } = get();
+    const isCurrentProject = () => get().projectViewRevision === projectViewRevision;
     const runtime = useUiStore.getState().runtime;
     modelFor(roleId);
     const paneMeta = { ...get().paneMeta };
@@ -982,6 +1008,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       if (bridge?.openSession && projectRoot) {
         try {
           const result = asDict(await bridge.openSession({ projectRoot, roleId, runtime }));
+          if (!isCurrentProject()) return;
           if (result.ok === false) {
             const roleMeta = { ...get().roleMeta };
             ensureMeta(roleMeta, roleId).error = true;
@@ -1020,6 +1047,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       } catch (error) {
         result = { ok: false, error: String(error) };
       }
+      if (!isCurrentProject()) return;
       if (result.ok === false) {
         const reason =
           asString(result.error) || translate(currentLocale(), "ui.chatStore.openFailed");
@@ -1087,8 +1115,10 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     if (bridge.getSessionHistory) {
       try {
         const history = await bridge.getSessionHistory({ projectRoot, roleId, runtime });
+        if (!isCurrentProject()) return;
         get().applyHistory(history);
       } catch (error) {
+        if (!isCurrentProject()) return;
         const nextPane = { ...get().paneMeta };
         nextPane[roleId] = {
           ...nextPane[roleId],

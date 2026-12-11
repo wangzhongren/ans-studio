@@ -36,9 +36,24 @@ export interface DesktopWindowControls {
 
 export type ExternalAiAccessAction = "status" | "enable" | "disable" | "copy";
 
+export interface ExternalAiAccessState {
+  enabled: boolean;
+  projectAvailable?: boolean;
+  serverEnabled?: boolean;
+}
+
 type ExternalAiAccessReply =
-  | { ok: true; value: { enabled: boolean } }
+  | { ok: true; value: ExternalAiAccessState }
   | { ok: false; code: string; message: string };
+
+export interface ExternalAiLaunchAccessState {
+  available: boolean;
+  enabled: boolean;
+}
+
+type ExternalAiLaunchAccessReply =
+  | { ok: true; value: ExternalAiLaunchAccessState }
+  | { ok: false; code: string };
 
 /** 「替我审批」shell 开关状态载荷（`shell:judge-get` / `shell:judge-state`；2026-10-31 加法 `paused`）。 */
 export interface ShellJudgeState {
@@ -193,7 +208,8 @@ export interface DesktopBridge {
 
   // —— Phase 3A 聊天流消费的受限通道（定义/实现属桌面窗口；这里只按名消费）——
   pickProject?: () => Promise<string | null>;
-  listProject?: (projectRoot: string) => Promise<unknown>;
+  pickProjectInNewWindow?: (runtime: RuntimeId) => Promise<boolean>;
+  listProject?: (projectRoot: string, options?: { refresh: true }) => Promise<unknown>;
   /**
    * 2026-10-31（run-change 触发）：显式 run-change 入口——主进程呈现三模式卡并回
    * `{ok, status, runId, flowId, mode?}` 或 `{ok:false,error}`；旧主进程缺省 ⇒ 按钮禁用并给原因。
@@ -244,6 +260,7 @@ export interface DesktopBridge {
   onNetworkState?: (callback: (payload: unknown) => void) => () => void;
   onSessionHistory?: (callback: (payload: unknown) => void) => () => void;
   onProjectChanged?: (callback: () => void) => () => void;
+  onExternalAiProjectChanged?: (callback: (snapshot: unknown) => void) => () => void;
   onOperatorRequest?: (callback: (payload: unknown) => void) => () => void;
   onOperatorExpired?: (callback: (payload: unknown) => void) => () => void;
   onOperatorQueued?: (callback: (payload: unknown) => void) => () => void;
@@ -262,9 +279,14 @@ export interface DesktopBridge {
   getRuntimeConfig?: (runtime: string) => Promise<unknown>;
   externalAiAccess?: (input: {
     action: ExternalAiAccessAction;
-    projectRoot: string;
+    projectRoot?: string;
     runtime?: RuntimeId;
   }) => Promise<ExternalAiAccessReply>;
+  externalAiLaunchAccess?: (input: {
+    action: ExternalAiAccessAction;
+    projectRoot?: string;
+    runtime?: RuntimeId;
+  }) => Promise<ExternalAiLaunchAccessReply>;
   saveRuntimeConfig?: (input: unknown) => Promise<unknown>;
   /** 旧 Pi 面板兼容桥（只在 getRuntimeConfig 缺席时回退）。 */
   getPiConfig?: () => Promise<unknown>;

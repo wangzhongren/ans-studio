@@ -546,7 +546,7 @@ test("locale：SUPPORTED_LOCALES 只有 zh-CN/en-US，默认 zh-CN", () => {
   assert.equal(DEFAULT_LOCALE, "zh-CN");
 });
 
-test("key 分区计数：ui 1441 / main 1036 / shared 62 / preferences 3，总计 2542", () => {
+test("key 分区计数：ui 1452 / main 1036 / shared 62 / preferences 3，总计 2553", () => {
   const keys = Object.keys(zhCN);
   const prefixes = {
     ui: keys.filter((key) => key.startsWith("ui.")).length,
@@ -554,8 +554,8 @@ test("key 分区计数：ui 1441 / main 1036 / shared 62 / preferences 3，总�
     shared: keys.filter((key) => key.startsWith("shared.")).length,
     preferences: keys.filter((key) => key.startsWith("preferences.")).length,
   };
-  assert.deepEqual(prefixes, { ui: 1441, main: 1036, shared: 62, preferences: 3 });
-  assert.equal(keys.length, 2542);
+  assert.deepEqual(prefixes, { ui: 1452, main: 1036, shared: 62, preferences: 3 });
+  assert.equal(keys.length, 2553);
 });
 
 test("下载申请 key 契约：37 key 中英成对、家族计数、精确文案/占位符一致、英文零 Han", () => {

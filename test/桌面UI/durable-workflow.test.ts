@@ -25,6 +25,16 @@ const closedInstanceId = "dw-closed-fixture";
 const deliveryId = "delivery-renderer-fixture";
 const digest = "a".repeat(64);
 
+async function openProjectInCurrentWindow(
+  click: (selector: string) => Promise<void>,
+  js: (script: string) => Promise<unknown>,
+): Promise<void> {
+  await click("#btn-import");
+  if (await js(`document.getElementById('btn-import')?.getAttribute('aria-haspopup') === 'menu'`)) {
+    await click("#open-project-current-window");
+  }
+}
+
 if (!process.versions.electron) {
   test("normal task drawer opens direct delivery and the preload exposes only the new execution bridge", async () => {
     const read = (path: string) => readFile(join(repo, path), "utf8");
@@ -90,6 +100,34 @@ if (!process.versions.electron) {
     for (const key of keys) {
       assert.ok(Object.hasOwn(zhCN, key), `Missing zh-CN message ${key}`);
       assert.ok(Object.hasOwn(enUS, key), `Missing en-US message ${key}`);
+    }
+  });
+
+  test("MCP launch settings have their own strings in both supported locales", async () => {
+    const section = await readFile(join(repo, "app/renderer/src/shell/ExternalAiLaunchSection.tsx"), "utf8");
+    const keys = [...new Set(section.match(/ui\.settings\.externalAiLaunch\.[a-zA-Z]+/g))];
+    assert.equal(keys.length, 9);
+    for (const key of keys) {
+      assert.ok(Object.hasOwn(zhCN, key), `Missing zh-CN message ${key}`);
+      assert.ok(Object.hasOwn(enUS, key), `Missing en-US message ${key}`);
+    }
+  });
+
+  test("built renderer grants, regenerates and revokes MCP launch access independently", {
+    skip: process.env.ANS_MCP_LAUNCH_RENDERER_SMOKE !== "1",
+  }, async () => {
+    const electron = (await import("electron")).default as unknown as string;
+    const profile = await mkdtemp(join(tmpdir(), "ans-mcp-launch-ui-"));
+    try {
+      const output = await promisify(execFile)(electron, [here, profile, "mcp-launch"], {
+        cwd: repo, timeout: 25_000, windowsHide: true,
+      });
+      assert.match(output.stdout, /MCP launch renderer scenario passed/);
+    } catch (error) {
+      const failure = error as { stderr?: string; stdout?: string };
+      throw new Error([failure.stderr, failure.stdout].filter(Boolean).join("\n") || String(error), { cause: error });
+    } finally {
+      await rm(profile, { recursive: true, force: true });
     }
   });
 
@@ -518,7 +556,7 @@ if (!process.versions.electron) {
       };
       const loadProject = async (path: string) => {
         pickedRoot = path;
-        await click("#btn-import");
+        await openProjectInCurrentWindow(click, js);
         await checkProjectDirectory(path);
       };
       const watchReceiptAndHistory = async () => {
@@ -789,7 +827,7 @@ if (!process.versions.electron) {
     await openProjectMenu();
     assert.equal(await js(`${menu}.querySelector('#btn-import, #tab-pi')`), null);
     await escapeMenu();
-    await click("#btn-import");
+    await openProjectInCurrentWindow(click, js);
     await waitFor(`${planningSurface} && !document.querySelector('#inp-message')?.disabled && typeof window.desktop.directDeliveryStart === 'function'`);
     await checkProjectDirectory(root);
     assert.equal(await js(`document.querySelector('[data-project-directory-placeholder], [data-project-directory-hint]')`), null);
@@ -947,7 +985,7 @@ if (!process.versions.electron) {
       const opened = Promise.withResolvers<void>();
       pickerOpened = opened.resolve;
       pickedRoot = null;
-      await click("#btn-import");
+      await openProjectInCurrentWindow(click, js);
       await opened.promise;
       pickerOpened = undefined;
       await checkProjectInMenu(root);
@@ -955,7 +993,7 @@ if (!process.versions.electron) {
       await escapeMenu();
 
       pickedRoot = otherRoot;
-      await click("#btn-import");
+      await openProjectInCurrentWindow(click, js);
       await waitFor(`!${changeHistory} && ${drawerClosed}`);
       await checkProjectDirectory(otherRoot);
       await checkProjectInMenu(otherRoot);
@@ -1078,7 +1116,7 @@ if (!process.versions.electron) {
       }
       assert.deepEqual(await js("[localStorage.getItem('ans.sidebar.width'), localStorage.getItem('ans.sidebar.collapsed')]"), ["311", "1"]);
       pickedRoot = root;
-      await click("#btn-import");
+      await openProjectInCurrentWindow(click, js);
       await waitFor(`${changeHistory}?.textContent.includes('把月份按倒序排列')`);
       await checkProjectDirectory(root);
       await checkProjectInMenu(root);
@@ -1579,7 +1617,7 @@ if (!process.versions.electron) {
     statusReadFailed = true;
     pickedRoot = otherRoot;
     await closeWorkspace();
-    await click("#btn-import");
+    await openProjectInCurrentWindow(click, js);
     await checkProjectInMenu(otherRoot);
     await escapeMenu();
     await waitFor(`${planningSurface} && ${drawerClosed} && !document.querySelector('#role-tree')`);
@@ -1601,7 +1639,7 @@ if (!process.versions.electron) {
     assert.equal(await js(`Boolean(${workerCount})`), false, "A previous project's delayed response cannot restore its workers");
     pickedRoot = root;
     await closeWorkspace();
-    await click("#btn-import");
+    await openProjectInCurrentWindow(click, js);
     await checkProjectInMenu(root);
     await escapeMenu();
     await waitForActivity("delivered", "The result was written back to the project and delivered.");
@@ -1622,11 +1660,175 @@ if (!process.versions.electron) {
     await setMotion("no-preference");
     await window.loadFile(join(repo, "app/renderer/dist/index.html"));
     await js(trackReceiptAnimations);
-    await click("#btn-import");
+    await openProjectInCurrentWindow(click, js);
     await waitForActivity("request-received", "Request received.");
     assert.equal(await js("window.receiptAnimations.length"), 0, "Reloaded history must not play a receipt entrance");
     window.destroy();
     console.log("Direct delivery renderer scenarios passed");
+  };
+  void run().then(() => app.exit(0), (error) => { console.error(error); app.exit(1); });
+} else if (process.argv[3] === "mcp-launch") {
+  const { app, BrowserWindow, ipcMain } = await import("electron");
+  app.setPath("userData", process.argv[2]!);
+  const listing = (projectRoot: string) => ({
+    projectRoot, primaryRoleId: "chief", hasRoles: true, governanceModel: "trio",
+    roles: [{ roleId: "chief", displayName: "Planning", builtIn: true, governanceFunction: "chief" }],
+  });
+  const legacyCalls: string[] = [];
+  const actions: Array<{ action: string; projectRoot?: string; runtime?: string }> = [];
+  const ok = (available: boolean, enabled: boolean) => ({ ok: true, value: { available, enabled } });
+  let enableReply: Promise<ReturnType<typeof ok>> | null = null;
+  let copyReply: Promise<ReturnType<typeof ok>> | null = null;
+  let enabled = false;
+  let available = true;
+  let failCopy = false;
+  ipcMain.handle("app:pick-project", () => root);
+  ipcMain.handle("app:list-project", (_, { projectRoot }) => listing(projectRoot));
+  ipcMain.handle("preferences:get", () => ({ version: 1, locale: "en-US", supported: ["zh-CN", "en-US"] }));
+  ipcMain.handle("session:open", (_, { projectRoot, runtime }) => ({ ok: true, projectRoot, runtime }));
+  ipcMain.handle("session:history-get", (_, request) => ({ ...request, rows: [] }));
+  ipcMain.handle("runtime-config:get", (_, { runtime }) => ({ runtime, fields: [], missingKeys: [] }));
+  for (const channel of ["app:recovery-state", "app:recovery-ready", "app:renderer-diagnostic", "window:is-maximized",
+    "session:role-states", "session:live", "session:live-views", "network:get-state", "background-tasks:list",
+    "ans:directDeliveryRead", "tasks:list", "shell:judge-get", "decision:judge-get"]) ipcMain.handle(channel, () => ({}));
+  ipcMain.handle("ans:externalAiAccess", (_, { action }) => {
+    legacyCalls.push(action);
+    return { ok: true, value: { projectAvailable: true, enabled: true, serverEnabled: true } };
+  });
+  ipcMain.handle("ans:externalAiLaunchAccess", async (_, request) => {
+    actions.push(request);
+    switch (request.action) {
+      case "status": return request.projectRoot === root ? ok(available, enabled) : ok(true, false);
+      case "enable": return enableReply;
+      case "copy": return failCopy ? { ok: false, code: "operation-failed", message: `${root} fixture-secret` }
+        : copyReply ?? ok(available, enabled);
+      case "disable":
+        enabled = false;
+        return ok(available, enabled);
+      default: throw new Error(`Unexpected MCP launch action ${request.action}`);
+    }
+  });
+
+  const run = async () => {
+    await app.whenReady();
+    const window = new BrowserWindow({ show: false, width: 960, height: 620,
+      webPreferences: { preload: join(repo, "app/preload.cjs"), contextIsolation: true, sandbox: true, backgroundThrottling: false } });
+    const js = <T>(script: string): Promise<T> => window.webContents.executeJavaScript(script);
+    const find = (selector: string) => `document.querySelector(${JSON.stringify(selector)})`;
+    const field = (selector: string) => `${find(selector)}?.textContent`;
+    const waitFor = async (expression: string) => {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (await js<boolean>(`Boolean(${expression})`)) return;
+        await delay(30);
+      }
+      assert.fail(`Renderer condition not met: ${expression}`);
+    };
+    const click = async (selector: string) => {
+      const button = find(selector);
+      await waitFor(`${button} && !${button}.disabled`);
+      await js(`${button}.click()`);
+    };
+    const section = "#external-ai-launch-access";
+    const launchStatus = field("#external-ai-launch-status");
+    const launchTitle = field("#external-ai-launch-title");
+    const enable = "#external-ai-launch-enable";
+    const copy = "#external-ai-launch-copy";
+    const revoke = "#external-ai-launch-revoke";
+    const enabledButton = (selector: string) => `${find(selector)}?.disabled === false`;
+    const hasStatus = (message: string) => `${launchStatus}?.includes(${JSON.stringify(message)})`;
+    const waitForMutation = async (action: string) => {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (actions.at(-1)?.action === action) return;
+        await delay(30);
+      }
+      assert.fail(`Renderer did not request ${action}`);
+    };
+    await window.loadFile(join(repo, "app/renderer/dist/index.html"));
+    await openProjectInCurrentWindow(click, js);
+    await click("#tab-pi");
+    await waitFor(enabledButton(enable));
+    assert.match(await js<string>(launchTitle), /Allow MCP to launch this project/);
+    assert.equal(await js<boolean>(enabledButton("#external-ai-copy")), true);
+    assert.equal(await js(`Boolean(${find(`${section} input`)})`), false);
+    assert.equal(await js<string>(field(section)).then((value) => value.includes(root)), false);
+
+    const initialEnable = Promise.withResolvers<ReturnType<typeof ok>>();
+    enableReply = initialEnable.promise;
+    await click(enable);
+    await waitForMutation("enable");
+    await waitFor(`${find(enable)}?.disabled === true`);
+    assert.deepEqual(actions.at(-1), { action: "enable", projectRoot: root, runtime: "claude" });
+    enabled = true;
+    initialEnable.resolve(ok(available, enabled));
+    await waitFor(`${enabledButton(copy)} && ${enabledButton(revoke)} && ${hasStatus(enUS["ui.settings.externalAiLaunch.copied"])}`);
+    assert.match(await js<string>(launchStatus), /invalidates the previous one/);
+
+    await click("#pi-engine-tab-pi");
+    failCopy = true;
+    await click(copy);
+    const alert = field(`${section} [role=alert]`);
+    await waitFor(`${alert}?.includes(${JSON.stringify(enUS["ui.settings.externalAiLaunch.failed"])})`);
+    assert.deepEqual(actions.at(-1), { action: "copy", projectRoot: root, runtime: "claude" });
+    assert.doesNotMatch(await js<string>(alert), /fixture-secret/);
+    assert.equal(await js<boolean>(`${alert}.includes(${JSON.stringify(root)})`), false);
+    assert.equal(await js<boolean>(enabledButton(enable)), false);
+    failCopy = false;
+    await click(`${section} [role=alert] button`);
+    await waitFor(enabledButton(copy));
+    await click(copy);
+    await waitFor(hasStatus(enUS["ui.settings.externalAiLaunch.copied"]));
+
+    const oldRuntimeReply = Promise.withResolvers<ReturnType<typeof ok>>();
+    copyReply = oldRuntimeReply.promise;
+    await click(copy);
+    await waitFor(`${find(copy)}?.disabled === true`);
+    await click("#drawer-close");
+    await click("#runtime-select");
+    await click("#runtime-option-pi");
+    await waitFor(`${find("#runtime-option-pi")}?.getAttribute('aria-selected') === 'true'`);
+    await click("#tab-pi");
+    await waitFor(enabledButton(copy));
+    oldRuntimeReply.resolve(ok(true, true));
+    await delay(100);
+    assert.equal(await js<boolean>(hasStatus(enUS["ui.settings.externalAiLaunch.copied"])), false);
+    copyReply = null;
+    await click(copy);
+    await waitFor(hasStatus(enUS["ui.settings.externalAiLaunch.copied"]));
+    assert.deepEqual(actions.at(-1), { action: "copy", projectRoot: root, runtime: "pi" });
+
+    available = false;
+    await click("#drawer-close");
+    await click("#tab-pi");
+    await waitFor(enabledButton(revoke));
+    assert.equal(await js<boolean>(enabledButton(copy)), false, "A restored project must be picked before regenerating");
+    await click(revoke);
+    await waitForMutation("disable");
+    assert.deepEqual(actions.at(-1), { action: "disable", projectRoot: root });
+    await waitFor(`${find(enable)}?.disabled === true`);
+
+    available = true;
+    enabled = true;
+    await click("#drawer-close");
+    await click("#tab-pi");
+    await waitFor(enabledButton(copy));
+    const oldReply = Promise.withResolvers<ReturnType<typeof ok>>();
+    copyReply = oldReply.promise;
+    const copyCount = actions.filter(({ action }) => action === "copy").length;
+    await click(copy);
+    await waitForMutation("copy");
+    assert.equal(actions.filter(({ action }) => action === "copy").length, copyCount + 1);
+    window.webContents.send("app:project-changed", { ...listing(otherRoot), viewGeneration: 1 });
+    await waitFor(`!${find(section)}`);
+    await click("#tab-pi");
+    await waitFor(enabledButton(enable));
+    assert.deepEqual(actions.at(-1), { action: "status", projectRoot: otherRoot });
+    oldReply.resolve(ok(true, true));
+    await delay(100);
+    assert.equal(await js<boolean>(enabledButton(enable)), true);
+    assert.equal(await js<boolean>(hasStatus(enUS["ui.settings.externalAiLaunch.copied"])), false);
+    assert.ok(legacyCalls.length > 0 && legacyCalls.every((action) => action === "status"));
+    window.destroy();
+    console.log("MCP launch renderer scenario passed");
   };
   void run().then(() => app.exit(0), (error) => { console.error(error); app.exit(1); });
 } else {
@@ -1983,7 +2185,7 @@ if (!process.versions.electron) {
       },
     });
     const pickProject = async () => {
-      await click("#btn-import");
+      await openProjectInCurrentWindow(click, js);
       await waitFor(`document.getElementById("project-path").textContent === ${JSON.stringify(pickedRoot)}`);
       await click("#tab-tasks");
       await includes("Durable workflow prototype");

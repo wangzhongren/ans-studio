@@ -16,11 +16,13 @@ import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, powerMonitor, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, Menu, net, powerMonitor, safeStorage, shell } from "electron";
 import type { IpcMainInvokeEvent } from "electron";
 
-import { createDesktopInterface, createShellJudgeSwitch, createDecisionDelegationSwitch, createShellSessionPauseState, isShellJudgeIpcSender, registerPreferencesIpc, type DesktopInterface } from "./desktop/interface.ts";
+import { createDesktopInterface, createShellJudgeSwitch, createDecisionDelegationSwitch, createShellSessionPauseState, isShellJudgeIpcSender, registerPreferencesIpc,
+  type DecisionDelegationSwitch, type DesktopInterface } from "./desktop/interface.ts";
 import { resolveNativeProjectDirectory } from "./desktop/project.ts";
+import { createProjectWindowRegistry } from "./desktop/project-windows.ts";
 // P2（2026-10-30）：网络状态监听——主进程 `net.isOnline` 权威 + powerMonitor 提示；状态经 IPC 推渲染层，
 // 同时经 Interface 传入 SessionManager（离线队列保留）与运行时（请求 deadline 暂停/恢复）。
 // 纯逻辑在 `desktop/network-monitor.ts`（可注入 probe/clock；本文件只接 Electron 事件与 IPC）。
@@ -29,7 +31,7 @@ import type { NetworkState } from "../src/model/runtime.ts";
 // i18n B0（2026-10-23）：主进程 translator（窗口/对话框/启动错误框）与应用级语言偏好
 // （`<userData>/ans/preferences.json`，只写 userData；不写项目 `.ans`/`.env`）。
 import { createMainI18n, desktopTexts, mainT } from "./desktop/i18n.ts";
-import { DEFAULT_JUDGE_SWITCHES, preferencesFilePath, readPreferences, type JudgeSwitchesPreference } from "./desktop/preferences.ts";
+import { createPreferencesService, preferencesFilePath, readPreferences, type PreferencesService } from "./desktop/preferences.ts";
 // 运行时配置：开发使用仓库 `.env`，安装包使用 userData/.env，启动载入 `process.env`（补 Electron 缺失的 `--env-file`）；
 // 面板经 IPC 读写同一 `.env`。**`.env` 的读写全仓唯一**在共享模块 `src/common/shared/env-file.ts`
 // （pm 属主）——此处**只读导入，不复制**；路径由 `./desktop/pi-config.ts` 解析（可注入，测试/e2e 用临时路径）。
@@ -51,8 +53,10 @@ import {
 // 客户交互通道（A-5，2026-10-12）：su 的 request_confirmation / request_choice 经它摆到聊天流里的交互卡
 // 并取回客户裁决（per-window pending Map + **按请求快照校验回包**——渲染进程输入不可信）。
 import { createCustomerInputChannel, type AutoReworkCallbackInfo } from "./desktop/customer-input.ts";
-import { DesktopDirectDelivery } from "./desktop/direct-delivery.ts";
-import { createExternalAiAccess } from "./desktop/external-ai-access.ts";
+import { DesktopDirectDelivery, directDeliveryWorkspace } from "./desktop/direct-delivery.ts";
+import { createExternalAiAccess, createExternalAiLaunchEndpoint } from "./desktop/external-ai-access.ts";
+import { createExternalAiLaunchAccess, noLaunchAccess, returnLaunchEndpoint } from "./desktop/external-ai-launch-access.ts";
+import { launchArgumentPrefix, launchCredential, launchRequestCurrent, type LaunchEndpoint, type LaunchGrant } from "./desktop/external-ai-launch-protocol.ts";
 // 客户授权平面（C1，2026-11-03）：主进程侧指令控制器——每项目 B1 Pipeline 公共句柄、确认面板、
 // 指令 IPC 与 `directivesEnabled` 能力位；系统行复用既有 delivery-note（A3 文案）。
 import { createDirectiveInputController } from "./desktop/directive-input.ts";
@@ -85,6 +89,15 @@ import { installNavigationGuard } from "./desktop/navigation-guard.ts";
 import { resolveRendererEntry } from "./desktop/renderer-entry.ts";
 
 const smokeRequest = parsePackagedSmokeArguments(process.argv);
+const supportsLaunchAccess = process.platform === "win32" && app.isPackaged && !smokeRequest;
+function launchArgument(argv: readonly string[]): string | null | undefined {
+  const switches = argv.filter(value => value === "--ans-mcp-launch" || value.startsWith(launchArgumentPrefix));
+  if (!switches.length) return;
+  const nonce = switches[0].slice(launchArgumentPrefix.length);
+  return switches.length === 1 && launchCredential.test(nonce) ? nonce : null;
+}
+const initialLaunchNonce = launchArgument(process.argv);
+for (const key of Object.keys(process.env)) if (/^ANS_MCP_/i.test(key)) delete process.env[key];
 if (smokeRequest) {
   // Only the explicit verification entry overrides userData; normal app startup keeps Electron's default.
   fs.mkdirSync(smokeRequest.userDataPath, { recursive: true, mode: 0o700 });
@@ -95,19 +108,13 @@ let directDelivery: DesktopDirectDelivery | undefined;
 // i18n B0（2026-10-23）：启动早期读取偏好后设置；默认 zh-CN（读不到/损坏时保持默认，不阻塞启动）。
 // main.ts 与 Interface 共享同一 translator 实例——窗口标题、对话框、启动错误框与 IPC 错误文案同一 locale。
 const mainI18n = createMainI18n();
-let preferencesPath: string | undefined;
-// 2026-10-29 客户缺陷修复：两个判断开关的启动持久值（whenReady 读盘后填充；缺省均关闭）。
-// 渲染重载（`loadInterface`）**不再复位**——主进程内存中的当前值跨重载保持；只有新启动从这里取初值。
-let initialJudgeSwitches: JudgeSwitchesPreference = DEFAULT_JUDGE_SWITCHES;
-/**
- * 「本次运行暂停自动审批」（2026-10-31 shell 判拒升级方案 v1.3 §4.6/§6.5(e)/§7.2）。
- *
- * **状态本体在模块级**：同一次应用运行内**跨窗口重开保留**（macOS `activate` 重建窗口时仍是同一实例）；
- * 应用重启时模块重新初始化 ⇒ **清零**并回到持久化开关值。**不写偏好、不持久化**。
- * **只作用于 shell 操作者通道**（有效 `isEnabled = shellJudgeSwitch.isEnabled() && !paused`）：
- * 不改持久化开关值，命令暂停随窗口关闭释放。
- */
+let preferencesService: PreferencesService | undefined;
+const appShellJudge = createShellJudgeSwitch();
+const appDecisionJudge = createDecisionDelegationSwitch();
+// 临时暂停随本次应用运行保留，所有窗口读同一份状态。
 const shellSessionPaused = createShellSessionPauseState();
+const pushShellJudgeStates = new Set<() => void>();
+let nextDecisionRevision = 0;
 /**
  * 客户授权平面（C1，P1-CAP-14）：**应用运行级** `sessionId`——模块初始化生成一次（whenReady 前），
  * 同一运行内所有项目/窗口共用；项目切换**不重置**；进程重启生成新值，使 `session` 指令按 B1 状态机失效。
@@ -121,13 +128,11 @@ const PRODUCTION_RENDERER_ENTRY = resolveRendererEntry(HERE);
 let activeProductionRendererEntry = PRODUCTION_RENDERER_ENTRY;
 const APP_ICON_PATH = path.join(HERE, "desktop", "assets", "ans-studio-ans-icon.png");
 
-let mainWindow: BrowserWindow | null = null;
-let iface: DesktopInterface | null = null;
-let recoveryProjectRoot: string | null = null;
-let recoveryRoleId: string | null = null;
-let recoveryRuntime: RuntimeKind = "pi";
+const projectWindows = createProjectWindowRegistry<BrowserWindow>();
+const closeExternalAiConnections = new Set<() => void>();
+const launchWindowConnections = new Map<BrowserWindow, (grant: LaunchGrant) => Promise<LaunchEndpoint | undefined>>();
+let externalAiLaunchAccess: ReturnType<typeof createExternalAiLaunchAccess> | undefined;
 const mainDiagnostic = createDiagnosticLogger({ component: "desktop.main" });
-let showMainFailure: (() => void) | undefined;
 
 /**
  * 启动时把**已解析的运行时 `.env`**载入 `process.env`——**这正是补上 `package.json` 里缺失的 `--env-file`**
@@ -164,7 +169,7 @@ function applyLocalizedWindowTitle(win: BrowserWindow): void {
   });
 }
 
-function createWindow(): BrowserWindow {
+function createWindow(show = true): BrowserWindow {
   const win = new BrowserWindow({
     width: 1360,
     height: 860,
@@ -173,6 +178,7 @@ function createWindow(): BrowserWindow {
     title: desktopTexts(mainI18n).windowTitle,
     icon: APP_ICON_PATH,
     backgroundColor: "#0f1115",
+    show,
     // 客户要求（2026-10-11）：去掉原生标题栏与默认菜单栏，自绘一个。
     //  - `frame: false` = 无边框：去掉 OS 那条标题栏（图标 + 标题 + 三个系统按钮）。
     //  - **不动 `resizable`（默认 true）**：Windows 上无边框窗口默认仍带缩放边框
@@ -190,6 +196,28 @@ function createWindow(): BrowserWindow {
   // 建窗后、任何加载之前挂上：页面标题不得覆盖本地化窗口标题。
   applyLocalizedWindowTitle(win);
   return win;
+}
+
+type PickedProject = {
+  projectRoot: string;
+  workspace: ReturnType<typeof directDeliveryWorkspace>;
+  runtime: Exclude<RuntimeKind, "demo">;
+};
+
+async function pickNativeProject(win: BrowserWindow): Promise<string | null> {
+  const result = await dialog.showOpenDialog(win, {
+    title: desktopTexts(mainI18n).importProjectDialogTitle,
+    properties: ["openDirectory"],
+  });
+  const selectedRoot = result.filePaths[0];
+  return result.canceled || !selectedRoot ? null : resolveNativeProjectDirectory(selectedRoot);
+}
+
+function focusProjectWindow(win: BrowserWindow): void {
+  if (win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
 }
 
 // —————— Phase 5A（PM §17.3）：dev/prod 渲染入口与 dev server 失败回退 ——————
@@ -296,24 +324,45 @@ function desktopOperatorId(): string {
 }
 
 /** D-1：逐角色读取会话历史并推给渲染侧（**只读**；失败如实携带 error；无内容不推——不刷屏）。 */
-async function pushSessionHistories(win: BrowserWindow, projectRoot: string, roleIds: string[], reader: DesktopInterface): Promise<void> {
+async function pushSessionHistories(win: BrowserWindow, projectRoot: string, roleIds: string[], reader: DesktopInterface,
+  isCurrent: () => boolean): Promise<void> {
   for (const roleId of roleIds) {
     for (const runtime of RUNTIME_KINDS) {
       const payload = await reader.getSessionHistory({ projectRoot, roleId, runtime });
-      if (win.isDestroyed()) return;
+      if (win.isDestroyed() || !isCurrent()) return;
       if (payload.rows.length === 0 && payload.error === null && !payload.reports?.length && !payload.reportErrors?.length) continue;
       win.webContents.send("session:history", payload);
     }
   }
 }
 
-function registerIpc(win: BrowserWindow): void {
-  const registerHandler = createWindowIpcRegistrar(win, ipcMain, mainDiagnostic);
+function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchImport?: { active: () => boolean; expires: number }): Promise<boolean> {
+  const registerHandler = createWindowIpcRegistrar(win, win.webContents.ipc, mainDiagnostic);
   const isCurrentMainFrame = (event: IpcMainInvokeEvent) => !win.isDestroyed() && event.sender === win.webContents
     && event.senderFrame !== null && event.senderFrame === win.webContents.mainFrame;
+  let recoveryProjectRoot: string | null = null;
+  let recoveryRoleId: string | null = null;
+  let recoveryRuntime: RuntimeKind = startupProject?.runtime ?? "pi";
+  let startupSelection = startupProject;
+  let startupImportPending = startupProject !== undefined;
+  let pendingCanonicalRoot: string | undefined;
+  let pendingPickerPath: string | undefined;
+  let importRequest = 0;
+  let settleLaunchImport: ((committed: boolean) => void) | undefined;
+  const clearPendingProject = () => {
+    importRequest++;
+    projectWindows.releasePending(win);
+    if (startupImportPending && recoveryProjectRoot === pendingPickerPath) recoveryProjectRoot = null;
+    startupImportPending = false;
+    pendingCanonicalRoot = undefined;
+    pendingPickerPath = undefined;
+  };
   let mainDocumentEpoch = 0;
   win.webContents.on("did-start-navigation", event => {
-    if (event.isMainFrame && !event.isSameDocument) mainDocumentEpoch++;
+    if (event.isMainFrame && !event.isSameDocument) {
+      mainDocumentEpoch++;
+      if (!startupImportPending) clearPendingProject();
+    }
   });
   let showingFailure = false;
   const showFailure = (): void => {
@@ -321,7 +370,6 @@ function registerIpc(win: BrowserWindow): void {
     showingFailure = true;
     void win.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(RECOVERY_PAGE)).catch((error) => mainDiagnostic.error("window.recovery-page.failed", error));
   };
-  showMainFailure = showFailure;
   // —————————————— P2（2026-10-30）：网络状态监听 ——————————————
   // 权威来源＝主进程 `net.isOnline()` 初始 + 5s 采样；渲染 `online/offline` 上报只是提示（触发重探，
   // 主进程可纠正误报）；powerMonitor suspend/resume/lock/unlock 只提示/重探——**锁屏 ≠ 离线**。
@@ -360,9 +408,21 @@ function registerIpc(win: BrowserWindow): void {
   // 变更由 Interface 经偏好服务持久化到 userData（不写项目文件）。只在主进程内存中**当前值**由两处共享。
   // 同一实例交给通道（调用当刻读 `isEnabled()`）与 Interface（`shell:judge-*` / `decision:judge-*`），
   // 命令审批和业务决策各读自己的开关。
-  const shellJudgeSwitch = createShellJudgeSwitch(initialJudgeSwitches.approval);
-  const decisionJudgeSwitch = createDecisionDelegationSwitch(initialJudgeSwitches.decision);
-  win.webContents.on("did-start-loading", () => { decisionJudgeSwitch.set({ enabled: decisionJudgeSwitch.isEnabled() }); });
+  const shellJudgeSwitch = appShellJudge;
+  let decisionRevision = ++nextDecisionRevision;
+  const decisionListeners = new Set<() => void>();
+  const advanceDecisionRevision = () => {
+    decisionRevision = ++nextDecisionRevision;
+    for (const listener of decisionListeners) listener();
+  };
+  const decisionJudgeSwitch: DecisionDelegationSwitch = {
+    isEnabled: appDecisionJudge.isEnabled,
+    get: () => ({ ...appDecisionJudge.get(), revision: decisionRevision }),
+    set: input => ({ ...appDecisionJudge.set(input), revision: decisionRevision }),
+    reset: appDecisionJudge.reset,
+    subscribe(listener) { decisionListeners.add(listener); return () => { decisionListeners.delete(listener); }; },
+  };
+  win.webContents.on("did-start-loading", advanceDecisionRevision);
   const shellJudgeLog = createDiagnosticLogger({ component: "desktop.shell-judge" });
   const decisionJudgeLog = createDiagnosticLogger({ component: "desktop.decision-judge" });
   // —————— Phase 5A（PM §17.3）：入口解析 + dev server 一次性回退 ——————
@@ -379,6 +439,11 @@ function registerIpc(win: BrowserWindow): void {
   const pushDecisionJudgeState = (): void => {
     if (!win.isDestroyed()) win.webContents.send("decision:judge-state", { ...decisionJudgeSwitch.get(), available: true });
   };
+  const disconnectDecisionPreference = appDecisionJudge.subscribe(() => {
+    advanceDecisionRevision();
+    pushDecisionJudgeState();
+  });
+  pushShellJudgeStates.add(pushShellJudgeState);
   let devServerUnavailable = false;
   let devProbeActive = false;
   let devFallbackPromise: Promise<boolean> | undefined;
@@ -443,7 +508,7 @@ function registerIpc(win: BrowserWindow): void {
     devProbeActive = false;
     devFallbackPromise = undefined;
     // 2026-10-29 客户缺陷修复：渲染重载**不再复位**两个开关——主进程内存中的当前值跨重载保持，
-    // 新启动的初值来自应用偏好（`initialJudgeSwitches`）；已挂起卡不受影响。
+    // 新启动的初值来自应用偏好；重载只刷新本窗口的代批代际。
     const target = resolveRendererTarget();
     try {
       if (target.kind === "dev-url") {
@@ -493,7 +558,7 @@ function registerIpc(win: BrowserWindow): void {
     return recordRendererDiagnostic(logger, input);
   });
   registerHandler("app:recovery-state", (event) => {
-    if (event.sender !== win.webContents) return null;
+    if (!isCurrentMainFrame(event)) return null;
     return { projectRoot: recoveryProjectRoot, roleId: recoveryRoleId, runtime: recoveryRuntime };
   });
   registerHandler("app:reload-interface", async (event) => {
@@ -582,7 +647,7 @@ function registerIpc(win: BrowserWindow): void {
       Promise.resolve({ ok: false as const, reasonCode: "unavailable" as const, reason: "接口尚未就绪" }),
   });
   /** 能力位/双视图推送（`directive:list` 成功视图同形；无当前项目 ⇒ 空视图 + `directivesEnabled:true`）。 */
-  const pushDirectiveState = async (): Promise<void> => {
+  const pushDirectiveState = async (isCurrent = () => true): Promise<void> => {
     if (win.isDestroyed()) return;
     let payload;
     try {
@@ -591,7 +656,7 @@ function registerIpc(win: BrowserWindow): void {
       directiveLog.error("directive.state.failed", error);
       return;
     }
-    if (payload === undefined || win.isDestroyed()) return;
+    if (payload === undefined || win.isDestroyed() || !isCurrent()) return;
     win.webContents.send("directive:state", payload);
   };
   // P1-CAP-07（主进程先行 handshake）：页面加载完成即推 `directive:state`（重载再次触发；preload 缓存
@@ -726,7 +791,7 @@ function registerIpc(win: BrowserWindow): void {
     return { ...desktop.getShellJudgeState(), paused: shellSessionPaused.isPaused() };
   });
   // 2026-10-31（判拒升级方案 v1.3 §4.6/§6.5(e)/§7.2）：**「本次运行暂停自动审批」**——
-  // 独立状态（模块级 `shellSessionPaused`），**只影响 shell 操作者通道**的 `isEnabled()`：
+  // 应用运行级的临时状态只作用于 shell 操作者通道：
   // 暂停应用命令审批，持久开关和 sender 校验沿用 `shell:judge-*` 模式。
   registerHandler("shell:judge-pause", (event, input) => {
     if (!isShellJudgeIpcSender(event.sender, win.webContents)) {
@@ -741,7 +806,7 @@ function registerIpc(win: BrowserWindow): void {
         at: new Date().toISOString(),
       });
       // 只影响之后新到的 shell 请求；推送让渲染侧以主进程状态为准。
-      pushShellJudgeState();
+      for (const push of pushShellJudgeStates) push();
     } else {
       shellJudgeLog.record("shell-judge.pause.rejected", { reason: result.error ?? "invalid-request" });
     }
@@ -756,7 +821,7 @@ function registerIpc(win: BrowserWindow): void {
     if (result.ok === true) {
       shellJudgeLog.record("shell-judge.toggled", { enabled: result.enabled, source: "renderer", at: new Date().toISOString() });
       // 成功后仅影响**之后新到**的 `(a)` 请求；推送让渲染侧以主进程状态为准（不显示假开启态）。
-      pushShellJudgeState();
+      for (const push of pushShellJudgeStates) push();
     } else {
       shellJudgeLog.record("shell-judge.set.rejected", { reason: result.error ?? "invalid-request" });
     }
@@ -777,8 +842,7 @@ function registerIpc(win: BrowserWindow): void {
     const result = await desktop.setDecisionJudgeEnabled(input);
     if (result.ok === true) {
       decisionJudgeLog.record("decision-judge.toggled", { enabled: result.enabled, source: "renderer", at: new Date().toISOString() });
-      // 只影响之后新到的治理决定卡；已挂起/判断中的卡不追溯（通道在结果结算前会再查一次开关）。
-      pushDecisionJudgeState();
+      // 偏好订阅已把当前状态同步给各窗口。
     } else {
       decisionJudgeLog.record("decision-judge.set.rejected", { reason: result.error ?? "invalid-request" });
     }
@@ -805,7 +869,7 @@ function registerIpc(win: BrowserWindow): void {
     shellArming !== undefined
       ? buildDesktopOperatorChannel(shellConfirm.presenter, {
           // 2026-10-31（判拒升级方案 §4.6）：**有效值 = 持久化开关 && !本次运行暂停**。
-          // 命令暂停是窗口内的临时覆盖，持久开关按原设置读取。
+          // 命令暂停是本次运行的临时覆盖，持久开关按原设置读取。
           isEnabled: () => shellJudgeSwitch.isEnabled() && !shellSessionPaused.isPaused(),
           // 推达失败**必须抛错**：allow 的结果行是放行条件（通道据此降级 manual/row-failed）。
           emitJudgeResult: (payload) => {
@@ -816,10 +880,24 @@ function registerIpc(win: BrowserWindow): void {
       : undefined;
 
   if (!desktopEnvPath) throw new Error("运行时配置路径尚未初始化。");
-  if (!preferencesPath) throw new Error("语言偏好路径尚未初始化。");
+  if (!preferencesService) throw new Error("语言偏好尚未初始化。");
   const desktop = createDesktopInterface({
     envFilePath: desktopEnvPath,
     directDelivery,
+    reserveNativeProject: canonicalRoot => {
+      const owner = projectWindows.reserve(win, canonicalRoot);
+      if (owner) {
+        focusProjectWindow(owner);
+        return false;
+      }
+      pendingCanonicalRoot = canonicalRoot;
+      return true;
+    },
+    claimProjectForWindow: (canonicalRoot, external) => {
+      const owner = projectWindows.commit(win, canonicalRoot);
+      if (owner && !external) focusProjectWindow(owner);
+      return !owner;
+    },
     // P2（2026-10-30）：网络状态门经运行时选项透传（Service → Provider → 适配器 deadline 暂停/恢复）；
     // 同一实例经 Interface 交给 SessionManager（离线队列保留、恢复继续）。
     runtimeOptions: { networkGate: networkMonitor.gate },
@@ -827,20 +905,18 @@ function registerIpc(win: BrowserWindow): void {
     downloadAppVersion: app.getVersion(),
     // i18n B0（2026-10-23）：应用级语言偏好文件与共享 translator（同一实例贯穿窗口/对话框/错误文案）。
     // 偏好只写 userData；不写项目 `.ans`/`.env`/治理账本。
-    preferencesPath,
-    // 2026-10-29 客户缺陷修复：判断开关的启动持久值（同 whenReady 读盘结果；新启动恢复）。
-    initialJudgeSwitches,
+    preferencesService,
     mainI18n,
     // 自动验收派发/冷启动补齐的 per-project 引擎选择：user-data 下的独立文件（不写项目 `.ans`、
     // 不碰治理账本）——下次冷启动据此选对引擎（2026-10-19 真机缺陷：无活跃会话时曾回退 claude）。
     runtimeStatePath: path.join(app.getPath("userData"), "ans", "runtime-selection.json"),
     pickDirectory: async () => {
-      const result = await dialog.showOpenDialog(win, {
-        title: desktopTexts(mainI18n).importProjectDialogTitle,
-        properties: ["openDirectory"],
-      });
-      const selectedRoot = result.filePaths[0];
-      return result.canceled || !selectedRoot ? null : resolveNativeProjectDirectory(selectedRoot);
+      const startup = startupSelection;
+      startupSelection = undefined;
+      if (!startup) return pickNativeProject(win);
+      try {
+        return directDeliveryWorkspace(startup.projectRoot).identity === startup.workspace.identity ? startup.projectRoot : null;
+      } catch { return null; }
     },
     emitEvent,
     // L-1 + 状态准确性 + 右栏「待办 / 队列」（2026-10-12 追加）：真实状态快照（busy × 队列[结构化] × 进行中，
@@ -907,16 +983,50 @@ function registerIpc(win: BrowserWindow): void {
       return { name: path.basename(filePath), dataBase64: buf.toString("base64") };
     },
   });
-  iface = desktop;
-  const externalAiAccess = createExternalAiAccess({
-    selection: desktop.externalAiSelection,
+  const afterProjectListed = (snapshot: Awaited<ReturnType<DesktopInterface["listProject"]>>, external = false): void => {
+    const isCurrent = () => desktop.projectViewGeneration() === snapshot.viewGeneration;
+    if (!isCurrent() || win.isDestroyed()) return;
+    if (recoveryProjectRoot !== snapshot.projectRoot) recoveryRoleId = null;
+    recoveryProjectRoot = snapshot.projectRoot;
+    if (external) win.webContents.send("app:project-changed", snapshot);
+    directiveInput.setCurrentProject(snapshot.projectRoot);
+    void pushDirectiveState(isCurrent);
+    void pushSessionHistories(win, snapshot.projectRoot, snapshot.roles.map(role => role.roleId), desktop, isCurrent);
+  };
+  const externalAccessOptions: Parameters<typeof createExternalAiAccess>[0] = {
+    currentRoot: desktop.externalAiCurrentRoot,
+    projectVersion: desktop.externalAiProjectVersion,
+    selection: desktop.externalAiNativeSelection,
+    identityMatches: desktop.externalAiIdentityMatches,
+    switchProject: (selection, isGranted) => {
+      const documentEpoch = mainDocumentEpoch;
+      return desktop.switchExternalAiProject(selection, () => !win.isDestroyed() && documentEpoch === mainDocumentEpoch && isGranted(),
+        snapshot => afterProjectListed(snapshot, true));
+    },
     dispatch: desktop.externalAiTask,
     executable: process.execPath,
     copyText: text => clipboard.writeText(text),
     reportError: reason => mainDiagnostic.record("external-ai.access.failed", { reason }),
+  };
+  const externalAiAccess = createExternalAiAccess(externalAccessOptions);
+  let launchConnection: (ReturnType<typeof createExternalAiLaunchEndpoint> & { grantId: string; active: () => boolean }) | undefined;
+  launchWindowConnections.set(win, async grant => {
+    const selected = desktop.externalAiSelection();
+    if (selected?.identity !== grant.identity) return;
+    const active = () => !win.isDestroyed() && !closingApplication
+      && desktop.externalAiSelection()?.selectionId === selected.selectionId && externalAiLaunchAccess?.authorized(grant) === true;
+    if (!active()) return;
+    if (launchConnection?.grantId === grant.id && launchConnection.active()) {
+      const existing = await launchConnection.ready;
+      if (existing && existing.expires > Date.now() && active()) return existing;
+    }
+    launchConnection?.close();
+    launchConnection = { ...createExternalAiLaunchEndpoint({ ...externalAccessOptions, selection: desktop.externalAiSelection },
+      selected, grant.runtime, `launch-${grant.id}`, active), grantId: grant.id, active };
+    return await launchConnection.ready;
   });
   const closeExternalAiAccess = () => externalAiAccess.close();
-  app.prependListener("before-quit", closeExternalAiAccess);
+  closeExternalAiConnections.add(closeExternalAiAccess);
   // P2：monitor 在 Interface 就绪后启动（首采样定初始状态；离线时经 applyNetworkState 立即生效）。
   desktopRef = desktop;
   const onPowerSuspend = (): void => networkMonitor.notePower("suspend");
@@ -930,20 +1040,17 @@ function registerIpc(win: BrowserWindow): void {
   powerMonitor.on("unlock-screen", onPowerUnlock);
   networkMonitor.start();
   // —————— i18n B0（2026-10-23）：preferences:get / preferences:set-locale ——————
-  // 成功切换后：更新窗口标题（新 locale）并广播 `preferences:locale-changed`。当前单窗口；
-  // 遍历 BrowserWindow.getAllWindows() 为未来多窗口留好同一通道（多窗口联动本身不在 B0 验证）。
+  // 成功切换后更新各窗口标题并广播 `preferences:locale-changed`。
   // 推送/标题更新失败只记诊断，**不翻转已成功的持久化回执**（registerPreferencesIpc 只对 ok:true 调用）。
   registerPreferencesIpc(registerHandler, desktop, {
     onLocaleChanged: (locale) => {
-      if (!win.isDestroyed()) {
+      for (const target of BrowserWindow.getAllWindows()) {
+        if (target.isDestroyed()) continue;
         try {
-          win.setTitle(desktopTexts(mainI18n).windowTitle);
+          target.setTitle(desktopTexts(mainI18n).windowTitle);
         } catch (error) {
           mainDiagnostic.error("preferences.window-title.failed", error, { reasonCode: "set-title-failed" });
         }
-      }
-      for (const target of BrowserWindow.getAllWindows()) {
-        if (target.isDestroyed()) continue;
         try {
           target.webContents.send("preferences:locale-changed", { locale });
         } catch (error) {
@@ -954,8 +1061,13 @@ function registerIpc(win: BrowserWindow): void {
   });
   desktop.startWatchdog(); // G-2/W1：看护周期 tick（默认 30s，仅 env 可调）——窗口注册后启动
   win.on("closed", () => {
+    settleLaunchImport?.(false);
+    launchConnection?.close();
+    launchWindowConnections.delete(win);
     closeExternalAiAccess();
-    app.removeListener("before-quit", closeExternalAiAccess);
+    closeExternalAiConnections.delete(closeExternalAiAccess);
+    pushShellJudgeStates.delete(pushShellJudgeState);
+    disconnectDecisionPreference();
     desktop.stopWatchdog(); // G-2/W1：窗关停 tick（看护绝不跨窗口残留）
     // P2：网络监听随窗口收口（采样定时器、powerMonitor 监听与稳定窗口计时全部释放）。
     networkMonitor.stop();
@@ -964,6 +1076,8 @@ function registerIpc(win: BrowserWindow): void {
     powerMonitor.removeListener("lock-screen", onPowerLock);
     powerMonitor.removeListener("unlock-screen", onPowerUnlock);
     desktop.disposeProjectDocuments();
+    const closedProject = projectWindows.release(win);
+    if (closedProject) directDelivery?.suspendClosedWindowProject(closedProject);
     void desktop.stopSession({ roleId: null }).catch((error) => mainDiagnostic.error("window.sessions.close.failed", error));
   });
 
@@ -975,14 +1089,51 @@ function registerIpc(win: BrowserWindow): void {
 
   registerHandler("app:pick-project", async (event) => {
     if (!isCurrentMainFrame(event)) return null;
-    const selected = await desktop.pickProject();
+    clearPendingProject();
+    const documentEpoch = mainDocumentEpoch;
+    const selected = await desktop.pickProject(() => isCurrentMainFrame(event) && documentEpoch === mainDocumentEpoch);
+    if (selected) pendingPickerPath = selected;
     externalAiAccess.syncSelection();
     return selected;
+  });
+  registerHandler("app:pick-project-in-new-window", async (event, ...args) => {
+    const [runtime] = args;
+    if (!isCurrentMainFrame(event) || args.length !== 1 || closingApplication
+      || (runtime !== "pi" && runtime !== "codex" && runtime !== "claude")) return false;
+    const documentEpoch = mainDocumentEpoch;
+    const projectRoot = await pickNativeProject(win);
+    if (!projectRoot || !isCurrentMainFrame(event) || documentEpoch !== mainDocumentEpoch || closingApplication) return false;
+    let workspace: PickedProject["workspace"];
+    try { workspace = directDeliveryWorkspace(projectRoot); }
+    catch { return false; }
+    const owner = projectWindows.owner(workspace.root);
+    if (owner) {
+      focusProjectWindow(owner);
+      return true;
+    }
+    const target = createWindow();
+    projectWindows.reserve(target, workspace.root);
+    try {
+      if (await registerIpc(target, { projectRoot, workspace, runtime })) return true;
+      if (!target.isDestroyed()) target.destroy();
+      return false;
+    } catch (error) {
+      if (!target.isDestroyed()) target.destroy();
+      throw error;
+    } finally {
+      if (target.isDestroyed()) projectWindows.release(target);
+    }
   });
   registerHandler("ans:externalAiAccess", (event, input) => {
     const documentEpoch = mainDocumentEpoch;
     return externalAiAccess.request(input, recoveryRuntime === "demo" ? "pi" : recoveryRuntime,
       () => isCurrentMainFrame(event) && documentEpoch === mainDocumentEpoch);
+  });
+  registerHandler("ans:externalAiLaunchAccess", (event, input) => {
+    const documentEpoch = mainDocumentEpoch;
+    return externalAiLaunchAccess?.request(input, desktop.externalAiSelection, () => !!desktop.externalAiNativeSelection(),
+      recoveryRuntime === "demo" ? "pi" : recoveryRuntime, () => !closingApplication && isCurrentMainFrame(event) && documentEpoch === mainDocumentEpoch)
+      ?? noLaunchAccess;
   });
   registerHandler("project:document-read", (event, input) => desktop.readProjectDocument(isCurrentMainFrame(event) ? input : undefined));
   for (const channel of ["directDeliveryStart", "directDeliveryRead", "directDeliveryHistory", "directDeliveryRetry", "directDeliveryDecide"] as const) {
@@ -994,20 +1145,32 @@ function registerIpc(win: BrowserWindow): void {
   // 导入/重载后按每个角色及 runtime 读取 ANS 回放，推带三元身份的 session:history。
   // 原生上下文是否恢复另由会话 handle 的实际动态状态报告。
   // 防御式：解析失败/目录缺失**不阻断导入**（失败如实提示，不崩、不静默）。
-  registerHandler("app:list-project", async (event, input: { projectRoot: string }) => {
+  registerHandler("app:list-project", async (event, input: { projectRoot: string; refresh?: true }) => {
     if (!isCurrentMainFrame(event)) throw new Error("请求来源无效。");
-    const res = await desktop.listProject(input);
-    externalAiAccess.syncSelection();
-    if (!isCurrentMainFrame(event)) throw new Error("项目窗口已切换。");
-    if (recoveryProjectRoot !== res.projectRoot) recoveryRoleId = null;
-    recoveryProjectRoot = res.projectRoot;
-    // 客户授权平面（C1）：项目授权来源更新——项目变化时取消旧项目未决面板（不销毁旧运行时），
-    // 并以新项目的账本视图重推 `directive:state`（能力位恒 true）。
-    directiveInput.setCurrentProject(res.projectRoot);
-    void pushDirectiveState();
-    const roles = Array.isArray(res && res.roles) ? res.roles.map((r) => r.roleId) : [];
-    void pushSessionHistories(win, res.projectRoot, roles, desktop);
-    return res;
+    if (!input || (input.refresh !== undefined && input.refresh !== true)) throw new Error("项目查看请求无效。");
+    const documentEpoch = mainDocumentEpoch;
+    const isCurrent = () => isCurrentMainFrame(event) && documentEpoch === mainDocumentEpoch;
+    const pendingRoot = !input.refresh && input.projectRoot === pendingPickerPath ? pendingCanonicalRoot : undefined;
+    const pendingImport = pendingRoot ? ++importRequest : undefined;
+    try {
+      const res = await desktop.listProject(input, isCurrent);
+      externalAiAccess.syncSelection();
+      if (!isCurrent() || desktop.projectViewGeneration() !== res.viewGeneration) throw new Error("项目窗口已切换。");
+      afterProjectListed(res);
+      if (pendingImport === importRequest) {
+        startupImportPending = false;
+        if (pendingRoot && launchImport) settleLaunchImport?.(launchImport.active());
+      }
+      return res;
+    } catch (error) {
+      if (pendingImport === importRequest && pendingRoot && launchImport) {
+        settleLaunchImport?.(false);
+        throw new Error("冷启动项目无法导入。");
+      }
+      throw error;
+    } finally {
+      if (pendingImport === importRequest && pendingRoot === pendingCanonicalRoot) clearPendingProject();
+    }
   });
   // 点角色即开：一次调用直接建立会话（导入项目即授权，无确认框）。
   registerHandler("session:open", async (event, input) => {
@@ -1129,14 +1292,74 @@ function registerIpc(win: BrowserWindow): void {
   });
 
   // —— 操作者通道 (a)：**I-1 已 arm** ——
+  if (startupProject) {
+    return desktop.pickProject(() => !win.isDestroyed() && !closingApplication && (launchImport?.active() ?? true), launchImport ? "launch" : undefined).then(selected => {
+      if (!selected || win.isDestroyed()) return false;
+      pendingPickerPath = selected;
+      recoveryProjectRoot = selected;
+      if (launchImport) {
+        return new Promise<boolean>(resolve => {
+          const timer = setTimeout(() => settleLaunchImport?.(false), Math.max(1, launchImport.expires - Date.now()));
+          settleLaunchImport = committed => { clearTimeout(timer); settleLaunchImport = undefined; resolve(committed); };
+          void loadInterface();
+        });
+      }
+      void loadInterface();
+      return true;
+    });
+  }
   void loadInterface();
+  return Promise.resolve(true);
   // 构造与注入已在上方（`shellOperatorChannel` → `createDesktopInterface`）完成：arm 后 (a) 通道经会话构造
   // 路径交给**编排**——项目角色装配三层链 `ShellGate`；全部内置治理角色（`role.builtIn === true`）装配
   // **审批档**（同一份 (c) 实件经 `shellOperatorOnly`）。Pi 适配器据此注册 `run_shell`。
   // fail-closed 三条（关窗/取消/拒绝/超时/抛错 → 不放行）见 `app/desktop/operator-channel.ts`。
 }
 
-app.whenReady().then(async () => {
+async function handleLaunch(nonce: string): Promise<boolean> {
+  const access = externalAiLaunchAccess;
+  if (!access || closingApplication) return false;
+  const intent = access.take(nonce);
+  if (!intent) return false;
+  const { grant, request } = intent;
+  const active = () => !closingApplication && launchRequestCurrent(request) && access.authorized(grant);
+  if (!active()) return false;
+  let win = projectWindows.owner(grant.projectRoot);
+  let created = false;
+  let connected = false;
+  try {
+    if (!win) {
+      win = createWindow(false);
+      created = true;
+      projectWindows.reserve(win, grant.projectRoot);
+      const startup = { projectRoot: grant.projectRoot, workspace: { root: grant.projectRoot, identity: grant.identity }, runtime: grant.runtime };
+      if (!await registerIpc(win, startup, { active, expires: request.expires })) return false;
+    }
+    if (!active() || win.isDestroyed()) return false;
+    const endpoint = await launchWindowConnections.get(win)?.(grant);
+    if (!endpoint || !active()) return false;
+    connected = await returnLaunchEndpoint(request, endpoint) && active();
+    if (connected && !win.isDestroyed()) focusProjectWindow(win);
+    return connected;
+  } catch {
+    mainDiagnostic.record("external-ai.launch.failed");
+    return false;
+  } finally {
+    if (created && win && !connected) {
+      projectWindows.release(win);
+      if (!win.isDestroyed()) win.destroy();
+    }
+  }
+}
+
+const primaryInstance = !supportsLaunchAccess || app.requestSingleInstanceLock(initialLaunchNonce === undefined ? {} : { ansMcpLaunchNonce: initialLaunchNonce });
+if (!primaryInstance) app.exit(0);
+else if (initialLaunchNonce !== undefined && (!supportsLaunchAccess || initialLaunchNonce === null)) app.exit(1);
+
+let processLaunch = Promise.resolve();
+let pendingSecondInstances = 0;
+const desktopReady = app.whenReady().then(async () => {
+  if (!primaryInstance) return;
   if (process.platform === "darwin") {
     app.dock?.setIcon(APP_ICON_PATH);
   }
@@ -1151,14 +1374,26 @@ app.whenReady().then(async () => {
   // Resolve once after Electron initialization; package resources are never the settings write target.
   const userDataPath = app.getPath("userData");
   if (app.isPackaged) await fs.promises.mkdir(userDataPath, { recursive: true, mode: 0o700 });
+  if (supportsLaunchAccess) try {
+    if (safeStorage.isEncryptionAvailable()) {
+      externalAiLaunchAccess = createExternalAiLaunchAccess({ profile: fs.realpathSync(userDataPath), executable: process.execPath,
+        seal: text => safeStorage.encryptString(text), unseal: bytes => safeStorage.decryptString(bytes), copyText: text => clipboard.writeText(text) });
+    }
+  } catch { mainDiagnostic.record("external-ai.launch.unavailable"); }
   directDelivery = new DesktopDirectDelivery({ root: path.join(userDataPath, "ans", "direct-delivery") });
   // i18n B0（2026-10-23）：建窗前**尽早**读取应用级语言偏好（`<userData>/ans/preferences.json`）。
   // 缺失 ⇒ zh-CN 且**不写文件**；损坏/不可读/非法 locale/未知 version ⇒ zh-CN + 稳定诊断，不阻塞启动。
-  preferencesPath = preferencesFilePath(userDataPath);
+  const preferencesPath = preferencesFilePath(userDataPath);
   const preferencesRead = await readPreferences(preferencesPath);
   mainI18n.setLocale(preferencesRead.locale);
   // 2026-10-29 客户缺陷修复：判断开关按持久值初始化（新启动恢复；缺失/非法回退关闭，不阻塞启动）。
-  initialJudgeSwitches = preferencesRead.judgeSwitches;
+  appShellJudge.set({ enabled: preferencesRead.judgeSwitches.approval });
+  appDecisionJudge.set({ enabled: preferencesRead.judgeSwitches.decision });
+  const preferencesLog = createDiagnosticLogger({ component: "desktop.preferences" });
+  preferencesService = createPreferencesService({ filePath: preferencesPath, initialLocale: preferencesRead.locale,
+    initialJudgeSwitches: preferencesRead.judgeSwitches, onDiagnostic: diagnostic => preferencesLog.record(diagnostic.code, {
+      reasonCode: diagnostic.reasonCode, ...(diagnostic.errorCode !== undefined ? { errorCode: diagnostic.errorCode } : {}),
+    }) });
   for (const diagnostic of preferencesRead.diagnostics) {
     mainDiagnostic.record(diagnostic.code, {
       reasonCode: diagnostic.reasonCode,
@@ -1167,6 +1402,7 @@ app.whenReady().then(async () => {
   }
   desktopEnvPath = resolveDesktopEnvPath({ isPackaged: app.isPackaged, userDataPath });
   await loadDesktopEnv(desktopEnvPath);
+  for (const key of Object.keys(process.env)) if (/^ANS_MCP_/i.test(key)) delete process.env[key];
   // Phase 5A（PM §17.3）：smoke-only 入口覆盖——必须位于包内 app/renderer/dist/ 且为 .html。
   if (smokeRequest?.rendererEntryPath !== undefined) {
     try {
@@ -1177,8 +1413,11 @@ app.whenReady().then(async () => {
       return;
     }
   }
+  if (initialLaunchNonce) {
+    if (!await handleLaunch(initialLaunchNonce) && !closingApplication && pendingSecondInstances === 0) app.quit();
+    return;
+  }
   const firstWindow = createWindow();
-  mainWindow = firstWindow;
   // 冒烟证据：在首屏加载前挂监听，记录 error 级控制台与主帧加载失败（只读，不改变窗口行为）。
   const smokeConsoleErrors: string[] = [];
   const smokeLoadFailures: Array<{ errorCode: number; url: string }> = [];
@@ -1198,7 +1437,7 @@ app.whenReady().then(async () => {
       if (isMainFrame && errorCode !== -3) smokeLoadFailures.push({ errorCode, url });
     });
   }
-  registerIpc(firstWindow);
+  void registerIpc(firstWindow);
   if (smokeRequest) {
     const smokeWindow = firstWindow;
     const expectedEntryUrl = pathToFileURL(activeProductionRendererEntry).href;
@@ -1219,21 +1458,46 @@ app.whenReady().then(async () => {
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      mainWindow = createWindow();
-      registerIpc(mainWindow);
+      void registerIpc(createWindow());
     }
   });
 }).catch((error) => {
+  if (initialLaunchNonce !== undefined) {
+    mainDiagnostic.record("external-ai.launch.failed");
+    app.exit(1);
+    return;
+  }
   mainDiagnostic.error("app.start.failed", error);
   // 启动早期错误框：使用已读取的持久化 locale；读不到/尚未读取时 mainI18n 保持 zh-CN。
   const startupText = desktopTexts(mainI18n);
   dialog.showErrorBox(startupText.startupErrorTitle, startupText.startupErrorDetail);
 });
 
+if (primaryInstance && supportsLaunchAccess) {
+  app.on("second-instance", (_event, argv, _workingDirectory, data: unknown) => {
+    const forwarded = data && typeof data === "object" && "ansMcpLaunchNonce" in data ? data.ansMcpLaunchNonce : undefined;
+    const nonce = forwarded === undefined ? launchArgument(argv) : typeof forwarded === "string" && launchCredential.test(forwarded) ? forwarded : null;
+    if (nonce === null) return;
+    pendingSecondInstances++;
+    processLaunch = processLaunch.then(async () => {
+      await desktopReady;
+      if (closingApplication) return;
+      if (nonce) await handleLaunch(nonce);
+      else {
+        const visible = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+        if (visible) focusProjectWindow(visible);
+        else await registerIpc(createWindow());
+      }
+    }).catch(() => mainDiagnostic.record("external-ai.launch.failed")).finally(() => {
+      pendingSecondInstances--;
+      if (pendingSecondInstances === 0 && !closingApplication && BrowserWindow.getAllWindows().length === 0) app.quit();
+    });
+  });
+}
+
 process.on("uncaughtExceptionMonitor", (error) => mainDiagnostic.error("app.uncaught-exception", error));
 process.on("unhandledRejection", (error) => {
   mainDiagnostic.error("app.unhandled-rejection", error);
-  showMainFailure?.(); // 明确显示故障，不把被拒绝的业务当成功或自动重发。
 });
 let diagnosticsFlushed = false;
 let closingApplication = false;
@@ -1242,6 +1506,7 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   if (closingApplication) return;
   closingApplication = true;
+  for (const close of closeExternalAiConnections) close();
   mainDiagnostic.record("app.quit");
   void Promise.resolve(directDelivery?.close()).catch(error => mainDiagnostic.error("delivery.shutdown.failed", error))
     .then(() => flushDiagnostics()).then(() => disposeDiagnostics()).finally(() => {
@@ -1251,8 +1516,5 @@ app.on("before-quit", (event) => {
 });
 
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") app.quit();
+  if (process.platform !== "darwin" && pendingSecondInstances === 0) app.quit();
 });
-
-// iface 供内部保留引用；此处不对外导出（避免误当公共 API）。
-void iface;

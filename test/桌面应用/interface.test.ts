@@ -22,7 +22,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 import { DesktopDirectDelivery } from "../../app/desktop/direct-delivery.ts";
-import { createExternalAiAccess } from "../../app/desktop/external-ai-access.ts";
+import { createExternalAiAccess, createExternalAiLaunchEndpoint } from "../../app/desktop/external-ai-access.ts";
+import { createExternalAiLaunchAccess, returnLaunchEndpoint } from "../../app/desktop/external-ai-launch-access.ts";
+import { launchDigest, launchInstallation, launchRequestPath, openLaunchEndpoint, privateLaunchDirectory, randomLaunchCredential, readLaunchRegistry,
+  signLaunchRequest } from "../../app/desktop/external-ai-launch-protocol.ts";
 import { createDirectFilePort, directFileDeliveryDigest } from "../../app/desktop/direct-delivery-files.ts";
 import {
   createDesktopInterface,
@@ -31,6 +34,8 @@ import {
   type DesktopInterface,
 } from "../../app/desktop/interface.ts";
 import { buildProjectConfig } from "../../app/desktop/project.ts";
+import { createProjectWindowRegistry } from "../../app/desktop/project-windows.ts";
+import { persistProjectRuntime } from "../../app/desktop/runtime-resolution.ts";
 import { BLOCKED_SCOPE_REPLY_COMMAND } from "../../app/desktop/durable-blocked-routing.ts";
 import type { DesktopDurableWorkflow } from "../../app/desktop/durable-workflow.ts";
 import {
@@ -43,7 +48,7 @@ import { inspectRoleSessionOpenFailure, recheckRoleSessionOpenFailure } from "..
 import { candidateProofs, criterionFingerprints, readPlan, receiptDigest } from "../../src/pipeline/orchestration/direct-delivery.ts";
 import { createDirectDeliveryLedger } from "../../src/provider/direct-delivery/public.ts";
 import { beginGitHostAction, endGitHostAction, inspectGitHostCoordinator } from "../../src/pipeline/orchestration/trunk-runtime.ts";
-import type { ProjectListing } from "../../src/service/role/resolve-role.ts";
+import { listProject as listFixtureProject, type ProjectListing } from "../../src/service/role/resolve-role.ts";
 import type { OrchestrationEvent } from "../../src/common/编排/handback.ts";
 import { EXECUTION_CONTRACT_GOVERNANCE_PROFILE } from "../../src/model/role.ts";
 import type { DirectDelivery, DirectDeliveryView, DirectVerification } from "../../src/model/direct-delivery.ts";
@@ -57,6 +62,14 @@ import { registerControlledDisplayProfile } from "../runtime-core/fixtures.ts";
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), "utf8");
 const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function externalAiFixture(desktop: DesktopInterface, copyText: (text: string) => void,
+  onCommitted?: Parameters<DesktopInterface['switchExternalAiProject']>[2]) {
+  return createExternalAiAccess({ currentRoot: desktop.externalAiCurrentRoot, projectVersion: desktop.externalAiProjectVersion,
+    selection: desktop.externalAiSelection, identityMatches: desktop.externalAiIdentityMatches,
+    switchProject: (selection, isGranted) => desktop.switchExternalAiProject(selection, isGranted, onCommitted),
+    dispatch: desktop.externalAiTask, executable: createRequire(import.meta.url)("electron"), copyText });
+}
 
 function tempDir(prefix: string): { dir: string; cleanup: () => void } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -173,7 +186,7 @@ test("开关持久化：设置→写盘；渲染重载（同主进程实例）�
     assert.equal(desktopReload.getShellJudgeState().enabled, true, "重载后「替我审批」保持开启");
     assert.equal(desktopReload.getDecisionJudgeState().enabled, true, "重载后「替我决策」保持开启");
 
-    // 新启动：从持久值种子（main.ts `createShellJudgeSwitch(initialJudgeSwitches.*)`）。
+    // 新启动从持久值初始化判断开关。
     const start2 = await readPreferences(file);
     const desktopRestart = createDesktopInterface({ ...baseDeps, initialJudgeSwitches: start2.judgeSwitches });
     assert.equal(desktopRestart.getShellJudgeState().enabled, true, "新启动恢复「替我审批」");
@@ -203,16 +216,16 @@ test("开关持久化：设置→写盘；渲染重载（同主进程实例）�
   }
 });
 
-test("接线源码钉：loadInterface 不再复位开关；新启动从 initialJudgeSwitches 种子", () => {
+test("接线源码钉：重载不复位开关，启动从共享应用偏好初始化", () => {
   const main = read("app/main.ts");
   const loadStart = main.indexOf("const loadInterface");
   assert.ok(loadStart >= 0, "main.ts 应有 loadInterface");
   const loadBody = main.slice(loadStart, main.indexOf("observeWindowDiagnostics(win, mainDiagnostic", loadStart));
   assert.equal(loadBody.includes("shellJudgeSwitch.reset()"), false, "渲染重载不得复位「替我审批」");
   assert.equal(loadBody.includes("decisionJudgeSwitch.reset()"), false, "渲染重载不得复位「替我决策」");
-  assert.ok(main.includes("createShellJudgeSwitch(initialJudgeSwitches.approval)"), "新启动按持久值种子（approval）");
-  assert.ok(main.includes("createDecisionDelegationSwitch(initialJudgeSwitches.decision)"), "新启动按持久值种子（decision）");
-  assert.ok(main.includes("initialJudgeSwitches = preferencesRead.judgeSwitches"), "启动读取偏好后填充开关初值");
+  assert.ok(main.includes("appShellJudge.set({ enabled: preferencesRead.judgeSwitches.approval })"), "新启动按持久值初始化审批开关");
+  assert.ok(main.includes("appDecisionJudge.set({ enabled: preferencesRead.judgeSwitches.decision })"), "新启动按持久值初始化决定开关");
+  assert.ok(main.includes("preferencesService = createPreferencesService({ filePath: preferencesPath"), "窗口共享应用偏好写入服务");
 });
 
 // ————————————————— ② 角色状态重放（session:role-states） —————————————————
@@ -405,17 +418,18 @@ test("external AI MCP uses native project selection, exact IDs, and a revocable 
   let picked: string | null = projectRoot;
   const desktop = createDesktopInterface({ directDelivery: host, pickDirectory: async () => picked, emitEvent: () => {} });
   let clipboard = "";
-  const access = createExternalAiAccess({ selection: desktop.externalAiSelection, dispatch: desktop.externalAiTask,
-    executable: createRequire(import.meta.url)("electron"), copyText: text => { clipboard = text; } });
+  const access = externalAiFixture(desktop, text => { clipboard = text; });
   const client = new Client({ name: "ans-test-client", version: "1" });
   let currentSender = true;
   const settings = (action: string, root = projectRoot, runtime?: string) =>
     access.request({ action, projectRoot: root, ...(runtime ? { runtime } : {}) }, "pi", () => currentSender);
+  const selectedState = (enabled: boolean) => ({ ok: true, value: { enabled, projectAvailable: true, serverEnabled: enabled,
+    authorizedProjectCount: enabled ? 1 : 0 } });
   try {
     assert.equal((await settings("enable")).ok, false);
     await desktop.pickProject();
     await desktop.listProject({ projectRoot });
-    assert.deepEqual(await settings("status"), { ok: true, value: { enabled: false } });
+    assert.deepEqual(await settings("status"), selectedState(false));
     assert.equal((await settings("enable", otherRoot)).ok, false);
     assert.equal((await settings("enable", projectRoot, "demo")).ok, false);
     assert.equal((await access.request({ action: "enable", projectRoot, token: "unexpected" }, "pi", () => true)).ok, false);
@@ -424,8 +438,8 @@ test("external AI MCP uses native project selection, exact IDs, and a revocable 
     assert.equal((await staleEnable).ok, false);
     assert.equal((await settings("enable")).ok, false);
     currentSender = true;
-    assert.deepEqual(await settings("enable", projectRoot, "claude"), { ok: true, value: { enabled: true } });
-    assert.deepEqual(await settings("copy"), { ok: true, value: { enabled: true } });
+    assert.deepEqual(await settings("enable", projectRoot, "claude"), selectedState(true));
+    assert.deepEqual(await settings("copy"), selectedState(true));
     const configuration = JSON.parse(clipboard).mcpServers["ans-studio"];
     assert.equal(configuration.env.ELECTRON_RUN_AS_NODE, "1");
     assert.match(configuration.env.ANS_MCP_TOKEN, /^[\w-]{43}$/);
@@ -451,7 +465,8 @@ test("external AI MCP uses native project selection, exact IDs, and a revocable 
 
     await client.connect(new StdioClientTransport(configuration));
     const listed = await client.listTools();
-    assert.deepEqual(listed.tools.map(tool => tool.name).sort(), ["ans_get_task_result", "ans_get_task_status", "ans_revise_task", "ans_submit_task"]);
+    assert.deepEqual(listed.tools.map(tool => tool.name).sort(), ["ans_get_task_result", "ans_get_task_status", "ans_list_projects",
+      "ans_revise_task", "ans_submit_task", "ans_switch_project"]);
     for (const [task, status] of [[prior, "delivered"], [canceled, "canceled"]] as const) {
       const terminal = await client.callTool({ name: "ans_get_task_status", arguments: { id: task.id, idType: "taskId" } });
       assert.deepEqual(terminal.structuredContent, { ok: true, value: {
@@ -479,7 +494,7 @@ test("external AI MCP uses native project selection, exact IDs, and a revocable 
     assert.deepEqual(busy.structuredContent, { ok: false, code: "project-busy", message: "This project already has an active task. Check its status in ANS Studio." });
     for (let tries = 0; planning === undefined && tries < 25; tries++) await tick();
     assert.ok(planning);
-    assert.deepEqual(await settings("disable"), { ok: true, value: { enabled: false } });
+    assert.deepEqual(await settings("disable"), selectedState(false));
     assert.equal(planning.aborted, false, "revoking access keeps accepted desktop work running");
     const rejected = await client.callTool(submission);
     assert.equal(rejected.isError, true);
@@ -493,7 +508,7 @@ test("external AI MCP uses native project selection, exact IDs, and a revocable 
     picked = null;
     assert.equal(await desktop.pickProject(), null);
     access.syncSelection();
-    assert.deepEqual(await settings("status"), { ok: true, value: { enabled: true } });
+    assert.deepEqual(await settings("status"), selectedState(true));
     picked = otherRoot;
     await desktop.pickProject();
     access.syncSelection();
@@ -502,11 +517,12 @@ test("external AI MCP uses native project selection, exact IDs, and a revocable 
     await desktop.pickProject();
     await desktop.listProject({ projectRoot });
     assert.notEqual(desktop.externalAiSelection(projectRoot)?.selectionId, selectionId);
-    assert.deepEqual(await settings("status"), { ok: true, value: { enabled: false } });
-    assert.deepEqual(await settings("enable"), { ok: true, value: { enabled: true } });
+    assert.deepEqual(await settings("status"), selectedState(true));
+    assert.deepEqual(await settings("enable"), selectedState(true));
     fs.renameSync(projectRoot, replacementRoot);
     fs.mkdirSync(projectRoot);
-    assert.equal((await settings("status")).ok, false);
+    assert.deepEqual(await settings("status"), { ok: true, value: { enabled: false, projectAvailable: false,
+      serverEnabled: false, authorizedProjectCount: 0 } });
     access.close();
     assert.equal((await settings("enable")).ok, false);
   } finally {
@@ -517,6 +533,428 @@ test("external AI MCP uses native project selection, exact IDs, and a revocable 
     ledger.close();
     fixture.cleanup();
   }
+});
+
+test("external AI project switching shares a window connection and rechecks transport and work-order races", { timeout: 25_000 }, async () => {
+  const fixture = tempDir("ans-external-ai-switch-");
+  const parent = fs.realpathSync(fixture.dir);
+  const roots = ["one", "two", "three"].map(name => fs.mkdirSync(path.join(parent, name), { recursive: true })!);
+  const [first, second, third] = roots;
+  const host = new DesktopDirectDelivery({ root: path.join(parent, "profile"), runRole: async ({ signal }) => {
+    assert.ok(signal);
+    if (!signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    return "{}";
+  } });
+  let picked = first;
+  let pickerCalls = 0;
+  let beforeListing: ((root: string) => Promise<void>) | undefined;
+  const desktop = createDesktopInterface({ directDelivery: host, pickDirectory: async () => { pickerCalls++; return picked; },
+    emitEvent: () => {}, listProjectFn: async (root, profile) => {
+      await beforeListing?.(root);
+      return listFixtureProject(root, profile);
+    } });
+  const published: Array<Awaited<ReturnType<DesktopInterface["listProject"]>>> = [];
+  let clipboard = "";
+  const access = externalAiFixture(desktop, text => { clipboard = text; }, snapshot => published.push(snapshot));
+  const client = new Client({ name: "ans-multi-project-client", version: "1" });
+  const setting = (action: string, projectRoot?: string) =>
+    access.request({ action, ...(projectRoot ? { projectRoot } : {}) }, "pi", () => true);
+  const open = async (root: string) => {
+    picked = root;
+    assert.equal(await desktop.pickProject(), root);
+    return desktop.listProject({ projectRoot: root });
+  };
+  const call = async (name: string, args?: Record<string, unknown>) => {
+    const response = await client.callTool({ name, ...(args ? { arguments: args } : {}) });
+    assert.ok(response.structuredContent && typeof response.structuredContent === "object");
+    return response.structuredContent as Record<string, unknown>;
+  };
+  const projects = async () => {
+    const response = await call("ans_list_projects");
+    assert.equal(response?.ok, true);
+    return response?.value as { currentProjectId: string | null; projects: Array<{ projectId: string; name: string }> };
+  };
+  const switchTo = (projectId: string) => call("ans_switch_project", { projectId });
+  const pauseNextListing = (target: string) => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    beforeListing = async root => {
+      if (root !== target) return;
+      beforeListing = undefined;
+      entered.resolve();
+      await release.promise;
+    };
+    return { entered: entered.promise, release: release.resolve };
+  };
+
+  try {
+    const firstView = await open(first);
+    assert.equal((await setting("enable", first)).ok, true);
+    assert.equal((await setting("copy")).ok, true);
+    const configuration = JSON.parse(clipboard).mcpServers["ans-studio"];
+    const copied = clipboard;
+    await client.connect(new StdioClientTransport(configuration));
+    const [a] = (await projects()).projects;
+    assert.deepEqual(await projects(), { projects: [{ projectId: a.projectId, name: "one" }], currentProjectId: a.projectId });
+    const secondView = await open(second);
+    assert.deepEqual(await setting("status", second), { ok: true,
+      value: { enabled: false, projectAvailable: true, serverEnabled: true, authorizedProjectCount: 1 } });
+    assert.equal((await projects()).currentProjectId, null);
+    assert.equal((await setting("copy")).ok, true);
+    assert.equal(clipboard, copied);
+    assert.equal((await setting("enable", second)).ok, true);
+    const [, b] = (await projects()).projects;
+    assert.deepEqual(await projects(), { projects: [a, { projectId: b.projectId, name: "two" }], currentProjectId: b.projectId });
+    assert.equal((await call("ans_switch_project", { projectId: a.projectId, path: first }))?.code, "invalid-arguments");
+    assert.equal((await call("ans_list_projects", { path: first }))?.code, "invalid-arguments");
+    assert.equal((await switchTo("unknown"))?.code, "project-not-authorized");
+
+    assert.deepEqual(await switchTo(a.projectId), { ok: true, value: a });
+    assert.equal(pickerCalls, 2);
+    assert.equal(published[0]?.projectRoot, first);
+    assert.equal(published[0].documentReadUnavailable, firstView.documentReadUnavailable);
+    if (firstView.documentScope) {
+      assert.ok(published[0].documentScope);
+      assert.notEqual(published[0].documentScope.projectViewId, firstView.documentScope.projectViewId);
+    }
+    assert.ok(published[0].viewGeneration > secondView.viewGeneration);
+    const refreshed = await desktop.listProject({ projectRoot: first, refresh: true });
+    assert.ok(refreshed.viewGeneration > published[0].viewGeneration);
+    await assert.rejects(desktop.listProject({ projectRoot: second, refresh: true }), /另一个项目/);
+    const lookup = { id: "request-missing", idType: "requestId" };
+    assert.equal((await call("ans_get_task_status", lookup))?.code, "task-not-found");
+    assert.equal((await call("ans_get_task_result", { ...lookup, projectId: b.projectId }))?.code, "project-changed");
+
+    const incoming = Promise.withResolvers<void>();
+    const slowResult = Promise.withResolvers<Record<string, unknown>>();
+    const slow = httpRequest({ hostname: "127.0.0.1", port: Number(configuration.env.ANS_MCP_PORT), method: "POST", path: "/v1/task",
+      headers: { Authorization: `Bearer ${configuration.env.ANS_MCP_TOKEN}`, Expect: "100-continue", "Transfer-Encoding": "chunked" },
+    }, response => {
+      const chunks: Buffer[] = [];
+      response.on("data", chunk => chunks.push(chunk));
+      response.on("end", () => slowResult.resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))));
+    });
+    slow.on("continue", incoming.resolve);
+    slow.on("error", error => { incoming.reject(error); slowResult.reject(error); });
+    slow.flushHeaders();
+    await incoming.promise;
+
+    const paused = pauseNextListing(second);
+    const toSecond = switchTo(b.projectId);
+    await paused.entered;
+    assert.equal((await setting("disable", first)).ok, true);
+    paused.release();
+    assert.equal((await toSecond)?.code, "project-changed");
+    assert.equal(desktop.externalAiCurrentRoot(), first);
+    assert.equal(published.length, 1);
+    assert.equal((await projects()).currentProjectId, null);
+    assert.equal((await switchTo(a.projectId))?.code, "project-not-authorized");
+    assert.deepEqual(await switchTo(b.projectId), { ok: true, value: b });
+    slow.end(JSON.stringify({ name: "ans_get_task_status", arguments: lookup }));
+    assert.equal((await slowResult.promise).code, "project-changed");
+
+    const submission = { requestId: "request-active", requirement: "Build a sample." };
+    assert.equal((await call("ans_submit_task", submission))?.code, "project-id-required");
+    assert.equal((await call("ans_revise_task", { taskId: "old", requestId: "rev", revision: "Change it." }))?.code, "project-id-required");
+    await open(first);
+    assert.equal((await setting("enable", first)).ok, true);
+    const renewed = (await projects()).projects.find(project => project.name === "one")!;
+    assert.notEqual(renewed.projectId, a.projectId);
+    assert.deepEqual(await switchTo(b.projectId), { ok: true, value: b });
+    fs.renameSync(first, path.join(parent, "moved"));
+    fs.mkdirSync(first);
+    assert.equal((await switchTo(renewed.projectId))?.code, "project-not-authorized");
+
+    let currentFrame = true;
+    picked = third;
+    await desktop.pickProject(() => currentFrame);
+    currentFrame = false;
+    assert.deepEqual(await switchTo(b.projectId), { ok: true, value: b }, "an abandoned picker result must not block MCP");
+    await open(third);
+    assert.equal((await setting("enable", third)).ok, true);
+    const thirdId = (await projects()).currentProjectId!;
+    assert.deepEqual(await switchTo(b.projectId), { ok: true, value: b });
+    const beforeBusySwitch = published.length;
+    const blocked = pauseNextListing(third);
+    const busySwitch = switchTo(thirdId);
+    await blocked.entered;
+    assert.equal((await call("ans_submit_task", { ...submission, projectId: b.projectId }))?.ok, true);
+    blocked.release();
+    assert.equal((await busySwitch)?.code, "project-busy");
+    assert.equal(published.length, beforeBusySwitch);
+    assert.equal(desktop.externalAiCurrentRoot(), second);
+    assert.deepEqual(await switchTo(b.projectId), { ok: true, value: b }, "switching to the active ID is idempotent while busy");
+    assert.equal((await call("ans_get_task_status", { id: submission.requestId, idType: "requestId", projectId: b.projectId }))?.ok, true);
+  } finally {
+    access.close();
+    await client.close();
+    desktop.disposeProjectDocuments();
+    await host.close();
+    fixture.cleanup();
+  }
+});
+
+test("external AI startup access proves a native import, rotates credentials and validates one-time Windows launch intents", async () => {
+  const fixture = tempDir("ans-external-ai-launch-");
+  const base = fs.realpathSync(fixture.dir);
+  const root = fs.mkdirSync(path.join(base, "project"), { recursive: true })!;
+  const profile = fs.mkdirSync(path.join(base, "profile"), { recursive: true })!;
+  const executable = process.execPath;
+  const installation = launchInstallation(executable, profile);
+  const host = new DesktopDirectDelivery({ root: path.join(profile, "data") });
+  const desktop = createDesktopInterface({ directDelivery: host, pickDirectory: async () => root, emitEvent: () => {} });
+  let copied = "";
+  const options = {
+    profile, executable, seal: (text: string) => Buffer.from("same-account:" + text),
+    unseal: (bytes: Buffer) => String(bytes).replace(/^same-account:/, ""), copyText: (text: string) => { copied = text; },
+  };
+  const launch = createExternalAiLaunchAccess(options);
+  const setting = (action: string, runtime = "pi") => launch.request({ action, projectRoot: root, runtime },
+    desktop.externalAiSelection, () => !!desktop.externalAiNativeSelection(), "pi", () => true);
+  function config() { return JSON.parse(copied).mcpServers["ans-studio"].env as Record<string, string>; }
+  function writeRequest(env: Record<string, string>, expires = Date.now() + 30_000, tamper = false) {
+    const nonce = randomLaunchCredential();
+    const request = signLaunchRequest({ nonce, id: env.ANS_MCP_LAUNCH_ID, port: 12345, callbackToken: randomLaunchCredential(), expires },
+      installation, env.ANS_MCP_LAUNCH_SECRET);
+    const file = launchRequestPath(privateLaunchDirectory(profile), nonce);
+    fs.writeFileSync(file, JSON.stringify(tamper ? { ...request, port: 12346 } : request));
+    return nonce;
+  }
+  try {
+    assert.deepEqual(await setting("status"), { ok: true, value: { available: false, enabled: false } });
+    await desktop.pickProject();
+    assert.equal((await setting("enable")).ok, false, "the picker alone has not committed a project");
+    await desktop.listProject({ projectRoot: root });
+    assert.deepEqual(await setting("enable"), { ok: true, value: { available: true, enabled: true } });
+    const original = config();
+    const stored = readLaunchRegistry(privateLaunchDirectory(profile), installation).grants[0];
+    assert.equal(stored.secretHash, launchDigest(original.ANS_MCP_LAUNCH_SECRET));
+    assert.equal(JSON.stringify(stored).includes(original.ANS_MCP_LAUNCH_SECRET), false);
+    assert.equal(launch.take(writeRequest(original, Date.now() - 1)), undefined);
+    assert.equal(launch.take(writeRequest(original, Date.now() + 30_000, true)), undefined);
+    const wrongAccount = createExternalAiLaunchAccess({ ...options, unseal: () => "another-account" });
+    assert.equal(wrongAccount.take(writeRequest(original)), undefined);
+    const once = writeRequest(original);
+    assert.equal(launch.take(once)?.grant.runtime, "pi");
+    assert.equal(launch.take(once), undefined, "verified requests are single use");
+    assert.equal((await setting("copy", "codex")).ok, true);
+    const rotated = config();
+    assert.notEqual(rotated.ANS_MCP_LAUNCH_SECRET, original.ANS_MCP_LAUNCH_SECRET);
+    assert.equal(launch.take(writeRequest(original)), undefined);
+    assert.equal(launch.take(writeRequest(rotated))?.grant.runtime, "codex");
+
+    await desktop.pickProject(() => true, "launch");
+    await desktop.listProject({ projectRoot: root });
+    assert.deepEqual(await setting("status"), { ok: true, value: { available: false, enabled: true } });
+    assert.equal((await setting("copy", "claude")).ok, false);
+    assert.deepEqual(await setting("disable"), { ok: true, value: { available: false, enabled: false } });
+    assert.equal(launch.take(writeRequest(rotated)), undefined);
+
+    await desktop.pickProject();
+    await desktop.listProject({ projectRoot: root });
+    assert.equal((await setting("enable")).ok, true);
+    const replaced = config();
+    fs.renameSync(root, path.join(base, "previous-project"));
+    fs.mkdirSync(root);
+    assert.equal(launch.take(writeRequest(replaced)), undefined, "a reused directory path cannot redeem the original identity");
+  } finally {
+    desktop.disposeProjectDocuments();
+    await host.close();
+    fixture.cleanup();
+  }
+});
+
+test("external AI startup endpoint stays with one project, uses the recorded runtime and rejects a changed grant", async () => {
+  const selection = { projectRoot: "first", canonicalRoot: "first", selectionId: "native", identity: "identity", selectedAt: "now" };
+  let isAuthorized = true;
+  const dispatched: string[] = [];
+  const access = createExternalAiLaunchEndpoint({ currentRoot: () => selection.projectRoot, projectVersion: () => 1, selection: () => selection,
+    identityMatches: () => true, switchProject: async () => { throw new Error("a launch endpoint cannot switch windows"); },
+    dispatch: (_call, project, runtime) => { dispatched.push(`${project.identity}/${runtime}`); return { ok: true, value: "accepted" }; },
+    executable: process.execPath, copyText: () => assert.fail("no renderer grant"),
+  }, selection, "claude", "launch-bound", () => isAuthorized);
+  try {
+    const endpoint = await access.ready;
+    assert.ok(endpoint);
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const result = await fetch(`http://127.0.0.1:${endpoint.port}/v1/task`, { method: "POST", headers: {
+        Authorization: `Bearer ${endpoint.token}`,
+      }, body: JSON.stringify({ name, arguments: args }) });
+      return await result.json();
+    };
+    assert.deepEqual(await call("ans_list_projects", {}), { ok: true, value: {
+      projects: [{ projectId: "launch-bound", name: "first" }], currentProjectId: "launch-bound",
+    } });
+    assert.equal((await call("ans_switch_project", { projectId: "another-manual-grant" })).code, "project-not-authorized");
+    assert.equal((await call("ans_submit_task", { requestId: "start", requirement: "test scope" })).ok, true);
+    assert.deepEqual(dispatched, ["identity/claude"]);
+    isAuthorized = false;
+    assert.equal((await call("ans_list_projects", {})).code, "access-revoked");
+  } finally { access.close(); }
+});
+
+test("external AI startup callback authenticates the receiver even if its loopback port is reused", async () => {
+  const endpoint = { port: 64001, token: randomLaunchCredential(), expires: Date.now() + 30_000 };
+  const intent = { id: randomLaunchCredential(), nonce: randomLaunchCredential(), callbackToken: randomLaunchCredential(),
+    expires: Date.now() + 30_000, signature: "unused-in-callback", port: 0 };
+  let validReceiver = false;
+  const callback = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += String(chunk);
+    assert.equal(request.headers.authorization, undefined);
+    assert.equal(body.includes(endpoint.token) || body.includes(intent.callbackToken), false);
+    const sealed = JSON.parse(body);
+    assert.equal(openLaunchEndpoint(sealed, { ...intent, nonce: randomLaunchCredential() }), undefined);
+    const opened = validReceiver ? openLaunchEndpoint(sealed, intent) : undefined;
+    if (opened) assert.deepEqual(opened.endpoint, endpoint);
+    response.writeHead(204, opened ? { "X-ANS-Launch-Ack": opened.acknowledgement } : {}).end();
+  });
+  try {
+    intent.port = await new Promise<number>((resolve, reject) => {
+      callback.once("error", reject);
+      callback.listen(0, "127.0.0.1", () => {
+        const address = callback.address();
+        if (!address || typeof address === "string") reject(new Error("Callback is not listening"));
+        else resolve(address.port);
+      });
+    });
+    assert.equal(await returnLaunchEndpoint(intent, endpoint), false, "a bare 204 cannot acknowledge authorization");
+    validReceiver = true;
+    assert.equal(await returnLaunchEndpoint(intent, endpoint), true);
+  } finally { callback.close(); }
+});
+
+test("two desktop windows own distinct projects, MCP connections and active work orders", { timeout: 25_000 }, async () => {
+  const fixture = tempDir("ans-external-ai-windows-");
+  const parent = fs.realpathSync(fixture.dir);
+  const first = fs.mkdirSync(path.join(parent, "one"), { recursive: true })!;
+  const second = fs.mkdirSync(path.join(parent, "two"), { recursive: true })!;
+  const owners = createProjectWindowRegistry<object>();
+  const signals = new Map<string, AbortSignal>();
+  const host = new DesktopDirectDelivery({ root: path.join(parent, "profile"), runRole: async ({ project, signal }) => {
+    assert.ok(signal);
+    signals.set(project.projectRoot, signal);
+    if (!signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    return "{}";
+  } });
+  const focused: object[] = [];
+  function makeWindow(name: string) {
+    const window = {};
+    let picked = "";
+    let copied = "";
+    let closed = false;
+    const desktop = createDesktopInterface({ directDelivery: host, pickDirectory: async () => picked, emitEvent: () => {},
+      reserveNativeProject: root => {
+        const owner = owners.reserve(window, root);
+        if (owner) focused.push(owner);
+        return !owner;
+      },
+      claimProjectForWindow: (root, external) => {
+        const owner = owners.commit(window, root);
+        if (owner && !external) focused.push(owner);
+        return !owner;
+      } });
+    const access = externalAiFixture(desktop, text => { copied = text; });
+    const client = new Client({ name, version: "1" });
+    const settings = (action: string, projectRoot?: string) =>
+      access.request({ action, ...(projectRoot ? { projectRoot } : {}) }, "pi", () => true);
+    return {
+      window, desktop, settings,
+      async pick(projectRoot: string) {
+        picked = projectRoot;
+        owners.releasePending(window);
+        return desktop.pickProject();
+      },
+      configuration: () => JSON.parse(copied).mcpServers["ans-studio"],
+      async connect() {
+        assert.equal((await settings("copy")).ok, true);
+        await client.connect(new StdioClientTransport(this.configuration()));
+      },
+      async call(tool: string, args?: Record<string, unknown>) {
+        const result = await client.callTool({ name: tool, ...(args ? { arguments: args } : {}) });
+        assert.ok(result.structuredContent && typeof result.structuredContent === "object");
+        return result.structuredContent as Record<string, unknown>;
+      },
+      async close() {
+        if (closed) return;
+        closed = true;
+        access.close();
+        desktop.disposeProjectDocuments();
+        const root = owners.release(window);
+        if (root) host.suspendClosedWindowProject(root);
+      },
+      async disconnect() { await client.close(); },
+    };
+  }
+  const a = makeWindow("ans-window-a");
+  const b = makeWindow("ans-window-b");
+  const currentId = async (window: typeof a) => {
+    const list = await window.call("ans_list_projects");
+    return (list.value as { currentProjectId: string }).currentProjectId;
+  };
+  try {
+    assert.equal(await a.pick(first), first);
+    assert.equal(owners.owner(first), a.window, "a native selection reserves the directory before listing");
+    assert.equal(await b.pick(first), null);
+    assert.deepEqual(focused, [a.window]);
+    assert.equal((await a.desktop.listProject({ projectRoot: first })).projectRoot, first);
+    assert.equal((await a.settings("enable", first)).ok, true);
+    await a.connect();
+    const aId = await currentId(a);
+    assert.equal(await a.pick(second), second);
+    await a.desktop.listProject({ projectRoot: second });
+    assert.equal((await a.settings("enable", second)).ok, true);
+    const secondIdInA = await currentId(a);
+    assert.equal((await a.call("ans_switch_project", { projectId: aId })).ok, true);
+
+    assert.equal(await b.pick(second), second);
+    assert.equal((await a.call("ans_switch_project", { projectId: secondIdInA })).code, "project-open-in-another-window");
+    assert.equal(a.desktop.externalAiCurrentRoot(), first);
+    const task = { requestId: "same-request-id", requirement: "Build a sample." };
+    assert.equal((await a.call("ans_submit_task", { ...task, projectId: aId })).ok, true);
+    for (let tries = 0; !signals.has(first) && tries < 25; tries++) await tick();
+    assert.equal(signals.get(first)?.aborted, false);
+    await b.desktop.listProject({ projectRoot: second });
+    assert.equal(signals.get(first)?.aborted, false, "opening a second project leaves the first work order running");
+    assert.equal((await b.settings("enable", second)).ok, true);
+    await b.connect();
+    const bId = await currentId(b);
+    assert.notEqual(bId, secondIdInA);
+    assert.notEqual(b.configuration().env.ANS_MCP_TOKEN, a.configuration().env.ANS_MCP_TOKEN);
+    assert.notEqual(b.configuration().env.ANS_MCP_PORT, a.configuration().env.ANS_MCP_PORT);
+    assert.equal((await b.call("ans_switch_project", { projectId: aId })).code, "project-not-authorized");
+
+    assert.equal((await b.call("ans_submit_task", { ...task, projectId: bId })).ok, true);
+    for (let tries = 0; signals.size < 2 && tries < 25; tries++) await tick();
+    assert.equal(signals.get(first)?.aborted, false);
+    assert.equal(signals.get(second)?.aborted, false);
+    await b.close();
+    assert.equal(owners.owner(second), undefined);
+    assert.equal(owners.owner(first), a.window);
+    assert.equal(signals.get(second)?.aborted, true);
+    assert.equal(signals.get(first)?.aborted, false);
+    assert.equal((await b.call("ans_list_projects")).code, "access-unavailable");
+    assert.equal((await a.call("ans_get_task_status", { id: task.requestId, idType: "requestId", projectId: aId })).ok, true);
+  } finally {
+    await Promise.all([a.close(), b.close()]);
+    await Promise.all([a.disconnect(), b.disconnect()]);
+    await host.close();
+    fixture.cleanup();
+  }
+});
+
+test("windows serialize concurrent runtime selection updates for different projects", async () => {
+  const fixture = tempDir("ans-window-runtime-selection-");
+  try {
+    const filename = path.join(fixture.dir, "runtime-selection.json");
+    const first = path.join(fixture.dir, "one");
+    const second = path.join(fixture.dir, "two");
+    const writes = await Promise.all([persistProjectRuntime(filename, first, "pi"), persistProjectRuntime(filename, second, "codex")]);
+    assert.deepEqual(writes, [{ ok: true }, { ok: true }]);
+    const { projects } = JSON.parse(fs.readFileSync(filename, "utf8"));
+    assert.equal(projects[first].runtime, "pi");
+    assert.equal(projects[second].runtime, "codex");
+  } finally { fixture.cleanup(); }
 });
 
 test("direct delivery history pages the selected project's completed runs by engine and survives restart", async () => {

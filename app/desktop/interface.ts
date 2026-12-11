@@ -113,7 +113,7 @@ import type {
 import { isLocale, type Locale } from "../../src/common/shared/i18n/index.ts";
 import { createMainI18n, mainT, type MainI18n } from "./i18n.ts";
 import { refreshRecoveryPage } from "./diagnostics.ts";
-import { createPreferencesService, type JudgeSwitchesPreference, type PreferencesDiagnostic, type PreferencesView } from "./preferences.ts";
+import { createPreferencesService, type JudgeSwitchesPreference, type PreferencesDiagnostic, type PreferencesService, type PreferencesView } from "./preferences.ts";
 // 2026-11-04 trunk-amendment-model D1：版本变更/冻结/stable/重构/trunk 的桌面栈与只读投影。
 // 栈只做组合（S1 存储 + S2 Service + S4 四句柄），不写 `.ans`、不做冻结/许可/trunk 判定。
 import type { StableWritePermit } from "../../src/model/version-change.ts";
@@ -158,6 +158,7 @@ export interface RoleView {
 }
 
 export interface ListProjectResult {
+  viewGeneration: number;
   documentScope?: ProjectDocumentScope;
   documentReadUnavailable?: DocumentReadErrorCode;
   projectRoot: string;
@@ -477,7 +478,8 @@ import { WorkflowChiefStart, type DesktopWorkflowStartProposal } from "./workflo
 import { A11_STOP_COMMAND, BLOCKED_SCOPE_REPLY_COMMAND, EVIDENCE_FORMAL_RECOVERY_COMMAND, EVIDENCE_REVERIFICATION_COMMAND, openWorkflowBlockedScopeReply, openWorkflowStopConfirmation, requestDesktopEvidenceFormalRecovery, reverifyDesktopEvidenceCollection, submitDesktopA11BlockedReply } from "./durable-blocked-routing.ts";
 import { MERGE_MAIN_OPTION_IDS } from "./customer-input.ts";
 import { directDeliveryWorkspace, type DesktopDirectDelivery, type DirectDeliveryHistoryResult, type DirectDeliveryProjectPorts } from "./direct-delivery.ts";
-import { externalAiFailure, type ExternalAiRuntime, type ExternalAiSelection, type ExternalAiTaskCall } from "./external-ai-access.ts";
+import { externalAiFailure, externalAiProjectChanged, type ExternalAiRuntime, type ExternalAiSelection,
+  type ExternalAiSwitchResult, type ExternalAiTaskCall } from "./external-ai-access.ts";
 import { parseDelegatedDecision } from "./direct-delivery-change.ts";
 import { runDirectRole } from "./direct-delivery-roles.ts";
 import type { DirectDeliveryResult } from "../../src/model/direct-delivery.ts";
@@ -485,6 +487,9 @@ import type { DirectDeliveryResult } from "../../src/model/direct-delivery.ts";
 export interface DesktopDeps {
   durableWorkflow?: DesktopDurableWorkflow;
   directDelivery?: DesktopDirectDelivery;
+  reserveNativeProject?: (canonicalRoot: string) => boolean;
+  claimProjectForWindow?: (canonicalRoot: string, external: boolean) => boolean;
+  preferencesService?: PreferencesService;
   pickWorkflowDefinition?: () => Promise<string | null>;
   /** 系统文件夹选择器（由主进程用 electron dialog 注入；测试可注入假实现）。 */
   pickDirectory: () => Promise<string | null>;
@@ -780,14 +785,20 @@ export interface DesktopInterface {
   retryDeliveryHistorySave(input: unknown): Promise<PersistenceReply<PersistenceValues['retryDeliveryHistorySave']>>;
   getDeliveryReceipt(input: unknown): Promise<PersistenceReply<PersistenceValues['getDeliveryReceipt']>>;
   getSessionPersistence(input: unknown): Promise<PersistenceReply<PersistenceValues['getSessionPersistence']>>;
-  pickProject(): Promise<string | null>;
+  pickProject(isCurrent?: () => boolean, source?: 'launch'): Promise<string | null>;
   readProjectDocument(input: unknown): Promise<ReadProjectDocumentResult>;
   directDeliveryStart(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryResult>;
   directDeliveryRead(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryResult>;
   directDeliveryHistory(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryHistoryResult>;
   directDeliveryRetry(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryResult>;
   directDeliveryDecide(input: unknown, isMainFrameCurrent: () => boolean): Promise<DirectDeliveryResult>;
-  externalAiSelection(projectRoot: string): ExternalAiSelection | undefined;
+  externalAiCurrentRoot(): string | undefined;
+  externalAiProjectVersion(): number;
+  externalAiSelection(projectRoot?: string): ExternalAiSelection | undefined;
+  externalAiNativeSelection(projectRoot?: string): ExternalAiSelection | undefined;
+  externalAiIdentityMatches(selection: ExternalAiSelection): boolean;
+  switchExternalAiProject(selection: ExternalAiSelection, isGranted: () => boolean,
+    onCommitted?: (snapshot: ListProjectResult) => void): Promise<ExternalAiSwitchResult>;
   externalAiTask(call: ExternalAiTaskCall, selection: ExternalAiSelection, runtime: ExternalAiRuntime): DurableResult<unknown>;
   listDurableWorkflows(input: unknown): Promise<DurableResult<{ definitions: DesktopDurableDefinition[]; controlPlane: DesktopDurableView["controlPlane"] }>>;
   validateDurableWorkflow(input: unknown): Promise<DurableResult<DesktopDurableDefinition>>;
@@ -802,7 +813,8 @@ export interface DesktopInterface {
   acknowledgeDurableWorkflowDelivery(input: unknown): Promise<DurableResult<DesktopDurableDeliverySummary>>;
   replayDurableReleaseDecision(input: unknown): Promise<{ ok: boolean; error?: string } | undefined>;
   disposeProjectDocuments(): void;
-  listProject(input: { projectRoot: string }): Promise<ListProjectResult>;
+  listProject(input: { projectRoot: string; refresh?: true }, isCurrent?: () => boolean): Promise<ListProjectResult>;
+  projectViewGeneration(): number;
   /**
    * **显式 run-change 入口（2026-10-31）**：呈现应用自有 run-change 三模式卡（继续冻结 / 停止并重开 /
    * 停止），由客户（或判断代批）作答。`flowId` 缺省时只在**恰好一个** pinned run 时自动定位，多/零 ⇒ 如实失败。
@@ -1085,7 +1097,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
   // B3：恢复页按当前 locale 取词（main.ts 以 live binding 读取；locale 切换后再刷新）。
   refreshRecoveryPage();
   const preferencesLog = createDiagnosticLogger({ component: "desktop.preferences" });
-  const preferencesService = createPreferencesService({
+  const preferencesService = deps.preferencesService ?? createPreferencesService({
     ...(deps.preferencesPath !== undefined ? { filePath: deps.preferencesPath } : {}),
     initialLocale: mainI18n.getLocale(),
     // 2026-10-29 客户缺陷修复：判断开关的启动持久值（main.ts 启动时读盘后传入；缺省关闭）。
@@ -1111,11 +1123,17 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     return "current";
   };
   const listingCache = new Map<string, ProjectListing>();
-  const documentReader = createProjectDocumentReader();
+  let documentReader = createProjectDocumentReader();
   let importedProjectRoot: string | undefined;
   let importSequence = 0;
+  let viewGeneration = 0;
+  let projectVersion = 0;
   let nativeSelectionSequence = 0;
-  let nativeSelection: { selectionId: string; root: string; selectedAt: string; deliveryIdentity?: string } | undefined;
+  let nativeImportSequence = 0;
+  type NativeSelection = { selectionId: string; root: string; selectedAt: string; workspace?: ReturnType<typeof directDeliveryWorkspace>; source?: 'launch' };
+  let nativeSelection: NativeSelection | undefined;
+  let pendingSelection: (NativeSelection & { isCurrent: () => boolean }) | undefined;
+  let pickerOpen = false;
   let registeredProjectLifecycle: { selectionId: string; selectedRoot: string; projectRoot: string; source: "native-directory-selection";
     selectedAt: string; listingGeneration: number } | undefined;
   let directProject: ProjectConfig | undefined;
@@ -2517,15 +2535,27 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
       directProject?.projectRoot === projectRoot ? { registered, project: directProject } : undefined;
   };
 
-  function externalAiSelection(projectRoot: string): ExternalAiSelection | undefined {
+  function externalAiIdentityMatches(selection: Pick<ExternalAiSelection, 'projectRoot' | 'identity'>): boolean {
+    try { return directDeliveryWorkspace(selection.projectRoot).identity === selection.identity; }
+    catch { return false; }
+  }
+
+  function currentPendingSelection(): typeof pendingSelection {
+    const pending = pendingSelection;
+    if (pending && (!pending.isCurrent() || !pending.workspace
+      || !externalAiIdentityMatches({ projectRoot: pending.root, identity: pending.workspace.identity }))) {
+      pendingSelection = undefined;
+    }
+    return pendingSelection;
+  }
+
+  function externalAiSelection(projectRoot = importedProjectRoot): ExternalAiSelection | undefined {
     const selection = directSelection(projectRoot);
     const picked = nativeSelection;
-    if (!selection || !picked?.deliveryIdentity || picked.selectionId !== selection.registered.selectionId) return;
-    try {
-      if (directDeliveryWorkspace(projectRoot).identity === picked.deliveryIdentity) {
-        return { projectRoot, selectionId: picked.selectionId, identity: picked.deliveryIdentity };
-      }
-    } catch { /* A removed or redirected directory invalidates the selection. */ }
+    if (!projectRoot || !selection || !picked?.workspace || picked.selectionId !== selection.registered.selectionId) return;
+    const current = { projectRoot, selectionId: picked.selectionId, identity: picked.workspace.identity,
+      canonicalRoot: picked.workspace.root, selectedAt: picked.selectedAt };
+    if (externalAiIdentityMatches(current)) return current;
   }
 
   function directPorts(projectRoot: unknown, isFrameCurrent = () => true): DirectDeliveryProjectPorts | undefined {
@@ -2629,8 +2659,264 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     });
   }
 
+  type AuthorizedProjectSwitch = {
+    picked: NativeSelection;
+    check: () => void;
+    onCommitted?: (snapshot: ListProjectResult) => void;
+  };
+
+  async function listProject(input: { projectRoot: string; refresh?: true }, isCurrent = () => true,
+    authorizedSwitch?: AuthorizedProjectSwitch): Promise<ListProjectResult> {
+    const projectRoot = input.projectRoot;
+    if (typeof projectRoot !== "string" || projectRoot.trim() === "") {
+      throw new Error(mainT("main.interface.missingProjectRoot"));
+    }
+    if (input.refresh && projectRoot !== importedProjectRoot) throw new Error("已选择另一个项目，请重新查看。");
+    const candidate = currentPendingSelection();
+    const pending = !input.refresh && candidate?.root === projectRoot ? candidate : undefined;
+    const picked = authorizedSwitch?.picked ?? pending ?? nativeSelection;
+    if (deps.directDelivery && picked?.root !== projectRoot && registeredProjectLifecycle?.projectRoot !== projectRoot) {
+      throw new Error("请使用应用的目录选择器打开此项目。");
+    }
+    const pickerSequence = nativeSelectionSequence;
+    const selectedAtRequest = nativeSelection?.selectionId;
+    // 门禁引擎：唯一枚举来源，界面侧不重写解析。
+    const generation = ++importSequence;
+    const documentSequence = deps.directDelivery ? undefined : documentReader.beginListing(projectRoot);
+    const listing = await listProjectFn(projectRoot);
+    if (!deps.directDelivery) listingCache.set(listing.projectRoot, listing);
+    // 2026-10-20 客户要求（重启后任务自动续跑）：启动/项目导入恢复持久投递队列并自动重投；
+    // listProject 刷新后做一次**僵尸步骤自检**（有界、fire-and-forget、去重；不阻塞导入）。
+    if (!deps.directDelivery) void restoreDeliveryQueuesOnce();
+    // B 批（2026-10-28）：重放 tasks.jsonl——未投递任务重新入队（同 taskId/去重键；已投递/已报告只展示）。
+    // 与投递队列恢复同属启动/导入时机；失败只诊断，不阻塞导入。
+    if (!deps.directDelivery) void manager.restoreTasks(listing.projectRoot).then((report) => {
+      if (report.restored > 0) {
+        createDiagnosticLogger({ component: "desktop.interface", projectRoot: listing.projectRoot }).record("tasks.restored", { count: report.restored });
+      }
+    }).catch((error) => {
+      createDiagnosticLogger({ component: "desktop.interface", projectRoot: listing.projectRoot }).error("tasks.restore.failed", error);
+    });
+
+    // ——— I1 治理记录状态（PM 评审 §四.1）———
+    // **只读**：走**既有单一授权链** `buildEffectiveProjectConfig`（`.ans` 优先、无则运行期同意回退、
+    // 不可用则 fail-closed），不另写第二份 `.ans` 读取逻辑；派生只用载入器事实与采纳的治理边界路径。
+    // 本段不写文件、不建目录、不触发 finalize（显式建立动作属下一组 C1）。
+    const effective = await buildEffectiveProjectConfig(listing, {
+      buildProjectConfig: buildProjectConfigFn,
+      loadEffectiveConfig: loadEffectiveConfigFn,
+    });
+    const governanceRecordBase = deriveGovernanceRecord({
+      source: effective.source,
+      governanceBoundaryPath: effective.project.governanceBoundary?.path,
+    });
+    // C1：仅在 `present` 上做逐文件 pin 证据（missing/invalid 不哈希、形状逐字不变）。
+    // pin 检查**永不抛错**（`deriveGovernanceRecordWithPins` 内部兜底）；此处再兜一层，pin 证据
+    // 检查的任何意外都不得让 `listProject` 崩——如实降级为 invalid。
+    let governanceRecord: GovernanceRecordStatus;
+    try {
+      governanceRecord = await deriveGovernanceRecordWithPins({
+        projectRoot: listing.projectRoot,
+        record: governanceRecordBase,
+        pins: effective.source.acceptance?.pin,
+        governanceBoundaryPath: effective.project.governanceBoundary?.path,
+        inspectPinnedBoundariesFn,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      governanceRecord = { state: "invalid", reason: mainT("main.interface.pinCheckFailed", { detail: message }) };
+    }
+
+    const roles: RoleView[] = [];
+    for (const r of listing.roles) {
+      let changelog: { path: string; text: string } | null = null;
+      let docs: DocsIndexEntry[] = [];
+      let rootDocs: RoleRootDocEntry[] = [];
+      // 内置角色没有角色目录：cardPath 为空串，读索引会误把项目根当角色目录递归。
+      if (!r.builtIn && r.cardPath !== "") {
+        try {
+          const idx = await readRoleDocsIndex(listing.projectRoot, r.cardPath);
+          changelog = idx.changelog;
+          docs = idx.docs;
+          rootDocs = idx.rootDocs;
+        } catch {
+          // 文档索引失败不致命：如实留空；只记元数据诊断（不记路径/正文）。
+          createDiagnosticLogger({
+            component: "desktop.interface",
+            projectRoot: listing.projectRoot,
+            roleId: r.roleId,
+          }).record("role-docs.index.failed", { reasonCode: "exception" });
+        }
+      }
+      let roleView: RoleView = {
+        roleId: r.roleId,
+        cardPath: r.cardPath,
+        boundaryPath: r.boundaryPath,
+        cardText: r.cardText,
+        boundary: r.boundary,
+        builtIn: r.builtIn === true,
+        changelog,
+        docs,
+        rootDocs,
+      };
+      if (r.group !== undefined) roleView = { ...roleView, group: r.group };
+      if (r.groupDuty !== undefined) roleView = { ...roleView, groupDuty: r.groupDuty };
+      if (r.displayName !== undefined) roleView.displayName = r.displayName;
+      // 三权（评审 §5.1/§5.6）：`governanceFunction` 原样透传（仅 trio 内置角色携带；su/项目角色不出现）。
+      if (r.governanceFunction !== undefined) roleView = { ...roleView, governanceFunction: r.governanceFunction };
+      roles.push(roleView);
+    }
+    const checkCurrent = () => {
+      authorizedSwitch?.check();
+      if (pending?.source === 'launch' && !pending.isCurrent()) throw new Error("项目授权已撤销。");
+      if (!isCurrent() || generation !== importSequence || pickerSequence !== nativeSelectionSequence
+        || selectedAtRequest !== nativeSelection?.selectionId || input.refresh && projectRoot !== importedProjectRoot) {
+        if (authorizedSwitch) throw new ProjectSwitchRefused(externalAiProjectChanged());
+        throw new Error("已选择另一个项目，请重新查看。");
+      }
+      if (deps.directDelivery && (listing.projectRoot !== projectRoot || picked?.workspace
+        && !externalAiIdentityMatches({ projectRoot, identity: picked.workspace.identity }))) {
+        throw new Error("项目目录已改变，请重新选择。");
+      }
+    };
+    checkCurrent();
+    // Prepare the document grant on its own reader. An interrupted import must leave the active scope intact.
+    const reader = deps.directDelivery && picked && picked !== nativeSelection ? createProjectDocumentReader() : documentReader;
+    let documentListing: ReturnType<typeof reader.updateListing> | undefined;
+    try {
+      if (reader !== documentReader) await reader.grantNativeSelection(projectRoot);
+      checkCurrent();
+      changeProjectSource([listing.projectRoot], () => {
+        documentListing = reader.updateListing(documentSequence ?? reader.beginListing(projectRoot),
+          listing.projectRoot, roles.map(projectDocumentCandidates));
+        if (deps.directDelivery && picked?.workspace
+          && deps.claimProjectForWindow?.(picked.workspace.root, authorizedSwitch !== undefined) === false) {
+          throw new ProjectSwitchRefused(externalAiFailure('project-open-in-another-window', 'This project is open in another ANS Studio window.'));
+        }
+        if (reader !== documentReader) {
+          documentReader.dispose();
+          documentReader = reader;
+        }
+        viewGeneration = generation;
+        listingCache.set(listing.projectRoot, listing);
+        importedProjectRoot = listing.projectRoot;
+        if (deps.directDelivery && picked !== nativeSelection) {
+          nativeSelection = picked;
+          projectVersion++;
+        }
+        if (pending && pendingSelection === pending) pendingSelection = undefined;
+        // Path normalization is matching only; direct-delivery checks canonical identity.
+        if (picked && path.resolve(picked.root) === path.resolve(listing.projectRoot)) {
+          registeredProjectLifecycle = { selectionId: picked.selectionId, selectedRoot: picked.root, projectRoot: listing.projectRoot,
+            source: "native-directory-selection", selectedAt: picked.selectedAt, listingGeneration: generation };
+          if (deps.directDelivery) directProject = effective.project;
+          workflowChiefStart?.select(listing.projectRoot);
+          if (!deps.directDelivery && observedDurableProjectRoot !== listing.projectRoot) {
+            unobserveDurableProject?.();
+            unobserveDurableProject = manager.observeDurableProject(listing.projectRoot);
+            observedDurableProjectRoot = listing.projectRoot;
+          }
+        } else if (registeredProjectLifecycle?.projectRoot !== listing.projectRoot) {
+          openedDeliveryViews.clear();
+          workflowChiefStart?.select();
+          registeredProjectLifecycle = undefined;
+          directProject = undefined;
+          nativeSelection = undefined;
+          unobserveDurableProject?.();
+          unobserveDurableProject = undefined;
+          observedDurableProjectRoot = undefined;
+        }
+      });
+    } finally {
+      if (reader !== documentReader) reader.dispose();
+    }
+    if (!documentListing) throw new Error("项目视图未提交。");
+    for (const role of roles) role.documents = documentListing.documents[role.roleId] ?? [];
+    // 根文档只作元数据装配；摘要诊断帮助定位索引/白名单问题（不记路径/正文）。
+    createDiagnosticLogger({ component: "desktop.interface", ...(picked?.source === 'launch' ? {} : { projectRoot: listing.projectRoot }) }).record(
+      "project.listing.root-docs",
+      { count: roles.reduce((n, role) => n + (role.rootDocs?.length ?? 0), 0), ok: true },
+    );
+    // 2026-10-31（run-change 触发）：active run 摘要（只读；失败如实，不伪装「无 run」）。
+    const runViews = deps.directDelivery ? { ok: true as const, runs: [] } : await manager.activeRunViews(listing.projectRoot);
+    const snapshot: ListProjectResult = {
+      viewGeneration: generation,
+      ...(documentListing.documentScope ? { documentScope: documentListing.documentScope } : {}),
+      ...(documentListing.documentReadUnavailable ? { documentReadUnavailable: documentListing.documentReadUnavailable } : {}),
+      projectRoot: listing.projectRoot,
+      roles,
+      warnings: listing.warnings,
+      ...(listing.governanceRoleProfile ? { governanceRoleProfile: listing.governanceRoleProfile } : {}),
+      // 原样转自门禁引擎（单一来源）：hasRoles 供「尚未 bootstrap」判断、primaryRoleId 供主位/默认选中、
+      // governanceModel 供三权/旧模型提示（评审 §5.4/§5.6）。
+      hasRoles: listing.hasRoles,
+      primaryRoleId: listing.primaryRoleId,
+      governanceModel: listing.governanceModel ?? "single",
+      governanceRecord,
+      ...(runViews.ok ? { activeRuns: runViews.runs } : { activeRuns: [], activeRunsError: runViews.error }),
+    };
+    authorizedSwitch?.onCommitted?.(snapshot);
+    if (deps.directDelivery) resumeSelectedDelivery();
+    return snapshot;
+  }
+
+  class ProjectSwitchRefused extends Error {
+    readonly failure: ReturnType<typeof externalAiFailure>;
+
+    constructor(failure: ReturnType<typeof externalAiFailure>) {
+      super(failure.message);
+      this.failure = failure;
+    }
+  }
+
+  async function switchExternalAiProject(selection: ExternalAiSelection, isGranted: () => boolean,
+    onCommitted?: (snapshot: ListProjectResult) => void): Promise<ExternalAiSwitchResult> {
+    const delivery = deps.directDelivery;
+    if (!delivery) return externalAiFailure('access-unavailable', 'External AI access is unavailable.');
+    const checkAuthorization = () => {
+      if (!isGranted() || pickerOpen || currentPendingSelection() || !externalAiIdentityMatches(selection)) {
+        throw new ProjectSwitchRefused(externalAiProjectChanged());
+      }
+    };
+    const check = () => {
+      checkAuthorization();
+      if (nativeSelection?.workspace && delivery.hasOpenWorkOrder(nativeSelection.workspace.root)) {
+        throw new ProjectSwitchRefused(externalAiFailure('project-busy', 'Close the current project’s work order in ANS Studio before switching.'));
+      }
+    };
+    try {
+      checkAuthorization();
+      if (externalAiSelection()?.identity === selection.identity) return { ok: true };
+      check();
+      const picked: NativeSelection = { selectionId: randomUUID(), root: selection.projectRoot, selectedAt: selection.selectedAt,
+        workspace: { root: selection.canonicalRoot, identity: selection.identity } };
+      await listProject({ projectRoot: picked.root }, undefined, { picked, check, onCommitted });
+      return { ok: true };
+    } catch (error) {
+      if (error instanceof ProjectSwitchRefused) return error.failure;
+      createDiagnosticLogger({ component: "desktop.interface" }).error("external-ai.project-switch.failed", error);
+      return externalAiFailure('project-switch-failed', 'ANS Studio could not switch to the authorized project.');
+    }
+  }
+
   return {
+    externalAiCurrentRoot: () => importedProjectRoot,
+    externalAiProjectVersion: () => projectVersion,
     externalAiSelection,
+    externalAiNativeSelection: projectRoot => nativeSelection?.source !== 'launch' ? externalAiSelection(projectRoot) : undefined,
+    externalAiIdentityMatches,
+    switchExternalAiProject,
+    async listProject(input, isCurrent) {
+      const pending = !input.refresh && pendingSelection?.root === input.projectRoot ? pendingSelection : undefined;
+      const nativeImport = pending ? ++nativeImportSequence : undefined;
+      try {
+        return await listProject(input, isCurrent);
+      } catch (error) {
+        if (pending && pendingSelection === pending && nativeImport === nativeImportSequence) pendingSelection = undefined;
+        throw error;
+      }
+    },
+    projectViewGeneration: () => viewGeneration,
     externalAiTask(call, selection, runtime) {
       const delivery = deps.directDelivery;
       const ports = directPorts(selection.projectRoot);
@@ -2685,19 +2971,23 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     retryDeliveryHistorySave: input => persistenceCall('retryDeliveryHistorySave', input),
     getDeliveryReceipt: input => persistenceCall('getDeliveryReceipt', input),
     getSessionPersistence: input => persistenceCall('getSessionPersistence', input),
-    async pickProject(): Promise<string | null> {
+    async pickProject(isCurrent = () => true, source): Promise<string | null> {
       if (deps.directDelivery) {
         const sequence = ++nativeSelectionSequence;
-        const root = await deps.pickDirectory();
-        if (!root || sequence !== nativeSelectionSequence) return null;
-        let deliveryIdentity: string | undefined;
-        try { deliveryIdentity = directDeliveryWorkspace(root).identity; } catch { /* Access stays unavailable. */ }
-        await documentReader.grantNativeSelection(root);
-        if (sequence !== nativeSelectionSequence) return null;
-        registeredProjectLifecycle = undefined;
-        directProject = undefined;
-        nativeSelection = { selectionId: randomUUID(), root, selectedAt: new Date().toISOString(), deliveryIdentity };
-        return root;
+        projectVersion++;
+        pendingSelection = undefined;
+        pickerOpen = true;
+        try {
+          const root = await deps.pickDirectory();
+          if (!root || sequence !== nativeSelectionSequence || !isCurrent()) return null;
+          let workspace: NativeSelection['workspace'];
+          try { workspace = directDeliveryWorkspace(root); } catch { return null; }
+          if (deps.reserveNativeProject?.(workspace.root) === false) return null;
+          pendingSelection = { selectionId: randomUUID(), root, selectedAt: new Date().toISOString(), workspace, isCurrent, source };
+          return root;
+        } finally {
+          if (sequence === nativeSelectionSequence) pickerOpen = false;
+        }
       }
       let selection = 0;
       changeProjectSource([], () => {
@@ -2843,160 +3133,14 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
         unobserveDurableProject = undefined;
         observedDurableProjectRoot = undefined;
         ++nativeSelectionSequence; nativeSelection = undefined; registeredProjectLifecycle = undefined;
+        projectVersion++;
+        pendingSelection = undefined;
+        pickerOpen = false;
         directProject = undefined;
         documentReader.dispose();
       });
     },
 
-    async listProject(input): Promise<ListProjectResult> {
-      const projectRoot = input.projectRoot;
-      if (typeof projectRoot !== "string" || projectRoot.trim() === "") {
-        throw new Error(mainT("main.interface.missingProjectRoot"));
-      }
-      if (deps.directDelivery && nativeSelection?.root !== projectRoot && registeredProjectLifecycle?.projectRoot !== projectRoot) {
-        throw new Error("请使用应用的目录选择器打开此项目。");
-      }
-      const selectedAtRequest = nativeSelection?.selectionId;
-      // 门禁引擎：唯一枚举来源，界面侧不重写解析。
-      const generation = ++importSequence;
-      const documentSequence = documentReader.beginListing(projectRoot);
-      const listing = await listProjectFn(projectRoot);
-      listingCache.set(listing.projectRoot, listing);
-      // 2026-10-20 客户要求（重启后任务自动续跑）：启动/项目导入恢复持久投递队列并自动重投；
-      // listProject 刷新后做一次**僵尸步骤自检**（有界、fire-and-forget、去重；不阻塞导入）。
-      if (!deps.directDelivery) void restoreDeliveryQueuesOnce();
-      // B 批（2026-10-28）：重放 tasks.jsonl——未投递任务重新入队（同 taskId/去重键；已投递/已报告只展示）。
-      // 与投递队列恢复同属启动/导入时机；失败只诊断，不阻塞导入。
-      if (!deps.directDelivery) void manager.restoreTasks(listing.projectRoot).then((report) => {
-        if (report.restored > 0) {
-          createDiagnosticLogger({ component: "desktop.interface", projectRoot: listing.projectRoot }).record("tasks.restored", { count: report.restored });
-        }
-      }).catch((error) => {
-        createDiagnosticLogger({ component: "desktop.interface", projectRoot: listing.projectRoot }).error("tasks.restore.failed", error);
-      });
-
-      // ——— I1 治理记录状态（PM 评审 §四.1）———
-      // **只读**：走**既有单一授权链** `buildEffectiveProjectConfig`（`.ans` 优先、无则运行期同意回退、
-      // 不可用则 fail-closed），不另写第二份 `.ans` 读取逻辑；派生只用载入器事实与采纳的治理边界路径。
-      // 本段不写文件、不建目录、不触发 finalize（显式建立动作属下一组 C1）。
-      const effective = await buildEffectiveProjectConfig(listing, {
-        buildProjectConfig: buildProjectConfigFn,
-        loadEffectiveConfig: loadEffectiveConfigFn,
-      });
-      const governanceRecordBase = deriveGovernanceRecord({
-        source: effective.source,
-        governanceBoundaryPath: effective.project.governanceBoundary?.path,
-      });
-      // C1：仅在 `present` 上做逐文件 pin 证据（missing/invalid 不哈希、形状逐字不变）。
-      // pin 检查**永不抛错**（`deriveGovernanceRecordWithPins` 内部兜底）；此处再兜一层，pin 证据
-      // 检查的任何意外都不得让 `listProject` 崩——如实降级为 invalid。
-      let governanceRecord: GovernanceRecordStatus;
-      try {
-        governanceRecord = await deriveGovernanceRecordWithPins({
-          projectRoot: listing.projectRoot,
-          record: governanceRecordBase,
-          pins: effective.source.acceptance?.pin,
-          governanceBoundaryPath: effective.project.governanceBoundary?.path,
-          inspectPinnedBoundariesFn,
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        governanceRecord = { state: "invalid", reason: mainT("main.interface.pinCheckFailed", { detail: message }) };
-      }
-
-      const roles: RoleView[] = [];
-      for (const r of listing.roles) {
-        let changelog: { path: string; text: string } | null = null;
-        let docs: DocsIndexEntry[] = [];
-        let rootDocs: RoleRootDocEntry[] = [];
-        // 内置角色没有角色目录：cardPath 为空串，读索引会误把项目根当角色目录递归。
-        if (!r.builtIn && r.cardPath !== "") {
-          try {
-            const idx = await readRoleDocsIndex(listing.projectRoot, r.cardPath);
-            changelog = idx.changelog;
-            docs = idx.docs;
-            rootDocs = idx.rootDocs;
-          } catch {
-            // 文档索引失败不致命：如实留空；只记元数据诊断（不记路径/正文）。
-            createDiagnosticLogger({
-              component: "desktop.interface",
-              projectRoot: listing.projectRoot,
-              roleId: r.roleId,
-            }).record("role-docs.index.failed", { reasonCode: "exception" });
-          }
-        }
-        let roleView: RoleView = {
-          roleId: r.roleId,
-          cardPath: r.cardPath,
-          boundaryPath: r.boundaryPath,
-          cardText: r.cardText,
-          boundary: r.boundary,
-          builtIn: r.builtIn === true,
-          changelog,
-          docs,
-          rootDocs,
-        };
-        if (r.group !== undefined) roleView = { ...roleView, group: r.group };
-        if (r.groupDuty !== undefined) roleView = { ...roleView, groupDuty: r.groupDuty };
-        if (r.displayName !== undefined) roleView.displayName = r.displayName;
-        // 三权（评审 §5.1/§5.6）：`governanceFunction` 原样透传（仅 trio 内置角色携带；su/项目角色不出现）。
-        if (r.governanceFunction !== undefined) roleView = { ...roleView, governanceFunction: r.governanceFunction };
-        roles.push(roleView);
-      }
-      if (deps.directDelivery && (generation !== importSequence || selectedAtRequest !== nativeSelection?.selectionId)) {
-        throw new Error("已选择另一个项目，请重新查看。");
-      }
-      if (generation === importSequence) changeProjectSource([listing.projectRoot], () => {
-        importedProjectRoot = listing.projectRoot;
-        // Path normalization is matching only; O rechecks the actual canonical root and contents.
-        const picked = nativeSelection;
-        if (picked && path.resolve(picked.root) === path.resolve(listing.projectRoot)) {
-          registeredProjectLifecycle = { selectionId: picked.selectionId, selectedRoot: picked.root, projectRoot: listing.projectRoot,
-            source: "native-directory-selection", selectedAt: picked.selectedAt, listingGeneration: generation };
-          if (deps.directDelivery) directProject = effective.project;
-          workflowChiefStart?.select(listing.projectRoot);
-          if (!deps.directDelivery && observedDurableProjectRoot !== listing.projectRoot) {
-            unobserveDurableProject?.();
-            unobserveDurableProject = manager.observeDurableProject(listing.projectRoot);
-            observedDurableProjectRoot = listing.projectRoot;
-          }
-        } else if (registeredProjectLifecycle?.projectRoot !== listing.projectRoot) {
-          openedDeliveryViews.clear();
-          workflowChiefStart?.select();
-          registeredProjectLifecycle = undefined;
-          directProject = undefined;
-          nativeSelection = undefined;
-          unobserveDurableProject?.();
-          unobserveDurableProject = undefined;
-          observedDurableProjectRoot = undefined;
-        }
-      });
-      const documentListing = documentReader.updateListing(documentSequence, listing.projectRoot, roles.map(projectDocumentCandidates));
-      for (const role of roles) role.documents = documentListing.documents[role.roleId] ?? [];
-      // 根文档只作元数据装配；摘要诊断帮助定位索引/白名单问题（不记路径/正文）。
-      createDiagnosticLogger({ component: "desktop.interface", projectRoot: listing.projectRoot }).record(
-        "project.listing.root-docs",
-        { count: roles.reduce((n, role) => n + (role.rootDocs?.length ?? 0), 0), ok: true },
-      );
-      // 2026-10-31（run-change 触发）：active run 摘要（只读；失败如实，不伪装「无 run」）。
-      if (deps.directDelivery) resumeSelectedDelivery();
-      const runViews = deps.directDelivery ? { ok: true as const, runs: [] } : await manager.activeRunViews(listing.projectRoot);
-      return {
-        ...(documentListing.documentScope ? { documentScope: documentListing.documentScope } : {}),
-        ...(documentListing.documentReadUnavailable ? { documentReadUnavailable: documentListing.documentReadUnavailable } : {}),
-        projectRoot: listing.projectRoot,
-        roles,
-        warnings: listing.warnings,
-        ...(listing.governanceRoleProfile ? { governanceRoleProfile: listing.governanceRoleProfile } : {}),
-        // 原样转自门禁引擎（单一来源）：hasRoles 供「尚未 bootstrap」判断、primaryRoleId 供主位/默认选中、
-        // governanceModel 供三权/旧模型提示（评审 §5.4/§5.6）。
-        hasRoles: listing.hasRoles,
-        primaryRoleId: listing.primaryRoleId,
-        governanceModel: listing.governanceModel ?? "single",
-        governanceRecord,
-        ...(runViews.ok ? { activeRuns: runViews.runs } : { activeRuns: [], activeRunsError: runViews.error }),
-      };
-    },
 
     async requestRunChange(input: unknown): Promise<RunChangeRequestReply> {
       const value = input !== null && typeof input === "object" && !Array.isArray(input)

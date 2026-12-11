@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import { Folder, FolderOpen, LayoutGrid, MessagesSquare, Settings } from "lucide-react";
+import { Folder, LayoutGrid, MessagesSquare, Settings } from "lucide-react";
 import ansIcon from "@/assets/ans-studio-ans-icon.png";
 import { useChatStore } from "@/chat/chat-store";
 import { roleDisplayName, type ProjectNavigation } from "@/chat/role-view";
@@ -13,13 +13,12 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useLocaleState, useT } from "@/i18n";
+import { OpenProjectButton } from "@/shell/OpenProjectButton";
 import { openSettingsDrawer } from "@/stores/drawer-store";
 import { useUiStore } from "@/stores/ui-store";
 
-export function WorkspaceRail({ navigation, pickAvailable, onImportProject }: {
+export function WorkspaceRail({ navigation }: {
   navigation: ProjectNavigation;
-  pickAvailable: boolean;
-  onImportProject: () => Promise<void>;
 }) {
   const t = useT();
   const locale = useLocaleState((state) => state.locale);
@@ -30,7 +29,6 @@ export function WorkspaceRail({ navigation, pickAvailable, onImportProject }: {
   const warnings = useChatStore((state) => state.warnings);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const workspace = t("ui.sidebar.workspace");
-  const importLabel = t(projectRoot ? "ui.sidebar.switchProject" : "ui.sidebar.importProject");
   const settingsLabel = t("ui.sidebar.settings");
   const projectName = projectRoot?.split(/[\\/]/).filter(Boolean).at(-1) || projectRoot || t("ui.sidebar.noProject");
   const restoreMenuFocus = () => {
@@ -82,11 +80,7 @@ export function WorkspaceRail({ navigation, pickAvailable, onImportProject }: {
           {warnings.length ? <div className="warnings" role="status">{warnings.join("\n")}</div> : null}
         </DropdownMenuContent>
       </DropdownMenu>
-      <button id="btn-import" className="workspace-rail-button" type="button" aria-label={importLabel}
-        title={pickAvailable ? importLabel : t("ui.sidebar.pickUnavailable")} disabled={!pickAvailable}
-        onClick={() => void onImportProject()}>
-        <FolderOpen size={21} strokeWidth={1.65} aria-hidden="true" />
-      </button>
+      <OpenProjectButton compact />
       <button id="tab-pi" className="workspace-rail-button workspace-rail-settings" type="button" aria-label={settingsLabel}
         title={projectRoot ? settingsLabel : t("ui.sidebar.settingsDisabled")} disabled={!projectRoot}
         onClick={(event) => openSettingsDrawer(undefined, event.currentTarget)}>

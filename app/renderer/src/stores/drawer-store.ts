@@ -418,7 +418,7 @@ export const useDrawerStore = create<DrawerState>((set, get) => ({
     const version = documentReadVersion;
     try {
       const bridge = getDesktopBridge();
-      const raw = bridge?.listProject ? await bridge.listProject(projectRoot) : null;
+      const raw = bridge?.listProject ? await bridge.listProject(projectRoot, { refresh: true }) : null;
       if (version !== documentReadVersion) return;
       const listing = asRecord(raw);
       if (!raw || asString(listing.projectRoot) !== projectRoot) {

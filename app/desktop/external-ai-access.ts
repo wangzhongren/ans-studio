@@ -1,9 +1,11 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import type { RuntimeKind } from '../../src/common/shared/runtime-shared.ts';
 import { isAddress } from './direct-delivery-file-store.ts';
+import { launchEndpointLifetime, type LaunchEndpoint } from './external-ai-launch-protocol.ts';
 
 export type ExternalAiRuntime = Exclude<RuntimeKind, 'demo'>;
 type TaskLookup = { id: string; idType: 'taskId' | 'requestId' };
@@ -17,32 +19,51 @@ type ExternalAiReply<T> = { ok: true; value: T } | ReturnType<typeof externalAiF
 
 export interface ExternalAiSelection {
   projectRoot: string;
+  canonicalRoot: string;
   selectionId: string;
+  selectedAt: string;
   identity: string;
 }
 
+export type ExternalAiSwitchResult = { ok: true } | ReturnType<typeof externalAiFailure>;
+
 interface AccessOptions {
-  selection: (projectRoot: string) => ExternalAiSelection | undefined;
+  currentRoot: () => string | undefined;
+  projectVersion: () => number;
+  selection: (projectRoot?: string) => ExternalAiSelection | undefined;
+  identityMatches: (selection: ExternalAiSelection) => boolean;
+  switchProject: (selection: ExternalAiSelection, isGranted: () => boolean) => Promise<ExternalAiSwitchResult>;
   dispatch: (call: ExternalAiTaskCall, selection: ExternalAiSelection, runtime: ExternalAiRuntime) => ExternalAiReply<unknown>;
   copyText: (text: string) => void;
   executable: string;
   reportError?: (reason: 'listen' | 'server' | 'clipboard' | 'dispatch') => void;
+  launchScope?: { projectId: string; expires: number; isCurrent: () => boolean };
 }
 
 type AccessGrant = {
   selection: ExternalAiSelection;
   runtime: ExternalAiRuntime;
+  projectId: string;
+  name: string;
+};
+
+type Connection = {
   token: string;
   server: ReturnType<typeof createServer>;
+  ready: Promise<number | undefined>;
   port?: number;
+  requiresProjectId: boolean;
 };
+
+type AccessState = { enabled: boolean; projectAvailable: boolean; serverEnabled: boolean; authorizedProjectCount: number };
 
 const loopback = '127.0.0.1';
 const maxRequestBytes = 256 * 1024;
 const launcher = fileURLToPath(new URL('./external-ai-mcp.mjs', import.meta.url));
 const unavailable = () => externalAiFailure('access-unavailable', 'External AI access is unavailable.');
 const unselected = () => externalAiFailure('project-unselected', 'Open the project using the desktop directory picker.');
-const state = (enabled: boolean) => ({ ok: true as const, value: { enabled } });
+const revoked = () => externalAiFailure('access-revoked', 'ANS Studio revoked access before accepting this call.');
+export const externalAiProjectChanged = () => externalAiFailure('project-changed', 'The current project or its authorization changed. Refresh the project list before trying again.');
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -54,21 +75,22 @@ const isRuntime = (value: unknown): value is ExternalAiRuntime => value === 'pi'
 function parseTaskCall(value: unknown): ExternalAiTaskCall | undefined {
   if (!isRecord(value) || !fields(value, 'name', 'arguments') || !isRecord(value.arguments)) return;
   const args = value.arguments;
+  if (args.projectId !== undefined && !id(args.projectId)) return;
   const name = value.name;
   switch (name) {
     case 'ans_submit_task':
-      if (fields(args, 'requestId', 'requirement') && id(args.requestId) && textInput(args.requirement)) {
+      if (fields(args, 'requestId', 'requirement', 'projectId') && id(args.requestId) && textInput(args.requirement)) {
         return { name, arguments: { requestId: args.requestId, requirement: args.requirement } };
       }
       return;
     case 'ans_revise_task':
-      if (fields(args, 'taskId', 'requestId', 'revision') && id(args.taskId) && id(args.requestId) && textInput(args.revision)) {
+      if (fields(args, 'taskId', 'requestId', 'revision', 'projectId') && id(args.taskId) && id(args.requestId) && textInput(args.revision)) {
         return { name, arguments: { taskId: args.taskId, requestId: args.requestId, revision: args.revision } };
       }
       return;
     case 'ans_get_task_status':
     case 'ans_get_task_result':
-      if (fields(args, 'id', 'idType') && id(args.id) && (args.idType === 'taskId' || args.idType === 'requestId')) {
+      if (fields(args, 'id', 'idType', 'projectId') && id(args.id) && (args.idType === 'taskId' || args.idType === 'requestId')) {
         return { name, arguments: { id: args.id, idType: args.idType } };
       }
   }
@@ -100,27 +122,38 @@ async function requestObject(request: IncomingMessage): Promise<unknown> {
 }
 
 export function createExternalAiAccess(options: AccessOptions) {
-  let grant: AccessGrant | undefined;
+  const grants = new Map<string, AccessGrant>();
+  let connection: Connection | undefined;
+  let revision = 0;
   let closed = false;
+  const scopeCurrent = () => !options.launchScope || (Date.now() < options.launchScope.expires && options.launchScope.isCurrent());
 
-  function revoke(): void {
-    const previous = grant;
-    grant = undefined;
+  function stopConnection(): void {
+    const previous = connection;
+    connection = undefined;
     previous?.server.close();
   }
 
-  function checkedGrant(): AccessGrant | undefined {
-    if (!grant) return;
-    const { projectRoot, identity, selectionId } = grant.selection;
-    const current = options.selection(projectRoot);
-    if (!current || current.identity !== identity || current.selectionId !== selectionId) {
-      revoke();
-      return;
+  function prune(): void {
+    for (const [projectId, grant] of grants) {
+      if (options.identityMatches(grant.selection)) continue;
+      grants.delete(projectId);
+      revision++;
     }
-    return grant;
+    if (!grants.size && connection?.port !== undefined) stopConnection();
   }
 
-  async function handle(request: IncomingMessage, response: ServerResponse, incoming: AccessGrant): Promise<void> {
+  function forSelection(selection: ExternalAiSelection | undefined): AccessGrant | undefined {
+    return selection && [...grants.values()].find(grant => grant.selection.identity === selection.identity);
+  }
+
+  function state(): ExternalAiReply<AccessState> {
+    const current = options.selection();
+    return { ok: true, value: { enabled: !!forSelection(current), projectAvailable: !!current,
+      serverEnabled: !!connection?.port && grants.size > 0, authorizedProjectCount: grants.size } };
+  }
+
+  async function handle(request: IncomingMessage, response: ServerResponse, incoming: Connection): Promise<void> {
     if (incoming.port === undefined || !authorized(request, incoming.port, incoming.token)) {
       reply(response, 403, externalAiFailure('access-revoked', 'ANS Studio did not authorize this connection.'));
       return;
@@ -129,87 +162,187 @@ export function createExternalAiAccess(options: AccessOptions) {
       reply(response, 404, externalAiFailure('route-not-found', 'Unknown ANS Studio endpoint.'));
       return;
     }
+
     try {
-      if (checkedGrant() !== incoming) {
-        reply(response, 403, externalAiFailure('access-revoked', 'ANS Studio revoked access before accepting this call.'));
+      if (!scopeCurrent()) return reply(response, 403, revoked());
+      prune();
+      if (connection !== incoming) {
+        reply(response, 403, revoked());
         return;
       }
-      const call = parseTaskCall(await requestObject(request));
-      if (!call) {
-        reply(response, 400, externalAiFailure('invalid-arguments', 'The requested task tool or its arguments are invalid.'));
+      // Bind requests before awaiting the body. A slow POST cannot pick up a different project or grant.
+      const requestRevision = revision;
+      const projectVersion = options.projectVersion();
+      const call = await requestObject(request);
+      if (!scopeCurrent()) return reply(response, 403, revoked());
+      if (!isRecord(call) || !fields(call, 'name', 'arguments') || !isRecord(call.arguments)) {
+        reply(response, 400, externalAiFailure('invalid-arguments', 'The requested tool or its arguments are invalid.'));
         return;
       }
-      if (checkedGrant() !== incoming) {
-        reply(response, 403, externalAiFailure('access-revoked', 'ANS Studio revoked access before accepting this call.'));
+      prune();
+      if (connection !== incoming) {
+        reply(response, 403, revoked());
         return;
       }
-      reply(response, 200, options.dispatch(call, incoming.selection, incoming.runtime));
+      const args = call.arguments;
+      const invalid = () => reply(response, 400, externalAiFailure('invalid-arguments', 'The requested tool or its arguments are invalid.'));
+      const current = () => !response.destroyed && connection === incoming && revision === requestRevision
+        && options.projectVersion() === projectVersion && scopeCurrent();
+      if (call.name === 'ans_list_projects') {
+        if (!fields(args)) return invalid();
+        const projects = [...grants.values()].map(({ projectId, name }) => ({ projectId, name }));
+        reply(response, 200, { ok: true, value: { projects, currentProjectId: forSelection(options.selection())?.projectId ?? null } });
+        return;
+      }
+      if (call.name === 'ans_switch_project') {
+        if (!fields(args, 'projectId') || !id(args.projectId)) return invalid();
+        const grant = grants.get(args.projectId);
+        if (!grant) {
+          reply(response, 200, externalAiFailure('project-not-authorized', 'Choose an authorized project ID from ans_list_projects.'));
+          return;
+        }
+        if (!current()) {
+          reply(response, 200, externalAiProjectChanged());
+          return;
+        }
+        const result = options.launchScope ? { ok: true as const } : await options.switchProject(grant.selection, () => {
+          prune();
+          return current() && grants.get(grant.projectId) === grant;
+        });
+        reply(response, 200, result.ok ? { ok: true, value: { projectId: grant.projectId, name: grant.name } } : result);
+        return;
+      }
+
+      const task = parseTaskCall(call);
+      if (!task) return invalid();
+      if (args.projectId === undefined && incoming.requiresProjectId
+        && (task.name === 'ans_submit_task' || task.name === 'ans_revise_task')) {
+        reply(response, 200, externalAiFailure('project-id-required', 'Pass the current project ID from ans_list_projects.'));
+        return;
+      }
+      if (!current()) {
+        reply(response, 200, externalAiProjectChanged());
+        return;
+      }
+      const selection = options.selection();
+      const grant = forSelection(selection);
+      if (args.projectId !== undefined && args.projectId !== grant?.projectId) {
+        reply(response, 200, externalAiProjectChanged());
+        return;
+      }
+      if (!selection || !grant) {
+        reply(response, 200, unselected());
+        return;
+      }
+      reply(response, 200, options.dispatch(task, selection, grant.runtime));
     } catch {
       options.reportError?.('dispatch');
       if (!response.headersSent && !response.destroyed) reply(response, 500, unavailable());
     }
   }
 
-  async function enable(selection: ExternalAiSelection, runtime: ExternalAiRuntime, isCurrent: () => boolean) {
-    revoke();
+  function startConnection(): Connection {
     const server = createServer({ maxHeaderSize: 8 * 1024, headersTimeout: 10_000, requestTimeout: 15_000, connectionsCheckingInterval: 1_000 });
-    const incoming: AccessGrant = { selection, runtime, server, token: randomBytes(32).toString('base64url') };
-    grant = incoming;
-    server.on('request', (request, response) => { void handle(request, response, incoming); });
-    const port = await new Promise<number | undefined>(resolve => {
+    const ready = new Promise<number | undefined>(resolve => {
       server.on('error', () => {
         options.reportError?.(incoming.port === undefined ? 'listen' : 'server');
-        if (grant === incoming) revoke();
+        if (connection === incoming) {
+          grants.clear();
+          revision++;
+          stopConnection();
+        }
         resolve(undefined);
       });
       server.once('close', () => resolve(undefined));
       server.listen(0, loopback, () => {
         const bound = server.address();
-        if (grant !== incoming || !bound || typeof bound === 'string') {
+        if (connection !== incoming || !bound || typeof bound === 'string') {
           server.close();
           resolve(undefined);
         } else resolve(bound.port);
       });
     });
-    if (port === undefined) return unavailable();
-    if (!isCurrent() || checkedGrant() !== incoming) {
-      if (grant === incoming) revoke();
+    const incoming: Connection = { server, ready, token: randomBytes(32).toString('base64url'), requiresProjectId: false };
+    connection = incoming;
+    server.on('request', (request, response) => { void handle(request, response, incoming); });
+    return incoming;
+  }
+
+  async function enable(selection: ExternalAiSelection, runtime: ExternalAiRuntime, isCurrent: () => boolean): Promise<ExternalAiReply<AccessState>> {
+    if (forSelection(selection)) return state();
+    const incoming = connection ?? startConnection();
+    const requestRevision = revision;
+    const projectVersion = options.projectVersion();
+    const port = incoming.port ?? await incoming.ready;
+    if (closed || connection !== incoming || port === undefined) return unavailable();
+    const current = options.selection();
+    if (!isCurrent() || options.projectVersion() !== projectVersion || current?.selectionId !== selection.selectionId
+      || current.identity !== selection.identity) {
+      if (!grants.size) stopConnection();
       return unselected();
     }
+    if (requestRevision !== revision) return forSelection(current) ? state() : externalAiProjectChanged();
     incoming.port = port;
-    return state(true);
+    if (grants.size > 0) incoming.requiresProjectId = true;
+    const projectId = options.launchScope?.projectId ?? randomUUID();
+    grants.set(projectId, { selection, runtime, projectId, name: path.basename(selection.canonicalRoot) || 'Project' });
+    revision++;
+    return state();
   }
 
   return {
-    syncSelection() { checkedGrant(); },
-    close() { closed = true; revoke(); },
-    async request(input: unknown, runtimeFallback: ExternalAiRuntime, isCurrent: () => boolean): Promise<ExternalAiReply<{ enabled: boolean }>> {
+    async openLaunch(selection: ExternalAiSelection, runtime: ExternalAiRuntime): Promise<LaunchEndpoint | undefined> {
+      if (!options.launchScope || closed || !scopeCurrent()) return;
+      const result = await enable(selection, runtime, scopeCurrent);
+      if (result.ok && connection?.port && scopeCurrent()) return { port: connection.port, token: connection.token, expires: options.launchScope.expires };
+    },
+    syncSelection() { prune(); },
+    close() { closed = true; grants.clear(); revision++; stopConnection(); },
+    async request(input: unknown, runtimeFallback: ExternalAiRuntime, isCurrent: () => boolean): Promise<ExternalAiReply<AccessState>> {
       if (closed || !isCurrent()) return unavailable();
-      if (!isRecord(input) || !fields(input, 'action', 'projectRoot', 'runtime') || typeof input.projectRoot !== 'string'
-        || !input.projectRoot || input.runtime !== undefined && !isRuntime(input.runtime)) {
+      if (!isRecord(input) || !fields(input, 'action', 'projectRoot', 'runtime')
+        || input.projectRoot !== undefined && (typeof input.projectRoot !== 'string' || !input.projectRoot)
+        || input.runtime !== undefined && !isRuntime(input.runtime)) {
         return externalAiFailure('invalid-request', 'Invalid external AI access request.');
       }
-      const existing = checkedGrant();
-      const selection = options.selection(input.projectRoot);
-      if (!selection) return unselected();
-      const enabled = existing?.port !== undefined;
+      prune();
+      if (input.projectRoot !== undefined && input.projectRoot !== options.currentRoot()) return unselected();
       switch (input.action) {
-        case 'status': return state(enabled);
-        case 'disable': revoke(); return state(false);
-        case 'enable':
-          return enabled ? state(true) : enable(selection, input.runtime ?? runtimeFallback, isCurrent);
+        case 'status': return state();
+        case 'disable': {
+          const selection = options.selection();
+          if (!selection || input.projectRoot === undefined) return unselected();
+          const grant = forSelection(selection);
+          if (grant) grants.delete(grant.projectId);
+          revision++;
+          if (!grants.size) stopConnection();
+          return state();
+        }
+        case 'enable': {
+          const selection = options.selection();
+          return selection && input.projectRoot !== undefined ? enable(selection, input.runtime ?? runtimeFallback, isCurrent) : unselected();
+        }
         case 'copy':
-          if (!existing?.port) return externalAiFailure('access-disabled', 'Enable external AI access before copying the configuration.');
+          if (!connection?.port || !grants.size) return externalAiFailure('access-disabled', 'Enable external AI access before copying the configuration.');
           try {
             options.copyText(JSON.stringify({ mcpServers: { 'ans-studio': { command: options.executable, args: [launcher],
-              env: { ELECTRON_RUN_AS_NODE: '1', ANS_MCP_PORT: String(existing.port), ANS_MCP_TOKEN: existing.token } } } }, null, 2));
+              env: { ELECTRON_RUN_AS_NODE: '1', ANS_MCP_PORT: String(connection.port), ANS_MCP_TOKEN: connection.token } } } }, null, 2));
           } catch {
             options.reportError?.('clipboard');
             return externalAiFailure('clipboard-unavailable', 'Could not copy the external AI configuration.');
           }
-          return state(true);
+          return state();
         default: return externalAiFailure('invalid-request', 'Invalid external AI access action.');
       }
     },
   };
+}
+
+export function createExternalAiLaunchEndpoint(options: AccessOptions, selection: ExternalAiSelection, runtime: ExternalAiRuntime,
+  projectId: string, isCurrent: () => boolean) {
+  const expires = Date.now() + launchEndpointLifetime;
+  const access = createExternalAiAccess({ ...options, launchScope: { projectId, expires, isCurrent } });
+  const timer = setTimeout(() => access.close(), launchEndpointLifetime);
+  timer.unref();
+  return { ready: access.openLaunch(selection, runtime), close: () => { clearTimeout(timer); access.close(); } };
 }

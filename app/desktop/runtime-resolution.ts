@@ -210,6 +210,8 @@ export async function readPersistedProjectRuntime(
   return entry.runtime;
 }
 
+const runtimeWrites = new Map<string, Promise<{ ok: boolean; error?: string }>>();
+
 /**
  * 记录一次成功的引擎选择（覆盖同项目旧值）。`statePath` 缺省 ⇒ 持久化关闭（no-op，视为成功）。
  * 原子写（同目录 temp + rename，0600）；失败如实返回错误文本（**不含凭据**），由调用方只记诊断。
@@ -223,6 +225,19 @@ export async function persistProjectRuntime(
   if (typeof projectRoot !== "string" || projectRoot === "" || !isAutoRuntimeKind(runtime)) {
     return { ok: false, error: "持久化参数无效。" };
   }
+  const resolved = path.resolve(statePath);
+  const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  const previous = runtimeWrites.get(key);
+  const result = Promise.resolve(previous).catch(() => undefined).then(() => writeProjectRuntime(resolved, projectRoot, runtime));
+  runtimeWrites.set(key, result);
+  try {
+    return await result;
+  } finally {
+    if (runtimeWrites.get(key) === result) runtimeWrites.delete(key);
+  }
+}
+
+async function writeProjectRuntime(statePath: string, projectRoot: string, runtime: AutoRuntimeKind): Promise<{ ok: boolean; error?: string }> {
   let projects: PersistedRuntimeStateFile["projects"] = {};
   try {
     const parsed = JSON.parse(await readFile(statePath, "utf8")) as Partial<PersistedRuntimeStateFile>;
