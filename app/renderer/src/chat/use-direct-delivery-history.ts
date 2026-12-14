@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useChatStore } from "@/chat/chat-store";
+import { mcpWorkbenchScope, useChatStore } from "@/chat/chat-store";
 import { getDesktopBridge, type DirectDeliveryView } from "@/lib/platform";
 import { useUiStore, type RuntimeId } from "@/stores/ui-store";
 
@@ -48,7 +48,7 @@ export function useDirectDeliveryHistory(projectRoot: string | null, runtime: Ru
 
   const readPage = useCallback(async (beforeId?: number, beforePageCommit?: () => void) => {
     const read = getDesktopBridge()?.directDeliveryHistory;
-    if (!scope || !read || activeScope.current !== scope) return;
+    if (!scope || !read || activeScope.current !== scope || useChatStore.getState().projectViewRevision !== scope.projectViewRevision) return;
     if (beforeId !== undefined && request.current?.scope === scope) return;
     const operation = { scope, beforeId };
     request.current = operation;
@@ -60,6 +60,7 @@ export function useDirectDeliveryHistory(projectRoot: string | null, runtime: Ru
     }));
     try {
       const result = await read({ projectRoot: scope.projectRoot, runtime: scope.runtime,
+        ...mcpWorkbenchScope(scope.projectRoot),
         ...(beforeId !== undefined ? { beforeId } : {}) });
       if (!stillCurrent()) return;
       if (!result.ok) throw new Error(result.message);

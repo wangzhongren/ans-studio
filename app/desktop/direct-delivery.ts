@@ -14,7 +14,8 @@ import {
   reviseApprovedContract, roleRosterDigest, settleChangeFailure, settleChangeReview, settlePlanningContract, verificationReport, workerReport,
 } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import type { RuntimeAdapterFactoryOptions } from '../../src/pipeline/orchestration/run-role.ts';
-import { changeReviewPrompt, directDecisionScope, directDependencyPlanPrompt, directSelfTestPlanPrompt, hasChangeReviewWork, isChangeReview, replayCandidates } from './direct-delivery-change.ts';
+import { changeReviewPrompt, currentRevisionApproval, directDecisionScope, directDependencyPlanPrompt, directSelfTestPlanPrompt,
+  hasChangeReviewWork, isChangeReview, replayCandidates } from './direct-delivery-change.ts';
 import { directCommandArtifactPath } from './direct-delivery-artifacts.ts';
 import { makeDirectDependencyInstaller } from './direct-delivery-dependency-install.ts';
 import { availableDirectDependencyManagers } from './direct-delivery-dependency-managers.ts';
@@ -384,6 +385,13 @@ export class DesktopDirectDelivery {
     return !!value && !value.closed;
   }
 
+  inspectWorkbench(projectRoot: string, identity: string) {
+    const value = this.#service.latest(projectRoot);
+    if (!value) return { status: 'idle' as const, delivery: null };
+    if (value.identity !== identity) return;
+    return { status: externalAiTaskReceipt(value, value.requestId).status, delivery: this.#view(value) };
+  }
+
   suspendClosedWindowProject(canonicalRoot: string): void {
     for (const pumps of [this.#pumps, this.#reviewPumps]) {
       const pump = pumps.get(canonicalRoot);
@@ -459,7 +467,8 @@ export class DesktopDirectDelivery {
       const running = this.#pumps.get(root);
       const reviewing = this.#reviewPumps.get(root);
       if (value && !value.closed && ports && (options?.wake || !running || running.ports.isCurrent?.() === false
-        || hasChangeReviewWork(value) && (!reviewing || reviewing.ports.isCurrent?.() === false))) this.#kick(root, ports);
+        || (hasChangeReviewWork(value) || this.#canReviewRevision(value, ports))
+          && (!reviewing || reviewing.ports.isCurrent?.() === false))) this.#kick(root, ports);
       return success(value ? this.#view(value) : null);
     } catch (error) { return failure('delivery-read-rejected', message(error)); }
   }
@@ -590,7 +599,14 @@ export class DesktopDirectDelivery {
     const suspendedApproval = current?.change?.suspendedApproval;
     if (suspendedApproval) this.#delegation.delete(suspendedApproval.id);
     this.#schedule(root, ports, false);
-    if (hasChangeReviewWork(current)) this.#schedule(root, ports, true);
+    if (hasChangeReviewWork(current) || this.#canReviewRevision(current, ports)) this.#schedule(root, ports, true);
+  }
+
+  #canReviewRevision(value: DirectDelivery | undefined, ports: DirectDeliveryProjectPorts): boolean {
+    const approval = currentRevisionApproval(value);
+    if (!approval || !ports.decide) return false;
+    const mode = ports.decisionMode?.();
+    return mode?.enabled === true && this.#delegation.get(approval.id) !== (mode.revision ?? -1);
   }
 
   #schedule(root: string, ports: DirectDeliveryProjectPorts, review: boolean): void {
@@ -702,11 +718,16 @@ export class DesktopDirectDelivery {
       }
       const snapshot = value;
       const queued = snapshot.jobs.filter(job => job.status === 'queued' && inLane(job) && directChangeAllowsJob(snapshot, job));
-      if (value.approval && !review && (value.approval.kind !== 'change' || !queued.length)) {
-        const approval = value.approval;
+      const approval = value.approval;
+      const revisionApproval = approval?.kind === 'change' && approval.recommendedOption === 'approve-change';
+      const mode = approval && ports.decisionMode?.();
+      // Only an explicit desktop decision switch moves revision approval off the execution pump.
+      const approvalInLane = revisionApproval ? currentRevisionApproval(value) === approval
+        && (review ? mode?.enabled === true : mode === undefined && !queued.length)
+        : !review && (approval?.kind !== 'change' || !queued.length);
+      if (approval && approvalInLane) {
         const recommendedOption = approval.recommendedOption;
         const allowedOptions = delegatedOptions(value, approval);
-        const mode = ports.decisionMode?.();
         const delegationRevision = mode?.revision ?? -1;
         if (!ports.decide || !recommendedOption || !allowedOptions.length || mode?.enabled === false
           || this.#delegation.get(approval.id) === delegationRevision) return;
@@ -717,7 +738,10 @@ export class DesktopDirectDelivery {
             if (this.#closing || signal.aborted || ports.isCurrent?.() === false
               || currentMode?.enabled === false || (currentMode?.revision ?? -1) !== delegationRevision) return false;
             const current = this.#service.current(root);
-            return current?.id === snapshot.id && current.revisionId === snapshot.revisionId && current.approval?.id === approval.id;
+            return current?.id === snapshot.id && current.identity === selected.identity && current.runtime === snapshot.runtime
+              && current.revisionId === snapshot.revisionId && current.approval?.id === approval.id
+              && (!revisionApproval || currentRevisionApproval(current)?.id === approval.id
+                && current.change?.id === snapshot.change?.id && current.change?.proposal?.digest === snapshot.change?.proposal?.digest);
           };
           const choice = await ports.decide({ delivery: this.#view(value), approval, recommendedOption, allowedOptions,
             signal: AbortSignal.any([signal, AbortSignal.timeout(roleTimeoutMs)]), scope: directDecisionScope(snapshot),
@@ -730,6 +754,10 @@ export class DesktopDirectDelivery {
           this.#decision(value, approval.id, choice.id, choice.detail?.trim().slice(0, 6000) ?? '', 'delegated');
           continue;
         } catch { return; }
+        finally {
+          if (revisionApproval && (signal.aborted || ports.isCurrent?.() === false)
+            && this.#delegation.get(approval.id) === delegationRevision) this.#delegation.delete(approval.id);
+        }
       }
       if (!queued.length) return;
       const batch = queued[0]!.kind === 'worker' ? queued.filter(job => job.kind === 'worker').slice(0, maxWorkers) : [queued[0]!];

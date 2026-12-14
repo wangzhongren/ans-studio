@@ -2,6 +2,34 @@
 
 实现契约 **ANS-RUNTIME-V2 revision 1 / D1 + D1R + D1R2**。主进程 `app/main.ts`、受限桥 `app/preload.cjs`、纯逻辑 `app/desktop/`。当前行为见[功能说明](docs/feature/multi-runtime-desktop.md)，证据见[实施记录](docs/change/2026-10-14_change_multi-runtime-window.md)。窗口不调用 SDK；生产创建与历史经编排公开入口，工具与存储归核心。Model 类型入口为 `src/model/runtime.ts`。
 
+## MCP 工作台项目
+
+主工作台通过项目 ID 选择已有的后台项目。每个项目保留原窗口、主框架、项目装配和实际工单。首次空工作台只有在 MCP 接收非终态的 ans_submit_task 后自动选择该项目。授权、连接、查询和修订不触发自动选择。
+
+| preload 方法 | IPC / 参数 | 返回 |
+| --- | --- | --- |
+| mcpWorkbenchRead() | mcp:workbench-read | 状态快照 |
+| mcpWorkbenchSelect(projectId) | mcp:workbench-select，项目 ID 或 null | 状态快照，null 恢复本地项目 |
+| onMcpWorkbenchChanged(callback) | mcp:workbench-changed | 回调收到同形状态快照，方法返回取消订阅函数 |
+| mcpWorkbenchReady(scope) | mcp:workbench-ready，当前选择标识或本地的 null | boolean，应用选择后重推原项目未决卡 |
+
+```ts
+type Scope = { projectId: string; viewGeneration: number };
+type Runtime = 'claude' | 'pi' | 'codex';
+type Status = 'idle' | 'planning' | 'execution' | 'verification' | 'attention' | 'delivered';
+type State = {
+  projects: { projectId: string; name: string; status: Status; runtime: Runtime }[];
+  selection: (Scope & {
+    runtime: Runtime;
+    snapshot?: { projectRoot: string; runtime: Runtime; listing: ListProjectResult; delivery: DirectDeliveryView | null };
+  }) | null;
+};
+```
+
+远程视图的五个 directDelivery 调用同时提交原 projectRoot 和 mcpWorkbench 选择标识。应用核对当前工作台文档、选择代际、授权及后台项目文档，并在异步回包时重核前台选择。过期回包返回 delivery-project-changed。已持久受理的后台工单由其原窗口继续处理。本地调用省略 mcpWorkbench。
+
+转发的 Shell 确认、Shell 升级、客户决策、入队和过期事件带 mcpWorkbench 选择标识。回应沿用原卡 ID 和决定字段，另带收到的同一选择标识。应用将合格回应交回同一项目的原始审批通道。暂停外部 MCP 关闭其连接，本地工作台仍可查看原有授权项目。
+
 ## 运行时与设置
 
 `RuntimeKind=demo|pi|codex|claude`。设置字段/必填/秘密/help/fallbackKeys 单一来源为共享 `RUNTIME_SETTINGS`，窗口不维护第二份。

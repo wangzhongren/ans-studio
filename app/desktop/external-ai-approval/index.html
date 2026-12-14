@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>ANS Studio</title>
+    <link rel="stylesheet" href="./window.css">
+    <script src="./window.js" defer></script>
+  </head>
+  <body>
+    <header class="brand">
+      <img src="../assets/ans-studio-ans-icon.png" alt="" width="24" height="24">
+      <span>ANS Studio</span>
+      <button type="button" id="close"><span aria-hidden="true">×</span></button>
+    </header>
+    <main aria-labelledby="heading">
+      <h1 id="heading"></h1>
+      <dl class="project">
+        <dt id="directory-label"></dt>
+        <dd id="directory" tabindex="0" aria-labelledby="directory-label"></dd>
+        <dt id="runtime-label"></dt>
+        <dd id="runtime"></dd>
+      </dl>
+    </main>
+    <footer>
+      <button type="button" id="deny" autofocus></button>
+      <button type="button" id="allow"></button>
+    </footer>
+  </body>
+</html>

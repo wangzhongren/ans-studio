@@ -1,0 +1,120 @@
+:root {
+  color-scheme: dark;
+  background: #10161e;
+  color: #edf3f8;
+  font: 14px/1.45 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  position: fixed;
+  inset: 0;
+  margin: 0;
+  border: 1px solid #2b394b;
+  display: grid;
+  grid-template-rows: 48px minmax(0, 1fr) auto;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px 0 20px;
+  border-bottom: 1px solid #2b394b;
+  background: #151e29;
+  font-size: 13px;
+  font-weight: 600;
+  -webkit-app-region: drag;
+}
+
+.brand img { display: block; }
+
+#close {
+  margin-left: auto;
+  min-width: 32px;
+  height: 32px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: #92a3b7;
+  font: 20px/1 "Segoe UI", sans-serif;
+  -webkit-app-region: no-drag;
+}
+
+#close:hover { background: #233142; color: #edf3f8; }
+
+main {
+  min-height: 0;
+  overflow: auto;
+  padding: 22px 24px 8px;
+  display: flex;
+  flex-direction: column;
+}
+
+h1 {
+  flex: none;
+  margin: 0 0 16px;
+  font-size: 20px;
+  line-height: 1.35;
+  font-weight: 650;
+}
+
+.project {
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px solid #2b394b;
+  border-radius: 10px;
+  background: #1a2634;
+  flex: 0 1 auto;
+  min-height: 5.75rem;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  grid-template-rows: minmax(1lh, 1fr) max-content;
+  align-items: start;
+  gap: 10px 14px;
+}
+
+dt { color: #92a3b7; font-size: 13px; }
+dd { margin: 0; min-width: 0; }
+
+#directory {
+  min-height: 0;
+  max-height: 94px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+  align-self: stretch;
+  border-radius: 4px;
+  font: 13px/1.55 "Cascadia Code", Consolas, monospace;
+}
+
+main::-webkit-scrollbar, #directory::-webkit-scrollbar { width: 8px; height: 8px; }
+main::-webkit-scrollbar-track, #directory::-webkit-scrollbar-track { background: #151e29; }
+main::-webkit-scrollbar-thumb, #directory::-webkit-scrollbar-thumb { background: #435469; border-radius: 8px; }
+main::-webkit-scrollbar-thumb:hover, #directory::-webkit-scrollbar-thumb:hover { background: #667a94; }
+
+footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px 24px 20px;
+}
+
+button {
+  min-width: 84px;
+  padding: 8px 16px;
+  border: 1px solid #42536a;
+  border-radius: 8px;
+  background: #233142;
+  color: #edf3f8;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button:hover { background: #2b394b; }
+#allow { color: #102019; background: #78dfb8; border-color: #78dfb8; }
+#allow:hover { background: #91e9c8; }
+:focus-visible { outline: 2px solid #87afeb; outline-offset: 2px; }

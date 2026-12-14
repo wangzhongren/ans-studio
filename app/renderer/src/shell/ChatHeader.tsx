@@ -18,7 +18,7 @@ import {
   backgroundRunningCount,
   loadBackgroundTasks,
 } from "@/chat/background-tasks";
-import { getDesktopBridge, type DirectDeliveryView } from "@/lib/platform";
+import { getDesktopBridge, type DirectDeliveryView, type McpWorkbenchView } from "@/lib/platform";
 import {
   badgeText,
   roleBadgeAria,
@@ -42,6 +42,7 @@ import { useUiStore } from "@/stores/ui-store";
 import { useConfirmStore } from "@/stores/confirm-store";
 import { judgeToggleView, JUDGE_GROUP_DECISION } from "@/chat/judge";
 import { EngineSelect } from "@/shell/EngineSelect";
+import { McpWorkbenchProjects } from "@/shell/McpWorkbenchProjects";
 import { BusySpinner } from "@/chat/BusySpinner";
 import { PlanningDeliveryWorkspaceActions } from "@/chat/PlanningDeliveryWorkspace";
 import { useLocaleState, useT } from "@/i18n";
@@ -51,6 +52,7 @@ export interface ChatHeaderProps {
   executionWorking: boolean;
   planningDeliveryPhase?: "execution" | "verification";
   deliveryDecisionPending: boolean;
+  workbench: { view: McpWorkbenchView; select: (projectId: string | null) => Promise<boolean> };
 }
 
 type ActiveWorkers = NonNullable<DirectDeliveryView["activeWorkers"]>;
@@ -84,7 +86,7 @@ function DirectWorkerStatus({ workers, expanded, openTasks }: {
   );
 }
 
-export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPhase, deliveryDecisionPending }: ChatHeaderProps) {
+export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPhase, deliveryDecisionPending, workbench }: ChatHeaderProps) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const runtime = useUiStore((s) => s.runtime);
@@ -253,6 +255,7 @@ export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPh
             >
               {contextText}
             </span> : null}
+            <McpWorkbenchProjects view={workbench.view} select={workbench.select} />
             <NetworkStatusLine view={networkStatus} />
           </div>
 
@@ -308,7 +311,7 @@ export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPh
             </Button>
             <EngineSelect
               value={runtime}
-              disabled={!projectRoot}
+              disabled={!projectRoot || !!workbench.view.selection}
               onChange={(next) => switchRuntime(next)}
             />
             {!directDelivery ? <Button

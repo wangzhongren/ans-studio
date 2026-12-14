@@ -17,15 +17,17 @@ import { fileURLToPath } from "node:url";
 import { createServer, request as httpRequest } from "node:http";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-import { DesktopDirectDelivery } from "../../app/desktop/direct-delivery.ts";
+import { DesktopDirectDelivery, type DirectDeliveryProjectPorts } from "../../app/desktop/direct-delivery.ts";
 import { createExternalAiAccess, createExternalAiLaunchEndpoint } from "../../app/desktop/external-ai-access.ts";
 import { createExternalAiLaunchAccess, returnLaunchEndpoint } from "../../app/desktop/external-ai-launch-access.ts";
-import { launchDigest, launchInstallation, launchRequestPath, openLaunchEndpoint, privateLaunchDirectory, randomLaunchCredential, readLaunchRegistry,
-  signLaunchRequest } from "../../app/desktop/external-ai-launch-protocol.ts";
+import { externalAiModePath, externalAiWorkspaceIdentity, isExternalAiLaunchPlatform, isProjectApprovalDirectory, launchDigest, launchInstallation, launchProjectId, launchPublicKey,
+  launchRequestPath, openLaunchEndpoint, openLaunchProjects, launchRegistryPath, openProjectApprovalDecision, packagedLaunchBridgePath, privateLaunchDirectory,
+  randomLaunchCredential, readExternalAiMode, readLaunchRegistry, readLaunchRegistryWithRetry, sameLaunchPath, signClientLaunchRequest, signLaunchRequest,
+  signProjectApprovalRequest } from "../../app/desktop/external-ai-launch-protocol.ts";
 import { createDirectFilePort, directFileDeliveryDigest } from "../../app/desktop/direct-delivery-files.ts";
 import {
   createDesktopInterface,
@@ -35,6 +37,7 @@ import {
 } from "../../app/desktop/interface.ts";
 import { buildProjectConfig } from "../../app/desktop/project.ts";
 import { createProjectWindowRegistry } from "../../app/desktop/project-windows.ts";
+import { createMcpWorkbench, type McpWorkbenchOwner } from "../../app/desktop/mcp-workbench.ts";
 import { persistProjectRuntime } from "../../app/desktop/runtime-resolution.ts";
 import { BLOCKED_SCOPE_REPLY_COMMAND } from "../../app/desktop/durable-blocked-routing.ts";
 import type { DesktopDurableWorkflow } from "../../app/desktop/durable-workflow.ts";
@@ -504,6 +507,17 @@ test("external AI MCP uses native project selection, exact IDs, and a revocable 
     await settings("copy");
     const next = JSON.parse(clipboard).mcpServers["ans-studio"];
     assert.notEqual(next.env.ANS_MCP_TOKEN, configuration.env.ANS_MCP_TOKEN);
+    const resumedClient = new Client({ name: "ans-resumed-client", version: "1" });
+    try {
+      await resumedClient.connect(new StdioClientTransport(next));
+      const beforePause = await resumedClient.callTool(submission);
+      assert.deepEqual(beforePause.structuredContent, admitted.structuredContent);
+      access.disconnect();
+      assert.deepEqual(await settings("status"), selectedState(false));
+      assert.equal((await resumedClient.callTool(submission)).isError, true, "stopping MCP invalidates existing connections");
+      assert.equal(planning.aborted, false, "stopping MCP keeps accepted desktop work running");
+      assert.deepEqual(await settings("enable", projectRoot, "claude"), selectedState(true));
+    } finally { await resumedClient.close(); }
     const selectionId = desktop.externalAiSelection(projectRoot)?.selectionId;
     picked = null;
     assert.equal(await desktop.pickProject(), null);
@@ -694,6 +708,80 @@ test("external AI project switching shares a window connection and rechecks tran
   }
 });
 
+test("external AI background mode is installation-scoped and unreadable mode cannot resume it", () => {
+  const fixture = tempDir("ans-external-ai-mode-");
+  try {
+    const profile = fs.realpathSync(fixture.dir);
+    const directory = privateLaunchDirectory(profile);
+    const installation = launchInstallation(process.execPath, profile);
+    const filename = externalAiModePath(directory, installation);
+    assert.equal(readExternalAiMode(directory, installation), "windowed");
+    assert.equal(fs.existsSync(directory), false, "reading the default does not mutate the profile");
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(filename, JSON.stringify("background"));
+    assert.equal(readExternalAiMode(directory, installation), "background");
+    assert.equal(readExternalAiMode(directory, launchDigest("another installation")), "windowed");
+    fs.writeFileSync(filename, JSON.stringify("paused"));
+    assert.equal(readExternalAiMode(directory, installation), "paused");
+    fs.writeFileSync(filename, "{");
+    assert.equal(readExternalAiMode(directory, installation), "paused");
+  } finally { fixture.cleanup(); }
+});
+
+test("external AI registry retries an atomically replaced regular file without retrying invalid content", async (t) => {
+  const fixture = tempDir("ans-external-ai-read-retry-");
+  const profile = fs.realpathSync(fixture.dir);
+  const directory = privateLaunchDirectory(profile);
+  const installation = launchInstallation(process.execPath, profile);
+  const file = launchRegistryPath(directory, installation);
+  const replacement = path.join(directory, "replacement");
+  const registry = { version: 1, installation, grants: [] };
+  const open = fs.openSync;
+  let reads = 0;
+  let replace = false;
+  let failure: (() => never) | undefined;
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(registry));
+  fs.writeFileSync(replacement, JSON.stringify({ ...registry, invitations: [] }));
+  const mocked = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    if (args[0] === file) {
+      reads++;
+      if (replace) {
+        replace = false;
+        fs.renameSync(replacement, file);
+      }
+      failure?.();
+    }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    replace = true;
+    assert.deepEqual(await readLaunchRegistryWithRetry(directory, installation), { ...registry, invitations: [] });
+    assert.equal(reads, 2, "the file changed between lstat and open");
+    if (process.platform === "win32") {
+      reads = 0;
+      const stopped = new AbortController();
+      failure = () => {
+        stopped.abort();
+        throw Object.assign(new Error("File is busy"), { code: "EBUSY" });
+      };
+      assert.equal(await readLaunchRegistryWithRetry(directory, installation, stopped.signal), undefined);
+      assert.equal(reads, 1, "cancelling stops the retry");
+      failure = undefined;
+    }
+    reads = 0;
+    fs.writeFileSync(file, "{}");
+    reads = 0;
+    await assert.rejects(readLaunchRegistryWithRetry(directory, installation), /Invalid launch registry/);
+    assert.equal(reads, 1, "an invalid registry is rejected without retry");
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+    fixture.cleanup();
+  }
+});
+
 test("external AI startup access proves a native import, rotates credentials and validates one-time Windows launch intents", async () => {
   const fixture = tempDir("ans-external-ai-launch-");
   const base = fs.realpathSync(fixture.dir);
@@ -728,12 +816,14 @@ test("external AI startup access proves a native import, rotates credentials and
     assert.deepEqual(await setting("enable"), { ok: true, value: { available: true, enabled: true } });
     const original = config();
     const stored = readLaunchRegistry(privateLaunchDirectory(profile), installation).grants[0];
+    assert.deepEqual(launch.projects().map(({ projectRoot, id }) => ({ projectRoot, id })), [{ projectRoot: root, id: stored.id }]);
     assert.equal(stored.secretHash, launchDigest(original.ANS_MCP_LAUNCH_SECRET));
     assert.equal(JSON.stringify(stored).includes(original.ANS_MCP_LAUNCH_SECRET), false);
     assert.equal(launch.take(writeRequest(original, Date.now() - 1)), undefined);
     assert.equal(launch.take(writeRequest(original, Date.now() + 30_000, true)), undefined);
     const wrongAccount = createExternalAiLaunchAccess({ ...options, unseal: () => "another-account" });
     assert.equal(wrongAccount.take(writeRequest(original)), undefined);
+    assert.deepEqual(wrongAccount.projects(), [], "the tray cannot reopen another account's grants");
     const once = writeRequest(original);
     assert.equal(launch.take(once)?.grant.runtime, "pi");
     assert.equal(launch.take(once), undefined, "verified requests are single use");
@@ -757,6 +847,7 @@ test("external AI startup access proves a native import, rotates credentials and
     fs.renameSync(root, path.join(base, "previous-project"));
     fs.mkdirSync(root);
     assert.equal(launch.take(writeRequest(replaced)), undefined, "a reused directory path cannot redeem the original identity");
+    assert.deepEqual(launch.projects(), [], "the tray cannot reopen a replaced directory");
   } finally {
     desktop.disposeProjectDocuments();
     await host.close();
@@ -764,18 +855,366 @@ test("external AI startup access proves a native import, rotates credentials and
   }
 });
 
-test("external AI startup endpoint stays with one project, uses the recorded runtime and rejects a changed grant", async () => {
+test("external AI MCP launch accepts the packaged Windows and macOS bridge layouts", () => {
+  assert.equal(isExternalAiLaunchPlatform("win32"), true);
+  assert.equal(isExternalAiLaunchPlatform("darwin"), true);
+  assert.equal(isExternalAiLaunchPlatform("linux"), false);
+  const winExecutable = "C:\\Program Files\\ANS Studio\\ANS Studio.exe";
+  const winBridge = "C:\\Program Files\\ANS Studio\\resources\\app\\app\\desktop\\external-ai-mcp.mjs";
+  const macExecutable = "/Applications/ANS Studio.app/Contents/MacOS/ANS Studio";
+  const macBridge = "/Applications/ANS Studio.app/Contents/Resources/app/app/desktop/external-ai-mcp.mjs";
+  assert.equal(packagedLaunchBridgePath(winExecutable, "win32"), winBridge);
+  assert.equal(packagedLaunchBridgePath(macExecutable, "darwin"), macBridge);
+  assert.equal(packagedLaunchBridgePath("/Applications/ANS Studio/Contents/MacOS/ANS Studio", "darwin"), undefined);
+  assert.equal(packagedLaunchBridgePath("/Applications/ANS Studio.app/Contents/Resources/ANS Studio", "darwin"), undefined);
+  assert.equal(packagedLaunchBridgePath("ANS Studio.app/Contents/MacOS/ANS Studio", "darwin"), undefined);
+  assert.equal(packagedLaunchBridgePath("/usr/local/bin/electron", "linux"), undefined);
+  assert.equal(sameLaunchPath(winBridge, winBridge.toLowerCase(), "win32"), true);
+  assert.equal(sameLaunchPath(macBridge, macBridge, "darwin"), true);
+  assert.equal(sameLaunchPath(macBridge, macBridge.toLowerCase(), "darwin"), false);
+  assert.equal(sameLaunchPath(macBridge, macBridge.replace("ANS Studio.app", "Another Studio.app"), "darwin"), false);
+});
+
+test("external AI MCP project approvals accept local directories in each supported platform syntax", () => {
+  for (const directory of ["C:\\Projects\\团队 A", "D:/Projects/B", "\\\\?\\C:\\Projects\\long path"]) {
+    assert.equal(isProjectApprovalDirectory(directory, "win32"), true, directory);
+  }
+  for (const directory of ["/Users/alice/Projects/团队 A", "/Volumes/External Drive/Projects/B", "/"]) {
+    assert.equal(isProjectApprovalDirectory(directory, "darwin"), true, directory);
+  }
+  for (const directory of ["\\\\server\\share", "\\\\?\\UNC\\server\\share", "\\\\.\\C:\\Projects", "/Users/alice/Projects"]) {
+    assert.equal(isProjectApprovalDirectory(directory, "win32"), false, directory);
+  }
+  for (const directory of ["//server/share", "smb://server/share", "/dev", "/Users/../dev/disk0", "file:///Users/alice", "Projects/A", "C:\\Projects\\A", "C:/Projects/A"]) {
+    assert.equal(isProjectApprovalDirectory(directory, "darwin"), false, directory);
+  }
+  for (const platform of ["win32", "darwin"] as const) {
+    const prefix = platform === "win32" ? "C:\\" : "/";
+    for (const invalid of ["control\u0000", "newline\n", "bidi\u202e", "isolate\u2069", "a".repeat(1024)]) {
+      assert.equal(isProjectApprovalDirectory(prefix + invalid, platform), false);
+    }
+  }
+  assert.equal(isProjectApprovalDirectory("/home/alice/Projects", "linux"), false);
+});
+
+test("external AI popup invitations only bind after acknowledgement and stay with the approved directory", { skip: !isExternalAiLaunchPlatform() }, async () => {
+  const fixture = tempDir("ans-external-ai-project-invitation-");
+  try {
+    const profile = fs.realpathSync(fixture.dir);
+    const first = fs.mkdirSync(path.join(profile, "Project A"), { recursive: true })!;
+    const second = fs.mkdirSync(path.join(profile, "Project B"), { recursive: true })!;
+    const directory = privateLaunchDirectory(profile);
+    const installation = launchInstallation(process.execPath, profile);
+    let copied = "";
+    let online = true;
+    const isCurrent = () => online;
+    const access = createExternalAiLaunchAccess({
+      profile, executable: process.execPath, seal: value => Buffer.from("local:" + value), unseal: bytes => String(bytes).replace(/^local:/, ""),
+      copyText: value => { copied = value; },
+    });
+    const invite = async () => {
+      assert.equal(await access.copyProjectInvitation(isCurrent), true);
+      const env = JSON.parse(copied).mcpServers["ans-studio"].env as Record<string, string>;
+      assert.equal(env.ANS_MCP_LAUNCH_INVITATION, "1");
+      return { id: env.ANS_MCP_LAUNCH_ID, secret: env.ANS_MCP_LAUNCH_SECRET };
+    };
+    const packet = ({ id }: { id: string }, expires = Date.now() + 30_000) => ({
+      id, nonce: randomLaunchCredential(), callbackToken: randomLaunchCredential(), port: 12345, expires,
+    });
+    const write = (request: ReturnType<typeof signLaunchRequest>) => {
+      fs.writeFileSync(launchRequestPath(directory, request.nonce), JSON.stringify(request));
+      return request.nonce;
+    };
+    const project = (requested: string) => externalAiWorkspaceIdentity(requested)!;
+    const cold = (client: { id: string; secret: string }) => access.take(write(signLaunchRequest(packet(client), installation, client.secret)));
+    const ask = (client: { id: string; secret: string }, requested: string) => signProjectApprovalRequest({
+      ...packet(client), directory: requested,
+    }, installation, client.secret);
+    const a = await invite();
+    const b = await invite();
+    assert.notEqual(a.id, b.id);
+    assert.equal(cold(a), undefined, "an invitation never opens a project before approval");
+    assert.deepEqual(access.projects(), []);
+    assert.equal(JSON.stringify(readLaunchRegistry(directory, installation)).includes(a.secret), false);
+
+    const signed = ask(a, first);
+    assert.equal(await access.takeProjectApproval(write({ ...signed, directory: second } as typeof signed)), undefined);
+    assert.equal(await access.takeProjectApproval(write(signLaunchRequest({ ...packet(a), directory: first } as typeof signed, installation, a.secret))), undefined,
+      "the ordinary launch signature cannot authorize a project");
+    const nonce = write(signed);
+    assert.equal(access.take(nonce), undefined);
+    const request = await access.takeProjectApproval(nonce);
+    assert.deepEqual(request, signed);
+    assert.equal(await access.takeProjectApproval(nonce), undefined, "approval requests cannot be replayed");
+    assert.ok(request);
+    assert.equal(await access.approveProject(request, project(first), "claude", isCurrent, async () => false), "unavailable");
+    assert.deepEqual(access.projects(), [], "a disconnected caller must not be bound");
+
+    const retry = (await access.takeProjectApproval(write(ask(a, first))))!;
+    assert.equal(await access.approveProject(retry, project(first), "claude", isCurrent, async () => {
+      online = false;
+      return true;
+    }), "unavailable", "stopping service invalidates an in-progress approval");
+    online = true;
+    assert.deepEqual(access.projects(), []);
+
+    const confirmed = (await access.takeProjectApproval(write(ask(a, first))))!;
+    const firstIdentity = project(first);
+    assert.equal(await access.approveProject(confirmed, firstIdentity, "claude", isCurrent, async () => {
+      assert.deepEqual(access.projects(), [], "this invitation cannot access a project while acknowledgement is pending");
+      return true;
+    }), "approved");
+    assert.deepEqual(cold(a)?.grant.projectRoot, firstIdentity.root);
+    assert.equal(cold(a)?.grant.popup, true);
+    assert.equal(await access.takeProjectApproval(write(ask(a, second))), undefined);
+    assert.equal(await access.approveProject((await access.takeProjectApproval(write(ask(b, first))))!, firstIdentity, "pi", isCurrent,
+      async () => assert.fail("an existing authorization must not be replaced from an invitation")), "already-authorized");
+    const otherRequest = (await access.takeProjectApproval(write(ask(b, second))))!;
+    const beforeMove = project(second);
+    fs.renameSync(second, path.join(profile, "previous project B"));
+    fs.mkdirSync(second);
+    assert.equal(await access.approveProject(otherRequest, beforeMove, "pi", isCurrent, async () => true), "invalid-directory");
+    assert.equal(await access.approveProject((await access.takeProjectApproval(write(ask(b, second))))!, project(second), "pi", isCurrent, async () => true), "approved");
+    assert.deepEqual(cold(b)?.grant.projectRoot, project(second).root);
+    assert.equal(cold(b)?.grant.runtime, "pi");
+    const { root: projectRoot, identity } = firstIdentity;
+    const selection = { projectRoot, canonicalRoot: projectRoot, identity, selectionId: "launch", selectedAt: "now" };
+    assert.equal((await access.request({ action: "disable", projectRoot }, () => selection, () => false, "claude", isCurrent)).ok, true);
+    assert.equal(cold(a), undefined);
+    assert.equal(await access.takeProjectApproval(write(ask(a, first))), undefined, "revocation cannot recreate a consumed invitation");
+    assert.equal(cold(b)?.grant.projectRoot, project(second).root, "revoking A does not affect B");
+  } finally { fixture.cleanup(); }
+});
+
+test("tray copies one sealed MCP client across concurrent requests, clipboard failure and restart", async () => {
+  const fixture = tempDir("ans-external-ai-default-client-");
+  try {
+    const profile = fs.realpathSync(fixture.dir);
+    const installation = launchInstallation(process.execPath, profile);
+    const directory = privateLaunchDirectory(profile);
+    const file = launchRegistryPath(directory, installation);
+    const copies: string[] = [];
+    let clipboardAvailable = false;
+    const options = { profile, executable: process.execPath,
+      seal: (text: string) => Buffer.from("sealed:" + text),
+      unseal(bytes: Buffer) {
+        const sealed = String(bytes);
+        if (!sealed.startsWith("sealed:")) throw new Error("Invalid seal");
+        return sealed.slice("sealed:".length);
+      },
+      copyText(config: string) {
+        if (!clipboardAvailable) throw new Error("Clipboard unavailable");
+        copies.push(config);
+      },
+    };
+    const first = createExternalAiLaunchAccess(options);
+    const copy = (access: typeof first) => access.copyClientConfiguration(() => true);
+    assert.deepEqual(await Promise.all([copy(first), copy(first), copy(first)]), [false, false, false]);
+    const original = fs.readFileSync(file, "utf8");
+    const saved = readLaunchRegistry(directory, installation);
+    assert.equal(saved.clients?.length, 1);
+    assert.deepEqual(saved.grants, []);
+    clipboardAvailable = true;
+    assert.deepEqual(await Promise.all([copy(first), copy(first), copy(first)]), [true, true, true]);
+    const restarted = createExternalAiLaunchAccess(options);
+    assert.equal(await copy(restarted), true);
+    assert.equal(copies.length, 4);
+    assert.equal(new Set(copies).size, 1);
+    assert.equal(fs.readFileSync(file, "utf8"), original);
+    const env = JSON.parse(copies[0]!).mcpServers["ans-studio"].env;
+    const client = saved.clients![0]!;
+    assert.equal(env.ANS_MCP_LAUNCH_ID, client.id);
+    assert.equal(env.ANS_MCP_LAUNCH_CLIENT, "1");
+    assert.equal(env.ANS_MCP_LAUNCH_INVITATION, undefined);
+    assert.equal(original.includes(env.ANS_MCP_LAUNCH_SECRET), false);
+
+    const badSecret = { ...client, sealedDefaultSecret: { invalid: true } };
+    const mismatchedSecret = { ...client, sealedDefaultSecret: options.seal(randomLaunchCredential()).toString("base64url") };
+    const { sealedDefaultSecret: _removed, ...missingDefaultMarker } = client;
+    for (const corrupted of [badSecret, mismatchedSecret, missingDefaultMarker]) {
+      const data = JSON.stringify({ ...saved, clients: [corrupted] });
+      fs.writeFileSync(file, data);
+      assert.equal(await copy(restarted), false);
+      assert.equal(fs.readFileSync(file, "utf8"), data);
+    }
+    fs.writeFileSync(file, "{unreadable");
+    assert.equal(await copy(restarted), false);
+    assert.equal(fs.readFileSync(file, "utf8"), "{unreadable");
+    fs.writeFileSync(file, original);
+    const keychainUnavailable = createExternalAiLaunchAccess({ ...options, unseal() { throw new Error("Keychain unavailable"); } });
+    assert.equal(await copy(keychainUnavailable), false);
+    assert.equal(fs.readFileSync(file, "utf8"), original);
+    assert.equal(copies.length, 4);
+    assert.equal(await copy(restarted), true);
+    assert.equal(copies.at(-1), copies[0]);
+  } finally { fixture.cleanup(); }
+});
+
+test("external AI MCP client can authorize multiple directories with independently sealed and revocable grants", { skip: !isExternalAiLaunchPlatform() }, async t => {
+  const fixture = tempDir("ans-external-ai-client-");
+  try {
+    const profile = fs.realpathSync(fixture.dir);
+    const first = fs.mkdirSync(path.join(profile, "Project A"), { recursive: true })!;
+    const second = fs.mkdirSync(path.join(profile, "Project B"), { recursive: true })!;
+    const third = fs.mkdirSync(path.join(profile, "Project C"), { recursive: true })!;
+    const directory = privateLaunchDirectory(profile);
+    const installation = launchInstallation(process.execPath, profile);
+    const registryFile = launchRegistryPath(directory, installation);
+    let copied = "";
+    let online = true;
+    const isCurrent = () => online;
+    const options = {
+      profile, executable: process.execPath, seal: (value: string) => Buffer.from("local:" + value),
+      unseal: (bytes: Buffer) => String(bytes).replace(/^local:/, ""), copyText: (value: string) => { copied = value; },
+    };
+    const other = { id: randomLaunchCredential(), secret: randomLaunchCredential() };
+    const secretHash = launchDigest(other.secret);
+    const publicKey = launchPublicKey(other.secret);
+    const ownerProof = options.seal(launchDigest(["project-client-v1", installation, other.id, publicKey, secretHash])).toString("base64url");
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(registryFile, JSON.stringify({ version: 1, installation, grants: [],
+      clients: [{ id: other.id, secretHash, publicKey, ownerProof }] }));
+    const access = createExternalAiLaunchAccess(options);
+    const copy = async () => {
+      assert.equal(await access.copyClientConfiguration(isCurrent), true);
+      const env = JSON.parse(copied).mcpServers["ans-studio"].env as Record<string, string>;
+      assert.equal(env.ANS_MCP_LAUNCH_CLIENT, "1");
+      assert.equal(env.ANS_MCP_LAUNCH_INVITATION, undefined);
+      return { id: env.ANS_MCP_LAUNCH_ID, secret: env.ANS_MCP_LAUNCH_SECRET };
+    };
+    const packet = ({ id }: typeof other) => ({
+      id, nonce: randomLaunchCredential(), port: 12345, callbackToken: randomLaunchCredential(), expires: Date.now() + 30_000,
+    });
+    const write = (request: ReturnType<typeof signLaunchRequest>) => {
+      fs.writeFileSync(launchRequestPath(directory, request.nonce), JSON.stringify(request));
+      return request.nonce;
+    };
+    const launch = (credential: typeof other, projectId: string | null) =>
+      signClientLaunchRequest({ ...packet(credential), projectId }, installation, credential.secret);
+    const ask = (credential: typeof other, requested: string) =>
+      access.takeProjectApproval(write(signProjectApprovalRequest({ ...packet(credential), directory: requested }, installation, credential.secret)));
+    const project = (requested: string) => externalAiWorkspaceIdentity(requested)!;
+    const approve = async (credential: typeof other, requested: string) => {
+      const request = await ask(credential, requested);
+      assert.ok(request);
+      let projectId = "";
+      const approved = await access.approveProject(request, project(requested), "pi", isCurrent, async reply => {
+        assert.equal(typeof reply, "object");
+        if (typeof reply === "object") projectId = reply.projectId;
+        assert.ok(projectId);
+        assert.equal(access.projects().some(grant => launchProjectId(grant.id) === projectId), false);
+        return true;
+      });
+      assert.equal(approved, "approved");
+      return projectId;
+    };
+
+    const c = await approve(other, third);
+    const client = await copy();
+    assert.notEqual(client.id, other.id);
+    assert.deepEqual(await copy(), client);
+    assert.deepEqual((await access.takeClient(write(launch(client, null))))?.projects, []);
+    assert.equal(access.take(write(signLaunchRequest(packet(client), installation, client.secret))), undefined);
+    const wrongAccount = createExternalAiLaunchAccess({ ...options, unseal: () => "another-account" });
+    assert.equal(await wrongAccount.takeClient(write(launch(client, null))), undefined);
+    const requested = await ask(client, first);
+    assert.ok(requested);
+    assert.equal(await access.approveProject(requested, project(first), "pi", isCurrent, async () => false), "unavailable");
+    const interrupted = await ask(client, first);
+    assert.ok(interrupted);
+    assert.equal(await access.approveProject(interrupted, project(first), "pi", isCurrent, async () => {
+      online = false;
+      return true;
+    }), "unavailable");
+    online = true;
+    assert.deepEqual(access.projects().map(grant => launchProjectId(grant.id)), [c]);
+
+    const a = await approve(client, first);
+    const b = await approve(client, second);
+    assert.equal(new Set([a, b, c]).size, 3);
+    const persisted = readLaunchRegistry(directory, installation);
+    const grantA = persisted.grants.find(grant => launchProjectId(grant.id) === a)!;
+    const grantB = persisted.grants.find(grant => launchProjectId(grant.id) === b)!;
+    assert.equal(grantA.clientId, client.id);
+    assert.equal(grantB.clientId, client.id);
+    assert.equal(grantA.secretHash, undefined);
+    assert.equal(grantB.publicKey, undefined);
+    assert.equal(JSON.stringify(persisted).includes(client.secret), false);
+    assert.equal(persisted.clients?.find(item => item.id === client.id)?.secretHash, launchDigest(client.secret));
+    assert.equal(access.requiresProjectId(grantA), true);
+    const damagedDefault = JSON.stringify({ ...persisted, clients: persisted.clients?.map(item =>
+      item.id === client.id ? { ...item, sealedDefaultSecret: null } : item) });
+    fs.writeFileSync(registryFile, damagedDefault);
+    assert.equal(await access.copyClientConfiguration(isCurrent), false);
+    assert.equal(fs.readFileSync(registryFile, "utf8"), damagedDefault);
+    assert.deepEqual((await access.takeClient(write(launch(other, null))))?.projects.map(grant => launchProjectId(grant.id)), [c]);
+    assert.equal(access.authorized(grantA), true, "an existing signed client can still use its valid grant");
+    fs.writeFileSync(registryFile, JSON.stringify(persisted));
+    const restarted = createExternalAiLaunchAccess(options);
+    assert.deepEqual((await restarted.takeClient(write(launch(client, null))))?.projects.map(grant => launchProjectId(grant.id)), [a, b]);
+    assert.deepEqual((await restarted.takeClient(write(launch(other, a))))?.projects.map(grant => launchProjectId(grant.id)), [c]);
+    const signed = launch(client, a);
+    assert.equal(await restarted.takeClient(write({ ...signed, projectId: b } as typeof signed)), undefined);
+    const once = write(signed);
+    assert.equal((await restarted.takeClient(once))?.request.projectId, a);
+    assert.equal(await restarted.takeClient(once), undefined);
+    const abandoned = write(launch(client, a));
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 16 * 60_000 });
+    assert.equal(await restarted.takeClient(abandoned), undefined, "an old signed handoff still expires");
+    assert.deepEqual((await restarted.takeClient(write(launch(client, a))))?.projects.map(grant => launchProjectId(grant.id)), [a, b],
+      "the same copied client configuration can reconnect with a new signed handoff");
+
+    const conflict = await ask(other, first);
+    assert.ok(conflict);
+    assert.equal(await access.approveProject(conflict, project(first), "pi", isCurrent,
+      async () => assert.fail("another client may not overwrite the first grant")), "already-authorized");
+    const { root: projectRoot, identity } = project(first);
+    const selection = { projectRoot, canonicalRoot: projectRoot, identity, selectionId: "native", selectedAt: "now" };
+    const setting = (action: string) => access.request({ action, projectRoot }, () => selection, () => true, "pi", isCurrent);
+    assert.equal((await setting("copy")).ok, false, "copying a scoped configuration cannot rotate a client-owned grant");
+    assert.equal(access.authorized(grantA), true);
+    fs.writeFileSync(registryFile, JSON.stringify({ ...persisted, grants: persisted.grants.map(grant =>
+      grant.id === grantA.id ? { ...grant, clientId: other.id } : grant) }));
+    assert.equal(access.authorized({ ...grantA, clientId: other.id }), false, "the desktop seal covers grant ownership");
+    assert.deepEqual((await access.takeClient(write(launch(other, null))))?.projects.map(grant => launchProjectId(grant.id)), [c]);
+    fs.writeFileSync(registryFile, JSON.stringify(persisted));
+    assert.equal((await setting("disable")).ok, true);
+    assert.equal(access.authorized(grantA), false);
+    assert.equal(access.authorized(grantB), true);
+    assert.equal(access.requiresProjectId(grantB), false);
+    assert.deepEqual((await access.takeClient(write(launch(client, null))))?.projects.map(grant => launchProjectId(grant.id)), [b]);
+    assert.notEqual(await approve(client, first), a, "the same configuration can request a fresh authorization after revocation");
+
+    fs.renameSync(second, path.join(profile, "previous project B"));
+    fs.mkdirSync(second);
+    assert.equal(access.authorized(grantB), false);
+    assert.equal((await access.takeClient(write(launch(client, null))))?.projects.some(grant => grant.id === grantB.id), false);
+    const current = readLaunchRegistry(directory, installation);
+    const freshA = current.grants.find(grant => grant.projectRoot === first)!;
+    assert.equal(access.authorized(freshA), true);
+    fs.writeFileSync(registryFile, JSON.stringify({ ...current, clients: current.clients?.filter(item => item.id !== client.id) }));
+    assert.equal(access.authorized(freshA), false, "orphaned project grants cannot keep a desktop endpoint authorized");
+    assert.equal(await access.copyClientConfiguration(isCurrent), false, "an orphaned client grant cannot initialize another default");
+    assert.equal(await access.takeClient(write(launch(client, null))), undefined);
+    assert.deepEqual((await access.takeClient(write(launch(other, null))))?.projects.map(grant => launchProjectId(grant.id)), [c]);
+  } finally { fixture.cleanup(); }
+});
+
+test("external AI startup endpoint stays available past the old deadline until the grant changes", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   const selection = { projectRoot: "first", canonicalRoot: "first", selectionId: "native", identity: "identity", selectedAt: "now" };
   let isAuthorized = true;
+  let requiresProjectId = false;
   const dispatched: string[] = [];
   const access = createExternalAiLaunchEndpoint({ currentRoot: () => selection.projectRoot, projectVersion: () => 1, selection: () => selection,
     identityMatches: () => true, switchProject: async () => { throw new Error("a launch endpoint cannot switch windows"); },
     dispatch: (_call, project, runtime) => { dispatched.push(`${project.identity}/${runtime}`); return { ok: true, value: "accepted" }; },
     executable: process.execPath, copyText: () => assert.fail("no renderer grant"),
-  }, selection, "claude", "launch-bound", () => isAuthorized);
+  }, selection, "claude", "launch-bound", () => isAuthorized, () => requiresProjectId);
   try {
-    const endpoint = await access.ready;
+    const endpoint = await access.open();
     assert.ok(endpoint);
+    assert.deepEqual(Object.keys(endpoint).sort(), ["port", "token"]);
     const call = async (name: string, args: Record<string, unknown>) => {
       const result = await fetch(`http://127.0.0.1:${endpoint.port}/v1/task`, { method: "POST", headers: {
         Authorization: `Bearer ${endpoint.token}`,
@@ -788,16 +1227,40 @@ test("external AI startup endpoint stays with one project, uses the recorded run
     assert.equal((await call("ans_switch_project", { projectId: "another-manual-grant" })).code, "project-not-authorized");
     assert.equal((await call("ans_submit_task", { requestId: "start", requirement: "test scope" })).ok, true);
     assert.deepEqual(dispatched, ["identity/claude"]);
+    requiresProjectId = true;
+    for (const [name, arguments_] of [
+      ["ans_submit_task", { requestId: "omit", requirement: "test scope" }],
+      ["ans_revise_task", { taskId: "known-task", requestId: "omit", revision: "test scope" }],
+      ["ans_get_task_status", { id: "start", idType: "requestId" }],
+      ["ans_get_task_result", { id: "start", idType: "requestId" }],
+    ] as const) {
+      assert.equal((await call(name, arguments_)).code, "project-id-required");
+      assert.equal((await call(name, { ...arguments_, projectId: "another-grant" })).ok, false);
+    }
+    assert.deepEqual(dispatched, ["identity/claude"]);
+    assert.equal((await call("ans_get_task_result", { id: "start", idType: "requestId", projectId: "launch-bound" })).ok, true);
+    t.mock.timers.tick(16 * 60_000);
+    assert.deepEqual(await access.open(), endpoint, "a still-authorized request reuses the same port and token");
+    assert.equal((await call("ans_get_task_status", { id: "start", idType: "requestId", projectId: "launch-bound" })).ok, true);
     isAuthorized = false;
     assert.equal((await call("ans_list_projects", {})).code, "access-revoked");
+    assert.equal(await access.open(), undefined);
+    await assert.rejects(call("ans_list_projects", {}));
+    isAuthorized = true;
+    const reopened = await access.open();
+    assert.ok(reopened);
+    assert.notEqual(reopened.token, endpoint.token, "a replacement listener cannot inherit the disconnected token");
   } finally { access.close(); }
 });
 
 test("external AI startup callback authenticates the receiver even if its loopback port is reused", async () => {
-  const endpoint = { port: 64001, token: randomLaunchCredential(), expires: Date.now() + 30_000 };
+  const endpoint = { port: 64001, token: randomLaunchCredential() };
   const intent = { id: randomLaunchCredential(), nonce: randomLaunchCredential(), callbackToken: randomLaunchCredential(),
     expires: Date.now() + 30_000, signature: "unused-in-callback", port: 0 };
   let validReceiver = false;
+  let approval = false;
+  let listing = false;
+  const projects = Array.from({ length: 12 }, (_, index) => ({ projectId: launchProjectId(randomLaunchCredential()), name: "项目目录".repeat(15) + index }));
   const callback = createServer(async (request, response) => {
     let body = "";
     for await (const chunk of request) body += String(chunk);
@@ -805,6 +1268,20 @@ test("external AI startup callback authenticates the receiver even if its loopba
     assert.equal(body.includes(endpoint.token) || body.includes(intent.callbackToken), false);
     const sealed = JSON.parse(body);
     assert.equal(openLaunchEndpoint(sealed, { ...intent, nonce: randomLaunchCredential() }), undefined);
+    if (listing) {
+      assert.ok(Buffer.byteLength(body) > 1024);
+      const opened = openLaunchProjects(sealed, intent);
+      assert.deepEqual(opened?.projects, projects);
+      response.writeHead(204, { "X-ANS-Launch-Ack": opened!.acknowledgement }).end();
+      return;
+    }
+    if (approval) {
+      assert.equal(openLaunchEndpoint(sealed, intent), undefined, "an approval result is not a project endpoint");
+      const opened = openProjectApprovalDecision(sealed, intent);
+      assert.equal(opened?.decision, "denied");
+      response.writeHead(204, { "X-ANS-Launch-Ack": opened!.acknowledgement }).end();
+      return;
+    }
     const opened = validReceiver ? openLaunchEndpoint(sealed, intent) : undefined;
     if (opened) assert.deepEqual(opened.endpoint, endpoint);
     response.writeHead(204, opened ? { "X-ANS-Launch-Ack": opened.acknowledgement } : {}).end();
@@ -821,6 +1298,12 @@ test("external AI startup callback authenticates the receiver even if its loopba
     assert.equal(await returnLaunchEndpoint(intent, endpoint), false, "a bare 204 cannot acknowledge authorization");
     validReceiver = true;
     assert.equal(await returnLaunchEndpoint(intent, endpoint), true);
+    const legacyEndpoint = { ...endpoint, expires: Date.now() + 30_000 };
+    assert.equal(await returnLaunchEndpoint(intent, legacyEndpoint), true);
+    approval = true;
+    assert.equal(await returnLaunchEndpoint(intent, "denied"), true);
+    listing = true;
+    assert.equal(await returnLaunchEndpoint(intent, { projects }), true);
   } finally { callback.close(); }
 });
 
@@ -943,6 +1426,102 @@ test("two desktop windows own distinct projects, MCP connections and active work
   }
 });
 
+test("MCP workbench follows the first live submission and fences late replies from an unchanged owner", async () => {
+  const calls: string[] = [];
+  const holdFirst = Promise.withResolvers<void>();
+  const workbench = createMcpWorkbench({ changed: () => { throw new Error("Workbench disappeared"); }, presentCard: () => {} });
+  const makeOwner = (name: string, runtime: "claude" | "pi"): McpWorkbenchOwner => {
+    const projectRoot = path.resolve(name);
+    return {
+      projectRoot, projectId: name, name, runtime, authorized: () => true,
+      read: () => ({ status: name === "A" ? "execution" : "verification", snapshot: { projectRoot, runtime, delivery: null,
+        listing: { projectRoot, viewGeneration: 21, roles: [], primaryRoleId: "chief", hasRoles: true, warnings: [],
+          governanceModel: "trio", governanceRecord: { state: "present" } } } }),
+      replay() {},
+      respond: () => ({ ok: false }),
+      async invoke(channel, input) {
+        calls.push(name + "/" + channel);
+        assert.ok(input && typeof input === "object" && !("mcpWorkbench" in input));
+        if (name === "A") await holdFirst.promise;
+        return { ok: true, value: null };
+      },
+    };
+  };
+  const a = makeOwner("A", "claude");
+  const b = makeOwner("B", "pi");
+  workbench.update(a);
+  workbench.update(b);
+  assert.equal(workbench.state().selection, null);
+  assert.deepEqual(workbench.state().projects.map(({ name, status, runtime }) => [name, status, runtime]),
+    [["A", "execution", "claude"], ["B", "verification", "pi"]]);
+  workbench.acceptSubmission(a, { ok: false, value: { taskId: "A", status: "planning" } });
+  workbench.acceptSubmission(a, { ok: true, value: { taskId: "old-order", status: "delivered" } });
+  assert.equal(workbench.state().selection, null);
+  workbench.acceptSubmission(a, { ok: true, value: { taskId: "original-A", status: "executing" } });
+  const first = workbench.state().selection!;
+  assert.equal(first.projectId, "A");
+  assert.equal(first.snapshot?.listing.viewGeneration, first.viewGeneration);
+  assert.equal(a.read()?.snapshot.listing.viewGeneration, 21);
+  const stillRunning = workbench.invoke("directDeliveryStart", { projectRoot: a.projectRoot, mcpWorkbench: first, requestId: "same-A" }, () => true);
+  const second = workbench.select("B").selection!;
+  assert.ok(second.viewGeneration > first.viewGeneration);
+  assert.equal(second.projectId, "B");
+  workbench.acceptSubmission(a, { ok: true, value: { taskId: "new-A", status: "planning" } });
+  assert.equal(workbench.state().selection?.projectId, "B");
+  assert.equal((await workbench.invoke("directDeliveryDecide", { projectRoot: a.projectRoot, mcpWorkbench: second }, () => true)).ok, false);
+  assert.equal((await workbench.invoke("directDeliveryRead", { projectRoot: b.projectRoot, mcpWorkbench: second }, () => false)).ok, false);
+  assert.equal((await workbench.invoke("directDeliveryHistory", { projectRoot: b.projectRoot, mcpWorkbench: second }, () => true)).ok, true);
+  holdFirst.resolve();
+  assert.equal((await stillRunning).ok, false);
+  assert.deepEqual(calls, ["A/directDeliveryStart", "B/directDeliveryHistory"]);
+  workbench.select(null);
+  workbench.acceptSubmission(b, { ok: true, value: { taskId: "new-B", status: "planning" } });
+  assert.equal(workbench.state().selection, null);
+});
+
+test("MCP workbench replays the original owner's cards and rejects responses from old selections", () => {
+  const present: { channel: string; payload: unknown }[] = [];
+  const decisions: { owner: string; input: unknown }[] = [];
+  const workbench = createMcpWorkbench({ changed() {}, presentCard: (channel, payload) => present.push({ channel, payload }) });
+  let authorizedA = true;
+  const makeOwner = (name: string): McpWorkbenchOwner => {
+    const projectRoot = path.resolve(name);
+    const owner: McpWorkbenchOwner = { projectRoot, projectId: name, name, runtime: "claude", authorized: () => name === "B" || authorizedA,
+      read: () => undefined, invoke: async () => ({ ok: true, value: null }),
+      replay: () => workbench.present(owner, "shell:confirm-request", { id: "same-id", projectRoot, command: "node --test" }),
+      respond: (_channel, input) => { decisions.push({ owner: name, input }); return { ok: true }; },
+    };
+    return owner;
+  };
+  const a = makeOwner("A");
+  const b = makeOwner("B");
+  workbench.update(a);
+  workbench.update(b);
+  workbench.useLocal();
+  workbench.acceptSubmission(a, { ok: true, value: { status: "planning", taskId: "A-order" } });
+  assert.equal(workbench.state().selection, null);
+  const first = workbench.select("A").selection!;
+  assert.equal(present.length, 0);
+  assert.equal(workbench.ready(first), true);
+  assert.deepEqual(present[0]?.payload, { id: "same-id", projectRoot: a.projectRoot, command: "node --test",
+    mcpWorkbench: { projectId: first.projectId, viewGeneration: first.viewGeneration } });
+  workbench.present(a, "session:operator-queued", { id: "queued", projectRoot: a.projectRoot, waitingFor: "same-id" });
+  workbench.present(a, "session:operator-expired", { id: "queued", reason: "expired" });
+  assert.deepEqual(present.map(event => event.channel), ["shell:confirm-request", "session:operator-queued", "session:operator-expired"]);
+  const second = workbench.select("B").selection!;
+  assert.equal(workbench.ready(first), false);
+  assert.equal(workbench.ready(second), true);
+  assert.equal(workbench.respond("shell:confirm-request", { id: "same-id", allow: true, mcpWorkbench: first }), undefined);
+  assert.equal(workbench.respond("shell:confirm-request", { id: "same-id", allow: true }), undefined);
+  assert.equal(workbench.respond("shell:confirm-request", { id: "same-id", allow: true, mcpWorkbench: second })?.ok, true);
+  assert.deepEqual(decisions, [{ owner: "B", input: { id: "same-id", allow: true } }]);
+  const third = workbench.select("A").selection!;
+  assert.equal(workbench.ready(third), true);
+  authorizedA = false;
+  assert.equal(workbench.respond("shell:confirm-request", { id: "same-id", allow: true, mcpWorkbench: third }), undefined);
+  assert.equal(workbench.state().selection, null);
+});
+
 test("windows serialize concurrent runtime selection updates for different projects", async () => {
   const fixture = tempDir("ans-window-runtime-selection-");
   try {
@@ -1051,6 +1630,131 @@ test("direct delivery history pages the selected project's completed runs by eng
     ledger.close();
     fixture.cleanup();
   }
+});
+
+test("a revision can be delegated while its original worker is still active", async t => {
+  for (const scenario of ["enabled", "resume existing card"] as const) await t.test(scenario, async () => {
+    const fixture = tempDir("ans-interface-inflight-revision-");
+    const root = fs.realpathSync(fixture.dir);
+    const projectRoot = path.join(root, "project");
+    const profile = path.join(root, "profile");
+    fs.mkdirSync(projectRoot);
+    fs.mkdirSync(profile);
+    const ledger = createDirectDeliveryLedger(profile);
+    const note = "Change the score from one to two.";
+    const oldBehavior = "The entry point exposes score one.";
+    const newBehavior = "The entry point exposes score two.";
+    const oldPlan = {
+      schemaVersion: 1, objectives: ["Deliver the score module."], outOfScope: [],
+      roles: [{ id: "score-owner", duty: "Implement the score", writePaths: ["score.js"] }],
+      workItems: [{ id: "score-item", roleId: "score-owner", dependsOn: [], paths: ["score.js"] }],
+      acceptance: [{ id: "AC-1", behavior: oldBehavior, scope: "verification", capability: "module-inspection",
+        source: "candidate-file", evidence: ["file"], paths: ["score.js"] }],
+    };
+    const newPlan = { ...oldPlan, acceptance: [{ ...oldPlan.acceptance[0], behavior: newBehavior }] };
+    const releaseWorker = Promise.withResolvers<void>();
+    const releaseVerification = Promise.withResolvers<void>();
+    const delegations: Parameters<NonNullable<DirectDeliveryProjectPorts["decide"]>>[0][] = [];
+    let mode = { enabled: scenario === "enabled", revision: 0 };
+    let workerTurns = 0;
+    let rebases = 0;
+    const ports: DirectDeliveryProjectPorts = { project: { projectRoot, skillRoot: projectRoot, roles: {} }, decisionMode: () => mode,
+      async decide(input) {
+        if (input.approval.kind !== "change") return;
+        delegations.push(input);
+        if (scenario === "resume existing card" && mode.revision === 1) return;
+        return { id: "approve-change", detail: "The changed criterion matches the explicit customer request." };
+      } };
+    const files = createDirectFilePort(profile, { windowsLocalAppData: root });
+    const host = new DesktopDirectDelivery({ root: profile, files: { ...files, rebase(...args) { rebases++; return files.rebase(...args); } },
+      async runRole(input) {
+        if (input.roleId === "chief") {
+          if (!input.prompt.includes(note)) return JSON.stringify(oldPlan);
+          return JSON.stringify({ kind: "change", summary: "Change the score while retaining the module.", contract: newPlan, affectedItemIds: ["score-item"] });
+        }
+        if (input.roleId === "convener") return JSON.stringify({ assignments: [{ itemId: "score-item", instructions: "Implement the approved score." }] });
+        if (input.roleId === "verifier") {
+          await releaseVerification.promise;
+          return "{}";
+        }
+        assert.equal(input.roleId, "score-owner");
+        const turn = ++workerTurns;
+        if (turn === 1) await releaseWorker.promise;
+        else assert.match(input.prompt, /Change the score from one to two/);
+        input.onStart?.({ turnId: "worker-turn-" + turn, roleId: input.roleId, runtime: input.runtime });
+        assert.ok(input.worker);
+        const content = `exports.score = ${turn};\n`;
+        const targetPath = path.join(input.worker.root, "score.js");
+        const write = await input.worker.claimFileWrite({ targetPath, operation: "write", operationId: "score-write-" + turn,
+          contentSha256: createHash("sha256").update(content).digest("hex"), signal: input.signal });
+        assert.ok(write.ok);
+        await fs.promises.writeFile(targetPath, content);
+        await write.value.finish("succeeded", "Observed score write.");
+        return '{"summary":"Implemented the requested score."}';
+      } });
+    const readStored = () => ledger.latest<DirectDelivery>(projectRoot);
+    const observe = async (predicate: (stored: DirectDelivery) => boolean) => {
+      for (let i = 0; i < 150; i++) {
+        const stored = readStored();
+        if (stored && predicate(stored)) return stored;
+        await tick();
+      }
+      assert.fail(JSON.stringify(readStored()));
+    };
+    const send = (requestId: string, requirement: string) => host.start({ projectRoot, runtime: "claude", requestId, requirement }, ports);
+    try {
+      const submitted = await send("initial-score", "Implement a score of one.");
+      assert.ok(submitted.ok && submitted.value);
+      const id = submitted.value.id;
+      const opening = await observe(row => row.approval?.kind === "contract");
+      assert.equal((await host.decide(projectRoot, id, opening.approval!.id, "approve", "", ports)).ok, true);
+      const started = await observe(() => workerTurns === 1);
+      const workerId = started.jobs.find(job => job.kind === "worker" && job.status === "active")!.id;
+      const revision = await send("updated-score", note);
+      assert.ok(revision.ok && revision.value?.id === id);
+      if (scenario === "resume existing card") {
+        const pending = await observe(row => row.approval?.kind === "change");
+        assert.equal(delegations.length, 0);
+        mode = { enabled: true, revision: 1 };
+        assert.equal((await host.resume(ports)).ok, true);
+        await observe(() => delegations.length === 1);
+        for (let i = 0; i < 3; i++) assert.equal((await host.resume(ports)).ok, true);
+        await tick(60);
+        assert.equal(delegations.length, 1);
+        assert.equal(readStored()?.approval?.id, pending.approval?.id);
+        mode = { enabled: true, revision: 2 };
+        assert.equal((await host.resume(ports)).ok, true);
+      }
+      const approved = await observe(row => row.change?.status === "applying");
+      const change = approved.change!;
+      assert.equal(approved.id, id);
+      assert.equal(approved.contract?.value.acceptance[0]?.behavior, oldBehavior);
+      assert.equal(approved.revisionId, undefined);
+      assert.equal(approved.jobs.find(job => job.id === workerId)?.status, "active");
+      assert.equal(approved.jobs.find(job => job.id === change.jobId)?.status, "queued");
+      assert.equal(rebases, 0);
+      const delegated = delegations.at(-1)!;
+      assert.equal(delegated.delivery.runtime, "claude");
+      assert.equal(delegated.scope?.pendingCustomerChange?.customerMessages.at(-1), note);
+      assert.deepEqual(delegated.allowedOptions.map(option => option.id), ["approve-change"]);
+      assert.equal(change.decisionId, delegated.approval.id);
+      assert.equal(delegated.isApprovalCurrent?.(), false);
+      assert.equal(approved.decisions.filter(decision => decision.option === "approve-change" && decision.actor === "delegated").length, 1);
+      releaseWorker.resolve();
+      const applied = await observe(row => row.revisionId === change.id && workerTurns === 2);
+      assert.equal(applied.id, id);
+      assert.equal(applied.contract?.value.acceptance[0]?.behavior, newBehavior);
+      assert.equal(applied.changeHistory?.at(-1)?.outcome, "applied");
+      assert.equal(applied.jobs.find(job => job.id === workerId)?.status, "done");
+      assert.equal(rebases, 1);
+    } finally {
+      releaseWorker.resolve();
+      releaseVerification.resolve();
+      await host.close();
+      ledger.close();
+      fixture.cleanup();
+    }
+  });
 });
 
 test("old static evidence cards can reverify the same candidate once without rerunning the owner", async t => {

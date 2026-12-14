@@ -57,6 +57,14 @@ contextBridge.exposeInMainWorld("desktop", {
     ipcRenderer.on("app:project-changed", listener);
     return () => ipcRenderer.removeListener("app:project-changed", listener);
   },
+  mcpWorkbenchRead: () => ipcRenderer.invoke("mcp:workbench-read"),
+  mcpWorkbenchSelect: projectId => ipcRenderer.invoke("mcp:workbench-select", projectId),
+  mcpWorkbenchReady: scope => ipcRenderer.invoke("mcp:workbench-ready", scope),
+  onMcpWorkbenchChanged: callback => {
+    const listener = (_event, snapshot) => callback(snapshot);
+    ipcRenderer.on("mcp:workbench-changed", listener);
+    return () => ipcRenderer.removeListener("mcp:workbench-changed", listener);
+  },
 
   /** B/2: only opaque current-project refs; no renderer filesystem paths. */
   readProjectDocument: (input) => ipcRenderer.invoke("project:document-read", input),
@@ -321,6 +329,7 @@ contextBridge.exposeInMainWorld("desktop", {
     ipcRenderer.invoke("shell:confirm-response", {
       id: input && typeof input.id === "string" ? input.id : "",
       allow: !!(input && input.allow === true),
+      ...(input?.mcpWorkbench !== undefined && { mcpWorkbench: input.mcpWorkbench }),
     }),
 
   /**
@@ -334,6 +343,7 @@ contextBridge.exposeInMainWorld("desktop", {
       kind: "escalation",
       id: input && typeof input.id === "string" ? input.id : "",
       action: typeof (input && input.action) === "string" ? input.action : "",
+      ...(input?.mcpWorkbench !== undefined && { mcpWorkbench: input.mcpWorkbench }),
     }),
 
   /**

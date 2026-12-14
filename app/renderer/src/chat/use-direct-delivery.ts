@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useChatStore } from "@/chat/chat-store";
+import { mcpWorkbenchScope, useChatStore } from "@/chat/chat-store";
 import { getDesktopBridge, type DirectDeliveryView } from "@/lib/platform";
 import { useUiStore } from "@/stores/ui-store";
 
@@ -9,6 +9,7 @@ const receiptEntranceWindowMs = 250;
 
 export function useDirectDelivery(projectRoot: string | null) {
   const projectViewRevision = useChatStore((state) => state.projectViewRevision);
+  const workbench = useChatStore((state) => state.mcpWorkbench);
   const scope = useMemo<Scope>(() => ({ projectRoot, projectViewRevision, receipts: 0 }), [projectRoot, projectViewRevision]);
   const activeScope = useRef(scope);
   const [snapshot, setSnapshot] = useState<Snapshot>();
@@ -34,8 +35,9 @@ export function useDirectDelivery(projectRoot: string | null) {
       const receipts = scope.receipts;
       const isCurrent = () => !stopped && activeScope.current === scope && scope.receipts === receipts
         && useChatStore.getState().projectViewRevision === scope.projectViewRevision;
+      if (!isCurrent()) return;
       try {
-        const result = await read({ projectRoot });
+        const result = await read({ projectRoot, ...mcpWorkbenchScope(projectRoot) });
         if (!isCurrent()) return;
         if (result.ok) setSnapshot((previous) => ({ scope, delivery: result.value, stale: false,
           enteringReceiptId: previous?.scope === scope && previous.enteringReceiptId === result.value?.id
@@ -66,7 +68,8 @@ export function useDirectDelivery(projectRoot: string | null) {
     return () => window.clearTimeout(timer);
   }, [enteringReceiptId, scope, selectedRoleId]);
 
-  const delivery = current?.delivery;
+  const delivery = current ? current.delivery
+    : workbench?.snapshot?.projectRoot === projectRoot ? workbench.snapshot?.delivery : undefined;
 
   function recordReceipt(value: DirectDeliveryView, requestId: string, text: string) {
     const chat = useChatStore.getState();

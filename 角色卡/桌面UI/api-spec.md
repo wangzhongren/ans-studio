@@ -28,6 +28,12 @@
 | `shell/*` + `stores/*` | App/标题栏/左树/会话头/输入区/抽屉/设置/治理面板/work-overview；`lib/platform.ts` 是 `window.desktop` 唯一入口 |
 | `i18n/index.ts` + `i18n/locale-store.ts` | 渲染层 i18n facade（只再导出 shared 单一实现；`useLocaleState`/`useT`/`languageOptions`）与 locale store（`zh-CN`/`en-US`、localStorage 镜像、preferences IPC 校正/广播、失败回滚）。详见下节。 |
 
+### MCP 工作台项目切换
+
+- `McpWorkbenchProjects` 在当前目录下呈现基础导航。项目按钮用 `aria-current` 表示当前选择，用 `data-project-status` 附带主进程状态，并提供项目名和阶段的完整可读标签。窄窗口下项目条横向滚动，长名称省略。
+- `mcpWorkbenchRead`、`mcpWorkbenchSelect` 和 `onMcpWorkbenchChanged` 使用相同视图形状。选中投影提供项目、运行时、真实角色列表及当前交付。前台选择代次与每个项目原窗口的快照代次独立，迟到读取、旧选择回包和旧审批卡无法覆盖当前视图。
+- 远程交付调用和真实卡应答携带当前 `projectId` 与 `viewGeneration`。渲染完成选择后调用 `mcpWorkbenchReady` 请求当前属主重放真实待处理卡。返回本地时恢复原目录与引擎，再传入 `null` 请求本地卡重放。用户显式选择含真实交付审批的项目会打开原任务抽屉。
+
 ### 独立验收展示（2026-11-02 A3，implemented-unverified）
 
 - 判定：`chat/role-view.ts::isVerificationRole` 只认 `builtIn === true && governanceFunction === "verification"`；`ReportCard`/`DeliveryCard` 各自用同一 `reportAcceptance(report, roles)` 计算一次并传入 `ReportBody`（不二次判定）；两处外层类与验收展示均以 `reportVersionSupported(report)` 门控（P1-ARC-01）。

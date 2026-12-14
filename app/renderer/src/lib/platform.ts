@@ -198,6 +198,39 @@ export type DirectDeliveryHistoryResult = { ok: true; value: {
   deliveries: readonly DirectDeliveryView[]; nextCursor?: number;
 } } | { ok: false; code: string; message: string };
 
+export interface McpWorkbenchToken {
+  projectId: string;
+  viewGeneration: number;
+}
+
+interface McpWorkbenchScope {
+  mcpWorkbench?: McpWorkbenchToken;
+}
+
+export type McpWorkbenchProjectStatus = "idle" | "planning" | "execution" | "verification" | "attention" | "delivered";
+
+export interface McpWorkbenchProject {
+  projectId: string;
+  name: string;
+  status: McpWorkbenchProjectStatus;
+  runtime: RuntimeId;
+}
+
+export interface McpWorkbenchSelection extends McpWorkbenchToken {
+  runtime: RuntimeId;
+  snapshot?: {
+    projectRoot: string;
+    runtime: RuntimeId;
+    listing: unknown;
+    delivery: DirectDeliveryView | null;
+  };
+}
+
+export interface McpWorkbenchView {
+  projects: readonly McpWorkbenchProject[];
+  selection: McpWorkbenchSelection | null;
+}
+
 /** preload 暴露面的本阶段子集；方法逐个探测，不假定整体存在。 */
 export interface DesktopBridge {
   minimizeWindow?: DesktopWindowControls["minimizeWindow"];
@@ -210,6 +243,10 @@ export interface DesktopBridge {
   pickProject?: () => Promise<string | null>;
   pickProjectInNewWindow?: (runtime: RuntimeId) => Promise<boolean>;
   listProject?: (projectRoot: string, options?: { refresh: true }) => Promise<unknown>;
+  mcpWorkbenchRead?: () => Promise<McpWorkbenchView>;
+  mcpWorkbenchSelect?: (projectId: string | null) => Promise<McpWorkbenchView>;
+  mcpWorkbenchReady?: (selection: McpWorkbenchToken | null) => Promise<boolean>;
+  onMcpWorkbenchChanged?: (callback: (view: McpWorkbenchView) => void) => () => void;
   /**
    * 2026-10-31（run-change 触发）：显式 run-change 入口——主进程呈现三模式卡并回
    * `{ok, status, runId, flowId, mode?}` 或 `{ok:false,error}`；旧主进程缺省 ⇒ 按钮禁用并给原因。
@@ -230,12 +267,12 @@ export interface DesktopBridge {
   stopBackgroundTask?: (input: unknown) => Promise<unknown>;
   // —— E 批：任务/运行日志/收口/终止重派（定义/实现属桌面窗口；此处只按名消费）——
   listTasks?: (input: { projectRoot: string }) => Promise<unknown>;
-  directDeliveryStart?: (input: { projectRoot: string; requestId: string; requirement: string;
+  directDeliveryStart?: (input: McpWorkbenchScope & { projectRoot: string; requestId: string; requirement: string;
     runtime: RuntimeId; images?: readonly { type: "image"; data: string; mimeType: string }[] }) => Promise<DirectDeliveryResult>;
-  directDeliveryRead?: (input: { projectRoot: string }) => Promise<DirectDeliveryResult>;
-  directDeliveryHistory?: (input: { projectRoot: string; runtime: RuntimeId; beforeId?: number }) => Promise<DirectDeliveryHistoryResult>;
-  directDeliveryRetry?: (input: { projectRoot: string; jobId: string }) => Promise<DirectDeliveryResult>;
-  directDeliveryDecide?: (input: { projectRoot: string; deliveryId: string; approvalId: string;
+  directDeliveryRead?: (input: McpWorkbenchScope & { projectRoot: string }) => Promise<DirectDeliveryResult>;
+  directDeliveryHistory?: (input: McpWorkbenchScope & { projectRoot: string; runtime: RuntimeId; beforeId?: number }) => Promise<DirectDeliveryHistoryResult>;
+  directDeliveryRetry?: (input: McpWorkbenchScope & { projectRoot: string; jobId: string }) => Promise<DirectDeliveryResult>;
+  directDeliveryDecide?: (input: McpWorkbenchScope & { projectRoot: string; deliveryId: string; approvalId: string;
     option: string; detail?: string }) => Promise<DirectDeliveryResult>;
   restoreTasks?: (input: { projectRoot: string }) => Promise<unknown>;
   readRoleActivityLog?: (input: { projectRoot: string; roleId: string; since?: string; limit?: number }) => Promise<unknown>;

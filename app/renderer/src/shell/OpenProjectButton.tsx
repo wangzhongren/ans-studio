@@ -1,5 +1,6 @@
 import { FolderOpen } from "lucide-react";
 import { useChatStore } from "@/chat/chat-store";
+import { returnToLocalWorkbench } from "@/chat/use-mcp-workbench";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -29,6 +30,7 @@ export function OpenProjectButton({ compact = false }: { compact?: boolean }) {
       }
       const root = await desktop?.pickProject?.();
       if (typeof root === "string" && root !== "") {
+        if (!await returnToLocalWorkbench()) throw new Error("Could not restore the local project view");
         await useChatStore.getState().loadProject(root);
       }
     } catch {

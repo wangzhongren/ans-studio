@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { CircleCheck, RefreshCw } from "lucide-react";
 import { approvalLabels, jobLabels } from "@/chat/direct-delivery-labels";
+import { mcpWorkbenchScope, useChatStore } from "@/chat/chat-store";
 import { useT } from "@/i18n";
 import {
   getDesktopBridge,
@@ -56,7 +57,10 @@ function ApprovalCard({ approval, enabled, submit }: {
 export function DirectDeliveryPanel({ projectRoot }: { projectRoot: string }) {
   const t = useT();
   const bridge = getDesktopBridge();
-  const [delivery, setDelivery] = useState<DirectDeliveryView | null>();
+  const viewRevision = useChatStore((state) => state.projectViewRevision);
+  const initialDelivery = useChatStore.getState().mcpWorkbench?.snapshot;
+  const [delivery, setDelivery] = useState<DirectDeliveryView | null | undefined>(() => initialDelivery?.projectRoot === projectRoot
+    ? initialDelivery.delivery : undefined);
   const [readError, setReadError] = useState("");
   const [actionError, setActionError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -64,12 +68,13 @@ export function DirectDeliveryPanel({ projectRoot }: { projectRoot: string }) {
 
   const refresh = useCallback(async () => {
     const operation = active.current;
-    if (!bridge?.directDeliveryRead || operation.reading || operation.writing) return;
+    if (!bridge?.directDeliveryRead || operation.reading || operation.writing
+      || useChatStore.getState().projectViewRevision !== viewRevision) return;
     operation.reading = true;
     const version = ++operation.version;
     try {
-      const result = await bridge.directDeliveryRead({ projectRoot });
-      if (version !== operation.version) return;
+      const result = await bridge.directDeliveryRead({ projectRoot, ...mcpWorkbenchScope(projectRoot) });
+      if (version !== operation.version || useChatStore.getState().projectViewRevision !== viewRevision) return;
       if (result.ok) {
         setDelivery(result.value);
         setReadError("");
@@ -79,7 +84,7 @@ export function DirectDeliveryPanel({ projectRoot }: { projectRoot: string }) {
     } finally {
       operation.reading = false;
     }
-  }, [bridge, projectRoot]);
+  }, [bridge, projectRoot, viewRevision]);
 
   useEffect(() => {
     if (!bridge?.directDeliveryRead) return;
@@ -94,14 +99,14 @@ export function DirectDeliveryPanel({ projectRoot }: { projectRoot: string }) {
 
   const act = async (run: () => Promise<DirectDeliveryResult>) => {
     const operation = active.current;
-    if (operation.writing) return;
+    if (operation.writing || useChatStore.getState().projectViewRevision !== viewRevision) return;
     operation.writing = true;
     const version = ++operation.version;
     setBusy(true);
     setActionError("");
     try {
       const result = await run();
-      if (version !== operation.version) return;
+      if (version !== operation.version || useChatStore.getState().projectViewRevision !== viewRevision) return;
       if (result.ok) {
         setDelivery(result.value);
         setReadError("");
@@ -121,12 +126,12 @@ export function DirectDeliveryPanel({ projectRoot }: { projectRoot: string }) {
   const decide = (option: string, detail: string) => {
     if (!delivery || !approval || !bridge?.directDeliveryDecide) return;
     const decideDelivery = bridge.directDeliveryDecide;
-    void act(() => decideDelivery({ projectRoot, deliveryId: delivery.id, approvalId: approval.id,
+    void act(() => decideDelivery({ projectRoot, ...mcpWorkbenchScope(projectRoot), deliveryId: delivery.id, approvalId: approval.id,
       option, ...(detail ? { detail } : {}) }));
   };
   const retry = (jobId: string) => {
     const retryDelivery = bridge?.directDeliveryRetry;
-    if (retryDelivery) void act(() => retryDelivery({ projectRoot, jobId }));
+    if (retryDelivery) void act(() => retryDelivery({ projectRoot, ...mcpWorkbenchScope(projectRoot), jobId }));
   };
   const roleLabel = (role: string) => {
     if (role === "规划") return t("ui.directDelivery.planning");

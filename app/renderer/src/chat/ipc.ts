@@ -18,6 +18,7 @@ import { getDesktopBridge } from "@/lib/platform";
 import { reportRendererDiagnostic } from "@/chat/diagnostics";
 import type { DesktopBridge } from "@/lib/platform";
 import { useChatStore } from "@/chat/chat-store";
+import { sameMcpWorkbenchToken } from "@/chat/mcp-workbench-view";
 import { setJudgeResultSink, noteShellId, useConfirmStore, installGovernanceModelWatch } from "@/stores/confirm-store";
 import { installJudgePauseBridge } from "@/chat/judge-row-view";
 import { shellConfirmKind } from "@/chat/judge";
@@ -426,7 +427,12 @@ function handleHistory(payload: unknown): void {
   }
 }
 
+function isCurrentWorkbenchCard(payload: unknown): boolean {
+  return sameMcpWorkbenchToken(asRecord(payload).mcpWorkbench, useChatStore.getState().mcpWorkbench);
+}
+
 function handleOperatorRequest(payload: unknown): void {
+  if (!isCurrentWorkbenchCard(payload)) return;
   const view = viewIdentity();
   const decision = routePayload(payload, view);
   if (decision.target === "drop" || !decision.runtime) return;
@@ -437,6 +443,7 @@ function handleOperatorRequest(payload: unknown): void {
 }
 
 function handleOperatorQueued(payload: unknown): void {
+  if (!isCurrentWorkbenchCard(payload)) return;
   const view = viewIdentity();
   const decision = routePayload(payload, view);
   if (decision.target === "drop" || !decision.runtime) return;
@@ -447,6 +454,7 @@ function handleOperatorQueued(payload: unknown): void {
 }
 
 function handleOperatorExpired(payload: unknown): void {
+  if (!isCurrentWorkbenchCard(payload)) return;
   const view = viewIdentity();
   const decision = routePayload(payload, view);
   if (decision.target === "drop" || !decision.runtime) return;
@@ -460,6 +468,7 @@ function handleOperatorExpired(payload: unknown): void {
 }
 
 function handleShellConfirm(payload: unknown): void {
+  if (!isCurrentWorkbenchCard(payload)) return;
   const view = viewIdentity();
   const decision = routePayload(payload, view);
   if (decision.target === "drop" || !decision.runtime) return;
@@ -747,12 +756,9 @@ export function installChatRuntime(): void {
   });
 
   // 项目切换（任意 loadProject 路径）：清缓存/抽屉/确认卡；随后刷新当前引擎缺配提示。
-  let lastProjectRoot = useChatStore.getState().projectRoot;
-  useChatStore.subscribe((state) => {
-    if (state.projectRoot === lastProjectRoot) return;
-    const previous = lastProjectRoot;
-    lastProjectRoot = state.projectRoot;
-    onProjectChanged(state.projectRoot, previous);
+  useChatStore.subscribe((state, previous) => {
+    if (state.projectRoot === previous.projectRoot && sameMcpWorkbenchToken(state.mcpWorkbench, previous.mcpWorkbench)) return;
+    onProjectChanged(state.projectRoot, previous.projectRoot);
   });
   bridge.onExternalAiProjectChanged?.((snapshot) => {
     useChatStore.getState().applyProjectSnapshot(snapshot);

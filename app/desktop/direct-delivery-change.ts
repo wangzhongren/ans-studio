@@ -13,6 +13,17 @@ export function hasChangeReviewWork(value: DirectDelivery | undefined): boolean 
     isChangeReview(job) && job.id === change.jobId && (job.status === 'queued' || job.status === 'active'));
 }
 
+export function currentRevisionApproval(value: DirectDelivery | undefined): DirectApproval | undefined {
+  if (!value || value.closed) return;
+  const { change, contract, approval } = value;
+  if (!contract || change?.status !== 'awaiting-approval' || change.parentDigest !== contract.digest
+    || !change.proposal?.requiresApproval || approval?.kind !== 'change' || approval.recommendedOption !== 'approve-change'
+    || approval.jobId !== change.jobId || !approval.options.some(option => option.id === 'approve-change')) return;
+  const hasCurrentReview = value.jobs.some(job => job.id === change.jobId && job.changeId === change.id
+    && job.kind === 'planning' && job.status === 'done' && job.revisionId === value.revisionId && job.contractDigest === contract.digest);
+  return hasCurrentReview ? approval : undefined;
+}
+
 export function directDecisionScope(value: DirectDelivery) {
   const current = value.contract;
   const revision = value.revisionId && value.changeHistory?.findLast(change =>

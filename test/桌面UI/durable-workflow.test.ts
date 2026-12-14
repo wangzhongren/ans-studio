@@ -51,9 +51,9 @@ if (!process.versions.electron) {
     assert.match(tasks, /<DirectDeliveryPanel key=\{projectRoot\} projectRoot=\{projectRoot\}/);
     assert.doesNotMatch(tasks, /DurableWorkflowPanel|ProjectStatePanel/);
     assert.doesNotMatch(direct, /directDeliveryStart|listDurableWorkflows|startDurableWorkflow/);
-    assert.match(direct, /directDeliveryRead\(\{ projectRoot \}\)/);
+    assert.match(direct, /directDeliveryRead\(\{ projectRoot, \.\.\.mcpWorkbenchScope\(projectRoot\) \}\)/);
     assert.match(direct, /deliveryId: delivery\.id, approvalId: approval\.id/);
-    assert.match(composer, /bridge.directDeliveryStart\(\{\s*projectRoot, runtime, requestId, requirement: rawDraft/);
+    assert.match(composer, /bridge.directDeliveryStart\(\{\s*projectRoot, \.\.\.mcpWorkbenchScope\(projectRoot\), runtime, requestId, requirement: rawDraft/);
     for (const [method, channel] of [
       ["listDurableWorkflows", "list"],
       ["validateDurableWorkflow", "validate"],

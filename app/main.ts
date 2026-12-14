@@ -17,12 +17,13 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { app, BrowserWindow, clipboard, dialog, Menu, net, powerMonitor, safeStorage, shell } from "electron";
-import type { IpcMainInvokeEvent } from "electron";
+import type { IpcMainInvokeEvent, Tray } from "electron";
 
 import { createDesktopInterface, createShellJudgeSwitch, createDecisionDelegationSwitch, createShellSessionPauseState, isShellJudgeIpcSender, registerPreferencesIpc,
   type DecisionDelegationSwitch, type DesktopInterface } from "./desktop/interface.ts";
 import { resolveNativeProjectDirectory } from "./desktop/project.ts";
 import { createProjectWindowRegistry } from "./desktop/project-windows.ts";
+import { createMcpWorkbench, workbenchDeliveryCalls, type McpWorkbenchOwner, type McpWorkbenchStatus } from "./desktop/mcp-workbench.ts";
 // P2（2026-10-30）：网络状态监听——主进程 `net.isOnline` 权威 + powerMonitor 提示；状态经 IPC 推渲染层，
 // 同时经 Interface 传入 SessionManager（离线队列保留）与运行时（请求 deadline 暂停/恢复）。
 // 纯逻辑在 `desktop/network-monitor.ts`（可注入 probe/clock；本文件只接 Electron 事件与 IPC）。
@@ -54,9 +55,13 @@ import {
 // 并取回客户裁决（per-window pending Map + **按请求快照校验回包**——渲染进程输入不可信）。
 import { createCustomerInputChannel, type AutoReworkCallbackInfo } from "./desktop/customer-input.ts";
 import { DesktopDirectDelivery, directDeliveryWorkspace } from "./desktop/direct-delivery.ts";
-import { createExternalAiAccess, createExternalAiLaunchEndpoint } from "./desktop/external-ai-access.ts";
+import { createExternalAiAccess, createExternalAiLaunchEndpoint, externalAiFailure } from "./desktop/external-ai-access.ts";
 import { createExternalAiLaunchAccess, noLaunchAccess, returnLaunchEndpoint } from "./desktop/external-ai-launch-access.ts";
-import { launchArgumentPrefix, launchCredential, launchRequestCurrent, type LaunchEndpoint, type LaunchGrant } from "./desktop/external-ai-launch-protocol.ts";
+import { externalAiModePath, externalAiWorkspaceIdentity, isExternalAiLaunchPlatform, isProjectApprovalDirectory, launchArgumentPrefix, launchCredential, launchInstallation, launchProjectId,
+  launchRequestCurrent, launchRequestLifetime, privateLaunchDirectory, readExternalAiMode, type ExternalAiMode, type LaunchEndpoint,
+  type LaunchGrant, type LaunchRequest, type ProjectApprovalRequest } from "./desktop/external-ai-launch-protocol.ts";
+import { createExternalAiTray } from "./desktop/external-ai-tray.ts";
+import { isProjectApprovalWindow, showProjectApproval } from "./desktop/external-ai-approval-window.ts";
 // 客户授权平面（C1，2026-11-03）：主进程侧指令控制器——每项目 B1 Pipeline 公共句柄、确认面板、
 // 指令 IPC 与 `directivesEnabled` 能力位；系统行复用既有 delivery-note（A3 文案）。
 import { createDirectiveInputController } from "./desktop/directive-input.ts";
@@ -89,7 +94,7 @@ import { installNavigationGuard } from "./desktop/navigation-guard.ts";
 import { resolveRendererEntry } from "./desktop/renderer-entry.ts";
 
 const smokeRequest = parsePackagedSmokeArguments(process.argv);
-const supportsLaunchAccess = process.platform === "win32" && app.isPackaged && !smokeRequest;
+const supportsLaunchAccess = isExternalAiLaunchPlatform() && app.isPackaged && !smokeRequest;
 function launchArgument(argv: readonly string[]): string | null | undefined {
   const switches = argv.filter(value => value === "--ans-mcp-launch" || value.startsWith(launchArgumentPrefix));
   if (!switches.length) return;
@@ -129,9 +134,35 @@ let activeProductionRendererEntry = PRODUCTION_RENDERER_ENTRY;
 const APP_ICON_PATH = path.join(HERE, "desktop", "assets", "ans-studio-ans-icon.png");
 
 const projectWindows = createProjectWindowRegistry<BrowserWindow>();
+let workbenchWindow: BrowserWindow | undefined;
+function sendToWorkbench(channel: string, payload: unknown): void {
+  try {
+    if (workbenchWindow && !workbenchWindow.isDestroyed() && !workbenchWindow.webContents.isDestroyed())
+      workbenchWindow.webContents.send(channel, payload);
+  } catch { /* The workbench can close while an owner continues in the background. */ }
+}
+const mcpWorkbench = createMcpWorkbench({
+  changed: () => queueMicrotask(() => {
+    try { sendToWorkbench("mcp:workbench-changed", mcpWorkbench.state()); }
+    catch { mainDiagnostic.record("mcp.workbench.projection.failed"); }
+  }),
+  presentCard: sendToWorkbench,
+});
+const workbenchBindings = new Map<BrowserWindow, (grant: LaunchGrant) => McpWorkbenchOwner | undefined>();
+const workbenchStatus = {
+  idle: "idle", planning: "planning", executing: "execution", verifying: "verification", attention: "attention",
+  awaiting_approval: "attention", delivered: "delivered", canceled: "idle",
+} as const satisfies Record<string, McpWorkbenchStatus>;
 const closeExternalAiConnections = new Set<() => void>();
+const disconnectExternalAiConnections = new Set<() => void>();
 const launchWindowConnections = new Map<BrowserWindow, (grant: LaunchGrant) => Promise<LaunchEndpoint | undefined>>();
 let externalAiLaunchAccess: ReturnType<typeof createExternalAiLaunchAccess> | undefined;
+let externalAiTray: Tray | undefined;
+let activeProjectApproval: AbortController | undefined;
+let externalAiMode: ExternalAiMode = "windowed";
+let externalAiEpoch = 0;
+const mcpIsOnline = () => externalAiMode !== "paused" && !closingApplication;
+const keepWindowsInTray = () => !!externalAiTray && externalAiMode !== "windowed" && !closingApplication;
 const mainDiagnostic = createDiagnosticLogger({ component: "desktop.main" });
 
 /**
@@ -195,6 +226,11 @@ function createWindow(show = true): BrowserWindow {
   });
   // 建窗后、任何加载之前挂上：页面标题不得覆盖本地化窗口标题。
   applyLocalizedWindowTitle(win);
+  win.on("close", event => {
+    if (!keepWindowsInTray()) return;
+    event.preventDefault();
+    win.hide();
+  });
   return win;
 }
 
@@ -213,10 +249,11 @@ async function pickNativeProject(win: BrowserWindow): Promise<string | null> {
   return result.canceled || !selectedRoot ? null : resolveNativeProjectDirectory(selectedRoot);
 }
 
-function focusProjectWindow(win: BrowserWindow): void {
+function focusProjectWindow(win: BrowserWindow, bringAppForward = false): void {
   if (win.isDestroyed()) return;
   if (win.isMinimized()) win.restore();
   win.show();
+  if (bringAppForward && process.platform === "darwin") app.focus({ steal: true });
   win.focus();
 }
 
@@ -340,6 +377,13 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   const registerHandler = createWindowIpcRegistrar(win, win.webContents.ipc, mainDiagnostic);
   const isCurrentMainFrame = (event: IpcMainInvokeEvent) => !win.isDestroyed() && event.sender === win.webContents
     && event.senderFrame !== null && event.senderFrame === win.webContents.mainFrame;
+  const isWorkbenchFrame = (event: IpcMainInvokeEvent) => workbenchWindow === win && isCurrentMainFrame(event);
+  let workbenchOwner: McpWorkbenchOwner | undefined;
+  let workbenchListing: Awaited<ReturnType<DesktopInterface["listProject"]>> | undefined;
+  const presentWorkbenchCard = (channel: Parameters<typeof mcpWorkbench.present>[1], payload: unknown): void => {
+    if (!win.isDestroyed() && (win !== workbenchWindow || !mcpWorkbench.current())) win.webContents.send(channel, payload);
+    if (workbenchOwner) mcpWorkbench.present(workbenchOwner, channel, payload);
+  };
   let recoveryProjectRoot: string | null = null;
   let recoveryRoleId: string | null = null;
   let recoveryRuntime: RuntimeKind = startupProject?.runtime ?? "pi";
@@ -361,6 +405,7 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   win.webContents.on("did-start-navigation", event => {
     if (event.isMainFrame && !event.isSameDocument) {
       mainDocumentEpoch++;
+      if (workbenchWindow === win) mcpWorkbench.invalidateReceiver();
       if (!startupImportPending) clearPendingProject();
     }
   });
@@ -672,15 +717,15 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   const customerChannel = createCustomerInputChannel({
     presenter: (payload) => {
       if (win.isDestroyed()) throw new Error("窗口已关闭，无法呈现交互请求");
-      win.webContents.send("session:operator-request", payload);
+      presentWorkbenchCard("session:operator-request", payload);
     },
     operatorId: desktopOperatorId(),
     delegation: decisionJudgeSwitch,
-    onExpired: (payload) => { if (!win.isDestroyed()) win.webContents.send("session:operator-expired", payload); },
+    onExpired: (payload) => presentWorkbenchCard("session:operator-expired", payload),
     // 三权（评审 §6.1 硬约束 / §九-10）：同项目已有待决定卡 ⇒ 后续请求排队、不呈现；
     // 推一条状态事件让渲染侧显示「等待前一个决定」（不自动合并、不自动批准）。
     onQueued: (payload, waitingFor) => {
-      if (!win.isDestroyed()) win.webContents.send("session:operator-queued", { ...payload, waitingFor });
+      presentWorkbenchCard("session:operator-queued", { ...payload, waitingFor });
     },
     // 2026-10-25 客户新规则「写自己角色权限内的路径，直接放行」：写盘确认在**呈现卡片/调用判断之前**
     // 做边界预授权判定（边界唯一来源 = 门禁 resolveWrite；会话边界快照由 SessionManager 提供）。
@@ -736,10 +781,10 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   // 恢复卡不配置该槽（「等待客户不设限」语义逐字不变）。
   const shellCardSlot = createConfirmCardSlot();
   const shellConfirm = createShellConfirmPresenter({
-    onExpired: (payload) => { if (!win.isDestroyed()) win.webContents.send("session:operator-expired", payload); },
+    onExpired: (payload) => presentWorkbenchCard("session:operator-expired", payload),
     present: (request) => {
       if (win.isDestroyed()) throw new Error("窗口已关闭，无法呈现 shell 确认请求");
-      win.webContents.send("shell:confirm-request", request);
+      presentWorkbenchCard("shell:confirm-request", request);
     },
     slot: shellCardSlot,
   });
@@ -748,15 +793,30 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   // `kind:"escalation"`；客户三选一由渲染侧经 `shellEscalationRespond` 回包（main 的
   // `shell:confirm-response` 按 kind/action 路由）。**升级卡不调用 judge、不读「替我决策」**。
   const shellEscalation = createShellEscalationPresenter({
-    onExpired: (payload) => { if (!win.isDestroyed()) win.webContents.send("session:operator-expired", payload); },
+    onExpired: (payload) => presentWorkbenchCard("session:operator-expired", payload),
     present: (request) => {
       if (win.isDestroyed()) throw new Error("窗口已关闭，无法呈现 shell 升级请求");
-      win.webContents.send("shell:confirm-request", request);
+      presentWorkbenchCard("shell:confirm-request", request);
     },
     slot: shellCardSlot,
     operatorId: desktopOperatorId(),
   });
   win.on("closed", () => shellEscalation.rejectAllPending("窗口已关闭，未获允许（fail-closed）"));
+  const respondLocalShell = (input: unknown) => isShellEscalationResponse(input) ? shellEscalation.respond(input) : shellConfirm.respond(input);
+  const respondLocalOperator = (input: unknown) => customerChannel.respond(input && typeof input === "object" ? input : {});
+  const replayLocalCards = () => {
+    customerChannel.replayPending();
+    shellConfirm.replayPending();
+    shellEscalation.replayPending();
+  };
+  const respondCard = (event: IpcMainInvokeEvent, channel: Parameters<typeof mcpWorkbench.respond>[0], input: unknown) => {
+    const denied = { ok: false, error: "决定卡所属的项目视图已切换。", expired: true };
+    if (!isCurrentMainFrame(event)) return denied;
+    const scoped = input && typeof input === "object" && "mcpWorkbench" in input;
+    if (isWorkbenchFrame(event) && (scoped || mcpWorkbench.current())) return mcpWorkbench.respond(channel, input) ?? denied;
+    if (scoped) return denied;
+    return channel === "shell:confirm-request" ? respondLocalShell(input) : respondLocalOperator(input);
+  };
 
   // F-4-opt1（2026-10-16 客户批准）：窗口重新获得焦点/重新显示（最小化还原、被遮挡后回到前台）时**幂等重推**
   // 未决确认卡——若某次推达在渲染侧丢失，操作者一回到窗口即可再收到（复用既有幂等重推，与
@@ -768,9 +828,7 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   win.on("show", () => directiveInput.replayPending());
   registerHandler("app:recovery-ready", (event) => {
     if (event.sender !== win.webContents) return { ok: false };
-    customerChannel.replayPending();
-    shellConfirm.replayPending();
-    shellEscalation.replayPending();
+    replayLocalCards();
     directiveInput.replayPending();
     void pushDirectiveState();
     return { ok: true };
@@ -778,10 +836,7 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   // 2026-10-31（判拒升级方案 v1.3 §7.2）：`shell:confirm-response` 同时承载两类回包——
   // `kind:"escalation"` ⇒ 升级卡 `{id, action}`；`kind:"approval"` 或缺省 ⇒ 既有审批卡 `{id, allow}`
   // （**逐字兼容旧渲染**：无 kind 但有 action 字段的回包按升级处理；否则走既有审批）。
-  registerHandler("shell:confirm-response", (_e, input) => {
-    if (isShellEscalationResponse(input)) return shellEscalation.respond(input);
-    return shellConfirm.respond(input);
-  });
+  registerHandler("shell:confirm-response", (event, input) => respondCard(event, "shell:confirm-request", input));
   // —————— 「替我审」IPC（2026-10-17；PM 评审 §6.6，通道名钉死） ——————
   // 两个 handler 内**各自**校验 `event.sender === win.webContents`（不依赖通用 registrar）。
   // `shell:judge-state/result` 为**主→渲染**推送，无入站 handler。
@@ -986,6 +1041,9 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   const afterProjectListed = (snapshot: Awaited<ReturnType<DesktopInterface["listProject"]>>, external = false): void => {
     const isCurrent = () => desktop.projectViewGeneration() === snapshot.viewGeneration;
     if (!isCurrent() || win.isDestroyed()) return;
+    workbenchListing = snapshot;
+    if (workbenchWindow === win && (external || !mcpWorkbench.current())) mcpWorkbench.useLocal();
+    closeInactiveLaunchConnection();
     if (recoveryProjectRoot !== snapshot.projectRoot) recoveryRoleId = null;
     recoveryProjectRoot = snapshot.projectRoot;
     if (external) win.webContents.send("app:project-changed", snapshot);
@@ -1010,23 +1068,87 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   };
   const externalAiAccess = createExternalAiAccess(externalAccessOptions);
   let launchConnection: (ReturnType<typeof createExternalAiLaunchEndpoint> & { grantId: string; active: () => boolean }) | undefined;
-  launchWindowConnections.set(win, async grant => {
-    const selected = desktop.externalAiSelection();
-    if (selected?.identity !== grant.identity) return;
-    const active = () => !win.isDestroyed() && !closingApplication
-      && desktop.externalAiSelection()?.selectionId === selected.selectionId && externalAiLaunchAccess?.authorized(grant) === true;
-    if (!active()) return;
-    if (launchConnection?.grantId === grant.id && launchConnection.active()) {
-      const existing = await launchConnection.ready;
-      if (existing && existing.expires > Date.now() && active()) return existing;
-    }
+  const closeLaunchConnection = () => {
     launchConnection?.close();
-    launchConnection = { ...createExternalAiLaunchEndpoint({ ...externalAccessOptions, selection: desktop.externalAiSelection },
-      selected, grant.runtime, `launch-${grant.id}`, active), grantId: grant.id, active };
-    return await launchConnection.ready;
+    launchConnection = undefined;
+  };
+  const detachWorkbenchOwner = () => {
+    closeLaunchConnection();
+    if (workbenchOwner) mcpWorkbench.remove(workbenchOwner);
+    workbenchOwner = undefined;
+  };
+  const closeInactiveLaunchConnection = () => {
+    if (workbenchOwner && !workbenchOwner.authorized()) detachWorkbenchOwner();
+    else if (launchConnection && !launchConnection.active()) closeLaunchConnection();
+  };
+  win.webContents.on("did-start-navigation", event => {
+    if (event.isMainFrame && !event.isSameDocument) detachWorkbenchOwner();
   });
-  const closeExternalAiAccess = () => externalAiAccess.close();
+  const bindWorkbenchOwner = (grant: LaunchGrant): McpWorkbenchOwner | undefined => {
+    const selected = desktop.externalAiSelection();
+    if (selected?.identity !== grant.identity || !workbenchListing) return;
+    const ownerFrame = win.webContents.mainFrame;
+    const documentEpoch = mainDocumentEpoch;
+    const ownerCurrent = () => !win.isDestroyed() && !closingApplication && documentEpoch === mainDocumentEpoch
+      && win.webContents.mainFrame === ownerFrame && projectWindows.owner(grant.projectRoot) === win
+      && desktop.externalAiSelection()?.selectionId === selected.selectionId;
+    const authorized = () => ownerCurrent() && externalAiLaunchAccess?.authorized(grant) === true;
+    if (!authorized()) return;
+    const projectId = launchProjectId(grant.id);
+    if (workbenchOwner?.projectId === projectId && workbenchOwner.authorized()) return workbenchOwner;
+    detachWorkbenchOwner();
+    const owner: McpWorkbenchOwner = {
+      projectId, projectRoot: selected.projectRoot, name: path.basename(grant.projectRoot) || "Project", runtime: grant.runtime, authorized,
+      read() {
+        const listing = workbenchListing;
+        if (!listing || desktop.projectViewGeneration() !== listing.viewGeneration) return;
+        try {
+          const state = directDelivery?.inspectWorkbench(grant.projectRoot, grant.identity);
+          if (!state) return;
+          const { delivery } = state;
+          const runtime = delivery && delivery.runtime !== "demo" ? delivery.runtime : grant.runtime;
+          return { status: workbenchStatus[state.status], snapshot: { projectRoot: selected.projectRoot, runtime, listing, delivery } };
+        } catch { return; }
+      },
+      invoke: (channel, input) => desktop[channel](input, ownerCurrent),
+      replay: replayLocalCards,
+      respond: (channel, input) => channel === "shell:confirm-request" ? respondLocalShell(input) : respondLocalOperator(input),
+    };
+    workbenchOwner = owner;
+    mcpWorkbench.update(owner);
+    return owner;
+  };
+  workbenchBindings.set(win, bindWorkbenchOwner);
+  launchWindowConnections.set(win, async grant => {
+    const owner = bindWorkbenchOwner(grant);
+    const selected = desktop.externalAiSelection();
+    const active = () => !!owner && mcpIsOnline() && owner.authorized();
+    if (!owner || !selected || !active()) return;
+    if (!launchConnection || launchConnection.grantId !== grant.id) {
+      launchConnection = { ...createExternalAiLaunchEndpoint({ ...externalAccessOptions, selection: desktop.externalAiSelection,
+        dispatch(call, selection, runtime) {
+          const result = desktop.externalAiTask(call, selection, runtime);
+          if (call.name === "ans_submit_task") {
+            try { mcpWorkbench.acceptSubmission(owner, result); }
+            catch { mainDiagnostic.record("mcp.workbench.selection.failed"); }
+          }
+          return result;
+        },
+      }, selected, grant.runtime, owner.projectId, active, () => externalAiLaunchAccess?.requiresProjectId(grant) === true),
+      grantId: grant.id, active };
+    }
+    return launchConnection.open();
+  });
+  const disconnectExternalAiAccess = () => {
+    closeLaunchConnection();
+    externalAiAccess.disconnect();
+  };
+  const closeExternalAiAccess = () => {
+    detachWorkbenchOwner();
+    externalAiAccess.close();
+  };
   closeExternalAiConnections.add(closeExternalAiAccess);
+  disconnectExternalAiConnections.add(disconnectExternalAiAccess);
   // P2：monitor 在 Interface 就绪后启动（首采样定初始状态；离线时经 applyNetworkState 立即生效）。
   desktopRef = desktop;
   const onPowerSuspend = (): void => networkMonitor.notePower("suspend");
@@ -1045,7 +1167,7 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   registerPreferencesIpc(registerHandler, desktop, {
     onLocaleChanged: (locale) => {
       for (const target of BrowserWindow.getAllWindows()) {
-        if (target.isDestroyed()) continue;
+        if (target.isDestroyed() || isProjectApprovalWindow(target)) continue;
         try {
           target.setTitle(desktopTexts(mainI18n).windowTitle);
         } catch (error) {
@@ -1062,10 +1184,15 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   desktop.startWatchdog(); // G-2/W1：看护周期 tick（默认 30s，仅 env 可调）——窗口注册后启动
   win.on("closed", () => {
     settleLaunchImport?.(false);
-    launchConnection?.close();
     launchWindowConnections.delete(win);
+    workbenchBindings.delete(win);
+    if (workbenchWindow === win) {
+      workbenchWindow = undefined;
+      mcpWorkbench.invalidateReceiver();
+    }
     closeExternalAiAccess();
     closeExternalAiConnections.delete(closeExternalAiAccess);
+    disconnectExternalAiConnections.delete(disconnectExternalAiAccess);
     pushShellJudgeStates.delete(pushShellJudgeState);
     disconnectDecisionPreference();
     desktop.stopWatchdog(); // G-2/W1：窗关停 tick（看护绝不跨窗口残留）
@@ -1083,9 +1210,7 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
 
   // 交互回包（A-5）：渲染侧提交决定 → 通道按**请求快照**校验（选项 id ⊆ 已发、单选恰一个、类型相符）
   // → 解挂为冻结三态；非法回包不受理（pending 保留，界面可重试失败后修正）。
-  registerHandler("session:operator-response", (event, input) => isCurrentMainFrame(event)
-    ? customerChannel.respond(input && typeof input === "object" ? input : {})
-    : { ok: false, error: "请求来源无效。" });
+  registerHandler("session:operator-response", (event, input) => respondCard(event, "session:operator-request", input));
 
   registerHandler("app:pick-project", async (event) => {
     if (!isCurrentMainFrame(event)) return null;
@@ -1094,6 +1219,7 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
     const selected = await desktop.pickProject(() => isCurrentMainFrame(event) && documentEpoch === mainDocumentEpoch);
     if (selected) pendingPickerPath = selected;
     externalAiAccess.syncSelection();
+    closeInactiveLaunchConnection();
     return selected;
   });
   registerHandler("app:pick-project-in-new-window", async (event, ...args) => {
@@ -1125,19 +1251,44 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
     }
   });
   registerHandler("ans:externalAiAccess", (event, input) => {
+    if (externalAiMode === "paused" && input?.action !== "status" && input?.action !== "disable") {
+      return externalAiFailure("service-paused", "MCP service is stopped in the ANS Studio system tray.");
+    }
     const documentEpoch = mainDocumentEpoch;
     return externalAiAccess.request(input, recoveryRuntime === "demo" ? "pi" : recoveryRuntime,
       () => isCurrentMainFrame(event) && documentEpoch === mainDocumentEpoch);
   });
-  registerHandler("ans:externalAiLaunchAccess", (event, input) => {
+  registerHandler("ans:externalAiLaunchAccess", async (event, input) => {
     const documentEpoch = mainDocumentEpoch;
-    return externalAiLaunchAccess?.request(input, desktop.externalAiSelection, () => !!desktop.externalAiNativeSelection(),
+    const result = await (externalAiLaunchAccess?.request(input, desktop.externalAiSelection, () => !!desktop.externalAiNativeSelection(),
       recoveryRuntime === "demo" ? "pi" : recoveryRuntime, () => !closingApplication && isCurrentMainFrame(event) && documentEpoch === mainDocumentEpoch)
-      ?? noLaunchAccess;
+      ?? noLaunchAccess);
+    closeInactiveLaunchConnection();
+    return result;
   });
   registerHandler("project:document-read", (event, input) => desktop.readProjectDocument(isCurrentMainFrame(event) ? input : undefined));
-  for (const channel of ["directDeliveryStart", "directDeliveryRead", "directDeliveryHistory", "directDeliveryRetry", "directDeliveryDecide"] as const) {
-    registerHandler(`ans:${channel}`, (event, input) => desktop[channel](input, () => isCurrentMainFrame(event)));
+  const emptyWorkbench = { projects: [], selection: null };
+  registerHandler("mcp:workbench-read", event => isWorkbenchFrame(event) ? mcpWorkbench.state() : emptyWorkbench);
+  registerHandler("mcp:workbench-select", (event, projectId) => isWorkbenchFrame(event) ? mcpWorkbench.select(projectId) : emptyWorkbench);
+  registerHandler("mcp:workbench-ready", (event, scope) => {
+    if (!isWorkbenchFrame(event)) return false;
+    if (scope !== null) return mcpWorkbench.ready(scope);
+    if (mcpWorkbench.current()) return false;
+    replayLocalCards();
+    return true;
+  });
+  for (const channel of workbenchDeliveryCalls) {
+    registerHandler(`ans:${channel}`, async (event, input) => {
+      const denied = externalAiFailure("delivery-project-changed", "项目视图已切换，请在当前项目重试。");
+      if (!isCurrentMainFrame(event)) return denied;
+      const scope = input && typeof input === "object" ? input.mcpWorkbench : undefined;
+      if (win !== workbenchWindow || scope === undefined && !mcpWorkbench.current()) {
+        if (scope !== undefined) return denied;
+        return desktop[channel](input, () => isCurrentMainFrame(event));
+      }
+      const documentEpoch = mainDocumentEpoch;
+      return mcpWorkbench.invoke(channel, input, () => isWorkbenchFrame(event) && documentEpoch === mainDocumentEpoch);
+    });
   }
   registerHandler("report:get-save-state", (_e, input) => desktop.getReportSaveState(input));
   registerHandler("delivery:get-receipt", (_e, input) => desktop.getDeliveryReceipt(input));
@@ -1151,11 +1302,17 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
     const documentEpoch = mainDocumentEpoch;
     const isCurrent = () => isCurrentMainFrame(event) && documentEpoch === mainDocumentEpoch;
     const pendingRoot = !input.refresh && input.projectRoot === pendingPickerPath ? pendingCanonicalRoot : undefined;
+    if (win === workbenchWindow && mcpWorkbench.current() && !pendingRoot) {
+      const listing = mcpWorkbench.state().selection?.snapshot?.listing;
+      if (input.refresh === true && listing?.projectRoot === input.projectRoot) return listing;
+      throw new Error("请选择本机目录，或刷新当前 MCP 项目。");
+    }
     const pendingImport = pendingRoot ? ++importRequest : undefined;
     try {
       const res = await desktop.listProject(input, isCurrent);
       externalAiAccess.syncSelection();
       if (!isCurrent() || desktop.projectViewGeneration() !== res.viewGeneration) throw new Error("项目窗口已切换。");
+      if (win === workbenchWindow && pendingRoot) mcpWorkbench.useLocal();
       afterProjectListed(res);
       if (pendingImport === importRequest) {
         startupImportPending = false;
@@ -1316,40 +1473,132 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   // fail-closed 三条（关窗/取消/拒绝/超时/抛错 → 不放行）见 `app/desktop/operator-channel.ts`。
 }
 
-async function handleLaunch(nonce: string): Promise<boolean> {
-  const access = externalAiLaunchAccess;
-  if (!access || closingApplication) return false;
-  const intent = access.take(nonce);
-  if (!intent) return false;
-  const { grant, request } = intent;
-  const active = () => !closingApplication && launchRequestCurrent(request) && access.authorized(grant);
+async function withGrantedProjectWindow(grant: LaunchGrant, active: () => boolean, expires: number,
+  useWindow: (win: BrowserWindow) => boolean | Promise<boolean>): Promise<boolean> {
   if (!active()) return false;
-  let win = projectWindows.owner(grant.projectRoot);
-  let created = false;
-  let connected = false;
+  const existing = projectWindows.owner(grant.projectRoot);
+  if (existing) return existing.isDestroyed() ? false : useWindow(existing);
+  const win = createWindow(false);
+  projectWindows.reserve(win, grant.projectRoot);
+  let keep = false;
   try {
-    if (!win) {
-      win = createWindow(false);
-      created = true;
-      projectWindows.reserve(win, grant.projectRoot);
-      const startup = { projectRoot: grant.projectRoot, workspace: { root: grant.projectRoot, identity: grant.identity }, runtime: grant.runtime };
-      if (!await registerIpc(win, startup, { active, expires: request.expires })) return false;
-    }
+    const startup = { projectRoot: grant.projectRoot, workspace: { root: grant.projectRoot, identity: grant.identity }, runtime: grant.runtime };
+    if (!await registerIpc(win, startup, { active, expires })) return false;
     if (!active() || win.isDestroyed()) return false;
-    const endpoint = await launchWindowConnections.get(win)?.(grant);
-    if (!endpoint || !active()) return false;
-    connected = await returnLaunchEndpoint(request, endpoint) && active();
-    if (connected && !win.isDestroyed()) focusProjectWindow(win);
-    return connected;
-  } catch {
-    mainDiagnostic.record("external-ai.launch.failed");
-    return false;
+    keep = await useWindow(win);
+    return keep;
   } finally {
-    if (created && win && !connected) {
+    if (!keep) {
       projectWindows.release(win);
       if (!win.isDestroyed()) win.destroy();
     }
   }
+}
+
+function requestProjectApproval(access: ReturnType<typeof createExternalAiLaunchAccess>, request: ProjectApprovalRequest): void {
+  if (!mcpIsOnline() || activeProjectApproval) {
+    void returnLaunchEndpoint(request, mcpIsOnline() ? "busy" : "unavailable");
+    return;
+  }
+  const controller = new AbortController();
+  activeProjectApproval = controller;
+  const timeout = setTimeout(() => controller.abort(), Math.max(0, request.expires - Date.now()));
+  const current = () => mcpIsOnline() && !controller.signal.aborted && launchRequestCurrent(request);
+  const runtime = request.runtime ?? "claude";
+  void (async () => {
+    let project;
+    try { project = externalAiWorkspaceIdentity(request.directory); }
+    catch { /* The requested directory may disappear before the dialog opens. */ }
+    if (!project || !isProjectApprovalDirectory(project.root)) {
+      await returnLaunchEndpoint(request, "invalid-directory");
+      return;
+    }
+    if (!current()) return;
+    if (access.projectAlreadyAuthorized(project.identity)) {
+      await returnLaunchEndpoint(request, "already-authorized");
+      return;
+    }
+    const approved = await showProjectApproval(mainI18n.getLocale(), project.root, runtime, controller.signal);
+    if (!current() || !approved) {
+      await returnLaunchEndpoint(request, current() ? "denied" : "unavailable");
+      return;
+    }
+    const decision = await access.approveProject(request, project, runtime, current, reply => returnLaunchEndpoint(request, reply));
+    if (decision !== "approved") await returnLaunchEndpoint(request, decision);
+  })().catch(() => returnLaunchEndpoint(request, "unavailable")).finally(() => {
+    clearTimeout(timeout);
+    if (activeProjectApproval === controller) activeProjectApproval = undefined;
+    if (!externalAiTray && !closingApplication && pendingSecondInstances === 0 && BrowserWindow.getAllWindows().length === 0) app.quit();
+  });
+}
+
+async function handleLaunch(nonce: string): Promise<boolean> {
+  const access = externalAiLaunchAccess;
+  if (!access || closingApplication) return false;
+  const approval = await access.takeProjectApproval(nonce);
+  if (approval) {
+    requestProjectApproval(access, approval);
+    return true;
+  }
+  const clientIntent = await access.takeClient(nonce);
+  if (clientIntent) {
+    const { request, projects } = clientIntent;
+    const unavailable = async () => {
+      await returnLaunchEndpoint(request, "unavailable");
+      return false;
+    };
+    if (!mcpIsOnline()) return unavailable();
+    if (request.projectId === null) {
+      return returnLaunchEndpoint(request, { projects: projects.map(grant => ({
+        projectId: launchProjectId(grant.id), name: path.basename(grant.projectRoot) || "Project",
+      })) });
+    }
+    const grant = projects.find(grant => launchProjectId(grant.id) === request.projectId);
+    if (grant && await connectGrantedProject(access, grant, request)) return true;
+    return unavailable();
+  }
+  if (!mcpIsOnline()) return false;
+  const intent = access.take(nonce);
+  if (!intent) return false;
+  return connectGrantedProject(access, intent.grant, intent.request);
+}
+
+function connectGrantedProject(access: ReturnType<typeof createExternalAiLaunchAccess>, grant: LaunchGrant, request: LaunchRequest): Promise<boolean> {
+  const epoch = externalAiEpoch;
+  const active = () => mcpIsOnline() && externalAiEpoch === epoch && launchRequestCurrent(request) && access.authorized(grant);
+  return withGrantedProjectWindow(grant, active, request.expires, async win => {
+    const endpoint = await launchWindowConnections.get(win)?.(grant);
+    if (!endpoint || !active()) return false;
+    const connected = await returnLaunchEndpoint(request, endpoint);
+    if (connected && active() && !grant.popup && (!externalAiTray || externalAiMode !== "background")) focusProjectWindow(win);
+    return connected;
+  }).catch(() => {
+    mainDiagnostic.record("external-ai.launch.failed");
+    return false;
+  });
+}
+
+function openWorkbench(): void {
+  if (closingApplication) return;
+  const win = workbenchWindow;
+  if (win) focusProjectWindow(win, true);
+  else {
+    workbenchWindow = createWindow();
+    void registerIpc(workbenchWindow);
+    if (process.platform === "darwin") app.focus({ steal: true });
+  }
+}
+
+function openTrayProject(grant: LaunchGrant): void {
+  processLaunch = processLaunch.then(async () => {
+    await desktopReady;
+    const active = () => !closingApplication && externalAiLaunchAccess?.authorized(grant) === true;
+    await withGrantedProjectWindow(grant, active, Date.now() + launchRequestLifetime, win => {
+      workbenchBindings.get(win)?.(grant);
+      focusProjectWindow(win, true);
+      return true;
+    });
+  }).catch(() => mainDiagnostic.record("external-ai.tray.project.failed"));
 }
 
 const primaryInstance = !supportsLaunchAccess || app.requestSingleInstanceLock(initialLaunchNonce === undefined ? {} : { ansMcpLaunchNonce: initialLaunchNonce });
@@ -1386,6 +1635,31 @@ const desktopReady = app.whenReady().then(async () => {
   const preferencesPath = preferencesFilePath(userDataPath);
   const preferencesRead = await readPreferences(preferencesPath);
   mainI18n.setLocale(preferencesRead.locale);
+  if (supportsLaunchAccess) try {
+    const profile = fs.realpathSync(userDataPath);
+    const installation = launchInstallation(process.execPath, profile);
+    externalAiMode = readExternalAiMode(privateLaunchDirectory(profile), installation);
+    externalAiTray = createExternalAiTray({
+      icon: APP_ICON_PATH,
+      modeFile: () => externalAiModePath(privateLaunchDirectory(profile), installation),
+      locale: mainI18n.getLocale,
+      mode: () => externalAiMode,
+      setMode: mode => {
+        externalAiMode = mode;
+        if (mode === "paused") {
+          activeProjectApproval?.abort();
+          externalAiEpoch++;
+          for (const disconnect of disconnectExternalAiConnections) disconnect();
+        }
+      },
+      projects: () => externalAiLaunchAccess?.projects() ?? [],
+      openProject: openTrayProject,
+      openWorkbench,
+      copyConfiguration: externalAiLaunchAccess ? () => externalAiLaunchAccess?.copyClientConfiguration(mcpIsOnline) ?? Promise.resolve(false) : undefined,
+      quit: () => app.quit(),
+      onSaveError: () => mainDiagnostic.record("external-ai.tray.save.failed"),
+    });
+  } catch { mainDiagnostic.record("external-ai.tray.unavailable"); }
   // 2026-10-29 客户缺陷修复：判断开关按持久值初始化（新启动恢复；缺失/非法回退关闭，不阻塞启动）。
   appShellJudge.set({ enabled: preferencesRead.judgeSwitches.approval });
   appDecisionJudge.set({ enabled: preferencesRead.judgeSwitches.decision });
@@ -1414,10 +1688,11 @@ const desktopReady = app.whenReady().then(async () => {
     }
   }
   if (initialLaunchNonce) {
+    // macOS also emits activate during native launch. The menu bar restores a cold-start workbench explicitly.
     if (!await handleLaunch(initialLaunchNonce) && !closingApplication && pendingSecondInstances === 0) app.quit();
     return;
   }
-  const firstWindow = createWindow();
+  const firstWindow = workbenchWindow = createWindow();
   // 冒烟证据：在首屏加载前挂监听，记录 error 级控制台与主帧加载失败（只读，不改变窗口行为）。
   const smokeConsoleErrors: string[] = [];
   const smokeLoadFailures: Array<{ errorCode: number; url: string }> = [];
@@ -1456,10 +1731,8 @@ const desktopReady = app.whenReady().then(async () => {
     });
   }
 
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      void registerIpc(createWindow());
-    }
+  app.on("activate", (_event, hasVisibleWindows) => {
+    if (!hasVisibleWindows && !activeProjectApproval) openWorkbench();
   });
 }).catch((error) => {
   if (initialLaunchNonce !== undefined) {
@@ -1483,14 +1756,10 @@ if (primaryInstance && supportsLaunchAccess) {
       await desktopReady;
       if (closingApplication) return;
       if (nonce) await handleLaunch(nonce);
-      else {
-        const visible = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
-        if (visible) focusProjectWindow(visible);
-        else await registerIpc(createWindow());
-      }
+      else openWorkbench();
     }).catch(() => mainDiagnostic.record("external-ai.launch.failed")).finally(() => {
       pendingSecondInstances--;
-      if (pendingSecondInstances === 0 && !closingApplication && BrowserWindow.getAllWindows().length === 0) app.quit();
+      if (pendingSecondInstances === 0 && !activeProjectApproval && !closingApplication && !keepWindowsInTray() && BrowserWindow.getAllWindows().length === 0) app.quit();
     });
   });
 }
@@ -1506,6 +1775,8 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   if (closingApplication) return;
   closingApplication = true;
+  activeProjectApproval?.abort();
+  externalAiTray?.destroy();
   for (const close of closeExternalAiConnections) close();
   mainDiagnostic.record("app.quit");
   void Promise.resolve(directDelivery?.close()).catch(error => mainDiagnostic.error("delivery.shutdown.failed", error))
@@ -1516,5 +1787,5 @@ app.on("before-quit", (event) => {
 });
 
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin" && pendingSecondInstances === 0) app.quit();
+  if (process.platform !== "darwin" && pendingSecondInstances === 0 && !activeProjectApproval && !closingApplication && !keepWindowsInTray()) app.quit();
 });
