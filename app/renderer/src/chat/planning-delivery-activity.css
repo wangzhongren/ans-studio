@@ -31,6 +31,44 @@
 .planning-delivery-current > :is(svg, .status-spinner) { flex: none; color: var(--delivery-event-accent); }
 .planning-delivery-summary { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .planning-delivery-summary strong { color: var(--delivery-event-accent); }
+.planning-delivery-current:has(.delegation-notice) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+}
+.planning-delivery-current:has(.delegation-notice) > button { grid-column: 2; justify-self: start; }
+
+.delegation-notice {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  margin-top: 3px;
+  color: var(--foreground);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.delegation-notice p { margin: 0; }
+.delegation-handoff {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 3px 0;
+}
+.delegation-handoff dt { max-width: 10em; color: var(--text-2); }
+.delegation-handoff dd { margin: 0; white-space: pre-wrap; }
+.delegation-notice > :is(div, p):not(:first-child) { color: var(--text-2); }
+.delegation-notice > button { justify-self: start; }
+.delegation-notice ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 22px;
+  margin: 0;
+  padding-inline-start: 16px;
+  list-style: disc;
+}
+.delegation-notice li { min-width: 0; }
+.delegation-notice li span { color: var(--foreground); font-weight: 500; }
 
 @media (prefers-reduced-motion: no-preference) {
   .planning-delivery-event[data-entering="true"] { animation: delivery-receipt-enter 210ms ease-out both; }

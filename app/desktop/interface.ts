@@ -480,8 +480,9 @@ import { MERGE_MAIN_OPTION_IDS } from "./customer-input.ts";
 import { directDeliveryWorkspace, type DesktopDirectDelivery, type DirectDeliveryHistoryResult, type DirectDeliveryProjectPorts } from "./direct-delivery.ts";
 import { externalAiFailure, externalAiProjectChanged, type ExternalAiRuntime, type ExternalAiSelection,
   type ExternalAiSwitchResult, type ExternalAiTaskCall } from "./external-ai-access.ts";
-import { parseDelegatedDecision } from "./direct-delivery-change.ts";
-import { runDirectRole } from "./direct-delivery-roles.ts";
+import { decisionCorrection, parseDelegatedDecision, type DelegationNotice } from "./direct-delivery-change.ts";
+import decisionText from "./direct-delivery-decision-text.json" with { type: "json" };
+import { DirectRoleRunError, runDirectRole } from "./direct-delivery-roles.ts";
 import type { DirectDeliveryResult } from "../../src/model/direct-delivery.ts";
 
 export interface DesktopDeps {
@@ -2564,7 +2565,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     const { registered, project } = selection;
     const isCurrent = () => isFrameCurrent() && directSelection(registered.projectRoot)?.registered.selectionId === registered.selectionId;
     const decide: NonNullable<DirectDeliveryProjectPorts["decide"]> = async ({
-      delivery, approval, allowedOptions, recommendedOption, signal, scope, isApprovalCurrent,
+      delivery, approval, allowedOptions, recommendedOption, signal, scope, isApprovalCurrent, onPending, contractText,
     }) => {
       const mode = decisionJudgeSwitch.get();
       if (!mode.enabled || !isCurrent() || signal.aborted || !allowedOptions.length) return;
@@ -2572,29 +2573,51 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
         const now = decisionJudgeSwitch.get();
         return isCurrent() && !signal.aborted && now.enabled && now.revision === mode.revision && isApprovalCurrent?.() !== false;
       };
+      const log = createDiagnosticLogger({ component: "desktop.direct-delivery", projectRoot: project.projectRoot });
+      const pending = (notice: DelegationNotice): undefined => {
+        if (!stillAuthorized()) return;
+        onPending?.(notice);
+        log.record("delivery.delegation.pending", { requestId: approval.id, reasonCode: notice.reason,
+          errorCode: notice.reason === "invalid-format" ? notice.field : undefined });
+      };
       try {
         const { id, kind, summary, details } = approval;
         const prompt = [
           "你是获授权的规划角色。就本次开工、处置或交付决定评估当前材料。",
+          decisionText.review,
           "依据当前已批准契约和证据判断。已采用的客户修订与当前契约共同定义交付依据。原始需求供追溯，待审修订仅作为本张决定卡的提案。",
           "从应用许可的 options 中选择一个处置。推荐项供参考。格式修正须保留原需求及范围。",
-          "只返回 JSON {\"id\":\"选项 ID\",\"detail\":\"简明判断理由\"}。材料不足或不宜代决策时，返回 {} 由客户决定。",
+          decisionText.reply,
           JSON.stringify({ originalRequirement: delivery.requirement, ...scope, approval: { id, kind, summary, details, options: allowedOptions },
             recommendedOption }),
         ].join("\n");
-        const limit = scope?.appliedCustomerRevision || kind === "change" ? 2 : 1;
-        for (let attempt = 0; attempt < limit; attempt++) {
+        let correction = "";
+        const corrected = new Set<string>();
+        for (let attempt = 0; attempt < 3; attempt++) {
           if (!stillAuthorized()) return;
-          const raw = await runDirectRole({ project, roleId: "chief", runtime: delivery.runtime, runtimeOptions: deps.runtimeOptions, signal,
-            prompt: attempt === 0 ? prompt : prompt + "\n上一轮回复的 JSON 形状无效。对同一张决定卡重新回复，只返回规定的一个 JSON 对象。" });
+          let raw: string;
+          try {
+            raw = await runDirectRole({ project, roleId: "chief", runtime: delivery.runtime, runtimeOptions: deps.runtimeOptions, signal,
+              prompt: prompt + correction });
+          } catch (error) {
+            if (!(error instanceof DirectRoleRunError && error.code === "invalid-role-report")) throw error;
+            raw = "";
+          }
           if (!stillAuthorized()) return;
-          const result = parseDelegatedDecision(raw, allowedOptions);
+          const result = parseDelegatedDecision(raw, allowedOptions, contractText);
           if (result.kind === "choice") return { id: result.id, detail: result.detail };
-          if (result.kind === "manual") return;
+          if (result.kind === "manual") return pending({ reason: "manual", handoff: result.handoff });
+          if (result.kind !== "invalid-envelope") return pending({ reason: result.kind });
+          const category = result.field.startsWith("handoff") ? "handoff" : "decision";
+          if (corrected.has(category)) return pending({ reason: "invalid-format", field: result.field });
+          corrected.add(category);
+          log.record("delivery.delegation.correction", { requestId: approval.id, reasonCode: "invalid-format",
+            errorCode: result.field, attempt: attempt + 1 });
+          correction = "\n上一轮回复的 JSON 形状无效。对同一张决定卡重新回复，只返回规定的一个 JSON 对象。"
+            + "\n" + decisionCorrection(result.field);
         }
-        throw new Error("代决策回执格式仍无效。");
-      } catch (error) {
-        createDiagnosticLogger({ component: "desktop.direct-delivery", projectRoot: project.projectRoot }).error("delivery.delegation.failed", error);
+      } catch {
+        pending({ reason: "model-error" });
       }
     };
     return {

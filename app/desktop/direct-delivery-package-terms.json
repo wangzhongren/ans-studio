@@ -1,0 +1,10 @@
+{
+  "separator": "[。；;!?！？]|\\.\\s+|但|另需|同时需|\\b(?:but|and also|additionally)\\b",
+  "newAction": "(?:[，,、]|并且|并|且|和|\\b(?:and|or)\\s+)(?=\\s*(?:另|同时|必须|应当|需|交付|提供|生成|上传|输出|导出|可选|不|禁止|无|deliver|include|provide|produce|ship|export|require|must|optional|without|exclude|no\\b|do not|[\\w.-]+\\s+(?:is|must|shall)\\s+|[\\w.-]+\\s*(?:必需|必须|可选|非必需)))",
+  "negative": "禁止|不得|不能|不应|无需|不用|不需|不要|不含|不包括|不包含|不提供|不交付|不要求|不生成|不输出|不允许|不打包|排除|去除|可选|选填|\\b(?:no|not|never|without|exclude[sd]?|excluding|omit(?:ted)?|optional|do[n’']t|must[n’']t)\\b",
+  "reference": "引用|参考|举例|例如|样例|示例|第三方|依赖包|外部依赖|\\b(?:refer(?:s|ence[sd]?)? to|references?|example|sample|third[- ]party|external dependency|vendor dependency)\\b",
+  "suffix": "不在交付|不作为交付|不属于交付|无需交付|非必需|非必交|可选|仅作参考|\\b(?:is|are|remains?)\\s+(?:not\\s+(?:required|included|needed)|optional|excluded|for reference)\\b",
+  "delivery": "交付|产出|必须|必需|要求|应当|打包为|提供|生成|导出|需含|可用|\\b(?:deliver(?:y|ed|able)?|required?|must|available|include[ds]?|provide[ds]?|ship(?:ped)?|produce[ds]?|export(?:ed)?|generate[ds]?)\\b",
+  "required": ["交付包", "打包产物", "便携包", "安装包", "压缩包", "便携 zip", "便携zip", "交付 zip", "交付zip", "打包为 zip", "打包为zip", "portable package", "packaged source", "delivery package", "installer", "portable zip", "zip archive"],
+  "sourceOnly": "(?:只交付|仅交付|仅需)(?:源码|源文件)|源码即可|源文件即可|\\b(?:source[- ]only|only (?:the )?source|source files only)\\b"
+}

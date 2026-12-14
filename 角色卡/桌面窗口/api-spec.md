@@ -2,6 +2,135 @@
 
 实现契约 **ANS-RUNTIME-V2 revision 1 / D1 + D1R + D1R2**。主进程 `app/main.ts`、受限桥 `app/preload.cjs`、纯逻辑 `app/desktop/`。当前行为见[功能说明](docs/feature/multi-runtime-desktop.md)，证据见[实施记录](docs/change/2026-10-14_change_multi-runtime-window.md)。窗口不调用 SDK；生产创建与历史经编排公开入口，工具与存储归核心。Model 类型入口为 `src/model/runtime.ts`。
 
+## 桌面工单恢复与候选核验
+
+[W1–W4 验收基线](../../docs/acceptance/2026-12-14-work-order-recovery-b1.md)沿用原工单、原处置卡和现有项目权限。恢复数据经直交服务存入原任务。本次未增加公开 IPC、MCP 工具或命令许可。
+
+### 验收请求恢复
+
+仅处理已发送、有轮次标识、无响应、无执行租约的验收失败。新记录须有可重放的首字节超时事实。旧记录只识别中英文历史四行终态，包括请求重试耗尽、三次请求和首字节阶段。中止、空闲超时、普通断连和明确不可重放的请求不形成自动重试建议。
+
+验收失败记录的私有字段 `timeout` 保存原因、请求次数、业务失败次数、候选内容摘要、尝试标识及最早重试时间。按失败时间退避一秒，重启沿用同一时间。处置前重新核对项目身份、任务、契约、修订、已批准角色、候选文件和证据摘要。外部工单还需存在可核对的当前授权，已绑定共享契约的工单同时核对发布方。仅为识别旧卡可重新计算旧证据摘要，重新验收使用当下完整证据。
+
+| 场景 | 原卡允许的处理 |
+| --- | --- |
+| 首次超时 | 开启代决策且授权有效时，规划可选 `retry`，仅重试本轮验收。客户仍可自行处理。 |
+| 第二次超时 | 停止自动重试。规划仅可用 `repair-investigate` 核对候选与证据并给出具体检查建议。保留原契约和候选。 |
+| 已给出建议，或客户再次尝试后仍超时 | 客户填写服务恢复依据后方可选择原卡的 `retry`。不再自动重试或再次委托诊断。客户可自行决定修订或结束交付。 |
+| 转交、关闭代决策、撤权、证据变化或竞争决定 | 人工接管与原审批记录继续生效。自动流程不越过权限检查，不替换已经写入的决定。 |
+
+### 修订、清单与交付包
+
+文件端口的 `rebase` 分别返回兼容工作项的完成快照和实际修订起点。沿用仍在获批范围内的文件不授予完成状态。应用修订时清理旧验收依据，在变更消息中列出已撤权路径。符合原属主、继承来源和模块验收要求的工作项可只重测，必须取得当前命令证据。
+
+独立验收收到冻结候选的完整路径、字节数和 SHA-256 清单。正文仍按原有预算读取。候选清单与命令导出分开核对，已过期的命令记录不替代有效回执。客户接受缺证和写回预检均检查必需交付包。实物预检校验同一候选、回执来源和实际文件，不能仅凭客户接受缺证放行必需包。
+
+旧版曾把明确排除打包产物的文件检查标为缺少 `outputs`。当未通过的条目均符合旧诊断与旧指纹、当前核验完整且其余通过项可沿用时，原处置卡可增加一次 `reverify-baseline`。已形成诊断的卡还要核对原验收工单、报告摘要及已落账的调查决定。复验工单在 `verificationRecovery.correctedOutputBasis` 记录本次纠正依据，仅独立复核受影响的条目。已用过该依据、候选变化、证据不符或权限失效时不得重复执行。
+
+首字节超时恢复和上述旧版误判纠正收到模型回交后，再次检查权限与当前执行租约，读回候选、相关基线和回执实物并比对证据摘要。任何不一致均停止本次恢复，不生成交付批准卡。
+
+纠正卡只展示已核对的当前事实。规划看到获批契约、锁定的只读共享契约、待续验条目、已通过项、有效命令回执的证据编号及冻结清单。交付前项目目录为空不能证明候选缺失。原卡摘要和说明保存在原验收工单的 `originalScopeCard`，历史决定、原报告和原始工单说明继续留档。纠正卡的代决策输入不附带旧诊断、旧建议或历史任务指令。已转交客户的卡保留人工状态，客户仍可通过原卡选择“用基线证据续验”。
+
+### 连续失败处置
+
+每个完成的验收工单只更新一次 `verificationFailures`。按任务、修订、契约、排序后的文件内容、验收项、失败类别和获批路径范围判定。路径换序、文案和回执编号变化不重置计数。重叠范围延续同因计数，明确互斥的范围单独计数。已试过的同类操作不能通过交替缺证与缺陷报告反复触发。
+
+第二次同因未解决时移除原补证或返工动作。若出现经核实的新依赖安装凭据，可独立复验一次。若原动作只读自测，规划提出不同做法后，可由原属主在原范围内纠正测试入口。其他情况记录诊断并交客户选择修订或结束。验收、命令审批、缺证处置和写回均保留各自的校验。
+
+## 普通启动、单体与 MCP 后台
+
+[S1–S5 验收基线](../../docs/acceptance/2026-12-14-startup-modes-b1.md)覆盖打包的 Windows 和 macOS 桌面应用。普通启动从 `<userData>/ans/startup-mode.json` 读取 `{version:1,mode}`，首次、版本未知、格式错误或无法读取均回退到 `ask`。语言、审批偏好、引擎配置及项目授权继续独立保存。开发入口和专用打包冒烟直接加载工作台。
+
+| 偏好 | 下次普通启动行为 |
+| --- | --- |
+| `ask` | 打开独立沙箱选择窗。只在勾选“记住我的选择”时保存。关闭或按 Esc 退出。 |
+| `standalone` | 直接打开聊天，MCP 不运行。关闭最后一个工作窗口退出。可在托盘手动开启后台服务。 |
+| `background` | 只驻留系统托盘或菜单栏。若上次明确停止服务，仍保持停止，须手动开启。 |
+
+选择窗中的“后台”是本次手动开启指令。托盘提供打开工作台、导入项目、设置、查看与打开授权项目、开停服务、运行中复制 MCP 配置和退出。项目阶段按打开菜单时的授权与原账本状态显示。服务运行时关闭工作窗口只隐藏，后续仍可接单。停止会中断授权询问及连接，既有项目授权保留。托盘不可用时普通后台启动回退到工作台，外部启动拒绝并退出。
+
+签名有效、未过期且未消费的 MCP 冷启动请求可绕过选择窗，不改变启动偏好，不自动聚焦工作台。项目需有当前授权；新项目独立弹窗确认。已停止的服务不能由外部请求重启。单体运行中转发的外部请求也不能把应用改成后台。
+
+工作台受限桥提供以下方法。
+
+| 方法 | 语义 |
+| --- | --- |
+| `getStartupMode(): Promise<'ask' \| 'standalone' \| 'background'>` | 读取普通启动偏好。 |
+| `setStartupMode(mode): Promise<boolean>` | 验证取值并串行原子写入，仅影响下次普通启动。失败返回 `false`，内存维持原值。 |
+| `onTrayAction(callback): () => void` | 接收 `settings` 或 `import`。主进程等工作台加载，预加载脚本等监听器挂载，逐次投递且不重放已处理的动作。 |
+
+## 直交代决策恢复
+
+[D1–D4 验收基线](../../docs/acceptance/2026-12-14-delegation-recovery-b1.md)及[H1–H4 转交说明](../../docs/acceptance/2026-12-14-delegation-handoff-b1.md)适用于普通交付、修订及原有可代决策的卡。主进程仅向规划提供本卡允许的选项。规划只审同一张卡，不重新制定契约。无权选项立即停止，命令审批规则不变。
+
+规划可返回 `{id,detail}` 或 `{handoff:{reason,evidence,authority}}`。转交须说明具体原因、缺少哪项证据（已齐则如实说明）及为何不能自行决定。三项各用一句短文本，去首尾空白后最多 200 个 UTF-16 码元。拒绝空白、常见占位词、重复说明、额外字段及可识别的敏感内容。仅保留经校验的三项说明，诊断和 MCP 不返回这些内容。
+
+格式错误时，在原卡、原契约和原授权下反馈 `field` 及 `expected`。普通格式与转交说明各有一次纠正机会，一轮最多调用三次。空对象 `{}` 视为缺少转交说明。因此首轮非 JSON、第二轮空对象时，仍可再补齐三项说明或给出有权决定。
+
+原卡的只读投影可含 `approval.delegation`。聊天和任务卡只按下表展示原因，操作以当前 `approval.options` 为准。
+
+| reason | 含义 | 可请求规划重试 |
+| --- | --- | --- |
+| `manual` 且有 `handoff` | 规划交给客户，展示三项说明 | 否 |
+| 旧版 `manual` 无 `handoff` | 旧记录没有说明，仍由客户处理 | 仅限显式请求 |
+| `not-allowed` | 所选操作不在代决策权限内 | 否 |
+| `invalid-format` | 纠正耗尽，`field` 指明 `json`、`shape`、`id`、`detail`、`handoff`、`handoff.reason`、`handoff.evidence` 或 `handoff.authority` | 是 |
+| `model-error` | 调用异常或超时 | 是 |
+| `write-failed` | 保存失败，或重启时发现上次尝试未完成落账 | 是 |
+
+通过原 `directDeliveryDecide({projectRoot,deliveryId,approvalId,option:"retry-delegation"})` 请求重试。仅在打开“替我决策”、当前项目与卡匹配且仍可代决策时接受，说明须为空。成功回执中的原卡不再带失败原因，后续失败会重新显示原因。这次操作不写入客户决定，不重跑工单，不改变其他卡。重复读取、切换窗口、开关重置及重启均不会自动重试已保留原因的卡。
+
+尝试编号和失败状态由原账本保存。决定成功写入才算处理。模型返回时重新核对授权、卡、选项、修订、契约和候选，客户已先决定或上下文失效的返回作废。诊断事件使用 `reasonCode` 和格式字段 `errorCode`，不写模型原文或共享契约。
+
+## MCP 共享契约
+
+使用系统托盘复制的多项目客户端配置。先通过 `ans_request_project_access` 逐个取得本机用户授权，再用 `ans_list_projects` 查当前编号。同一客户端先发布一次，再逐项目绑定。发布项目如要采用这份契约，也需要绑定。单窗口和旧邀请配置保持原工具清单。
+
+四个工具都要求 `projectId` 和 `contractId`，表中只列其余字段。拒绝额外参数，不能指定路径代读写。标识符与版本均匹配 `^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,255}$`。成功返回 `{ok:true,value}`，失败返回 `{ok:false,code,message}`。MCP 的 `structuredContent` 和文本 JSON 表示同一结果。
+
+| 工具 | 其余参数 | 成功时的 value |
+| --- | --- | --- |
+| `ans_publish_contract` | 必填 `version`、非空字符串 `body`。可选对象 `schema`、数组 `examples` 和 `cases` | `{contractId,version,digest}` |
+| `ans_bind_contract` | 必填 `version` 和发布回执中的 `digest` | `{contractId,version,digest}` |
+| `ans_request_change` | 必填当前绑定的 `version`、唯一 `requestId` 和非空 `reason`，原因最多 32,000 个 UTF-16 码元 | `{contractId,version,requestId,reason}` |
+| `ans_get_contract_status` | 无 | 以下 `ContractStatus` |
+
+```ts
+type Version = { version: string; digest: string };
+type ContractStatus = {
+  contractId: string;
+  binding: Version | null;
+  latest: Version;
+  updateAvailable: boolean;
+  requests: { projectId: string; version: string; requestId: string; reason: string }[];
+  tasks: (Version & { taskId: string; status: string; accepted: boolean })[];
+  accepted: boolean;
+};
+```
+
+- 同一客户端内首发项目持有发布权。相同版本和内容可重放，异文拒绝。版本按首次发布顺序比较。发布及请求变更都不切换绑定。申请编号在同客户端同契约内去重，同号异文、不同项目或版本冲突。发布方可见仍授权的申请，其他项目只见自身。
+- 摘要只包含实际提交的 `body`、`cases`、`examples`、`schema`。保留原文空白和数组顺序，递归以 JS 默认顺序排序对象键后用 `Object.fromEntries` 重建对象，再用 `JSON.stringify` 无缩进序列化。对 UTF-8 字节计算 SHA-256，返回 64 位小写十六进制。拒绝非有限数、深度大于 32（内容对象深度为 0）和序列化后超过 64 KiB 的内容。整个工具请求仍受 256 KiB 上限约束。
+- 每个目标项目只有一个生效绑定。状态中 `binding` 仅表示查询契约在本项目的绑定。工单列表保留本项目采用过的各版本。单项 `accepted` 要求已送达、存在正式回执、候选与验收一致、无缺证豁免、验收证据绑定执行契约且每条已通过并有证据。顶层 `accepted` 表示当前绑定版本及摘要至少有一单满足上述条件。未绑定或仅旧版通过时为假。
+- `ans_submit_task`、`ans_revise_task`、`ans_get_task_status`、`ans_get_task_result` 对绑定工单增加 `value.sharedContract={contractId,version,digest,updateAvailable}`。新版提示只说明该契约已发布更新。同单修订、重试、重放和重启继续使用受理时的版本。未绑定工单不补绑，不改变原回执。执行契约的 `contractDigest` 仍单独校验。
+
+### 授权、持久化和失败处理
+
+MCP 桥 `external-ai-mcp.mjs` 通过既有受限回环端点 `POST /v1/task` 调用桌面。主进程 `launchWindowConnections` 复核当前窗口和目标授权，`external-ai-launch-access.ts` 每次重新检验同客户端的授权证明与目录身份。短期编号只定位项目。持久身份使用规范目录、设备号、文件号和创建时间生成的摘要。任一端撤销、替换目录或客户端不匹配时，原编号不授予跨项目读取或修改权限。本地已受理工单的恢复仍核对原项目身份。
+
+`shared-contract-store.ts` 将版本、绑定、申请和工单关联保存在应用配置目录内的 `ans/direct-delivery/shared-contracts.sqlite`。项目文件夹和其父目录不存放共享副本。桌面先按目标身份和原请求编号持久预留，再调用既有直交服务创建工单、写入独立版本标识并关联工单编号。未受理时释放预留。若中途退出，恢复按原请求匹配工单，完成已有预留，只有确认没有原工单才可重新取当前绑定。
+
+`direct-delivery.ts` 在各工单运行及角色调用前校验关联和正文摘要。规划、修订、派工、实施、补测、重试和验收收到只读原文及结构数据。代决策只向调用副本附加数据。含兼容用例的计划须保留 `module-shell` 自测。测试由属主编写，命令仍经原 Shell 审批。验收依据实际候选、断言及回执，缺证或冲突按原工单处置。上传内容不直接执行。
+
+| 错误码 | 处理 |
+| --- | --- |
+| `invalid-arguments`、`contract-invalid`、`contract-too-large` | 检查参数、嵌套深度与 UTF-8 字节数 |
+| `access-revoked`、`project-changed`、`project-not-authorized`、`contract-unavailable` | 核实当前客户端对两端的授权、项目编号、发布者与版本 |
+| `contract-version-conflict`、`contract-digest-mismatch` | 异文使用新版本，绑定时照抄发布回执中的摘要 |
+| `contract-not-current`、`request-conflict` | 确认当前绑定版及变更申请编号 |
+| `contract-corrupt`、`operation-failed` | 检查应用存储与关联。修复后用原请求编号重试，避免重复创建 |
+
+相关用例见 [interface.test.ts](../../test/桌面应用/interface.test.ts) 中的 `shared contract` 及多项目授权测试。方案和验收范围见[共享契约 v1.1](../../docs/planning/2026-12-14-shared-contract.md)。
+
 ## MCP 工作台项目
 
 主工作台通过项目 ID 选择已有的后台项目。每个项目保留原窗口、主框架、项目装配和实际工单。首次空工作台只有在 MCP 接收非终态的 ans_submit_task 后自动选择该项目。授权、连接、查询和修订不触发自动选择。

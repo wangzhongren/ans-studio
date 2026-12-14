@@ -6,10 +6,12 @@ import { fileURLToPath } from 'node:url';
 import type { RuntimeKind } from '../../src/common/shared/runtime-shared.ts';
 import { isAddress } from './direct-delivery-file-store.ts';
 import type { LaunchEndpoint } from './external-ai-launch-protocol.ts';
+import { parseContractCall, type ContractCall, type ContractScope } from './shared-contract.ts';
 
 export type ExternalAiRuntime = Exclude<RuntimeKind, 'demo'>;
 type TaskLookup = { id: string; idType: 'taskId' | 'requestId' };
 export type ExternalAiTaskCall =
+  | ContractCall
   | { name: 'ans_submit_task'; arguments: { requestId: string; requirement: string } }
   | { name: 'ans_revise_task'; arguments: { taskId: string; requestId: string; revision: string } }
   | { name: 'ans_get_task_status' | 'ans_get_task_result'; arguments: TaskLookup };
@@ -18,6 +20,7 @@ export const externalAiFailure = (code: string, message: string) => ({ ok: false
 type ExternalAiReply<T> = { ok: true; value: T } | ReturnType<typeof externalAiFailure>;
 
 export interface ExternalAiSelection {
+  contractScope?: ContractScope;
   projectRoot: string;
   canonicalRoot: string;
   selectionId: string;
@@ -93,6 +96,8 @@ function parseTaskCall(value: unknown): ExternalAiTaskCall | undefined {
       if (fields(args, 'id', 'idType', 'projectId') && id(args.id) && (args.idType === 'taskId' || args.idType === 'requestId')) {
         return { name, arguments: { id: args.id, idType: args.idType } };
       }
+      return;
+    default: return parseContractCall(name, args);
   }
 }
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { CircleCheck, RefreshCw } from "lucide-react";
 import { approvalLabels, jobLabels } from "@/chat/direct-delivery-labels";
+import { DelegationNotice } from "@/chat/DelegationNotice";
 import { mcpWorkbenchScope, useChatStore } from "@/chat/chat-store";
 import { useT } from "@/i18n";
 import {
@@ -29,6 +30,8 @@ function ApprovalCard({ approval, enabled, submit }: {
   return (
     <form className="task-card direct-delivery-approval" onSubmit={decide}>
       <h4 className="direct-delivery-heading">{t(approvalLabels[approval.kind])}</h4>
+      {approval.delegation ? <DelegationNotice approval={approval} disabled={!enabled}
+        onRetry={() => submit("retry-delegation", "")} /> : null}
       <p className="direct-delivery-body">{approval.summary}</p>
       {approval.details ? <pre className="direct-delivery-body direct-delivery-preview">{approval.details}</pre> : null}
       <fieldset className="direct-delivery-options" disabled={!enabled} aria-label={t(approvalLabels[approval.kind])}>
@@ -59,7 +62,8 @@ export function DirectDeliveryPanel({ projectRoot }: { projectRoot: string }) {
   const bridge = getDesktopBridge();
   const viewRevision = useChatStore((state) => state.projectViewRevision);
   const initialDelivery = useChatStore.getState().mcpWorkbench?.snapshot;
-  const [delivery, setDelivery] = useState<DirectDeliveryView | null | undefined>(() => initialDelivery?.projectRoot === projectRoot
+  // A workspace snapshot may still hold an approval that has already been answered.
+  const [delivery, setDelivery] = useState<DirectDeliveryView | null | undefined>(() => initialDelivery?.projectRoot === projectRoot && !initialDelivery.delivery?.approval
     ? initialDelivery.delivery : undefined);
   const [readError, setReadError] = useState("");
   const [actionError, setActionError] = useState("");
@@ -166,7 +170,7 @@ export function DirectDeliveryPanel({ projectRoot }: { projectRoot: string }) {
             {t("ui.directDelivery.change.publicationHeld")}
           </p> : null}
           {approval ? <ApprovalCard key={approval.id} approval={approval}
-            enabled={!!bridge?.directDeliveryDecide && !busy && (approval.kind !== "change" || !readError)} submit={decide} /> : null}
+            enabled={!!bridge?.directDeliveryDecide && !busy && !readError} submit={decide} /> : null}
           {delivery.receipt ? (
             <section className="task-card direct-delivery-receipt" aria-label={t("ui.directDelivery.receipt")}>
               <h4 className="direct-delivery-heading"><CircleCheck size={16} strokeWidth={1.7} aria-hidden="true" />{t("ui.directDelivery.receipt")}</h4>

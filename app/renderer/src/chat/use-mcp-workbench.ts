@@ -5,6 +5,11 @@ import { getDesktopBridge, type McpWorkbenchView } from "@/lib/platform";
 import { openDrawerTab } from "@/stores/drawer-store";
 
 let workbench: ReturnType<typeof createMcpWorkbenchView> | undefined;
+let initialRead = Promise.resolve();
+
+export function initialWorkbenchReady() {
+  return initialRead;
+}
 
 function sameView(previous: McpWorkbenchView, next: McpWorkbenchView): boolean {
   return previous.selection === next.selection && previous.projects.length === next.projects.length
@@ -36,7 +41,7 @@ export function useMcpWorkbench() {
       },
     });
     workbench = connection;
-    void connection.refresh();
+    initialRead = connection.refresh();
     const timer = window.setInterval(() => void connection.refresh(), 1500);
     return () => {
       if (workbench === connection) workbench = undefined;

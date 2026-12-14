@@ -34,12 +34,12 @@
 //     与 B0 session.ts 逐字同源的 agent-facing/协议/诊断文本），不新增用户可见文案覆盖；其中
 //     `tasks.ts:832-838` 预存应用自有升级卡中文（B0 已被 session.ts 条目掩盖，非 B7 新增）随
 //     tasks.ts 条目继续覆盖，待 i18n key 化——当前保留 **56** 条。
+//   · 2026-12-14：移除启动冒烟测试的陈旧豁免，当前保留 **55** 条。
 // 规则：
 //   · **新增条目必须写明理由**；只允许「明确不翻译」的文件（classification §4/§5）。
 //   · B1–B4 每完成一批就从本清单移除对应文件；守卫测试会拒绝
 //     「allowlist 条目已无中文」（陈旧）与「allowlist 之外出现中文」（回潮）。
-//   · 文件内中文只出现在注释中的，不得列入本清单（扫描器已去注释；`packaged-smoke.ts`
-//     因中文注释位于 `executeJavaScript` 模板字符串内，属扫描器保守超集，仍保留）。
+//   · 文件内中文只出现在注释中的，不得列入本清单（扫描器已去注释）。
 //   · `src/common/shared/runtime-shared.ts` 不在 `GUARD_TARGETS`（扫描目标只含
 //     `runtime-settings.ts`），其显示名已按 2026-10-23 B4 改为语言中性值/i18n key；
 //     `runtime-settings.ts` 在 B4 完成 key 化后已无展示中文字面量，已从本清单移除。
@@ -65,8 +65,6 @@ export const I18N_GUARD_ALLOWLIST: readonly string[] = [
   "app/desktop/judge-reason.ts",
   // agent-facing deny reason（PM 分类 #12）、审核错误文本分类正则、技能路径「编排」。
   "app/desktop/operator-channel.ts",
-  // 中文只出现在 `executeJavaScript` 模板字符串内的注释（扫描器保守超集），无用户可见文本——classification §5。
-  "app/desktop/packaged-smoke.ts",
   // `source:` 授权来源审计元数据（机器/审计，不展示给客户）——classification §4。
   "app/desktop/project.ts",
   // `request_requirement_change` 桌面纯逻辑：`assessRequirementChangeRequest` 的结构校验 detail

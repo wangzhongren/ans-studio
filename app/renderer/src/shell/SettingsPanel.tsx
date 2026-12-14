@@ -17,7 +17,8 @@ import { Slider } from "@/components/ui/slider";
 import { useSettingsStore } from "@/stores/settings-store";
 import { useUiStore, type RuntimeId } from "@/stores/ui-store";
 import { useChatStore } from "@/chat/chat-store";
-import { getDesktopBridge, type ExternalAiAccessAction, type ExternalAiAccessState } from "@/lib/platform";
+import { getDesktopBridge, hasStartupPreferences, type ExternalAiAccessAction, type ExternalAiAccessState } from "@/lib/platform";
+import { StartupModeSection } from "./StartupModeSection";
 import { ExternalAiLaunchSection } from "./ExternalAiLaunchSection";
 import { languageOptions, useLocaleState, useT } from "@/i18n";
 import { translate } from "@/i18n";
@@ -584,7 +585,9 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
 
   return (
     <div id="pi-panel" className="pi-panel workbench-settings" hidden={hidden}>
+      {hasStartupPreferences() ? <StartupModeSection active={!hidden && drawerOpen} /> : null}
       <LanguageSection />
+      {projectRoot || !hasStartupPreferences() ? <>
       {!hidden && drawerOpen ? (
         <ExternalAiAccessSection
           key={`${projectViewRevision}:${projectRoot ?? ""}`}
@@ -736,6 +739,7 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
         </span>
       </div>
       </div>
+      </> : null}
     </div>
   );
 }

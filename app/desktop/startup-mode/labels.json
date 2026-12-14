@@ -1,0 +1,28 @@
+{
+  "zh-CN": {
+    "heading": "选择启动方式",
+    "standaloneTitle": "单体",
+    "standaloneDetail": "直接进入聊天。关闭最后一个窗口后退出。",
+    "backgroundTitle": "MCP 后台",
+    "backgroundDetail": "在系统托盘接收任务，需要时再打开工作台。",
+    "macDetail": "在菜单栏接收任务，需要时再打开工作台。",
+    "rememberLabel": "记住我的选择",
+    "hint": "可在设置中更改",
+    "close": "关闭",
+    "saveFailed": "无法保存启动偏好。本次仍按所选方式启动。",
+    "unavailable": "系统托盘或 MCP 服务不可用，已切换到单体。"
+  },
+  "en-US": {
+    "heading": "Choose a startup mode",
+    "standaloneTitle": "Standalone",
+    "standaloneDetail": "Open chat and quit when the last window closes.",
+    "backgroundTitle": "MCP background",
+    "backgroundDetail": "Receive tasks in the system tray. Open Studio as needed.",
+    "macDetail": "Receive tasks in the menu bar. Open Studio as needed.",
+    "rememberLabel": "Remember my choice",
+    "hint": "Change later in Settings",
+    "close": "Close",
+    "saveFailed": "The startup preference could not be saved. Your choice still applies this time.",
+    "unavailable": "The system tray or MCP service is unavailable. Starting in standalone mode."
+  }
+}

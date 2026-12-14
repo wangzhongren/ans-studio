@@ -61,6 +61,9 @@ import { externalAiModePath, externalAiWorkspaceIdentity, isExternalAiLaunchPlat
   launchRequestCurrent, launchRequestLifetime, privateLaunchDirectory, readExternalAiMode, type ExternalAiMode, type LaunchEndpoint,
   type LaunchGrant, type LaunchRequest, type ProjectApprovalRequest } from "./desktop/external-ai-launch-protocol.ts";
 import { createExternalAiTray } from "./desktop/external-ai-tray.ts";
+import { createTrayActions, startupPreferences, startupService, writeServiceMode, type TrayAction } from "./desktop/startup-mode.ts";
+import { chooseStartupMode } from "./desktop/startup-mode-window.ts";
+import startupLabels from "./desktop/startup-mode/labels.json" with { type: "json" };
 import { isProjectApprovalWindow, showProjectApproval } from "./desktop/external-ai-approval-window.ts";
 // 客户授权平面（C1，2026-11-03）：主进程侧指令控制器——每项目 B1 Pipeline 公共句柄、确认面板、
 // 指令 IPC 与 `directivesEnabled` 能力位；系统行复用既有 delivery-note（A3 文案）。
@@ -135,6 +138,10 @@ const APP_ICON_PATH = path.join(HERE, "desktop", "assets", "ans-studio-ans-icon.
 
 const projectWindows = createProjectWindowRegistry<BrowserWindow>();
 let workbenchWindow: BrowserWindow | undefined;
+let startupWindow: BrowserWindow | undefined;
+let startupReady = false;
+let startupSettings: Awaited<ReturnType<typeof startupPreferences>> | undefined;
+const trayActions = createTrayActions(action => sendToWorkbench("tray:action", action));
 function sendToWorkbench(channel: string, payload: unknown): void {
   try {
     if (workbenchWindow && !workbenchWindow.isDestroyed() && !workbenchWindow.webContents.isDestroyed())
@@ -161,8 +168,10 @@ let externalAiTray: Tray | undefined;
 let activeProjectApproval: AbortController | undefined;
 let externalAiMode: ExternalAiMode = "windowed";
 let externalAiEpoch = 0;
-const mcpIsOnline = () => externalAiMode !== "paused" && !closingApplication;
-const keepWindowsInTray = () => !!externalAiTray && externalAiMode !== "windowed" && !closingApplication;
+let changingService: Promise<void> | undefined;
+const trayAvailable = () => !!externalAiTray && !externalAiTray.isDestroyed();
+const mcpIsOnline = () => trayAvailable() && externalAiMode === "background" && !changingService && !closingApplication;
+const keepWindowsInTray = () => trayAvailable() && (externalAiMode !== "windowed" || !!changingService) && !closingApplication;
 const mainDiagnostic = createDiagnosticLogger({ component: "desktop.main" });
 
 /**
@@ -230,6 +239,7 @@ function createWindow(show = true): BrowserWindow {
     if (!keepWindowsInTray()) return;
     event.preventDefault();
     win.hide();
+    if (process.platform === "darwin" && !BrowserWindow.getAllWindows().some(window => window.isVisible())) app.dock?.hide();
   });
   return win;
 }
@@ -251,6 +261,7 @@ async function pickNativeProject(win: BrowserWindow): Promise<string | null> {
 
 function focusProjectWindow(win: BrowserWindow, bringAppForward = false): void {
   if (win.isDestroyed()) return;
+  if (process.platform === "darwin") void app.dock?.show();
   if (win.isMinimized()) win.restore();
   win.show();
   if (bringAppForward && process.platform === "darwin") app.focus({ steal: true });
@@ -439,6 +450,23 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
     if (devUrl !== undefined) urls.push(devUrl);
     return urls;
   };
+  const trustedPreferencesFrame = (event: IpcMainInvokeEvent) => !closingApplication && isCurrentMainFrame(event)
+    && navigationAllowedUrls().includes(win.webContents.getURL());
+  registerHandler("preferences:get-startup-mode", event => trustedPreferencesFrame(event) ? startupSettings?.get() ?? "ask" : "ask");
+  registerHandler("preferences:set-startup-mode", (event, ...args) => {
+    if (args.length !== 1 || !trustedPreferencesFrame(event)) return false;
+    const epoch = mainDocumentEpoch;
+    return startupSettings?.set(args[0], () => trustedPreferencesFrame(event) && epoch === mainDocumentEpoch) ?? false;
+  });
+  if (workbenchWindow === win) {
+    trayActions.loading();
+    win.webContents.on("did-start-navigation", event => {
+      if (event.isMainFrame && !event.isSameDocument) trayActions.loading();
+    });
+    win.webContents.on("did-finish-load", () => {
+      if (workbenchWindow === win && navigationAllowedUrls().includes(win.webContents.getURL())) trayActions.loaded();
+    });
+  }
   const navigationGuard = installNavigationGuard(win.webContents, {
     allowedUrls: navigationAllowedUrls,
     openExternal: (url) => {
@@ -1127,7 +1155,9 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
     if (!launchConnection || launchConnection.grantId !== grant.id) {
       launchConnection = { ...createExternalAiLaunchEndpoint({ ...externalAccessOptions, selection: desktop.externalAiSelection,
         dispatch(call, selection, runtime) {
-          const result = desktop.externalAiTask(call, selection, runtime);
+          const contractScope = externalAiLaunchAccess?.contractScope(selection.identity, grant);
+          if (grant.clientId && !contractScope) return externalAiFailure("access-revoked", "Project authorization changed.");
+          const result = desktop.externalAiTask(call, { ...selection, contractScope }, runtime);
           if (call.name === "ans_submit_task") {
             try { mcpWorkbench.acceptSubmission(owner, result); }
             catch { mainDiagnostic.record("mcp.workbench.selection.failed"); }
@@ -1187,6 +1217,7 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
     launchWindowConnections.delete(win);
     workbenchBindings.delete(win);
     if (workbenchWindow === win) {
+      trayActions.loading();
       workbenchWindow = undefined;
       mcpWorkbench.invalidateReceiver();
     }
@@ -1251,17 +1282,23 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
     }
   });
   registerHandler("ans:externalAiAccess", (event, input) => {
-    if (externalAiMode === "paused" && input?.action !== "status" && input?.action !== "disable") {
+    if (supportsLaunchAccess && !mcpIsOnline() && input?.action !== "status" && input?.action !== "disable") {
       return externalAiFailure("service-paused", "MCP service is stopped in the ANS Studio system tray.");
     }
     const documentEpoch = mainDocumentEpoch;
+    const serviceEpoch = externalAiEpoch;
     return externalAiAccess.request(input, recoveryRuntime === "demo" ? "pi" : recoveryRuntime,
-      () => isCurrentMainFrame(event) && documentEpoch === mainDocumentEpoch);
+      () => isCurrentMainFrame(event) && documentEpoch === mainDocumentEpoch && serviceEpoch === externalAiEpoch);
   });
   registerHandler("ans:externalAiLaunchAccess", async (event, input) => {
+    if (!mcpIsOnline() && input?.action !== "status" && input?.action !== "disable") {
+      return externalAiFailure("service-paused", "Start MCP from the ANS Studio tray first.");
+    }
     const documentEpoch = mainDocumentEpoch;
+    const serviceEpoch = externalAiEpoch;
     const result = await (externalAiLaunchAccess?.request(input, desktop.externalAiSelection, () => !!desktop.externalAiNativeSelection(),
-      recoveryRuntime === "demo" ? "pi" : recoveryRuntime, () => !closingApplication && isCurrentMainFrame(event) && documentEpoch === mainDocumentEpoch)
+      recoveryRuntime === "demo" ? "pi" : recoveryRuntime, () => !closingApplication && isCurrentMainFrame(event)
+        && documentEpoch === mainDocumentEpoch && serviceEpoch === externalAiEpoch)
       ?? noLaunchAccess);
     closeInactiveLaunchConnection();
     return result;
@@ -1532,11 +1569,19 @@ function requestProjectApproval(access: ReturnType<typeof createExternalAiLaunch
   });
 }
 
-async function handleLaunch(nonce: string): Promise<boolean> {
+async function handleLaunch(nonce: string, cold = false, epoch = externalAiEpoch): Promise<boolean> {
   const access = externalAiLaunchAccess;
   if (!access || closingApplication) return false;
+  // Only a freshly consumed, authenticated cold request can start a tray here.
+  // Forwarded requests can use an online service, never change its mode.
+  const accept = async (request: LaunchRequest) => {
+    if (closingApplication || !launchRequestCurrent(request) || epoch !== externalAiEpoch) return false;
+    if (cold) await startTray("external");
+    return mcpIsOnline() && epoch === externalAiEpoch && launchRequestCurrent(request);
+  };
   const approval = await access.takeProjectApproval(nonce);
   if (approval) {
+    if (!await accept(approval)) { await returnLaunchEndpoint(approval, "unavailable"); return false; }
     requestProjectApproval(access, approval);
     return true;
   }
@@ -1547,19 +1592,19 @@ async function handleLaunch(nonce: string): Promise<boolean> {
       await returnLaunchEndpoint(request, "unavailable");
       return false;
     };
-    if (!mcpIsOnline()) return unavailable();
     if (request.projectId === null) {
+      if (!await accept(request)) return unavailable();
       return returnLaunchEndpoint(request, { projects: projects.map(grant => ({
         projectId: launchProjectId(grant.id), name: path.basename(grant.projectRoot) || "Project",
       })) });
     }
     const grant = projects.find(grant => launchProjectId(grant.id) === request.projectId);
-    if (grant && await connectGrantedProject(access, grant, request)) return true;
+    if (grant && await accept(request) && await connectGrantedProject(access, grant, request)) return true;
     return unavailable();
   }
-  if (!mcpIsOnline()) return false;
   const intent = access.take(nonce);
   if (!intent) return false;
+  if (!await accept(intent.request)) { await returnLaunchEndpoint(intent.request, "unavailable"); return false; }
   return connectGrantedProject(access, intent.grant, intent.request);
 }
 
@@ -1570,23 +1615,25 @@ function connectGrantedProject(access: ReturnType<typeof createExternalAiLaunchA
     const endpoint = await launchWindowConnections.get(win)?.(grant);
     if (!endpoint || !active()) return false;
     const connected = await returnLaunchEndpoint(request, endpoint);
-    if (connected && active() && !grant.popup && (!externalAiTray || externalAiMode !== "background")) focusProjectWindow(win);
-    return connected;
+    return connected && active();
   }).catch(() => {
     mainDiagnostic.record("external-ai.launch.failed");
     return false;
   });
 }
 
-function openWorkbench(): void {
+function openWorkbench(action?: TrayAction): void {
   if (closingApplication) return;
+  if (startupWindow) { focusProjectWindow(startupWindow); return; }
   const win = workbenchWindow;
   if (win) focusProjectWindow(win, true);
   else {
+    if (process.platform === "darwin") void app.dock?.show();
     workbenchWindow = createWindow();
     void registerIpc(workbenchWindow);
     if (process.platform === "darwin") app.focus({ steal: true });
   }
+  if (action) trayActions.push(action);
 }
 
 function openTrayProject(grant: LaunchGrant): void {
@@ -1599,6 +1646,60 @@ function openTrayProject(grant: LaunchGrant): void {
       return true;
     });
   }).catch(() => mainDiagnostic.record("external-ai.tray.project.failed"));
+}
+
+async function startTray(source: Parameters<typeof startupService>[0]) {
+  if (externalAiTray || !supportsLaunchAccess || !externalAiLaunchAccess || closingApplication) return;
+  try {
+    const profile = fs.realpathSync(app.getPath("userData"));
+    const installation = launchInstallation(process.execPath, profile);
+    const file = () => externalAiModePath(privateLaunchDirectory(profile), installation);
+    const stored = readExternalAiMode(privateLaunchDirectory(profile), installation);
+    const initial = startupService(source, stored, true);
+    if (initial === "exit") return;
+    externalAiMode = initial;
+    externalAiTray = createExternalAiTray({
+      icon: APP_ICON_PATH, locale: mainI18n.getLocale, mode: () => externalAiMode,
+      setMode: async mode => {
+        if (closingApplication || changingService || mode === externalAiMode) return;
+        externalAiEpoch++;
+        if (mode === "paused") {
+          activeProjectApproval?.abort();
+          for (const disconnect of disconnectExternalAiConnections) disconnect();
+        }
+        changingService = writeServiceMode(file, mode);
+        try {
+          await changingService;
+          externalAiMode = mode;
+        } finally {
+          changingService = undefined;
+          if (externalAiMode === "windowed" && !BrowserWindow.getAllWindows().some(win => win.isVisible())) app.quit();
+        }
+      },
+      projects: () => externalAiLaunchAccess?.projects() ?? [],
+      status(grant) {
+        try { return directDelivery?.inspectWorkbench(grant.projectRoot, grant.identity)?.status ?? "unavailable"; }
+        catch { return "unavailable"; }
+      },
+      openProject: openTrayProject, openWorkbench,
+      copyConfiguration: () => {
+        const epoch = externalAiEpoch;
+        return externalAiLaunchAccess?.copyClientConfiguration(() => mcpIsOnline() && epoch === externalAiEpoch) ?? Promise.resolve(false);
+      },
+      quit: () => app.quit(),
+      onSaveError: () => mainDiagnostic.record("external-ai.tray.save.failed"),
+    });
+    if (source === "chosen" && stored === "paused") {
+      changingService = writeServiceMode(file, "background");
+      try { await changingService; } finally { changingService = undefined; }
+    }
+    if (process.platform === "darwin" && initial !== "windowed") app.dock?.hide();
+  } catch {
+    externalAiTray?.destroy();
+    externalAiTray = undefined;
+    externalAiMode = "windowed";
+    mainDiagnostic.record("external-ai.tray.unavailable");
+  }
 }
 
 const primaryInstance = !supportsLaunchAccess || app.requestSingleInstanceLock(initialLaunchNonce === undefined ? {} : { ansMcpLaunchNonce: initialLaunchNonce });
@@ -1629,37 +1730,14 @@ const desktopReady = app.whenReady().then(async () => {
         seal: text => safeStorage.encryptString(text), unseal: bytes => safeStorage.decryptString(bytes), copyText: text => clipboard.writeText(text) });
     }
   } catch { mainDiagnostic.record("external-ai.launch.unavailable"); }
-  directDelivery = new DesktopDirectDelivery({ root: path.join(userDataPath, "ans", "direct-delivery") });
+  directDelivery = new DesktopDirectDelivery({ root: path.join(userDataPath, "ans", "direct-delivery"),
+    contractScope: identity => externalAiLaunchAccess?.contractScope(identity) });
   // i18n B0（2026-10-23）：建窗前**尽早**读取应用级语言偏好（`<userData>/ans/preferences.json`）。
   // 缺失 ⇒ zh-CN 且**不写文件**；损坏/不可读/非法 locale/未知 version ⇒ zh-CN + 稳定诊断，不阻塞启动。
   const preferencesPath = preferencesFilePath(userDataPath);
   const preferencesRead = await readPreferences(preferencesPath);
   mainI18n.setLocale(preferencesRead.locale);
-  if (supportsLaunchAccess) try {
-    const profile = fs.realpathSync(userDataPath);
-    const installation = launchInstallation(process.execPath, profile);
-    externalAiMode = readExternalAiMode(privateLaunchDirectory(profile), installation);
-    externalAiTray = createExternalAiTray({
-      icon: APP_ICON_PATH,
-      modeFile: () => externalAiModePath(privateLaunchDirectory(profile), installation),
-      locale: mainI18n.getLocale,
-      mode: () => externalAiMode,
-      setMode: mode => {
-        externalAiMode = mode;
-        if (mode === "paused") {
-          activeProjectApproval?.abort();
-          externalAiEpoch++;
-          for (const disconnect of disconnectExternalAiConnections) disconnect();
-        }
-      },
-      projects: () => externalAiLaunchAccess?.projects() ?? [],
-      openProject: openTrayProject,
-      openWorkbench,
-      copyConfiguration: externalAiLaunchAccess ? () => externalAiLaunchAccess?.copyClientConfiguration(mcpIsOnline) ?? Promise.resolve(false) : undefined,
-      quit: () => app.quit(),
-      onSaveError: () => mainDiagnostic.record("external-ai.tray.save.failed"),
-    });
-  } catch { mainDiagnostic.record("external-ai.tray.unavailable"); }
+  startupSettings = await startupPreferences(userDataPath);
   // 2026-10-29 客户缺陷修复：判断开关按持久值初始化（新启动恢复；缺失/非法回退关闭，不阻塞启动）。
   appShellJudge.set({ enabled: preferencesRead.judgeSwitches.approval });
   appDecisionJudge.set({ enabled: preferencesRead.judgeSwitches.decision });
@@ -1689,8 +1767,25 @@ const desktopReady = app.whenReady().then(async () => {
   }
   if (initialLaunchNonce) {
     // macOS also emits activate during native launch. The menu bar restores a cold-start workbench explicitly.
-    if (!await handleLaunch(initialLaunchNonce) && !closingApplication && pendingSecondInstances === 0) app.quit();
+    if (!await handleLaunch(initialLaunchNonce, true) && !closingApplication && pendingSecondInstances === 0) app.quit();
     return;
+  }
+  if (supportsLaunchAccess) {
+    let mode = startupSettings.get();
+    const asking = mode === "ask";
+    if (asking) {
+      const chooser = chooseStartupMode(mainI18n.getLocale());
+      startupWindow = chooser.win;
+      const choice = await chooser.result;
+      startupWindow = undefined;
+      if (!choice || closingApplication) { app.quit(); return; }
+      mode = choice.mode;
+      if (choice.remember && !await startupSettings.set(mode))
+        dialog.showErrorBox("ANS Studio", startupLabels[mainI18n.getLocale()].saveFailed);
+    }
+    await startTray(mode === "standalone" ? "standalone" : asking ? "chosen" : "remembered");
+    if (closingApplication || keepWindowsInTray()) return;
+    if (mode === "background") dialog.showErrorBox("ANS Studio", startupLabels[mainI18n.getLocale()].unavailable);
   }
   const firstWindow = workbenchWindow = createWindow();
   // 冒烟证据：在首屏加载前挂监听，记录 error 级控制台与主帧加载失败（只读，不改变窗口行为）。
@@ -1732,7 +1827,7 @@ const desktopReady = app.whenReady().then(async () => {
   }
 
   app.on("activate", (_event, hasVisibleWindows) => {
-    if (!hasVisibleWindows && !activeProjectApproval) openWorkbench();
+    if (!hasVisibleWindows && !activeProjectApproval && !keepWindowsInTray()) openWorkbench();
   });
 }).catch((error) => {
   if (initialLaunchNonce !== undefined) {
@@ -1744,19 +1839,23 @@ const desktopReady = app.whenReady().then(async () => {
   // 启动早期错误框：使用已读取的持久化 locale；读不到/尚未读取时 mainI18n 保持 zh-CN。
   const startupText = desktopTexts(mainI18n);
   dialog.showErrorBox(startupText.startupErrorTitle, startupText.startupErrorDetail);
-});
+  app.quit();
+}).finally(() => { startupReady = true; });
 
 if (primaryInstance && supportsLaunchAccess) {
   app.on("second-instance", (_event, argv, _workingDirectory, data: unknown) => {
     const forwarded = data && typeof data === "object" && "ansMcpLaunchNonce" in data ? data.ansMcpLaunchNonce : undefined;
     const nonce = forwarded === undefined ? launchArgument(argv) : typeof forwarded === "string" && launchCredential.test(forwarded) ? forwarded : null;
     if (nonce === null) return;
+    if (!nonce && startupWindow) { focusProjectWindow(startupWindow, true); return; }
+    const epoch = externalAiEpoch;
+    const alreadyStarting = !startupReady && initialLaunchNonce === undefined;
     pendingSecondInstances++;
     processLaunch = processLaunch.then(async () => {
       await desktopReady;
       if (closingApplication) return;
-      if (nonce) await handleLaunch(nonce);
-      else openWorkbench();
+      if (nonce) await handleLaunch(nonce, false, epoch);
+      else if (!alreadyStarting) openWorkbench();
     }).catch(() => mainDiagnostic.record("external-ai.launch.failed")).finally(() => {
       pendingSecondInstances--;
       if (pendingSecondInstances === 0 && !activeProjectApproval && !closingApplication && !keepWindowsInTray() && BrowserWindow.getAllWindows().length === 0) app.quit();
@@ -1779,7 +1878,8 @@ app.on("before-quit", (event) => {
   externalAiTray?.destroy();
   for (const close of closeExternalAiConnections) close();
   mainDiagnostic.record("app.quit");
-  void Promise.resolve(directDelivery?.close()).catch(error => mainDiagnostic.error("delivery.shutdown.failed", error))
+  void Promise.all([directDelivery?.close().catch(error => mainDiagnostic.error("delivery.shutdown.failed", error)),
+    changingService?.catch(() => mainDiagnostic.record("external-ai.tray.save.failed")), startupSettings?.settled()])
     .then(() => flushDiagnostics()).then(() => disposeDiagnostics()).finally(() => {
     diagnosticsFlushed = true;
     app.quit();
@@ -1787,5 +1887,5 @@ app.on("before-quit", (event) => {
 });
 
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin" && pendingSecondInstances === 0 && !activeProjectApproval && !closingApplication && !keepWindowsInTray()) app.quit();
+  if (startupReady && pendingSecondInstances === 0 && !activeProjectApproval && !closingApplication && !keepWindowsInTray()) app.quit();
 });

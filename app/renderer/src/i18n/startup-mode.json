@@ -1,0 +1,22 @@
+{
+  "zh-CN": {
+    "title": "启动方式",
+    "ask": "每次询问",
+    "standalone": "单体",
+    "background": "MCP 后台",
+    "hint": "下次手动打开 ANS 时生效，不影响当前运行方式。",
+    "saved": "已保存，下次手动打开 ANS 时生效。",
+    "saveFailed": "未能保存启动方式，请重新选择。",
+    "readFailed": "未能读取启动方式，暂时显示“每次询问”。"
+  },
+  "en-US": {
+    "title": "Startup mode",
+    "ask": "Ask every time",
+    "standalone": "Standalone",
+    "background": "MCP background",
+    "hint": "Applies the next time you open ANS manually. Your current session stays as it is.",
+    "saved": "Saved for the next time you open ANS manually.",
+    "saveFailed": "Could not save the startup mode. Please select it again.",
+    "readFailed": "Could not read the startup mode. Showing “Ask every time” for now."
+  }
+}

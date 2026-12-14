@@ -13,7 +13,17 @@ const { contextBridge, ipcRenderer } = require("electron");
 // recovery-ready）。preload 加载即缓存**最后一条**，`onDirectiveState` 注册时同步回放——渲染侧首帧即可拿到
 // `directivesEnabled` 能力位，不在未知能力位下抑制气泡。不暴露任何 Node 能力。
 let lastDirectiveState = null;
+const trayActions = [];
+let trayListener;
+function deliverTrayActions() {
+  while (trayListener && trayActions.length) trayListener(trayActions.shift());
+}
 if (typeof ipcRenderer.on === "function") {
+  ipcRenderer.on("tray:action", (_event, action) => {
+    if (action !== "settings" && action !== "import") return;
+    trayActions.push(action);
+    deliverTrayActions();
+  });
   ipcRenderer.on("directive:state", (_event, payload) => {
     lastDirectiveState = payload;
   });
@@ -35,6 +45,15 @@ contextBridge.exposeInMainWorld("desktop", {
    * 偏好文件缺失/损坏/非法 ⇒ 主进程回退 `zh-CN` + 启动诊断，不阻塞界面。
    */
   getPreferences: () => ipcRenderer.invoke("preferences:get"),
+  getStartupMode: () => ipcRenderer.invoke("preferences:get-startup-mode"),
+  setStartupMode: (mode, ...extra) => !extra.length && ["ask", "standalone", "background"].includes(mode)
+    ? ipcRenderer.invoke("preferences:set-startup-mode", mode) : Promise.resolve(false),
+  onTrayAction: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    trayListener = callback;
+    deliverTrayActions();
+    return () => { if (trayListener === callback) trayListener = undefined; };
+  },
   /**
    * 切换界面语言：只接受 `"zh-CN"`/`"en-US"`；成功持久化到 userData 后返回 `{ok:true, locale}`，
    * 非法值/写失败返回 `{ok:false, locale:当前, error}`（不改内存/文件、不广播）。

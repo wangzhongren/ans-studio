@@ -9,6 +9,7 @@ import {
   same, scanFiles, stable, writeJson, writePrivate, type FileEntry,
 } from "./direct-delivery-file-store.ts";
 import { publishDirectFiles } from "./direct-delivery-file-publish.ts";
+import type { revisionSource } from "./direct-delivery-change.ts";
 import { prepareWorkerWorkspace, readWorkerWorkspace, verifyWorkerWorkspace } from "./direct-delivery-worker-workspace.ts";
 import { createDirectCommandArtifactOutput, preflightDirectCommandArtifacts, publishDirectCommandArtifacts, readDirectCommandArtifacts,
   type ArtifactEvidence } from "./direct-delivery-artifacts.ts";
@@ -19,7 +20,9 @@ type Current = () => boolean;
 type Context = Project & { profileRoot: string; blobs: string; snapshots: string; workers: string; publications: string };
 type WorkerSettlement = { receipt: DirectFileWorkerReceipt; files: readonly FileEntry[] };
 type ReplayItem = { id: string; dependsOn: readonly string[]; paths: readonly string[]; receipts: readonly DirectFileWorkerReceipt[] };
-type RebasedCandidate = { snapshot: DirectFileSnapshot; itemIds: readonly string[]; taskIds: readonly string[] };
+type Revision = ReturnType<typeof revisionSource>;
+type RebasedCandidate = { snapshot: DirectFileSnapshot; completedSnapshot?: DirectFileSnapshot;
+  excludedPaths?: readonly string[]; itemIds: readonly string[]; taskIds: readonly string[] };
 type ExpectedWrite = { path: string; digest: string };
 type Preview = Project & { baseline: DirectFileSnapshot; candidate: DirectFileSnapshot; writePaths: readonly string[] };
 type Publication = Preview & { snapshot: DirectFileDeliverySnapshot; contractSha256: string; reportSha256: string; approval: { id: string; digest: string } };
@@ -153,14 +156,15 @@ function inventory(files: ReadonlyMap<string, FileEntry>): FileEntry[] {
 
 /** Each item is admitted in full, with its actual changed files still at the recorded before hash. */
 async function replayItem(ctx: Context, item: ReplayItem, files: ReadonlyMap<string, FileEntry>,
-  previousTasks: ReadonlySet<string>, current: Current): Promise<{ files: Map<string, FileEntry>; taskIds: string[] }> {
+  previousTasks: ReadonlySet<string>, current: Current, frozen?: ReadonlySet<string>): Promise<{ files: Map<string, FileEntry>; taskIds: string[] }> {
   const candidate = new Map(files);
   const taskIds = new Set<string>();
   for (const receipt of item.receipts) {
     active(current);
     const { binding } = receipt;
+    const integrated = frozen?.has(receipt.id);
     requireFileCondition(same(binding.projectRoot, ctx.projectRoot) && binding.deliveryId === ctx.deliveryId
-      && !previousTasks.has(binding.taskId) && !taskIds.has(binding.taskId) && receipt.changes.length > 0,
+      && !previousTasks.has(binding.taskId) && !taskIds.has(binding.taskId) && (integrated || receipt.changes.length > 0),
     "delivery-rebase-address-drift", mainT("main.directDelivery.archivedHandbackMismatch"));
     taskIds.add(binding.taskId);
     const dir = await workerDir(ctx, binding.operationId);
@@ -170,8 +174,10 @@ async function replayItem(ctx: Context, item: ReplayItem, files: ReadonlyMap<str
     for (const change of receipt.changes) {
       const entry = after.get(change.path);
       requireFileCondition(coversFile(change.path, binding.paths) && coversFile(change.path, item.paths)
-        && (candidate.get(change.path)?.sha256 ?? null) === change.before && (entry?.sha256 ?? null) === change.after,
+        && (integrated || (candidate.get(change.path)?.sha256 ?? null) === change.before) && (entry?.sha256 ?? null) === change.after,
       "delivery-rebase-scope-drift", mainT("main.directDelivery.archivedHandbackDrift", { path: change.path }));
+      // Its final state, including any subsequent deletion, was checked against the frozen inventory.
+      if (integrated) continue;
       if (entry) {
         await readBlob(ctx, entry);
         candidate.set(change.path, entry);
@@ -184,11 +190,54 @@ async function replayItem(ctx: Context, item: ReplayItem, files: ReadonlyMap<str
 
 async function makePreview(ctx: Context, input: Preview): Promise<DirectFileDeliverySnapshot> {
   const [baseline, candidate] = await Promise.all([loadSnapshot(ctx, input.baseline), loadSnapshot(ctx, input.candidate)]);
+  for (const file of candidate.files) await readBlob(ctx, file);
   const changes = fileChanges(baseline.files, candidate.files);
   requireFileCondition(changes.length > 0 && changes.every(change => coversFile(change.path, input.writePaths)),
     "delivery-snapshot-out-of-scope", mainT("main.directDelivery.candidateOutsideScope"));
   const view = { baselineId: baseline.id, candidateId: candidate.id, changes };
   return { ...view, digest: fileDigest(stable(view)) };
+}
+
+/** Restore only the approved delta. A frozen deletion has no payload and must stay a deletion. */
+async function revisionFiles(ctx: Context, base: DirectFileSnapshot, revision: Revision, current: Current) {
+  const files = new Map(base.files.map(file => [file.path, file]));
+  const excludedPaths: string[] = [];
+  const frozen = revision.snapshot ? await loadSnapshot(ctx, revision.snapshot) : base;
+  const tip = new Map(frozen.files.map(file => [file.path, file]));
+  const authors = new Map<string, typeof revision.sources[number]>();
+  for (const source of revision.sources) for (const change of source.receipt.changes) authors.set(change.path, source);
+  const checked = new Set<string>();
+  const owners = (contract: Revision["previous"], file: string) => contract.workItems.filter(item =>
+    coversFile(file, item.paths) && contract.roles.some(role => role.id === item.roleId && coversFile(file, role.writePaths)));
+  for (const delta of fileChanges(base.files, frozen.files)) {
+    active(current);
+    const file = delta.path;
+    const previous = owners(revision.previous, file);
+    const next = owners(revision.next, file);
+    const author = authors.get(file);
+    const changed = author?.receipt.changes.find(row => row.path === file);
+    requireFileCondition(previous.length === 1 && author && previous[0]!.roleId === author.role && changed?.after === delta.after
+      && next.length <= 1 && (!next.length || next[0]!.roleId === author.role),
+    "delivery-rebase-owner-conflict", mainT("main.directDelivery.workerIntegrationConflict", { path: file }));
+    const { binding } = author.receipt;
+    if (!checked.has(binding.taskId)) {
+      const dir = await workerDir(ctx, binding.operationId);
+      await readRecordedBinding(dir, binding);
+      await readSettlement(dir, author.receipt);
+      checked.add(binding.taskId);
+    }
+    const entry = tip.get(file);
+    if (!next.length) {
+      requireFileCondition(entry, "delivery-rebase-revoked-deletion", mainT("main.directDelivery.archivedHandbackDrift", { path: file }));
+      excludedPaths.push(file);
+    } else if (entry) files.set(file, entry);
+    else files.delete(file);
+  }
+  for (const entry of files.values()) {
+    active(current);
+    await readBlob(ctx, entry);
+  }
+  return { files, excludedPaths };
 }
 
 export function directContractPathAllowed(projectRoot: string, file: string, use: ExecutionContractPathUse): boolean {
@@ -345,31 +394,56 @@ export function createDirectFilePort(workRoot: string, options: { windowsLocalAp
       });
     }),
 
-    rebase: (input: Operation & { base: DirectFileSnapshot; items: readonly ReplayItem[] },
+    rebase: (input: Operation & { base: DirectFileSnapshot; items: readonly ReplayItem[]; revision?: Revision },
       current: Current): Promise<DurableResult<RebasedCandidate>> => attempt(async () => {
       active(current);
       const ctx = await context(input);
       const base = await loadSnapshot(ctx, input.base);
       return exclusive(operationFile(ctx.snapshots, input.operationId), async () => {
         let files = new Map(base.files.map(file => [file.path, file]));
+        const revision = input.revision;
+        const inherited = revision && await revisionFiles(ctx, base, revision, current);
+        const integrated = new Set(revision?.sources.map(source => source.receipt.id));
         const itemIds = new Set<string>();
         const taskIds = new Set<string>();
         for (const item of input.items) {
           if (!item.receipts.length || itemIds.has(item.id) || item.dependsOn.some(id => !itemIds.has(id))) continue;
           active(current);
           try {
-            const carried = await replayItem(ctx, item, files, taskIds, current);
+            if (inherited && item.receipts.some(receipt => integrated.has(receipt.id))) {
+              for (const name of files.keys()) if (coversFile(name, item.paths)) files.delete(name);
+              for (const [name, entry] of inherited.files) if (coversFile(name, item.paths)) files.set(name, entry);
+            }
+            const carried = await replayItem(ctx, item, files, taskIds, current, integrated);
             files = carried.files;
             itemIds.add(item.id);
             for (const id of carried.taskIds) taskIds.add(id);
-          } catch {
+          } catch (error) {
+            if (revision) throw error;
             // A changed, absent or inconsistent archived receipt leaves the item and its dependants to rerun.
             active(current);
           }
         }
         active(current);
-        const snapshot = itemIds.size ? await persistSnapshot(ctx, input.operationId, inventory(files)) : base;
-        return { snapshot, itemIds: [...itemIds], taskIds: [...taskIds] };
+        const completed = itemIds.size ? await persistSnapshot(ctx, input.operationId, inventory(files)) : base;
+        const retained = { itemIds: [...itemIds], taskIds: [...taskIds] };
+        if (!inherited) return { snapshot: completed, ...retained };
+        for (const item of input.items.filter(item => itemIds.has(item.id))) {
+          for (const receipt of item.receipts.filter(receipt => !integrated.has(receipt.id))) {
+            for (const change of receipt.changes) {
+              const entry = files.get(change.path);
+              requireFileCondition((inherited.files.get(change.path)?.sha256 ?? null) === change.before,
+                "delivery-rebase-conflict", mainT("main.directDelivery.workerIntegrationConflict", { path: change.path }));
+              if (entry) inherited.files.set(change.path, entry);
+              else inherited.files.delete(change.path);
+            }
+          }
+        }
+        active(current);
+        const working = inventory(inherited.files);
+        const snapshot = stable(working) === stable(completed.files) ? completed
+          : await persistSnapshot(ctx, input.operationId + "-working", working);
+        return { snapshot, completedSnapshot: completed, excludedPaths: inherited.excludedPaths, ...retained };
       });
     }),
 

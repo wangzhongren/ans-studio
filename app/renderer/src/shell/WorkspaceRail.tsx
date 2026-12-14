@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useLocaleState, useT } from "@/i18n";
 import { OpenProjectButton } from "@/shell/OpenProjectButton";
+import { hasStartupPreferences } from "@/lib/platform";
 import { openSettingsDrawer } from "@/stores/drawer-store";
 import { useUiStore } from "@/stores/ui-store";
 
@@ -30,6 +31,7 @@ export function WorkspaceRail({ navigation }: {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const workspace = t("ui.sidebar.workspace");
   const settingsLabel = t("ui.sidebar.settings");
+  const settingsAvailable = !!projectRoot || hasStartupPreferences();
   const projectName = projectRoot?.split(/[\\/]/).filter(Boolean).at(-1) || projectRoot || t("ui.sidebar.noProject");
   const restoreMenuFocus = () => {
     const trigger = triggerRef.current;
@@ -82,7 +84,7 @@ export function WorkspaceRail({ navigation }: {
       </DropdownMenu>
       <OpenProjectButton compact />
       <button id="tab-pi" className="workspace-rail-button workspace-rail-settings" type="button" aria-label={settingsLabel}
-        title={projectRoot ? settingsLabel : t("ui.sidebar.settingsDisabled")} disabled={!projectRoot}
+        title={settingsAvailable ? settingsLabel : t("ui.sidebar.settingsDisabled")} disabled={!settingsAvailable}
         onClick={(event) => openSettingsDrawer(undefined, event.currentTarget)}>
         <Settings size={21} strokeWidth={1.65} aria-hidden="true" />
       </button>

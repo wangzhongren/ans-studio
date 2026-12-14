@@ -1,7 +1,9 @@
 import { mainT } from "./i18n.ts";
+import decisionText from "./direct-delivery-decision-text.json" with { type: "json" };
 import type { DirectApproval, DirectDelivery, DirectJob } from '../../src/model/direct-delivery.ts';
-import { displayContract } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { deriveExecutionContract, displayContract } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { availableDirectDependencyManagers } from './direct-delivery-dependency-managers.ts';
+import { coversFile } from './direct-delivery-file-store.ts';
 
 export function isChangeReview(job: DirectJob): boolean {
   return job.kind === 'planning' && job.changeId !== undefined;
@@ -46,21 +48,92 @@ export function directDecisionScope(value: DirectDelivery) {
   };
 }
 
-export function parseDelegatedDecision(text: string, allowed: DirectApproval['options']):
-  { kind: 'choice'; id: string; detail: string } | { kind: 'manual' } | { kind: 'invalid-envelope' } {
+export const decisionFields = ['json', 'shape', 'id', 'detail', 'handoff', 'handoff.reason', 'handoff.evidence', 'handoff.authority'] as const;
+export type DecisionField = typeof decisionFields[number];
+type Handoff = { reason: string; evidence: string; authority: string };
+export type DelegationNotice =
+  | { reason: 'manual'; handoff?: Handoff }
+  | { reason: 'not-allowed' | 'model-error' | 'write-failed' }
+  | { reason: 'invalid-format'; field: DecisionField };
+
+export function decisionCorrection(field: DecisionField): string {
+  const expected = {
+    json: 'JSON.parse(reply)',
+    shape: '{id, detail} | {handoff:{reason, evidence, authority}}',
+    id: 'string, id in options[].id',
+    detail: 'string, 1 <= detail.trim().length <= 6000',
+    ...decisionText.corrections,
+  }[field];
+  return mainT('main.directDelivery.assignmentRetryProblem', { detail: JSON.stringify({ field, expected }) });
+}
+
+const invalid = (field: DecisionField) => ({ kind: 'invalid-envelope' as const, field });
+const genericWords = [...decisionText.genericWords, ...decisionText.placeholders].sort((a, b) => b.length - a.length);
+const genericEvidence = [...genericWords, ...decisionText.missingWords].sort((a, b) => b.length - a.length);
+
+// A template made only of field names, fillers and generic requests supplies no subject.
+function lacksSubject(key: string, field: keyof Handoff) {
+  const words = field === 'evidence' ? genericEvidence : genericWords;
+  let offset = 0;
+  while (offset < key.length) {
+    const word = words.find(part => key.startsWith(part, offset));
+    if (!word) return false;
+    offset += word.length;
+  }
+  return true;
+}
+const privateData = /[\p{Cc}\p{Cf}{}<>\\]|(?:https?|file):\/\/|[a-z]:\/|\/(?:[^\s/]+\/)+|\S+@\S+\.\S+|\d{11,}|\b(?:bearer\s+|sk-[\w-]{8}|(?:api[_-]?key|password|authorization|secret|token)\s*[:=])|[a-z\d_+/=-]{40,}/iu;
+
+function repeatsContract(text: string, contract: string) {
+  if (!contract) return false;
+  if (contract.trim() && text.includes(contract.trim())) return true;
+  // Catch copied prose as well as references containing opaque contract values.
+  for (let start = 0; start + 16 <= text.length; start += 8)
+    if (contract.includes(text.slice(start, start + 16))) return true;
+  return text.match(/[a-z\d_.-]{10,}/giu)?.some(token => contract.includes(token)) === true;
+}
+
+export function parseDecisionHandoff(value: unknown, contract = ''):
+  { kind: 'manual'; handoff: Handoff } | ReturnType<typeof invalid> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid('handoff');
+  const fields = ['reason', 'evidence', 'authority'] as const;
+  if (Object.keys(value).some(key => !fields.some(field => key === field))) return invalid('handoff');
+  const handoff: Handoff = { reason: '', evidence: '', authority: '' };
+  const seen = new Set<string>();
+  for (const field of fields) {
+    const raw = (value as Partial<Handoff>)[field];
+    const text = typeof raw === 'string' ? raw.trim() : '';
+    if (!text || text.length > 200) return invalid(`handoff.${field}`);
+    const normalized = text.normalize('NFKC').toLowerCase();
+    const key = normalized.replace(/[^\p{L}\p{N}]/gu, '');
+    if (!/\p{L}/u.test(key) || /^(.)\1*$/u.test(key) || lacksSubject(key, field)
+      || seen.has(key) || privateData.test(normalized) || decisionText.privateLabels.some(label => normalized.includes(label))
+      || repeatsContract(text, contract))
+      return invalid(`handoff.${field}`);
+    handoff[field] = text;
+    seen.add(key);
+  }
+  return { kind: 'manual', handoff };
+}
+
+export function parseDelegatedDecision(text: string, allowed: DirectApproval['options'], contract = ''):
+  { kind: 'choice'; id: string; detail: string } | { kind: 'not-allowed' } | ReturnType<typeof parseDecisionHandoff> {
   const trimmed = text.trim();
   const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
   let parsed: unknown;
   try { parsed = JSON.parse(fenced?.[1] ?? trimmed); }
-  catch { return { kind: 'invalid-envelope' }; }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { kind: 'invalid-envelope' };
+  catch { return { kind: 'invalid-envelope', field: 'json' }; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { kind: 'invalid-envelope', field: 'shape' };
   const keys = Object.keys(parsed);
-  if (!keys.length) return { kind: 'manual' };
-  const { id, detail } = parsed as { id?: unknown; detail?: unknown };
-  if (typeof id !== 'string') return { kind: 'invalid-envelope' };
-  if (!allowed.some(option => option.id === id)) return { kind: 'manual' };
-  if (keys.some(key => key !== 'id' && key !== 'detail') || typeof detail !== 'string' || !detail.trim() || detail.trim().length > 6000)
-    return { kind: 'invalid-envelope' };
+  if (!keys.length) return invalid('handoff');
+  const { id, detail, handoff } = parsed as { id?: unknown; detail?: unknown; handoff?: unknown };
+  if (typeof id === 'string' && id.trim() && !allowed.some(option => option.id === id)) return { kind: 'not-allowed' };
+  if ('id' in parsed && (typeof id !== 'string' || !id.trim())) return invalid('id');
+  if ('handoff' in parsed) return keys.length === 1 ? parseDecisionHandoff(handoff, contract) : invalid('shape');
+  if (keys.some(key => key !== 'id' && key !== 'detail')) return { kind: 'invalid-envelope', field: 'shape' };
+  if (typeof id !== 'string' || !id.trim()) return { kind: 'invalid-envelope', field: 'id' };
+  if (typeof detail !== 'string' || !detail.trim() || detail.trim().length > 6000)
+    return { kind: 'invalid-envelope', field: 'detail' };
   return { kind: 'choice', id, detail: detail.trim() };
 }
 
@@ -122,4 +195,43 @@ export function replayCandidates(value: DirectDelivery, sourceIds: readonly stri
     id: item.id, dependsOn: item.dependsOn, paths: item.paths,
     receipts: value.jobs.flatMap(job => job.itemId === item.id && eligible.has(job.id) && job.workerReceipt ? [job.workerReceipt] : []),
   }));
+}
+
+/** Historical jobs supply provenance, never a new decision or command result. */
+export function frozenAuthors(value: DirectDelivery) {
+  const integrated = new Set(value.jobs.flatMap(job => job.kind === 'integration' && job.status === 'done' ? job.workerIds ?? [] : []));
+  const contracts = [value.contract, ...(value.superseded ?? []).map(row => row.contract)];
+  return value.jobs.filter(job => {
+    const binding = job.workerReceipt?.binding;
+    if (!binding || job.kind !== 'worker' || job.status !== 'done' || job.evidenceOnly || !job.itemId
+      || !integrated.has(job.id) && !value.retainedWorkerJobIds?.includes(job.id)
+      || binding.projectRoot !== value.projectRoot || binding.deliveryId !== value.id
+      || binding.baseId !== job.baseId || binding.taskId !== job.id || binding.operationId !== job.id) return false;
+    const contract = contracts.find(contract => contract?.digest === job.contractDigest)?.value;
+    const item = contract?.workItems.find(item => item.id === job.itemId && item.roleId === job.role);
+    const role = contract?.roles.find(role => role.id === job.role);
+    return item && role && job.workerReceipt!.changes.every(({ path }) =>
+      [binding.paths, item.paths, role.writePaths].every(paths => coversFile(path, paths)));
+  });
+}
+
+export function revisionSource(value: DirectDelivery) {
+  const previous = value.contract?.value;
+  const next = value.change?.proposal?.contract;
+  if (!previous || !next) throw new Error(mainT('main.directDelivery.changeContractMissing'));
+  if (deriveExecutionContract(previous).contractSha256 !== value.contract?.digest
+    || deriveExecutionContract(next).contractSha256 !== value.change?.proposal?.digest)
+    throw new Error(mainT('main.directDelivery.contractDigestChanged'));
+  return { previous, next, snapshot: value.integrated?.snapshot, sources: frozenAuthors(value).map(job => ({
+    itemId: job.itemId!, role: job.role, receipt: job.workerReceipt!,
+  })) };
+}
+
+export function canRetestInherited(value: DirectDelivery, job: DirectJob, base: NonNullable<DirectDelivery['base']>): boolean {
+  if (!value.revisionId || job.revisionId !== value.revisionId || job.baseId !== base.id
+    || !value.contract?.value.acceptance.some(row => row.workItemId === job.itemId && row.capability === 'module-shell')) return false;
+  const files = new Map(base.files.map(file => [file.path, file.sha256]));
+  const item = value.contract.value.workItems.find(item => item.id === job.itemId && item.roleId === job.role);
+  return !!item && frozenAuthors(value).some(author => author.role === job.role && author.revisionId !== value.revisionId
+    && author.workerReceipt!.changes.some(change => coversFile(change.path, item.paths) && files.get(change.path) === change.after));
 }

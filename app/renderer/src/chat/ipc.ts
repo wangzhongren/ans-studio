@@ -19,6 +19,8 @@ import { reportRendererDiagnostic } from "@/chat/diagnostics";
 import type { DesktopBridge } from "@/lib/platform";
 import { useChatStore } from "@/chat/chat-store";
 import { sameMcpWorkbenchToken } from "@/chat/mcp-workbench-view";
+import { initialWorkbenchReady } from "@/chat/use-mcp-workbench";
+import { openProject } from "@/chat/open-project";
 import { setJudgeResultSink, noteShellId, useConfirmStore, installGovernanceModelWatch } from "@/stores/confirm-store";
 import { installJudgePauseBridge } from "@/chat/judge-row-view";
 import { shellConfirmKind } from "@/chat/judge";
@@ -26,6 +28,7 @@ import { useUiStore, type RuntimeId } from "@/stores/ui-store";
 import { useSettingsStore, invalidatePendingSaves } from "@/stores/settings-store";
 import { useReportStore } from "@/stores/report-store";
 import {
+  openSettingsDrawer,
   useDrawerStore,
 } from "@/stores/drawer-store";
 import {
@@ -781,8 +784,9 @@ export function installChatRuntime(): void {
   installExtensions(bridge);
 
   const { projectRoot: initialRoot, projectViewRevision: initialRevision } = useChatStore.getState();
+  let recoveryComplete = Promise.resolve();
   if (bridge.getRecoveryState && !initialRoot) {
-    void bridge
+    recoveryComplete = bridge
       .getRecoveryState()
       .then(async (raw) => {
         const recovery = asRecord(raw);
@@ -810,6 +814,23 @@ export function installChatRuntime(): void {
       .catch(() => {
         /* 恢复失败不阻塞界面；角色/项目仍可手动选择。 */
       });
+  }
+
+  // Preload queues cold-start actions. Install once after the initial project
+  // restoration, which otherwise closes drawers and invalidates pending picks.
+  if (bridge.onTrayAction) {
+    void recoveryComplete.then(initialWorkbenchReady).then(() => {
+      bridge.onTrayAction?.((action) => {
+        if (action === "settings") {
+          if (!useUiStore.getState().drawerOpen || useDrawerStore.getState().tab !== "pi") {
+            openSettingsDrawer(undefined, document.getElementById("tab-pi"));
+          }
+          document.getElementById("pi-panel")?.scrollTo(0, 0);
+        } else if (action === "import") {
+          void openProject(false);
+        }
+      });
+    });
   }
 }
 

@@ -1,0 +1,56 @@
+{
+  "zh-CN": {
+    "reasons": {
+      "manual": "规划已将这项决定交给你。",
+      "not-allowed": "规划选择的操作超出了代决策权限，请你决定。",
+      "invalid-format": "代决策回复格式有误，未记录决定。",
+      "model-error": "调用模型失败，未能完成代决策。",
+      "write-failed": "代决策结果未能保存，任务仍待处理。"
+    },
+    "fields": {
+      "json": "回复不是有效的 JSON。",
+      "shape": "回复须为单个对象，包含选项编号和理由，或仅包含转交说明。",
+      "id": "选项编号（id）须为非空文本。",
+      "detail": "理由（detail）须为文本，去除首尾空白后应有 1 到 6000 个字符。",
+      "handoff": "转交说明不完整，须写明具体原因、证据情况和无法自行决定的理由。",
+      "handoff.reason": "转交说明未写清具体原因。",
+      "handoff.evidence": "转交说明未写清缺少哪项证据，或证据是否已齐。",
+      "handoff.authority": "转交说明未写清规划为何不能自行决定。"
+    },
+    "handoff": { "reason": "转交原因", "evidence": "证据情况", "authority": "为何需要你决定" },
+    "legacy": "这张旧任务卡没有记录转交说明，仍待你决定。",
+    "reconsider": "请规划重新判断",
+    "reconsiderHint": "也可以在任务卡中选择「请规划重新判断」，仅处理这张卡。",
+    "options": "可在任务卡中选择",
+    "required": "（需填写说明）",
+    "retry": "让规划重试",
+    "retryHint": "也可以在任务卡中选择「让规划重试」，仅重试这张卡。"
+  },
+  "en-US": {
+    "reasons": {
+      "manual": "Planning has left this decision to you.",
+      "not-allowed": "Planning chose an action outside its delegated permissions. Please decide.",
+      "invalid-format": "The decision response was malformed. No decision was recorded.",
+      "model-error": "The model call failed before Planning could decide.",
+      "write-failed": "The decision could not be saved. This task is still pending."
+    },
+    "fields": {
+      "json": "The response was not valid JSON.",
+      "shape": "The response must be a single object containing either the option ID and explanation or a handoff.",
+      "id": "The option ID (id) must be a nonempty string.",
+      "detail": "The explanation (detail) must contain 1 to 6,000 characters after trimming.",
+      "handoff": "The handoff must explain the reason, the status of the evidence and why you need to decide.",
+      "handoff.reason": "The handoff did not explain the specific reason.",
+      "handoff.evidence": "The handoff did not specify what evidence is missing or whether it is complete.",
+      "handoff.authority": "The handoff did not explain why Planning could not decide."
+    },
+    "handoff": { "reason": "Reason", "evidence": "Evidence", "authority": "Why you need to decide" },
+    "legacy": "This older task has no recorded handoff explanation. Your decision is still pending.",
+    "reconsider": "Ask Planning to reconsider",
+    "reconsiderHint": "Select “Ask Planning to reconsider” on the task card to revisit only this decision.",
+    "options": "Available on the task card",
+    "required": " (explanation required)",
+    "retry": "Ask Planning to retry",
+    "retryHint": "Select “Ask Planning to retry” on the task card to retry only this decision."
+  }
+}

@@ -1,6 +1,6 @@
 import { FolderOpen } from "lucide-react";
 import { useChatStore } from "@/chat/chat-store";
-import { returnToLocalWorkbench } from "@/chat/use-mcp-workbench";
+import { openProject } from "@/chat/open-project";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -10,7 +10,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useT } from "@/i18n";
 import { getDesktopBridge } from "@/lib/platform";
-import { useUiStore } from "@/stores/ui-store";
 
 export function OpenProjectButton({ compact = false }: { compact?: boolean }) {
   const t = useT();
@@ -20,23 +19,6 @@ export function OpenProjectButton({ compact = false }: { compact?: boolean }) {
   const canOpenNew = typeof bridge?.pickProjectInNewWindow === "function";
   const available = canOpenCurrent || canOpenNew;
   const label = t(projectRoot ? "ui.sidebar.switchProject" : "ui.sidebar.importProject");
-
-  const openProject = async (inNewWindow: boolean) => {
-    try {
-      const desktop = getDesktopBridge();
-      if (inNewWindow) {
-        await desktop?.pickProjectInNewWindow?.(useUiStore.getState().runtime);
-        return;
-      }
-      const root = await desktop?.pickProject?.();
-      if (typeof root === "string" && root !== "") {
-        if (!await returnToLocalWorkbench()) throw new Error("Could not restore the local project view");
-        await useChatStore.getState().loadProject(root);
-      }
-    } catch {
-      useChatStore.getState().setHint(t("ui.sidebar.selectProjectFailed"));
-    }
-  };
 
   const triggerProps = {
     id: "btn-import",

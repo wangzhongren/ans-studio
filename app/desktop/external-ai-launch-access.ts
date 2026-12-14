@@ -3,6 +3,7 @@ import { request } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { atomicWrite } from '../../src/common/shared/atomic-write.ts';
 import { externalAiFailure, type ExternalAiSelection, type ExternalAiRuntime } from './external-ai-access.ts';
+import type { ContractScope } from './shared-contract.ts';
 import { consumeClientLaunchRequest, consumeLaunchRequest, consumeProjectApprovalRequest, externalAiWorkspaceIdentity, isLaunchRuntime,
   launchCallbackAcknowledgement, launchCredential, launchDigest, launchInstallation, launchLoopback, launchProjectId, launchPublicKey,
   launchRegistryLimit, launchRegistryPath, launchRequestCurrent, privateLaunchDirectory, projectApprovalSignatureMatches, randomLaunchCredential,
@@ -164,6 +165,17 @@ export function createExternalAiLaunchAccess(options: LaunchOptions) {
 
   return {
     authorized,
+    contractScope(identity: string, expected?: LaunchGrant): ContractScope | undefined {
+      try {
+        const stored = registry();
+        const target = stored.grants.find(item => item.identity === identity);
+        if (!target?.clientId || expected && (target.id !== expected.id || target.ownerProof !== expected.ownerProof
+          || digest(target) !== digest(expected)) || !allowedProject(target, stored)) return;
+        const projects = new Map(stored.grants.filter(item => item.clientId === target.clientId && matchesProject(item))
+          .map(item => [item.identity, launchProjectId(item.id)]));
+        if (projects.get(identity) === launchProjectId(target.id)) return { client: target.clientId, target: identity, projects };
+      } catch { /* An unreadable registry cannot authorize sharing. */ }
+    },
     requiresProjectId(grant: LaunchGrant): boolean {
       if (!grant.clientId) return false;
       try { return registry().grants.filter(item => item.clientId === grant.clientId && matchesProject(item)).length > 1; }

@@ -31,6 +31,19 @@ const identifier = { type: 'string', pattern: identifierPattern.source };
 const validIdentifier = value => typeof value === 'string' && identifierPattern.test(value);
 const taskText = { type: 'string', minLength: 1, maxLength: 32_000 };
 const lookup = { id: identifier, idType: { type: 'string', enum: ['taskId', 'requestId'] } };
+const contractKey = { projectId: identifier, contractId: identifier };
+const contractVersion = { ...contractKey, version: identifier };
+const publish = tool('ans_publish_contract', 'Publish immutable read-only business data from its original project. Maximum 64 KiB of canonical JSON.',
+  { ...contractVersion, body: { type: 'string', minLength: 1, maxLength: 65536 } });
+Object.assign(publish.inputSchema.properties, { schema: { type: 'object' }, examples: { type: 'array' }, cases: { type: 'array' } });
+const contractTools = [
+  publish,
+  tool('ans_bind_contract', 'Bind the exact published version and SHA-256 for new tasks only.',
+    { ...contractVersion, digest: { type: 'string', pattern: '^[a-f0-9]{64}$' } }),
+  tool('ans_request_change', 'Request a change to the bound version without changing any binding.',
+    { ...contractVersion, requestId: identifier, reason: taskText }),
+  tool('ans_get_contract_status', 'Check the binding, latest version, requests and task acceptance for this project.', contractKey, true),
+];
 const tools = [
   tool('ans_list_projects', clientMode
     ? 'List projects authorized for this MCP configuration and identify the current project for this connection.'
@@ -45,6 +58,7 @@ const tools = [
   tool('ans_revise_task', 'Submit a requirement revision for an existing task. Reuse the same requestId for retries.',
     { taskId: identifier, requestId: identifier, revision: taskText }),
   tool('ans_get_task_result', 'Get available verification evidence and the formal result after delivery using an exact identifier.', lookup, true),
+  ...clientMode ? contractTools : [],
 ];
 const projectApprovalTool = {
   name: 'ans_request_project_access',
@@ -59,7 +73,7 @@ const projectApprovalTool = {
 };
 
 function tool(name, description, properties, readOnlyHint = false) {
-  const task = name !== 'ans_list_projects' && name !== 'ans_switch_project';
+  const task = name !== 'ans_list_projects' && name !== 'ans_switch_project' && !properties.contractId;
   if (clientMode && task) {
     description += ' Pass its projectId when two or more projects are authorized.';
   } else if (name === 'ans_submit_task' || name === 'ans_revise_task') {
@@ -165,7 +179,7 @@ async function launchDesktop({ approval, projectId, signal } = {}) {
         }
         const sealed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         let opened = open(sealed, launch);
-        if (!opened && !approval && clientMode) {
+        if (!opened && !approval) {
           const rejected = openProjectApprovalDecision(sealed, launch);
           if (rejected?.decision === 'unavailable') opened = rejected;
         }
@@ -278,6 +292,10 @@ async function clientProjectView(name, args, signal) {
 
 async function callDesktop(name, args, signal) {
   if (clientMode && (name === 'ans_list_projects' || name === 'ans_switch_project')) return clientProjectView(name, args, signal);
+  const contract = contractTools.find(tool => tool.name === name);
+  if (contract && (!validIdentifier(args.projectId) || !validIdentifier(args.contractId)
+    || contract.inputSchema.required.some(key => !Object.hasOwn(args, key))
+    || Object.keys(args).some(key => !Object.hasOwn(contract.inputSchema.properties, key)))) return invalidArguments;
   const body = JSON.stringify({ name, arguments: args });
   if (Buffer.byteLength(body) > 256 * 1024) return invalidArguments;
   if (!launchMode) return validConfiguration ? (await callEndpoint({ port, token }, body)).value : unavailable;

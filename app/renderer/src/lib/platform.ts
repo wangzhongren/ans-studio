@@ -109,6 +109,11 @@ export type OperatorDecisionPayload =
 export interface DirectDeliveryApproval {
   id: string;
   kind: "contract" | "delivery" | "issue" | "change";
+  delegation?: {
+    reason: "manual" | "not-allowed" | "invalid-format" | "model-error" | "write-failed";
+    field?: "json" | "shape" | "id" | "detail" | "handoff" | "handoff.reason" | "handoff.evidence" | "handoff.authority";
+    handoff?: { reason: string; evidence: string; authority: string };
+  };
   jobId?: string;
   summary: string;
   details?: string;
@@ -231,8 +236,18 @@ export interface McpWorkbenchView {
   selection: McpWorkbenchSelection | null;
 }
 
+export type StartupMode = "ask" | "standalone" | "background";
+
+export function hasStartupPreferences(): boolean {
+  const bridge = getDesktopBridge();
+  return typeof bridge?.getStartupMode === "function" && typeof bridge.setStartupMode === "function";
+}
+
 /** preload 暴露面的本阶段子集；方法逐个探测，不假定整体存在。 */
 export interface DesktopBridge {
+  getStartupMode?: () => Promise<StartupMode>;
+  setStartupMode?: (mode: StartupMode) => Promise<boolean>;
+  onTrayAction?: (callback: (action: "settings" | "import") => void) => () => void;
   minimizeWindow?: DesktopWindowControls["minimizeWindow"];
   toggleMaximize?: DesktopWindowControls["toggleMaximize"];
   closeWindow?: DesktopWindowControls["closeWindow"];
