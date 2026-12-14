@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
 import { lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
-import type { DirectFileBinding, DirectFileSnapshot } from '../../src/model/direct-delivery.ts';
+import { mainT } from './i18n.ts';
+import type { DirectFileBinding, DirectFileSnapshot, DirectSelfTest } from '../../src/model/direct-delivery.ts';
 import type { DirectCommandArtifact, DirectWorkerTestInput } from '../../src/model/runtime.ts';
 import { checkedDirectory, checkedRoot, fileDigest, includesPath, isAddress, isDigest, missing, portableFilePath,
   readJson, requireFileCondition, same, stable, writeJson } from './direct-delivery-file-store.ts';
@@ -188,7 +189,19 @@ export function createDirectCommandArtifactOutput(workRoot: string, binding: Dir
   };
 }
 
-export type ArtifactEvidence = Project & { candidate: DirectFileSnapshot; artifacts: readonly DirectCommandArtifact[] };
+type ReceiptSource = { binding: DirectFileBinding; test: DirectSelfTest; artifact: DirectCommandArtifact };
+export type ArtifactEvidence = Project & { candidate: DirectFileSnapshot; artifacts: readonly DirectCommandArtifact[];
+  receipts?: readonly ReceiptSource[] };
+
+function matchesSource(body: RecordBody, source: ReceiptSource) {
+  const { binding, test } = source;
+  return body.taskId === binding.taskId && body.operationId === binding.operationId && body.baseId === binding.baseId
+    && body.command.turnId === test.turnId && body.command.toolCallId === test.toolCallId && body.command.roleId === test.roleId
+    && body.command.reviewedBy === test.reviewedBy && stable(body.command.argv) === stable(test.argv)
+    && stable(body.command.transport.argv) === stable(test.process?.transport?.argv)
+    && test.strictAudit?.status === 'passed' && test.strictAudit.digest === body.command.auditDigest
+    && sourceIdentity(body.entries) === sourceIdentity(test.inputs ?? []);
+}
 
 function groups(artifacts: readonly DirectCommandArtifact[]): Map<string, DirectCommandArtifact[]> {
   const byReceipt = new Map<string, DirectCommandArtifact[]>();
@@ -209,7 +222,8 @@ async function candidateArtifacts(workRoot: string, input: ArtifactEvidence, use
   for (const [id, files] of groups(input.artifacts)) {
     const { body, payload } = await readRecord(store, id);
     requireFileCondition(sourceIdentity(body.entries) === source && namesAllowed(files.map(file => file.path)) && files.every(file =>
-      body.files.some(expected => expected.path === file.path && expected.size === file.size && expected.sha256 === file.sha256)),
+      body.files.some(expected => expected.path === file.path && expected.size === file.size && expected.sha256 === file.sha256)
+      && (!input.receipts || input.receipts.some(row => stable(row.artifact) === stable(file) && matchesSource(body, row)))),
     'delivery-artifact-candidate-mismatch', 'The artifact receipt does not match the frozen candidate and approved file list.');
     await use(id, files, payload);
   }
@@ -217,18 +231,30 @@ async function candidateArtifacts(workRoot: string, input: ArtifactEvidence, use
 
 export async function readDirectCommandArtifacts(workRoot: string, input: ArtifactEvidence, current: Current) {
   const available = new Map<string, DirectCommandArtifact>();
+  const conflicts = new Set<string>();
   const unavailable: string[] = [];
   for (const artifacts of groups(input.artifacts).values()) {
     requireActive(current);
     try {
       await candidateArtifacts(workRoot, { ...input, artifacts }, async (_id, files, payload) => {
         for (const file of files) await verifyArtifact(payload, file);
-        for (const file of files) available.set(file.path.toLowerCase(), file);
+        for (const file of files) {
+          const name = file.path.toLowerCase();
+          if (conflicts.has(name)) continue;
+          const prior = available.get(name);
+          // The receipt digest cannot establish recency. Never publish ambiguous bytes.
+          if (prior && (prior.sha256 !== file.sha256 || prior.size !== file.size || prior.path !== file.path)) {
+            conflicts.add(name);
+            available.delete(name);
+            unavailable.push(mainT('main.directDelivery.workerIntegrationConflict', { path: file.path }));
+          } else available.set(name, file);
+        }
       });
     } catch (error) {
       if (unavailable.length < 8) unavailable.push(error instanceof Error ? error.message : String(error));
     }
   }
+  requireActive(current);
   return { artifacts: [...available.values()], unavailable };
 }
 
@@ -240,6 +266,15 @@ export function directCommandArtifactPath(candidateId: string, artifact: DirectC
 
 export async function preflightDirectCommandArtifacts(workRoot: string, input: ArtifactEvidence, current: Current): Promise<void> {
   requireActive(current);
+  if (input.receipts && input.artifacts.length) {
+    const names = new Set(input.artifacts.map(file => file.path.toLowerCase()));
+    const contenders = input.receipts.map(row => row.artifact).filter(file => names.has(file.path.toLowerCase()));
+    if (contenders.length > names.size) {
+      const checked = await readDirectCommandArtifacts(workRoot, { ...input, artifacts: contenders }, current);
+      requireFileCondition(checked.artifacts.length === names.size,
+        'delivery-artifact-conflict', checked.unavailable.join('\n') || mainT('main.directDelivery.fileVerificationFailed'));
+    }
+  }
   await candidateArtifacts(workRoot, input, async (_id, files, payload) => {
     const target = await checkedDirectory(input.projectRoot, directCommandArtifactPath(input.candidate.id, files[0]!).split('/').slice(0, -1));
     for (const file of files) {

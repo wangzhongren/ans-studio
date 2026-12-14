@@ -750,7 +750,7 @@ export function openSettingsDrawer(engine?: RuntimeId, invoker?: HTMLElement | n
   // 顶层 tab 切换（设置）：清空队列子视图，显示设置基础视图。
   useDrawerStore.setState((state) => ({ tab: "pi", queueView: null, nonce: state.nonce + 1 }));
   useUiStore.getState().setDrawerOpen(true);
-  void useSettingsStore.getState().load(runtime);
+  if (useChatStore.getState().projectRoot) void useSettingsStore.getState().load(runtime);
 }
 
 /** 数字角标（工作概览=待处理；角色资料=当前工作+排队）。 */

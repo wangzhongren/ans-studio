@@ -87,6 +87,41 @@
   font-weight: 600;
 }
 .has-project-directory [data-current-delivery-phase] { flex: none; }
+.mcp-workbench-projects { min-width: 0; max-width: 100%; }
+.mcp-workbench-projects-scroll {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  padding: 3px 2px;
+}
+.mcp-workbench-project {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 25px;
+  max-inline-size: min(160px, 57cqi);
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 11.5px;
+}
+.mcp-workbench-project:hover { background: var(--hover); color: var(--foreground); }
+.mcp-workbench-project[aria-current="true"] {
+  border-color: var(--border-strong);
+  background: var(--selected);
+  color: var(--foreground);
+  font-weight: 650;
+}
+.mcp-workbench-project:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.mcp-workbench-project-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mcp-workbench-project-status { flex: none; color: var(--text-3); font-weight: 400; white-space: nowrap; }
+.mcp-workbench-project[data-project-status="attention"] .mcp-workbench-project-status { color: var(--warning); }
+.mcp-workbench-project-error { color: var(--text-2); font-size: 11.5px; }
 .chat-head .context-state { color: var(--text-3); font-size: 11.5px; }
 .chat-head .session-actions { gap: 5px; justify-content: flex-end; }
 .chat-head .session-actions button { border-color: transparent; border-radius: var(--radius-control); }

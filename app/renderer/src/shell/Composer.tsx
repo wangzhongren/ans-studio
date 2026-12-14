@@ -16,7 +16,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { getDesktopBridge, type DirectDeliveryView } from "@/lib/platform";
 import { reportRendererDiagnostic } from "@/chat/diagnostics";
-import { useChatStore } from "@/chat/chat-store";
+import { mcpWorkbenchScope, useChatStore } from "@/chat/chat-store";
 import { DirectiveDialog } from "@/chat/directive-dialog";
 import { DirectivePanel } from "@/chat/directive-panel";
 import { findRole, roleDisplayName } from "@/chat/role-view";
@@ -121,6 +121,7 @@ export function Composer({ onDeliveryAccepted, awaitingClarification }: {
   const selectedRoleId = useUiStore((s) => s.selectedRoleId);
   const roles = useChatStore((s) => s.roles);
   const projectRoot = useChatStore((s) => s.projectRoot);
+  const projectViewRevision = useChatStore((s) => s.projectViewRevision);
   const roleBusy = useChatStore((s) => s.roleBusy);
   const appendSystemRow = useChatStore((s) => s.appendSystemRow);
   const setHint = useChatStore((s) => s.setHint);
@@ -247,7 +248,8 @@ export function Composer({ onDeliveryAccepted, awaitingClarification }: {
     }
 
     const key = draftKey(runtime, roleId);
-    const sameProject = () => useChatStore.getState().projectRoot === projectRoot;
+    const sameProject = () => useChatStore.getState().projectRoot === projectRoot
+      && useChatStore.getState().projectViewRevision === projectViewRevision;
     const sameView = () => sameProject() && currentKeyRef.current === key &&
       useUiStore.getState().runtime === runtime && useUiStore.getState().selectedRoleId === roleId;
     deliveryInFlight.current = true;
@@ -290,7 +292,7 @@ export function Composer({ onDeliveryAccepted, awaitingClarification }: {
       } else if (bridge?.directDeliveryStart) {
         draft.deliveryRequest = { id: requestId, text: rawDraft, attachmentIds };
         const result = await bridge.directDeliveryStart({
-          projectRoot, runtime, requestId, requirement: rawDraft, ...(images.length ? { images } : {}),
+          projectRoot, ...mcpWorkbenchScope(projectRoot), runtime, requestId, requirement: rawDraft, ...(images.length ? { images } : {}),
         });
         if (!result.ok || !result.value) {
           if (sameView()) setStatus(t("ui.composer.sendFailedPrefix") + (result.ok ? t("ui.composer.sendFailed") : result.message));

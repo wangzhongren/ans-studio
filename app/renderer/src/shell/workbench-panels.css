@@ -295,6 +295,17 @@
   display: none;
 }
 
+#pi-panel.workbench-settings:not([hidden]):has(#startup-mode-section) {
+  display: block;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-bottom: 64px;
+}
+#pi-panel:has(#startup-mode-section) .pi-scroll { overflow: visible; }
+#pi-panel:has(#startup-mode-section) .pi-save-bar { position: sticky; bottom: 0; z-index: 1; }
+#startup-mode-section { padding-block: 14px 8px; border-bottom: 1px solid var(--border); }
+#startup-mode-select { width: 100%; }
+
 .workbench-settings .pi-engine-tabs {
   height: auto;
   min-height: 44px;

@@ -34,7 +34,7 @@ import { TrunkPanels } from "@/chat/TrunkPanels";
 import { DocumentView } from "@/shell/DocumentView";
 import { QueueSubview } from "@/shell/QueueSubview";
 import { useLocaleState, useT } from "@/i18n";
-import type { DirectDeliveryView } from "@/lib/platform";
+import { hasStartupPreferences, type DirectDeliveryView } from "@/lib/platform";
 import "@/shell/phase4a.css";
 import "@/shell/workbench-panels.css";
 
@@ -82,7 +82,7 @@ export function Drawer({ workspaceDelivery, workspaceStale = false }: {
     : showingQueue
     ? queueTitle(roleName, locale)
     : effective === "pi"
-      ? engineSettingsTitle(runtimeLabel(settingsEngine, locale), locale)
+      ? hasStartupPreferences() ? t("ui.sidebar.settings") : engineSettingsTitle(runtimeLabel(settingsEngine, locale), locale)
       : effective === "work"
         ? workTitle(roleName, locale)
         : effective === "trunk-version"

@@ -2,6 +2,26 @@
 
 > 实现报告。源码在 `app/renderer/src/`，归「桌面UI」角色。主进程侧 IPC 通道表与完整导出清单以桌面窗口 api-spec 为准；本页在 Phase 5B 收尾按新渲染器现状重建（顶部「最终口径」为现行契约，后半为历史实现记录）。
 
+## 启动方式与托盘入口（2026-12-14）
+
+当 `window.desktop` 同时提供 `getStartupMode()` 和 `setStartupMode(mode)` 时，工作台左栏的设置按钮 `#tab-pi` 无需先打开项目。抽屉首项 `#startup-mode-select` 在所有引擎间共用，设为每次询问（`ask`）、单体（`standalone`）或 MCP 后台（`background`）。打开设置时从主进程重新读取，选择后立即保存，影响下次普通启动。保存失败时保留上次的值并在 `#startup-mode-status` 提示，读取失败可重新读取。切换不触发引擎配置、语言、授权或审批的写操作。无项目时仅显示启动方式和语言，旧桥保留原有入口限制。
+
+工作台完成首次项目恢复和 MCP 视图读取后，`installChatRuntime` 注册一次 `onTrayAction`，由 preload 回放冷开窗口期间暂存的操作。`settings` 打开原设置抽屉并回到顶部，`import` 复用文件夹按钮的当前窗口导入流程。取消选取、已有选择器打开或选取期间切换了项目视图时，不导入迟到的目录。授权仍由原主进程入口核实。
+
+[隔离窗口测试](../../test/桌面UI/startup-modes.test.ts) 使用构建后的前端、真实 preload、临时用户目录与测试 IPC，验证无项目、三种偏好、读写异常、托盘操作、引擎切换以及旧桥兼容性。原生托盘和偏好持久化由桌面窗口侧验证。
+
+## 直交任务的代决策恢复（2026-12-14）
+
+规划聊天的当前工单在 `#planning-delivery-status` 中显示待办。普通开工、问题与交付使用 `PlanningDeliveryActivity`，变更使用 `PlanningDeliveryChanges` 中的当前变更卡，包括审查或应用变更遇到问题的待办。两处共享 `DelegationNotice`。历史工单、过期读数和已结束工单不显示恢复入口。没有 `approval.delegation` 时沿用普通待办。
+
+渲染器只读 `approval.delegation`。主动转交、超出权限、格式错误、模型调用失败和保存失败按 `reason` 分别说明。格式错误按 `field` 区分 JSON、对象结构、选项编号、理由、整体转交说明及其三个字段。中英文文案位于 `app/renderer/src/i18n/delegation.json`。聊天从当前 `approval.options` 逐项展示标签及必填说明，不拼接模型回复或契约，不提供第二套答卡控件。
+
+主动转交时，聊天和原任务卡的 `.delegation-handoff` 都按纯文本展示主进程核验的 `handoff.reason`、`handoff.evidence` 和 `handoff.authority`，分别说明转交原因、证据情况和为何需要客户决定。证据已齐时保留原说明。完整转交与越权不显示重试。旧版 `manual` 缺少 `handoff` 时明确提示没有记录说明，重新打开或切换开关均不触发重判。
+
+点击聊天入口只打开原任务抽屉。任务卡重新读取当前状态，读取失败或提交中暂停操作。人工决定仍使用原表单。「替我决策」已开启且可用时，`invalid-format`、`model-error` 和 `write-failed` 显示「让规划重试」，无说明的旧卡显示「请规划重新判断」。按钮复用 `directDeliveryDecide`，携带原项目范围、工单号、审批号和专用操作 `retry-delegation`，不提交手填选项或理由。最终资格及决定以主进程为准，重试受理后原卡仍待处理。
+
+隔离验证见 [Electron 直交场景](../../test/桌面UI/durable-workflow.test.ts) 的 `direct-delegation` 和 `direct-handoff`，包括窄窗入口、三项说明、旧卡重新打开及显式重判、原卡选项、关开关、过期读取、连续点击与敏感标记检查。
+
 ## 最终口径（Phase 5B 收尾，2026-10-21）
 
 - **唯一生产入口**：`app/renderer/dist/index.html`，经 `app/desktop/renderer-entry` 解析（显式 `ANS_RENDERER_ENTRY` 仅作覆盖，缺失 fail-fast）；源入口 `app/renderer/index.html`（Vite input，481B）。
@@ -27,6 +47,12 @@
 | `test-driver.ts` | `window.__ansRenderer` 21 个方法/状态字段（e2e 唯一驱动面） |
 | `shell/*` + `stores/*` | App/标题栏/左树/会话头/输入区/抽屉/设置/治理面板/work-overview；`lib/platform.ts` 是 `window.desktop` 唯一入口 |
 | `i18n/index.ts` + `i18n/locale-store.ts` | 渲染层 i18n facade（只再导出 shared 单一实现；`useLocaleState`/`useT`/`languageOptions`）与 locale store（`zh-CN`/`en-US`、localStorage 镜像、preferences IPC 校正/广播、失败回滚）。详见下节。 |
+
+### MCP 工作台项目切换
+
+- `McpWorkbenchProjects` 在当前目录下呈现基础导航。项目按钮用 `aria-current` 表示当前选择，用 `data-project-status` 附带主进程状态，并提供项目名和阶段的完整可读标签。窄窗口下项目条横向滚动，长名称省略。
+- `mcpWorkbenchRead`、`mcpWorkbenchSelect` 和 `onMcpWorkbenchChanged` 使用相同视图形状。选中投影提供项目、运行时、真实角色列表及当前交付。前台选择代次与每个项目原窗口的快照代次独立，迟到读取、旧选择回包和旧审批卡无法覆盖当前视图。
+- 远程交付调用和真实卡应答携带当前 `projectId` 与 `viewGeneration`。渲染完成选择后调用 `mcpWorkbenchReady` 请求当前属主重放真实待处理卡。返回本地时恢复原目录与引擎，再传入 `null` 请求本地卡重放。用户显式选择含真实交付审批的项目会打开原任务抽屉。
 
 ### 独立验收展示（2026-11-02 A3，implemented-unverified）
 

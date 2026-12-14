@@ -51,9 +51,9 @@ if (!process.versions.electron) {
     assert.match(tasks, /<DirectDeliveryPanel key=\{projectRoot\} projectRoot=\{projectRoot\}/);
     assert.doesNotMatch(tasks, /DurableWorkflowPanel|ProjectStatePanel/);
     assert.doesNotMatch(direct, /directDeliveryStart|listDurableWorkflows|startDurableWorkflow/);
-    assert.match(direct, /directDeliveryRead\(\{ projectRoot \}\)/);
+    assert.match(direct, /directDeliveryRead\(\{ projectRoot, \.\.\.mcpWorkbenchScope\(projectRoot\) \}\)/);
     assert.match(direct, /deliveryId: delivery\.id, approvalId: approval\.id/);
-    assert.match(composer, /bridge.directDeliveryStart\(\{\s*projectRoot, runtime, requestId, requirement: rawDraft/);
+    assert.match(composer, /bridge.directDeliveryStart\(\{\s*projectRoot, \.\.\.mcpWorkbenchScope\(projectRoot\), runtime, requestId, requirement: rawDraft/);
     for (const [method, channel] of [
       ["listDurableWorkflows", "list"],
       ["validateDurableWorkflow", "validate"],
@@ -134,6 +134,8 @@ if (!process.versions.electron) {
   for (const scenario of [
     { mode: "direct", title: "built renderer sends planning chat to direct delivery and settles its approvals" },
     { mode: "direct-change", title: "built renderer keeps midrun replies in Planning chat and approval in project activity" },
+    { mode: "direct-delegation", title: "built renderer explains pending delegation and opens only the original task card" },
+    { mode: "direct-handoff", title: "built renderer shows handoff explanations and reconsiders only a legacy unexplained card" },
     { mode: "direct-history", title: "built renderer keeps completed delivery turns in order and isolates late history" },
   ]) test(scenario.title, { skip: process.env.ANS_DIRECT_RENDERER_SMOKE !== "1" }, async () => {
     const electron = (await import("electron")).default as unknown as string;
@@ -146,6 +148,7 @@ if (!process.versions.electron) {
         windowsHide: true,
       });
       assert.match(output.stdout, /Direct delivery renderer scenarios passed/);
+      if (scenario.mode === "direct-delegation" || scenario.mode === "direct-handoff") console.log(output.stdout.trim());
     } catch (error) {
       const failure = error as { stderr?: string; stdout?: string };
       throw new Error([failure.stderr, failure.stdout].filter(Boolean).join("\n") || String(error), { cause: error });
@@ -174,11 +177,14 @@ if (!process.versions.electron) {
       await rm(profile, { recursive: true, force: true });
     }
   });
-} else if (["direct", "direct-change", "direct-history"].includes(process.argv[3] ?? "")) {
+} else if (["direct", "direct-change", "direct-history", "direct-delegation", "direct-handoff"].includes(process.argv[3] ?? "")) {
   const { app, BrowserWindow, ipcMain } = await import("electron");
   app.setPath("userData", process.argv[2]!);
   const ok = <T>(value: T) => ({ ok: true as const, value });
   const midrun = process.argv[3] === "direct-change";
+  const handoffRun = process.argv[3] === "direct-handoff";
+  if (handoffRun) ipcMain.handle("mcp:workbench-read", () => ({ projects: [], selection: null }));
+  const delegationRun = handoffRun || process.argv[3] === "direct-delegation";
   const historyRun = process.argv[3] === "direct-history";
   let view: DirectDeliveryView | null = null;
   let fixtureDeliveryId = midrun ? "delivery-change-ui" : "delivery-ui";
@@ -248,7 +254,7 @@ if (!process.versions.electron) {
   ipcMain.handle("session:history-get", (_, request) => ({ ...request, rows: [] }));
   ipcMain.handle("runtime-config:get", (_, { runtime }) => ({ runtime, fields: [], missingKeys: [], revision: 0, application: "current" }));
   ipcMain.handle("shell:judge-get", () => ({ version: 1, ok: true, enabled: false, available: true, revision: 0, paused: false }));
-  ipcMain.handle("decision:judge-get", () => ({ version: 1, ok: true, enabled: false, available: true, revision: 0 }));
+  ipcMain.handle("decision:judge-get", () => ({ version: 1, ok: true, enabled: delegationRun, available: true, revision: 0 }));
   ipcMain.handle("tasks:list", () => ({ tasks: [] }));
   ipcMain.handle("session:operator-response", (_, input) => {
     operatorResponses.push(input);
@@ -316,6 +322,12 @@ if (!process.versions.electron) {
     decisions.push(request);
     assert.ok(view?.approval);
     assert.equal(request.approvalId, view.approval.id);
+    if (delegationRun && request.option === "retry-delegation") {
+      assert.equal(view.approval.delegation?.reason, handoffRun ? "manual" : "write-failed");
+      assert.equal(view.approval.delegation?.handoff, undefined);
+      delete view.approval.delegation;
+      return ok(view);
+    }
     if (midrun) {
       assert.equal(view.approval.kind, "change");
       assert.ok(view.change);
@@ -508,6 +520,210 @@ if (!process.versions.electron) {
     await setMotion("no-preference");
     await js(trackReceiptAnimations);
     assert.equal(await js(`Boolean(${activity})`), false, "The activity column is absent before a project is imported");
+    if (delegationRun) {
+      window.setContentSize(660, 760);
+      const privateFields = { rawReply: "DR2_PRIVATE_REPLY", sharedContract: "DR2_PRIVATE_CONTRACT" };
+      const sensitive = /DR2_PRIVATE_/;
+      let leak = false;
+      window.webContents.on("console-message", ({ message }) => { leak ||= sensitive.test(message); });
+      const snapshot: DirectDeliveryView = { id: fixtureDeliveryId, requirement: "修正标签", runtime: "claude", jobs: [] };
+      view = snapshot;
+      const notice = `${activity}?.querySelector('.delegation-notice')`;
+      const options = [{ id: "approve", label: "批准交付" }, { id: "revise", label: "退回修改", requiresDetail: true }];
+      const changeOptions = [{ id: "keep-current", label: "保留原方案" }, { id: "approve-change", label: "接受变更" }];
+      const handoff = { reason: "交付范围包含新增的导出功能。", evidence: "原有六项验收均已通过，缺少导出结果的比对记录。",
+        authority: "新增功能超出原先确认的范围，需要你确认是否一并交付。" };
+      const checkNotice = async (expected: string, retryable: boolean) => {
+        await waitFor(`${notice}?.textContent.includes(${JSON.stringify(expected)})`);
+        assert.equal(await js("document.querySelectorAll('#chat .delegation-notice').length"), 1);
+        assert.equal(await js(`${activity}.querySelectorAll('button').length`), 1);
+        assert.equal(await js(`${activity}.querySelector('input, textarea, form')`), null);
+        const text = await js<string>(`${notice}.innerText`);
+        assert.equal(text.includes("重试"), retryable);
+        assert.deepEqual(await js(`Array.from(${notice}.querySelectorAll('li span'), e => e.textContent)`),
+          snapshot.approval!.options.map((item) => item.label));
+        assert.doesNotMatch(await js<string>("document.querySelector('#chat').textContent"), sensitive);
+        if (!snapshot.approval!.delegation?.handoff) console.log(snapshot.approval!.id, text);
+      };
+      const openFixture = async () => {
+        await openProjectInCurrentWindow(click, js);
+        await waitFor("document.querySelector('#judge-decision-toggle')?.checked");
+        if (await js("document.querySelector('#shell-judge-warning')?.hidden === false")) {
+          await click("#shell-judge-warning-close");
+          await waitFor("document.querySelector('#shell-judge-warning').hidden");
+        }
+        window.webContents.send("preferences:locale-changed", { locale: "zh-CN" });
+      };
+      await openFixture();
+      const card = { id: "pending-delivery", kind: "delivery", summary: "验收已通过", options } as const;
+      snapshot.approval = card;
+      await waitForActivity("delivery-approval", "待确认送达");
+      assert.equal(await js(notice), null);
+      const checkVisible = async (selector: string) => {
+        assert.equal(await js(`(() => {
+          const node = document.querySelector('${selector}');
+          const rect = node.getBoundingClientRect();
+          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          return node.contains(hit) && rect.left >= 0 && rect.right <= innerWidth && node.scrollWidth <= node.clientWidth + 1;
+        })()`), true, selector);
+      };
+      const retry = "document.querySelector('.direct-delivery-approval .delegation-notice button')";
+      if (handoffRun) {
+        const form = "document.querySelector('.direct-delivery-approval')";
+        const openCard = async () => {
+          await click("#planning-delivery-status button");
+          await waitFor(`${form}?.querySelector('.delegation-notice')`);
+          assert.deepEqual(await js("Array.from(document.querySelectorAll('.direct-delivery-option'), e => e.textContent)"),
+            options.map((item) => item.label));
+          assert.doesNotMatch(await js<string>(`${form}.textContent`), sensitive);
+        };
+        const checkExplanation = async (selector: string, values: typeof handoff) => {
+          const list = `document.querySelector('${selector} .delegation-handoff')`;
+          await waitFor(`${list}?.querySelectorAll('dd').length === 3`);
+          assert.deepEqual(await js(`Array.from(${list}.querySelectorAll('dt'), e => e.textContent)`),
+            ["转交原因", "证据情况", "为何需要你决定"]);
+          assert.deepEqual(await js(`Array.from(${list}.querySelectorAll('dd'), e => e.textContent)`),
+            [values.reason, values.evidence, values.authority]);
+          await js("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+          await checkVisible(selector + " .delegation-handoff");
+        };
+        for (const [field, expected] of [["handoff", "转交说明不完整"], ["handoff.reason", "未写清具体原因"],
+          ["handoff.evidence", "缺少哪项证据"], ["handoff.authority", "为何不能自行决定"]] as const) {
+          snapshot.approval = { ...card, delegation: { ...privateFields, reason: "invalid-format", field } };
+          await checkNotice(expected, true);
+          assert.equal(await js(`${notice}.querySelector('dl')`), null);
+        }
+        await capture("studio-dh2-incomplete");
+        const complete = { reason: "发布版本涉及旧版数据迁移。", evidence: "证据已齐，六项验收全部通过。",
+          authority: "迁移授权仅覆盖测试环境，生产迁移须由你确认。" };
+        for (const [name, values] of [["missing", handoff], ["complete", complete]] as const) {
+          snapshot.approval = { ...card, delegation: { ...privateFields, reason: "manual", handoff: values } };
+          if (name === "complete") {
+            await checkNotice(values.evidence, false);
+            await checkExplanation("#planning-delivery-status", values);
+            window.webContents.send("preferences:locale-changed", { locale: "en-US" });
+            await waitFor(`${notice}?.innerText.includes("Why you need to decide")`);
+            assert.equal(await js(`${notice}.innerText.includes("Ask Planning")`), false);
+            await window.loadFile(rendererFile);
+            await openFixture();
+          }
+          await checkNotice(values.evidence, false);
+          await checkExplanation("#planning-delivery-status", values);
+          await capture("studio-dh2-" + name + "-chat");
+          await openCard();
+          await checkExplanation(".direct-delivery-approval", values);
+          assert.equal(await js(retry), null);
+          await capture("studio-dh2-" + name + "-task");
+          await closeWorkspace();
+          await waitFor("document.querySelector('#right-drawer').getClientRects().length === 0");
+          console.log(card.id, name, "three matching fields in chat and task, no retry");
+        }
+        snapshot.approval = { ...card, delegation: { reason: "not-allowed" } };
+        await checkNotice("超出了代决策权限", false);
+        await openCard();
+        assert.equal(await js(retry), null);
+        await closeWorkspace();
+        snapshot.approval = { ...card, delegation: { reason: "manual" } };
+        await checkNotice("没有记录转交说明", false);
+        await window.loadFile(rendererFile);
+        await openFixture();
+        await checkNotice("没有记录转交说明", false);
+        assert.equal(await js(`${notice}.querySelector('dl')`), null);
+        await capture("studio-dh2-legacy-chat");
+        await openCard();
+        await waitFor(`${retry}?.innerText === '请规划重新判断'`);
+        assert.equal(await js(`${form}.querySelector('dl')`), null);
+        await checkVisible(".direct-delivery-approval .delegation-notice button");
+        await capture("studio-dh2-legacy-task");
+        window.webContents.send("decision:judge-state", { version: 1, ok: true, enabled: false, available: true, revision: 1 });
+        await waitFor(`!${retry} && !${notice}.textContent.includes('重新判断')`);
+        window.webContents.send("decision:judge-state", { version: 1, ok: true, enabled: true, available: true, revision: 2 });
+        await waitFor(`${retry}?.innerText === '请规划重新判断'`);
+        assert.equal(decisions.length, 0);
+        await js(`{ const button = ${retry}; button.click(); button.click(); }`);
+        await waitFor(`!${notice} && !${retry} && ${form}`);
+        assert.deepEqual(decisions, [{ projectRoot: root, deliveryId: fixtureDeliveryId, approvalId: card.id, option: "retry-delegation" }]);
+        assert.equal(leak, false);
+        console.log(card.id, "legacy reload and toggle: no automatic action, double click: one retry-delegation, original card retained, no private markers in chat, task or console");
+        window.destroy();
+        console.log("Direct delivery renderer scenarios passed");
+        return;
+      }
+      for (const [field, expected] of [["json", "有效的 JSON"], ["shape", "单个对象"], ["id", "须为非空文本"], ["detail", "1 到 6000 个字符"]] as const) {
+        snapshot.approval = { ...card, delegation: { ...privateFields, reason: "invalid-format", field } };
+        await checkNotice(expected, true);
+        assert.match(await js<string>(`${notice}.textContent`), /需填写说明/);
+      }
+      await checkVisible("#planning-delivery-status button");
+      await checkVisible("#planning-delivery-status .delegation-notice");
+      await capture("studio-dr2-format");
+      window.webContents.send("preferences:locale-changed", { locale: "en-US" });
+      await waitFor(`${notice}?.innerText.includes("explanation (detail)") && ${notice}.innerText.includes("Ask Planning to retry")`);
+      window.webContents.send("preferences:locale-changed", { locale: "zh-CN" });
+      for (const [reason, expected, retryable] of [
+        ["manual", "交给你", false], ["not-allowed", "超出了代决策权限", false],
+        ["model-error", "调用模型失败", true], ["write-failed", "未能保存", true],
+      ] as const) {
+        snapshot.approval = { ...card, delegation: { ...privateFields, reason, ...(reason === "manual" ? { handoff } : {}) } };
+        await checkNotice(expected, retryable);
+      }
+      statusReadFailed = true;
+      await waitFor(`${activity}?.querySelector('[data-current-status="stale"]') && !${notice}`);
+      snapshot.change = { id: "change-input", status: "reviewing", publicationHeld: true };
+      snapshot.approval = { id: "retry-change", kind: "change", summary: "补充需求处理遇到问题",
+        options: [{ id: "retry-change", label: "重试补充需求处理" }, changeOptions[0]],
+        delegation: { ...privateFields, reason: "model-error" } };
+      statusReadFailed = false;
+      await checkNotice("调用模型失败", true);
+      assert.equal(await js(`${activity}.querySelector(".planning-live-label")?.textContent`), "当前工单需要决策。");
+      snapshot.change = { id: "change-input", status: "awaiting-approval", publicationHeld: true };
+      snapshot.approval = { id: "pending-change", kind: "change", summary: "修改标签", options: changeOptions,
+        delegation: { ...privateFields, reason: "manual", handoff } };
+      await checkNotice("交给你", false);
+      await checkVisible("#planning-delivery-status button");
+      await capture("studio-dr2-change");
+      await click("#planning-delivery-status button");
+      await waitFor("document.querySelector('.direct-delivery-approval input[value=keep-current]')");
+      assert.deepEqual(await js("Array.from(document.querySelectorAll('.direct-delivery-option'), e => e.textContent)"),
+        changeOptions.map((item) => item.label));
+      assert.equal(decisions.length, 0);
+      assert.equal(await js(retry), null);
+      await closeWorkspace();
+      delete snapshot.change;
+      snapshot.approval = { ...card, delegation: { ...privateFields, reason: "write-failed" } };
+      await checkNotice("未能保存", true);
+      await click("#planning-delivery-status button");
+      await waitFor("document.querySelector('.direct-delivery-approval input[value=approve]')");
+      assert.deepEqual(await js("Array.from(document.querySelectorAll('.direct-delivery-option'), e => e.textContent)"),
+        options.map((item) => item.label));
+      assert.equal(decisions.length, 0);
+      await waitFor(`${retry}?.textContent === '让规划重试'`);
+      await checkVisible(".direct-delivery-approval .delegation-notice button");
+      await capture("studio-dr2-task");
+      window.webContents.send("decision:judge-state", { version: 1, ok: true, enabled: false, available: true, revision: 1 });
+      await waitFor(`!${retry} && !${notice}.innerText.includes("重试")`);
+      window.webContents.send("decision:judge-state", { version: 1, ok: true, enabled: true, available: true, revision: 2 });
+      statusReadFailed = true;
+      await waitFor(`document.querySelector('.direct-delivery-approval fieldset')?.disabled && ${retry}?.disabled`);
+      statusReadFailed = false;
+      await waitFor(`document.querySelector('.direct-delivery-approval fieldset')?.disabled === false && ${retry}?.disabled === false`);
+      await click(".direct-delivery-approval input[value=revise]");
+      await js(`{ const button = ${retry}; button.click(); button.click(); }`);
+      await waitFor(`!${retry} && !${notice}`);
+      assert.deepEqual(decisions, [{ projectRoot: root, deliveryId: fixtureDeliveryId, approvalId: card.id, option: "retry-delegation" }]);
+      assert.equal(await js("document.querySelector('.direct-delivery-approval input[value=revise]').checked"), true);
+      await click(".direct-delivery-approval input[value=approve]");
+      await js("{ const submit = document.querySelector('.direct-delivery-approval button[type=submit]'); submit.click(); submit.click(); }");
+      await waitFor(`${activity}?.querySelector('[data-current-status="delivered"]') && !${notice} && !document.querySelector('.direct-delivery-approval')`);
+      assert.deepEqual(decisions.map(({ deliveryId, approvalId, option }) => ({ deliveryId, approvalId, option })),
+        [{ deliveryId: fixtureDeliveryId, approvalId: card.id, option: "retry-delegation" },
+          { deliveryId: fixtureDeliveryId, approvalId: card.id, option: "approve" }]);
+      assert.equal(leak, false, "Sensitive replies and contracts must stay out of renderer logs");
+      console.log("Task card", card.id, "retried once, submitted once, stale and settled notices absent, no private markers in chat or console");
+      window.destroy();
+      console.log("Direct delivery renderer scenarios passed");
+      return;
+    }
     if (historyRun) {
       const first = `document.querySelector('[data-delivery-turn="first-completed"]')`;
       const second = `document.querySelector('[data-delivery-turn="second-active"]')`;
@@ -823,7 +1039,10 @@ if (!process.versions.electron) {
     await waitFor(`${menuTrigger}?.getAttribute('aria-label') === 'Workspace' && Math.abs(${rail}.getBoundingClientRect().width - 56) < 1`);
     assert.equal(await js(`document.querySelector('#sidebar-collapse, #sidebar-expand, #sidebar-resizer')`), null);
     await waitFor(`${rail}.querySelector('#btn-import[aria-label="Import project"][title="Import project"]')
-      && ${rail}.querySelector('#tab-pi[disabled][aria-label="Settings"]')`);
+      && ${rail}.querySelector('#tab-pi[aria-label="Settings"]')`);
+    assert.equal(await js(`${rail}.querySelector('#tab-pi').disabled`),
+      !await js("typeof window.desktop.getStartupMode === 'function' && typeof window.desktop.setStartupMode === 'function'"),
+      "Without a project, only the global preferences bridge enables Settings");
     await openProjectMenu();
     assert.equal(await js(`${menu}.querySelector('#btn-import, #tab-pi')`), null);
     await escapeMenu();

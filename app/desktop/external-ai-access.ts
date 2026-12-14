@@ -5,11 +5,13 @@ import { fileURLToPath } from 'node:url';
 
 import type { RuntimeKind } from '../../src/common/shared/runtime-shared.ts';
 import { isAddress } from './direct-delivery-file-store.ts';
-import { launchEndpointLifetime, type LaunchEndpoint } from './external-ai-launch-protocol.ts';
+import type { LaunchEndpoint } from './external-ai-launch-protocol.ts';
+import { parseContractCall, type ContractCall, type ContractScope } from './shared-contract.ts';
 
 export type ExternalAiRuntime = Exclude<RuntimeKind, 'demo'>;
 type TaskLookup = { id: string; idType: 'taskId' | 'requestId' };
 export type ExternalAiTaskCall =
+  | ContractCall
   | { name: 'ans_submit_task'; arguments: { requestId: string; requirement: string } }
   | { name: 'ans_revise_task'; arguments: { taskId: string; requestId: string; revision: string } }
   | { name: 'ans_get_task_status' | 'ans_get_task_result'; arguments: TaskLookup };
@@ -18,6 +20,7 @@ export const externalAiFailure = (code: string, message: string) => ({ ok: false
 type ExternalAiReply<T> = { ok: true; value: T } | ReturnType<typeof externalAiFailure>;
 
 export interface ExternalAiSelection {
+  contractScope?: ContractScope;
   projectRoot: string;
   canonicalRoot: string;
   selectionId: string;
@@ -37,7 +40,7 @@ interface AccessOptions {
   copyText: (text: string) => void;
   executable: string;
   reportError?: (reason: 'listen' | 'server' | 'clipboard' | 'dispatch') => void;
-  launchScope?: { projectId: string; expires: number; isCurrent: () => boolean };
+  launchScope?: { projectId: string; isCurrent: () => boolean; requiresProjectId?: () => boolean };
 }
 
 type AccessGrant = {
@@ -93,6 +96,8 @@ function parseTaskCall(value: unknown): ExternalAiTaskCall | undefined {
       if (fields(args, 'id', 'idType', 'projectId') && id(args.id) && (args.idType === 'taskId' || args.idType === 'requestId')) {
         return { name, arguments: { id: args.id, idType: args.idType } };
       }
+      return;
+    default: return parseContractCall(name, args);
   }
 }
 
@@ -126,12 +131,25 @@ export function createExternalAiAccess(options: AccessOptions) {
   let connection: Connection | undefined;
   let revision = 0;
   let closed = false;
-  const scopeCurrent = () => !options.launchScope || (Date.now() < options.launchScope.expires && options.launchScope.isCurrent());
+  const scopeCurrent = () => !options.launchScope || options.launchScope.isCurrent();
 
   function stopConnection(): void {
     const previous = connection;
     connection = undefined;
     previous?.server.close();
+  }
+
+  function disconnect(): void {
+    grants.clear();
+    revision++;
+    stopConnection();
+  }
+
+  function checkScope(incoming: Connection, response: ServerResponse): boolean {
+    if (scopeCurrent()) return true;
+    if (connection === incoming) disconnect();
+    reply(response, 403, revoked());
+    return false;
   }
 
   function prune(): void {
@@ -164,7 +182,7 @@ export function createExternalAiAccess(options: AccessOptions) {
     }
 
     try {
-      if (!scopeCurrent()) return reply(response, 403, revoked());
+      if (!checkScope(incoming, response)) return;
       prune();
       if (connection !== incoming) {
         reply(response, 403, revoked());
@@ -174,7 +192,7 @@ export function createExternalAiAccess(options: AccessOptions) {
       const requestRevision = revision;
       const projectVersion = options.projectVersion();
       const call = await requestObject(request);
-      if (!scopeCurrent()) return reply(response, 403, revoked());
+      if (!checkScope(incoming, response)) return;
       if (!isRecord(call) || !fields(call, 'name', 'arguments') || !isRecord(call.arguments)) {
         reply(response, 400, externalAiFailure('invalid-arguments', 'The requested tool or its arguments are invalid.'));
         return;
@@ -215,8 +233,8 @@ export function createExternalAiAccess(options: AccessOptions) {
 
       const task = parseTaskCall(call);
       if (!task) return invalid();
-      if (args.projectId === undefined && incoming.requiresProjectId
-        && (task.name === 'ans_submit_task' || task.name === 'ans_revise_task')) {
+      if (args.projectId === undefined && (options.launchScope?.requiresProjectId?.()
+        || incoming.requiresProjectId && (task.name === 'ans_submit_task' || task.name === 'ans_revise_task'))) {
         reply(response, 200, externalAiFailure('project-id-required', 'Pass the current project ID from ans_list_projects.'));
         return;
       }
@@ -294,10 +312,11 @@ export function createExternalAiAccess(options: AccessOptions) {
     async openLaunch(selection: ExternalAiSelection, runtime: ExternalAiRuntime): Promise<LaunchEndpoint | undefined> {
       if (!options.launchScope || closed || !scopeCurrent()) return;
       const result = await enable(selection, runtime, scopeCurrent);
-      if (result.ok && connection?.port && scopeCurrent()) return { port: connection.port, token: connection.token, expires: options.launchScope.expires };
+      if (result.ok && connection?.port && scopeCurrent()) return { port: connection.port, token: connection.token };
     },
     syncSelection() { prune(); },
-    close() { closed = true; grants.clear(); revision++; stopConnection(); },
+    disconnect,
+    close() { closed = true; disconnect(); },
     async request(input: unknown, runtimeFallback: ExternalAiRuntime, isCurrent: () => boolean): Promise<ExternalAiReply<AccessState>> {
       if (closed || !isCurrent()) return unavailable();
       if (!isRecord(input) || !fields(input, 'action', 'projectRoot', 'runtime')
@@ -339,10 +358,7 @@ export function createExternalAiAccess(options: AccessOptions) {
 }
 
 export function createExternalAiLaunchEndpoint(options: AccessOptions, selection: ExternalAiSelection, runtime: ExternalAiRuntime,
-  projectId: string, isCurrent: () => boolean) {
-  const expires = Date.now() + launchEndpointLifetime;
-  const access = createExternalAiAccess({ ...options, launchScope: { projectId, expires, isCurrent } });
-  const timer = setTimeout(() => access.close(), launchEndpointLifetime);
-  timer.unref();
-  return { ready: access.openLaunch(selection, runtime), close: () => { clearTimeout(timer); access.close(); } };
+  projectId: string, isCurrent: () => boolean, requiresProjectId?: () => boolean) {
+  const access = createExternalAiAccess({ ...options, launchScope: { projectId, isCurrent, requiresProjectId } });
+  return { open: () => access.openLaunch(selection, runtime), close: access.close };
 }

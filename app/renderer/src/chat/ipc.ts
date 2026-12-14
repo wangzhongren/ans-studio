@@ -18,6 +18,9 @@ import { getDesktopBridge } from "@/lib/platform";
 import { reportRendererDiagnostic } from "@/chat/diagnostics";
 import type { DesktopBridge } from "@/lib/platform";
 import { useChatStore } from "@/chat/chat-store";
+import { sameMcpWorkbenchToken } from "@/chat/mcp-workbench-view";
+import { initialWorkbenchReady } from "@/chat/use-mcp-workbench";
+import { openProject } from "@/chat/open-project";
 import { setJudgeResultSink, noteShellId, useConfirmStore, installGovernanceModelWatch } from "@/stores/confirm-store";
 import { installJudgePauseBridge } from "@/chat/judge-row-view";
 import { shellConfirmKind } from "@/chat/judge";
@@ -25,6 +28,7 @@ import { useUiStore, type RuntimeId } from "@/stores/ui-store";
 import { useSettingsStore, invalidatePendingSaves } from "@/stores/settings-store";
 import { useReportStore } from "@/stores/report-store";
 import {
+  openSettingsDrawer,
   useDrawerStore,
 } from "@/stores/drawer-store";
 import {
@@ -426,7 +430,12 @@ function handleHistory(payload: unknown): void {
   }
 }
 
+function isCurrentWorkbenchCard(payload: unknown): boolean {
+  return sameMcpWorkbenchToken(asRecord(payload).mcpWorkbench, useChatStore.getState().mcpWorkbench);
+}
+
 function handleOperatorRequest(payload: unknown): void {
+  if (!isCurrentWorkbenchCard(payload)) return;
   const view = viewIdentity();
   const decision = routePayload(payload, view);
   if (decision.target === "drop" || !decision.runtime) return;
@@ -437,6 +446,7 @@ function handleOperatorRequest(payload: unknown): void {
 }
 
 function handleOperatorQueued(payload: unknown): void {
+  if (!isCurrentWorkbenchCard(payload)) return;
   const view = viewIdentity();
   const decision = routePayload(payload, view);
   if (decision.target === "drop" || !decision.runtime) return;
@@ -447,6 +457,7 @@ function handleOperatorQueued(payload: unknown): void {
 }
 
 function handleOperatorExpired(payload: unknown): void {
+  if (!isCurrentWorkbenchCard(payload)) return;
   const view = viewIdentity();
   const decision = routePayload(payload, view);
   if (decision.target === "drop" || !decision.runtime) return;
@@ -460,6 +471,7 @@ function handleOperatorExpired(payload: unknown): void {
 }
 
 function handleShellConfirm(payload: unknown): void {
+  if (!isCurrentWorkbenchCard(payload)) return;
   const view = viewIdentity();
   const decision = routePayload(payload, view);
   if (decision.target === "drop" || !decision.runtime) return;
@@ -747,12 +759,9 @@ export function installChatRuntime(): void {
   });
 
   // 项目切换（任意 loadProject 路径）：清缓存/抽屉/确认卡；随后刷新当前引擎缺配提示。
-  let lastProjectRoot = useChatStore.getState().projectRoot;
-  useChatStore.subscribe((state) => {
-    if (state.projectRoot === lastProjectRoot) return;
-    const previous = lastProjectRoot;
-    lastProjectRoot = state.projectRoot;
-    onProjectChanged(state.projectRoot, previous);
+  useChatStore.subscribe((state, previous) => {
+    if (state.projectRoot === previous.projectRoot && sameMcpWorkbenchToken(state.mcpWorkbench, previous.mcpWorkbench)) return;
+    onProjectChanged(state.projectRoot, previous.projectRoot);
   });
   bridge.onExternalAiProjectChanged?.((snapshot) => {
     useChatStore.getState().applyProjectSnapshot(snapshot);
@@ -775,8 +784,9 @@ export function installChatRuntime(): void {
   installExtensions(bridge);
 
   const { projectRoot: initialRoot, projectViewRevision: initialRevision } = useChatStore.getState();
+  let recoveryComplete = Promise.resolve();
   if (bridge.getRecoveryState && !initialRoot) {
-    void bridge
+    recoveryComplete = bridge
       .getRecoveryState()
       .then(async (raw) => {
         const recovery = asRecord(raw);
@@ -804,6 +814,23 @@ export function installChatRuntime(): void {
       .catch(() => {
         /* 恢复失败不阻塞界面；角色/项目仍可手动选择。 */
       });
+  }
+
+  // Preload queues cold-start actions. Install once after the initial project
+  // restoration, which otherwise closes drawers and invalidates pending picks.
+  if (bridge.onTrayAction) {
+    void recoveryComplete.then(initialWorkbenchReady).then(() => {
+      bridge.onTrayAction?.((action) => {
+        if (action === "settings") {
+          if (!useUiStore.getState().drawerOpen || useDrawerStore.getState().tab !== "pi") {
+            openSettingsDrawer(undefined, document.getElementById("tab-pi"));
+          }
+          document.getElementById("pi-panel")?.scrollTo(0, 0);
+        } else if (action === "import") {
+          void openProject(false);
+        }
+      });
+    });
   }
 }
 

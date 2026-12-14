@@ -1,5 +1,6 @@
 import { ChevronRight, CircleAlert } from "lucide-react";
 import { BusySpinner } from "@/chat/BusySpinner";
+import { DelegationNotice } from "@/chat/DelegationNotice";
 import { DeliveryRoleAvatar } from "@/chat/DeliveryRoleAvatar";
 import { Button } from "@/components/ui/button";
 import { useT, type MessageKey } from "@/i18n";
@@ -52,8 +53,9 @@ export function PendingPlanningChange({ delivery }: { delivery: DirectDeliveryVi
   const drawerTab = useDrawerStore((state) => state.tab);
   const { change, changeMessages = [] } = delivery;
   if (!change) return null;
-  const pending = change.status === "awaiting-approval" && delivery.approval?.kind === "change";
-  const reviewing = change.status === "reviewing" && delivery.rolesActivity?.planning === true;
+  // A failed review or application can offer retry-change before its phase changes.
+  const pending = delivery.approval?.kind === "change" ? delivery.approval : undefined;
+  const reviewing = !pending && change.status === "reviewing" && delivery.rolesActivity?.planning === true;
   const summary = change.summary && !changeMessages.some((message) => message.kind === "proposal" && message.text === change.summary)
     ? change.summary : undefined;
 
@@ -61,7 +63,7 @@ export function PendingPlanningChange({ delivery }: { delivery: DirectDeliveryVi
     <div className="planning-change-current" data-change-status={change.status}>
       <p className="planning-change-text planning-live-label" role="status">
         {reviewing ? <BusySpinner /> : null}
-        <span>{t(changeLabels[change.status])}</span>
+        <span>{t(pending && change.status !== "awaiting-approval" ? "ui.directDelivery.activityIssue" : changeLabels[change.status])}</span>
       </p>
       {summary ? <p className="planning-change-text">{summary}</p> : null}
       {change.publicationHeld ? <p className="planning-change-hold" data-publication-held>{t("ui.directDelivery.change.publicationHeld")}</p> : null}
@@ -76,6 +78,7 @@ export function PendingPlanningChange({ delivery }: { delivery: DirectDeliveryVi
               <dt>{t("ui.directDelivery.change.retained")}</dt><dd>{change.retainedItemIds.map((id) => <code key={id}>{id}</code>)}</dd>
             </> : null}
           </dl>
+          {pending.delegation ? <DelegationNotice approval={pending} /> : null}
           <Button type="button" size="sm" variant="outline" aria-haspopup="dialog" aria-expanded={drawerOpen && drawerTab === "tasks"}
             onClick={(event) => openDrawerTab("tasks", event.currentTarget)}>
             {t("ui.directDelivery.change.openApproval")}<ChevronRight size={14} aria-hidden="true" />

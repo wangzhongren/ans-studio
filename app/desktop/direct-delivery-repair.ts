@@ -1,12 +1,48 @@
 import type { DirectDelivery, DirectJob, DirectRepairPlan, DirectRepairTarget } from '../../src/model/direct-delivery.ts';
 import type { DurableExecutionContractWorkItem } from '../../src/model/durable-workflow.ts';
-import { candidateProofs, criterionFingerprints } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { criterionFingerprints, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { coversFile, portableFilePath } from './direct-delivery-file-store.ts';
-import { missingCommandArtifactReceipts } from './direct-delivery-verification.ts';
+import { contentKey, recoveryText } from './direct-delivery-recovery.ts';
+import { candidateProofs, missingCommandArtifactReceipts } from './direct-delivery-verification.ts';
 import { mainT } from './i18n.ts';
 
-type Finding = { id: string; detail: string; fingerprint?: string; targets: DirectRepairTarget[] };
+type Scope = { reason: string; paths: string[] };
+type Reported = Scope & { id: string; detail: string; targets: DirectRepairTarget[] };
+type Finding = Reported & { fingerprint: string; count: number; previous: string[] };
 type AttemptMode = 'repair' | 'investigate';
+
+// Count completed verification results, never model transport attempts or approval refreshes.
+type FailureState = { jobId: string; content: string; rows: (Scope & { id: string; count: number; seen: string[]; repeated: boolean })[] };
+type ScopedAttempt = NonNullable<DirectDelivery['repairAttempts']>[number] & { paths?: string[]; actions?: string[] };
+
+function overlaps(paths: string[], other: string[]) {
+  const approved = new Set(paths);
+  return other.some(path => approved.has(path));
+}
+type WithFailures = DirectDelivery & { verificationFailures?: FailureState };
+
+function reasonFor(value: DirectDelivery, row: NonNullable<DirectDelivery['verification']>['rows'][number]) {
+  const rule = value.contract!.value.acceptance.find(item => item.id === row.id);
+  const missingOutput = row.status === 'missing' && rule?.workItemId && value.selfTestProfile === 'worker-test/v1'
+    && missingCommandArtifactReceipts(value, rule.workItemId).length > 0;
+  return missingOutput ? 'required-output' : row.status;
+}
+
+export function recordVerificationFailures(value: WithFailures, job: DirectJob) {
+  const previous = value.verificationFailures;
+  if (previous?.jobId === job.id || !value.verification) return;
+  const content = contentKey(value);
+  const prior = new Map(previous?.content === content ? previous.rows.map(row => [row.id, row]) : []);
+  const rows = reportedFindings(value).map(({ id, reason, paths }) => {
+    const last = prior.get(id);
+    const same = last?.reason === reason && overlaps(paths, last.paths);
+    const keys = paths.map(path => receiptDigest([reason, path]));
+    const seen = new Set(last?.seen);
+    const repeated = keys.some(key => seen.has(key));
+    return { id, reason, paths, count: same ? last.count + 1 : 1, repeated, seen: [...new Set([...seen, ...keys])] };
+  });
+  value.verificationFailures = { jobId: job.id, content, rows };
+}
 
 export function currentRepairPlan(value: DirectDelivery): DirectRepairPlan | undefined {
   const plan = value.repairPlan;
@@ -28,16 +64,13 @@ function concretePaths(scopes: readonly string[], files: readonly string[]): str
     .filter(file => portableFilePath(file) && !file.endsWith('/'));
 }
 
-export function repairChoices(value: DirectDelivery): { fresh: Finding[]; stalled: Finding[]; investigate: Finding[] } {
-  const selection = { fresh: [] as Finding[], stalled: [] as Finding[], investigate: [] as Finding[] };
+function reportedFindings(value: DirectDelivery) {
+  const findings: Reported[] = [];
   const { contract, verification } = value;
   const candidate = value.integrated?.snapshot;
-  if (!contract || !verification || !candidate || verification.candidate !== candidate.id) return selection;
-
+  if (!contract || !verification || !candidate || verification.candidate !== candidate.id) return findings;
   const files = candidate.files.map(file => file.path);
   const orderedOwners = [...contract.value.workItems].reverse();
-  const fingerprints = value.verificationEvidence?.contractDigest === contract.digest
-    ? value.verificationEvidence.fingerprints : criterionFingerprints(candidateProofs(value, candidate, candidate.files));
   const ownerOf = (file: string) => orderedOwners.find(owner => coversFile(file, owner.paths));
   for (const row of verification.rows) {
     const rule = contract.value.acceptance.find(criterion => criterion.id === row.id);
@@ -79,13 +112,35 @@ export function repairChoices(value: DirectDelivery): { fresh: Finding[]; stalle
             .map(({ artifact }) => artifact.path))].sort();
           return artifactPaths.length ? { ...target, artifactPaths } : target;
         });
-    if (!targets.length) continue;
-    const fingerprint = fingerprints[row.id];
-    const attempts = (value.repairAttempts ?? []).filter(attempt => attempt.contractDigest === contract.digest
-      && attempt.revisionId === value.revisionId && attempt.criterionId === row.id && attempt.fingerprint === fingerprint);
-    const finding = { id: row.id, detail: row.detail, fingerprint, targets };
-    if (!attempts.length) selection.fresh.push(finding);
-    else {
+    // Only explicit, approved paths can split a defect. Narrative wording never changes its identity.
+    const scope = mode === 'write' ? explicit?.length ? explicit : legacyPaths : paths.length ? paths : declared;
+    const keys = [...new Set(scope.filter(permitted).map(path => JSON.stringify([ownerOf(path)!.id, path])))].sort();
+    findings.push({ ...criterion, reason: reasonFor(value, row), targets, paths: keys.length ? keys : [rule.workItemId ?? row.id] });
+  }
+  return findings;
+}
+
+export function repairChoices(value: DirectDelivery): { fresh: Finding[]; stalled: Finding[]; investigate: Finding[] } {
+  const selection = { fresh: [] as Finding[], stalled: [] as Finding[], investigate: [] as Finding[] };
+  const contract = value.contract, candidate = value.integrated?.snapshot;
+  if (!contract || !candidate) return selection;
+  const content = contentKey(value);
+  const history = (value as WithFailures).verificationFailures;
+  const fingerprints = history ? {} : value.verificationEvidence?.contractDigest === contract.digest
+    ? value.verificationEvidence.fingerprints : criterionFingerprints(candidateProofs(value, candidate, candidate.files));
+  for (const row of reportedFindings(value)) {
+    const fingerprint = receiptDigest(['verification-failure/v1', content, row.id, row.reason]);
+    const state = history?.content === content ? history.rows.find(item => item.id === row.id) : undefined;
+    const attempts: ScopedAttempt[] = (value.repairAttempts ?? []).filter((attempt: ScopedAttempt) => attempt.contractDigest === contract.digest
+      && attempt.revisionId === value.revisionId && attempt.criterionId === row.id
+      && (attempt.fingerprint === fingerprint && (!attempt.paths || overlaps(row.paths, attempt.paths))
+        || !history && attempt.fingerprint === fingerprints[row.id]));
+    const count = state?.count ?? (attempts.length ? 2 : 1);
+    const finding = { ...row, fingerprint, count, previous: attempts.flatMap(attempt => attempt.actions ?? [attempt.mode]) };
+    // Alternating report categories or scopes cannot re-enable an already attempted action.
+    if (count < 2 && !(attempts.length && state?.repeated)) {
+      if (row.targets.length) selection.fresh.push(finding);
+    } else {
       selection.stalled.push(finding);
       if (!attempts.some(attempt => attempt.mode === 'investigate')) selection.investigate.push(finding);
     }
@@ -143,8 +198,11 @@ export function repairWaves(value: DirectDelivery, findings: readonly Finding[])
 
 export function recordRepairAttempts(value: DirectDelivery, findings: readonly Finding[], mode: AttemptMode): void {
   const attempts = value.repairAttempts ??= [];
-  for (const { id, fingerprint } of findings) if (fingerprint) {
-    attempts.push({ revisionId: value.revisionId, contractDigest: value.contract!.digest, criterionId: id, fingerprint, mode });
+  for (const { id, fingerprint, paths, targets } of findings) {
+    const actions = [...new Set(targets.map(target => target.mode))];
+    const attempt: ScopedAttempt = { revisionId: value.revisionId, contractDigest: value.contract!.digest,
+      criterionId: id, fingerprint, mode, paths, actions };
+    attempts.push(attempt);
   }
 }
 
@@ -152,8 +210,11 @@ export function stalledRepairDetails(value: DirectDelivery, findings: readonly F
   const files = new Map(value.integrated?.snapshot.files.map(file => [file.path, file.sha256]));
   return findings.map(finding => {
     const proofs = finding.targets.flatMap(target => target.paths.map(file => file + ' ' + (files.get(file)?.slice(0, 12) ?? mainT("main.directDelivery.repairFileMissing"))));
-    return [finding.id, mainT("main.directDelivery.repairEvidenceStalled", {
-      orders: finding.targets.map(target => target.itemId).join(', '), proofs: proofs.join(', '),
-    }), ...(finding.fingerprint ? [mainT("main.directDelivery.repairEvidenceFingerprint", { fingerprint: finding.fingerprint.slice(0, 12) })] : [])].join(' · ');
+    const labels = [...new Set(finding.previous)];
+    const prior = labels.length ? labels.join(', ') : mainT("main.directDelivery.verificationWithBaseline");
+    return [finding.id, recoveryText().repeated + ' ' + finding.count, recoveryText().previous + ' ' + prior,
+      ...(proofs.length ? [mainT("main.directDelivery.repairEvidenceStalled", {
+        orders: finding.targets.map(target => target.itemId).join(', '), proofs: proofs.join(', '),
+      })] : []), mainT("main.directDelivery.repairEvidenceFingerprint", { fingerprint: finding.fingerprint.slice(0, 12) })].join(' · ');
   }).join('\n');
 }

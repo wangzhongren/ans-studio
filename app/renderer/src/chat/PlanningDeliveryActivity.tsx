@@ -1,5 +1,6 @@
 import { ChevronRight, CircleAlert, CircleCheck, ClipboardCheck, Dot } from "lucide-react";
 import { BusySpinner } from "@/chat/BusySpinner";
+import { DelegationNotice } from "@/chat/DelegationNotice";
 import { Button } from "@/components/ui/button";
 import { PendingPlanningChange } from "@/chat/PlanningDeliveryChanges";
 import { currentDeliveryRoleWork, isExecutionJob } from "@/chat/direct-job-view";
@@ -53,7 +54,7 @@ export function PlanningDeliveryStatus({ delivery, stale, animateReceipt }: {
 }) {
   const t = useT();
   const statuses = currentStatuses(delivery, stale, animateReceipt);
-  const showChange = delivery?.change && !stale;
+  const showChange = delivery?.change && !stale && !delivery.canStart && !delivery.receipt;
   if (!statuses.length && !showChange) return null;
   return (
     <section id="planning-delivery-status" className="planning-delivery-status" aria-label={t("ui.directDelivery.activityLabel")}
@@ -82,13 +83,14 @@ function CurrentDeliveryLine({ delivery, current, animateReceipt }: {
       data-event-id={current.id} data-event-kind={current.kind} data-entering={receipt && animateReceipt || undefined}
       data-tone={attention ? "attention" : current.working || receipt || current.kind === "delivered" ? "success" : undefined}>
       {current.working ? <BusySpinner /> : <Icon size={16} aria-hidden="true" />}
-      <div className="planning-delivery-summary" role="status">
-        <strong>{t(currentLabels[current.kind])}{current.working ? " · " + t("shared.common.working") : ""}</strong>
+      <div className="planning-delivery-summary">
+        <strong role="status">{t(currentLabels[current.kind])}{current.working ? " · " + t("shared.common.working") : ""}</strong>
+        {approval?.delegation ? <DelegationNotice approval={approval} /> : null}
       </div>
       {approval ? (
         <Button type="button" size="sm" variant="outline" aria-haspopup="dialog" aria-expanded={drawerOpen && tab === "tasks"}
           onClick={(event) => openDrawerTab("tasks", event.currentTarget)}>
-          {t(approval.kind === "issue" ? "ui.directDelivery.workspace.openDecision" : "ui.chatStream.empty.showTasks")}
+          {t(approval.delegation || approval.kind === "issue" ? "ui.directDelivery.workspace.openDecision" : "ui.chatStream.empty.showTasks")}
           <ChevronRight size={13} aria-hidden="true" />
         </Button>
       ) : null}

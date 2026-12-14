@@ -43,6 +43,7 @@ import {
   useUiStore,
 } from "@/stores/ui-store";
 import { openSettingsDrawer } from "@/stores/drawer-store";
+import { hasStartupPreferences } from "@/lib/platform";
 import { runtimeLabel } from "@/chat/runtime-config";
 import { roleBadgeCount, badgeText } from "@/chat/work-view";
 import { pendingKindFor } from "@/chat/operator-view";
@@ -229,6 +230,10 @@ export function Sidebar({ activeWorkerCount, directDelivery, navigation }: {
   const selectRole = useChatStore((s) => s.selectRole);
   const projectRoot = useChatStore((s) => s.projectRoot);
   const { conversationRoles } = navigation;
+  const settingsAvailable = !!projectRoot || hasStartupPreferences();
+  const settingsLabel = projectRoot
+    ? t("ui.sidebar.runtimeSettings", { runtime: runtimeLabel(runtime, locale) })
+    : t(settingsAvailable ? "ui.sidebar.settings" : "ui.sidebar.settingsDisabled");
   const primaryRoleId = useChatStore((s) => s.primaryRoleId);
   const warnings = useChatStore((s) => s.warnings);
 
@@ -440,17 +445,9 @@ export function Sidebar({ activeWorkerCount, directDelivery, navigation }: {
           id="tab-pi"
           variant="ghost"
           className="w-full justify-start font-normal"
-          disabled={!projectRoot}
-          title={
-            projectRoot
-              ? t("ui.sidebar.runtimeSettings", { runtime: runtimeLabel(runtime, locale) })
-              : t("ui.sidebar.settingsDisabled")
-          }
-          aria-label={
-            projectRoot
-              ? t("ui.sidebar.runtimeSettings", { runtime: runtimeLabel(runtime, locale) })
-              : t("ui.sidebar.settingsDisabled")
-          }
+          disabled={!settingsAvailable}
+          title={settingsLabel}
+          aria-label={settingsLabel}
           onClick={(event) => openSettingsDrawer(runtime, event.currentTarget)}
         >
           {t("ui.sidebar.settings")}

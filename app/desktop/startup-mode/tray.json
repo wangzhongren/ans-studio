@@ -1,0 +1,24 @@
+{
+  "zh-CN": {
+    "workbench": "打开 ANS Studio", "import": "导入项目", "settings": "设置",
+    "start": "开启 MCP 后台服务", "stop": "停止 MCP 服务",
+    "saving": "正在更新 MCP 服务", "running": "MCP 后台服务已开启", "paused": "MCP 服务已停止", "windowed": "单体 · MCP 未开启",
+    "exit": "退出 ANS Studio", "projects": "打开项目", "none": "暂无已授权项目",
+    "saveFailed": "无法保存 MCP 服务状态，请重试。", "copyConfiguration": "复制 MCP 配置", "copyFailed": "无法复制 MCP 配置，请重试。",
+    "status": {
+      "idle": "空闲", "planning": "规划中", "executing": "执行中", "verifying": "验收中", "awaiting_approval": "待批准",
+      "attention": "待处理", "delivered": "已交付", "canceled": "已取消", "unavailable": "状态不可用"
+    }
+  },
+  "en-US": {
+    "workbench": "Open ANS Studio", "import": "Import project", "settings": "Settings",
+    "start": "Start MCP background service", "stop": "Stop MCP service",
+    "saving": "Updating MCP service", "running": "MCP background service is running", "paused": "MCP service is stopped", "windowed": "Standalone · MCP off",
+    "exit": "Quit ANS Studio", "projects": "Open project", "none": "No authorized projects",
+    "saveFailed": "Could not save the MCP service setting. Please try again.", "copyConfiguration": "Copy MCP configuration", "copyFailed": "Could not copy the MCP configuration. Please try again.",
+    "status": {
+      "idle": "Idle", "planning": "Planning", "executing": "Executing", "verifying": "Verifying", "awaiting_approval": "Awaiting approval",
+      "attention": "Needs attention", "delivered": "Delivered", "canceled": "Canceled", "unavailable": "Status unavailable"
+    }
+  }
+}

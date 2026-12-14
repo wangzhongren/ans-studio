@@ -9,7 +9,8 @@
  */
 
 import { create } from "zustand";
-import { getDesktopBridge } from "@/lib/platform";
+import { getDesktopBridge, type McpWorkbenchSelection, type McpWorkbenchToken } from "@/lib/platform";
+import { sameMcpWorkbenchToken } from "@/chat/mcp-workbench-view";
 import {
   classifyLiveDuplicate,
   eventKey,
@@ -332,6 +333,7 @@ interface ChatStore {
   projectRoot: string | null;
   projectViewRevision: number;
   projectViewGeneration: number | null;
+  mcpWorkbench: McpWorkbenchSelection | null;
   primaryRoleId: string | null;
   hasRoles: boolean;
   roles: RoleView[];
@@ -365,8 +367,9 @@ interface ChatStore {
   clearNetworkRecovered: (recoveredAt: number) => void;
   setHint: (hint: string, source?: HintSource | null) => void;
   loadProject: (projectRoot: string, fresh?: boolean) => Promise<Listing | null>;
-  applyProjectSnapshot: (raw: unknown, request?: { projectRoot: string; fresh: boolean }) => Listing | null;
-  applyListing: (listing: Listing, fresh: boolean) => void;
+  applyProjectSnapshot: (raw: unknown, request?: { projectRoot: string; fresh: boolean; workbench?: McpWorkbenchSelection }) => Listing | null;
+  applyListing: (listing: Listing, fresh: boolean, workbench?: McpWorkbenchSelection) => void;
+  selectMcpWorkbench: (selection: McpWorkbenchSelection | null) => boolean;
   refreshProject: () => Promise<void>;
   refreshLiveRoles: () => Promise<void>;
   selectRole: (roleId: string) => Promise<void>;
@@ -707,10 +710,20 @@ function updateOperatorRows(
   return dirty;
 }
 
+let savedLocalProject: { listing: Listing | null; runtime: RuntimeId; roleId: string } | undefined;
+
+export function mcpWorkbenchScope(projectRoot: string | null): { mcpWorkbench?: McpWorkbenchToken } {
+  const current = useChatStore.getState();
+  const selection = current.mcpWorkbench;
+  return selection && current.projectRoot === projectRoot
+    ? { mcpWorkbench: { projectId: selection.projectId, viewGeneration: selection.viewGeneration } } : {};
+}
+
 export const useChatStore = create<ChatStore>((set, get) => ({
   projectRoot: null,
   projectViewRevision: 0,
   projectViewGeneration: null,
+  mcpWorkbench: null,
   primaryRoleId: null,
   hasRoles: false,
   roles: [],
@@ -827,6 +840,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       set({ paneMeta });
       return null;
     }
+    if (get().projectViewRevision !== projectViewRevision) return null;
     return get().applyProjectSnapshot(raw, { projectRoot, fresh });
   },
 
@@ -838,8 +852,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       ? record.viewGeneration
       : undefined;
     const current = get();
+    if (current.mcpWorkbench && !request?.workbench) return null;
     if (!projectRoot || (!request && (viewGeneration === undefined || !Array.isArray(record.roles)))) return null;
-    if (current.projectViewGeneration !== null &&
+    if (!request?.workbench && current.projectViewGeneration !== null &&
         (viewGeneration === undefined || viewGeneration <= current.projectViewGeneration)) return null;
     if (request?.fresh === false && projectRoot !== current.projectRoot) return null;
     const roles = asArray<RoleView>(record.roles);
@@ -876,7 +891,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     // 旧 loadProject 语义：显式导入/切换项目一律 fresh（停止旧会话、清空旧状态），
     // 即使路径与当前项目相同；只有 refreshProject 显式传 false 才保留当前会话/选择。
     const fresh = request?.fresh !== false;
-    get().applyListing(listing, fresh);
+    get().applyListing(listing, fresh, request?.workbench);
     // pending histories（项目不符时寄存）——bench 的 r1/r2 场景
     const remain: Array<Record<string, unknown>> = [];
     for (const pending of pendingHistories) {
@@ -889,11 +904,11 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }
     pendingHistories.length = 0;
     pendingHistories.push(...remain);
-    void get().refreshLiveRoles();
+    if (!request?.workbench) void get().refreshLiveRoles();
     return listing;
   },
 
-  applyListing: (listing, fresh) => {
+  applyListing: (listing, fresh, workbench) => {
     if (fresh) get().resetPanes();
     const current = get();
     const roles = Array.isArray(listing.roles) ? listing.roles : [];
@@ -919,7 +934,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     set({
       projectRoot: listing.projectRoot,
       projectViewRevision: fresh ? current.projectViewRevision + 1 : current.projectViewRevision,
-      projectViewGeneration: listing.viewGeneration ?? current.projectViewGeneration,
+      projectViewGeneration: listing.viewGeneration ?? (current.mcpWorkbench ? null : current.projectViewGeneration),
+      mcpWorkbench: workbench ?? null,
       primaryRoleId: listing.primaryRoleId,
       hasRoles: listing.hasRoles !== false,
       roles,
@@ -936,9 +952,49 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     refreshQueueAggregate();
   },
 
+  selectMcpWorkbench: (selection) => {
+    const current = get();
+    const ui = useUiStore.getState();
+    if (!selection) {
+      if (!current.mcpWorkbench) return true;
+      const local = savedLocalProject;
+      savedLocalProject = undefined;
+      if (local) ui.setRuntime(local.runtime);
+      if (local?.listing) {
+        get().applyListing(local.listing, true);
+        if (local.listing.roles.some((role) => role.roleId === local.roleId)) ui.selectRole(local.roleId);
+        void get().refreshLiveRoles();
+      } else {
+        get().resetPanes();
+        ui.selectRole(local?.roleId ?? "");
+        set({ projectRoot: null, mcpWorkbench: null, projectViewGeneration: null,
+          projectViewRevision: current.projectViewRevision + 1, primaryRoleId: null, hasRoles: false,
+          roles: [], warnings: [], governanceModel: null, governanceRecord: null, activeRuns: [], activeRunsError: null });
+      }
+      return true;
+    }
+    if (current.mcpWorkbench?.viewGeneration === selection.viewGeneration && current.mcpWorkbench.projectId === selection.projectId) return true;
+    const snapshot = selection.snapshot;
+    if (!snapshot || snapshot.runtime !== selection.runtime) return false;
+    const listing = asDict(snapshot.listing);
+    if (!snapshot.projectRoot || listing.projectRoot !== snapshot.projectRoot || !Array.isArray(listing.roles)) return false;
+    if (!current.mcpWorkbench) {
+      savedLocalProject = { runtime: ui.runtime, roleId: ui.selectedRoleId,
+        listing: current.projectRoot ? {
+          projectRoot: current.projectRoot, viewGeneration: current.projectViewGeneration ?? undefined,
+          primaryRoleId: current.primaryRoleId, hasRoles: current.hasRoles, roles: current.roles,
+          warnings: current.warnings, governanceModel: current.governanceModel ?? undefined,
+          governanceRecord: current.governanceRecord ?? undefined,
+          activeRuns: current.activeRuns, activeRunsError: current.activeRunsError ?? undefined,
+        } : null };
+    }
+    ui.setRuntime(selection.runtime);
+    return !!get().applyProjectSnapshot(listing, { projectRoot: snapshot.projectRoot, fresh: true, workbench: selection });
+  },
+
   refreshProject: async () => {
-    const projectRoot = get().projectRoot;
-    if (!projectRoot) return;
+    const { projectRoot, mcpWorkbench } = get();
+    if (!projectRoot || mcpWorkbench) return;
     await get().loadProject(projectRoot, false);
   },
 
@@ -1936,6 +1992,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   respondOperator: async (id, decision) => {
     const payload = get().pendingOperator[id];
     if (!payload) return;
+    const { mcpWorkbench } = payload;
+    const { projectViewRevision } = get();
+    if (!sameMcpWorkbenchToken(mcpWorkbench, get().mcpWorkbench)) return;
     const refs = operatorRowRefs(id);
     if (refs.length === 0) return;
     const anySubmitting = refs.some((ref) => asDict(ref.row.data).state === "submitting");
@@ -1950,13 +2009,14 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     let result: Record<string, unknown> = {};
     if (bridge?.operatorRespond) {
       try {
-        result = asDict(await bridge.operatorRespond({ id, decision }));
+        result = asDict(await bridge.operatorRespond({ id, decision, ...(mcpWorkbench ? { mcpWorkbench } : {}) }));
       } catch (error) {
         result = { ok: false, error: String(error) };
       }
     } else {
       result = { ok: false, error: translate(currentLocale(), "ui.chatStore.error.operatorChannelMissing") };
     }
+    if (get().projectViewRevision !== projectViewRevision) return;
     if (result.ok === true) {
       const note = operatorFinalNote(decision, currentLocale());
       updateOperatorRows(id, { state: "decided", finalNote: note, retryError: "" });

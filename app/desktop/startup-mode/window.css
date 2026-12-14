@@ -1,0 +1,19 @@
+:root { color-scheme: dark; color: #edf3f8; background: #10161e; font: 14px/1.5 "Segoe UI", "Microsoft YaHei UI", sans-serif }
+* { box-sizing: border-box }
+body { margin: 0; min-height: 100vh; border: 1px solid #2b394b }
+header, footer, label, .choice { display: flex; align-items: center }
+header { height: 50px; padding: 0 12px 0 21px; gap: 10px; background: #151e29; border-bottom: 1px solid #2b394b; font-size: 13px; font-weight: 600; -webkit-app-region: drag }
+button { font: inherit; color: inherit; cursor: pointer; border: 0 }
+#close { margin-left: auto; width: 32px; height: 32px; border-radius: 6px; background: transparent; color: #a3b2c4; font: 21px/1 sans-serif; -webkit-app-region: no-drag }
+#close:hover { color: white; background: #334051 }
+main { padding: 23px 30px 26px }
+h1 { margin: 0 0 19px; font-size: 23px; font-weight: 600 }
+.choice { width: 100%; min-height: 92px; margin: 0 0 12px; padding: 12px 18px; text-align: left; gap: 16px; border: 1px solid #303e50; background: #17212d; border-radius: 12px; color: #b4c4d5; font-size: 13px }
+.choice:hover, .choice:focus-visible { background: #192e34; border-color: #65dcc3 }
+:focus-visible { outline: 2px solid #65dcc3; outline-offset: 2px }
+.choice::after { content: ''; flex: none; margin-left: auto; width: 7px; height: 7px; border: solid #90a9ba; border-width: 1.5px 1.5px 0 0; transform: rotate(45deg) }
+strong { display: block; color: #f4f8fb; font-size: 16px; margin-bottom: 4px; font-weight: 600 }
+svg { flex: none; width: 26px; height: 26px; fill: none; stroke: #70e4c8; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.6 }
+footer { justify-content: space-between; margin-top: 21px; font-size: 13px; color: #95a8bb }
+label { color: #c6d4e1; gap: 9px; cursor: pointer }
+input { margin: 0; width: 16px; height: 16px; accent-color: #70e4c8 }

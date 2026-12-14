@@ -22,6 +22,7 @@ import { useChatStore } from "@/chat/chat-store";
 import { currentDeliveryRoleWork, deliveryExecutionStatus } from "@/chat/direct-job-view";
 import { projectNavigation } from "@/chat/role-view";
 import { useDirectDelivery } from "@/chat/use-direct-delivery";
+import { useMcpWorkbench } from "@/chat/use-mcp-workbench";
 import { workingRolesSummary } from "@/chat/role-status-view";
 import { ChatHeader } from "@/shell/ChatHeader";
 import { Composer } from "@/shell/Composer";
@@ -94,6 +95,8 @@ export default function App() {
   useEffect(() => {
     installDecisionCenter();
   }, []);
+
+  const workbench = useMcpWorkbench();
 
   useLayoutEffect(() => {
     const applyLayout = () => {
@@ -174,7 +177,8 @@ export default function App() {
                 </button> : null}
 
                   <ChatHeader activeWorkers={activeWorkers} executionWorking={executionStatus === "working"}
-                    planningDeliveryPhase={planningDeliveryPhase} deliveryDecisionPending={!!currentPlanningDelivery?.approval} />
+                    planningDeliveryPhase={planningDeliveryPhase} deliveryDecisionPending={!!currentPlanningDelivery?.approval}
+                    workbench={workbench} />
 
                   <div className="session-notice">
                     <span id="composer-hint" className="composer-hint">
@@ -192,7 +196,7 @@ export default function App() {
                   </div>
 
                   <ChatStream delivery={delivery} deliveryStale={stale} enteringReceiptId={enteringReceiptId} />
-                  <Composer onDeliveryAccepted={recordReceipt}
+                  <Composer key={workbench.view.selection?.viewGeneration ?? "local"} onDeliveryAccepted={recordReceipt}
                     awaitingClarification={currentDelivery?.runtime === runtime && currentDelivery.change?.status === "clarifying"} />
               </main>
             </ResizablePanel>

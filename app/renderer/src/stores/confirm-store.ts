@@ -10,6 +10,7 @@ import { create } from "zustand";
 import { getDesktopBridge } from "@/lib/platform";
 import type { DesktopBridge, ShellEscalationAction } from "@/lib/platform";
 import { useChatStore } from "@/chat/chat-store";
+import { sameMcpWorkbenchToken } from "@/chat/mcp-workbench-view";
 import { useUiStore } from "@/stores/ui-store";
 import { useLocaleStore, translate, type Locale } from "@/i18n";
 import {
@@ -240,6 +241,8 @@ export const useConfirmStore = create<ConfirmStore>((set, get) => ({
   respondShell: async (allow) => {
     const cur = get().shellConfirm;
     if (!cur || cur.busy) return;
+    const { mcpWorkbench } = cur.payload;
+    if (!sameMcpWorkbenchToken(mcpWorkbench, useChatStore.getState().mcpWorkbench)) return;
     // 升级卡只接受三选一动作；布尔回包绝不结算升级卡（按 kind 路由）。
     if (shellConfirmKind(cur.payload) === "escalation") return;
     set({ shellConfirm: startResponding(cur) });
@@ -247,14 +250,14 @@ export const useConfirmStore = create<ConfirmStore>((set, get) => ({
     let res: unknown = null;
     if (bridge?.shellConfirmRespond) {
       try {
-        res = await bridge.shellConfirmRespond({ id: cur.id, allow: allow === true });
+        res = await bridge.shellConfirmRespond({ id: cur.id, allow: allow === true, ...(mcpWorkbench ? { mcpWorkbench } : {}) });
       } catch {
         res = null;
       }
     }
     const outcome = shellResponseOutcome(res);
     const current = get().shellConfirm;
-    if (!current || current.id !== cur.id) return; // 卡已被新请求替换：旧回包不误收新卡
+    if (!current || current.id !== cur.id || !sameMcpWorkbenchToken(mcpWorkbench, useChatStore.getState().mcpWorkbench)) return;
     if (outcome.close) set({ shellConfirm: null });
     else set({ shellConfirm: { ...current, busy: false } });
     if (outcome.hint) useChatStore.getState().setHint(outcome.hint);
@@ -263,6 +266,8 @@ export const useConfirmStore = create<ConfirmStore>((set, get) => ({
   respondEscalation: async (action) => {
     const cur = get().shellConfirm;
     if (!cur || cur.busy) return;
+    const { mcpWorkbench } = cur.payload;
+    if (!sameMcpWorkbenchToken(mcpWorkbench, useChatStore.getState().mcpWorkbench)) return;
     if (shellConfirmKind(cur.payload) !== "escalation") return;
     const bridge = getDesktopBridge();
     if (!bridge?.shellEscalationRespond) {
@@ -275,15 +280,14 @@ export const useConfirmStore = create<ConfirmStore>((set, get) => ({
     set({ shellConfirm: startResponding(cur) });
     let res: unknown = null;
     try {
-      res = await bridge.shellEscalationRespond(
-        shellEscalationResponsePayload(cur.id, action),
-      );
+      res = await bridge.shellEscalationRespond({ ...shellEscalationResponsePayload(cur.id, action),
+        ...(mcpWorkbench ? { mcpWorkbench } : {}) });
     } catch {
       res = null;
     }
     const outcome = shellEscalationResponseOutcome(res, currentLocale());
     const current = get().shellConfirm;
-    if (!current || current.id !== cur.id) return;
+    if (!current || current.id !== cur.id || !sameMcpWorkbenchToken(mcpWorkbench, useChatStore.getState().mcpWorkbench)) return;
     if (outcome.close) set({ shellConfirm: null });
     else set({ shellConfirm: { ...current, busy: false } });
     if (outcome.hint) useChatStore.getState().setHint(outcome.hint);

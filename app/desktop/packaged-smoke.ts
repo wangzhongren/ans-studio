@@ -107,10 +107,25 @@ export function packagedSmokeScript(expectedEnvPath: string, expectedEntryUrl: s
     checks.importDisabled = recovery.projectRoot == null && !!runtimeSelect && runtimeSelect.disabled === true;
     checks.missingConfiguration = configs.every(view => view.missingKeys.length > 0);
     checks.envPathMatches = configs.every(view => view.path === expectedEnvPath);
-    // 4A 起设置入口按项目启用（PM §12.3 #2 / §13.4）：无项目时如实为禁用 + 抽屉保持关闭。
+    // Global preferences can open before any project. Project-specific settings must stay inaccessible.
     const tabPi = document.getElementById('tab-pi');
     const drawer = document.getElementById('right-drawer');
-    checks.settingsEntryDisabled = !!tabPi && tabPi.disabled === true && !!drawer && drawer.getAttribute('aria-hidden') === 'true';
+    const closed = !!drawer && drawer.getAttribute('aria-hidden') === 'true';
+    if ('getStartupMode' in bridge) {
+      const enabled = closed && !!tabPi && tabPi.disabled === false && recovery.projectRoot == null;
+      if (enabled) tabPi.click();
+      const opened = enabled && await waitFor(() => drawer.getAttribute('aria-hidden') === 'false'
+        && !!document.querySelector('#pi-panel:not([hidden]) #startup-mode-select:not(:disabled)'), 2500);
+      const select = document.getElementById('startup-mode-select');
+      checks.startupMode = opened && typeof bridge.setStartupMode === 'function' && typeof bridge.onTrayAction === 'function'
+        && !!document.getElementById('pi-language-select') && select.value === await bridge.getStartupMode()
+        && Array.from(select.options, option => option.value).join(',') === 'ask,standalone,background';
+      checks.settingsEntryDisabled = opened && !document.querySelector(
+        '#external-ai-access, #external-ai-launch-access, #pi-engine-panel, #pi-save, .pi-engine-tabs');
+      if (opened) document.getElementById('drawer-close')?.click();
+    } else {
+      checks.settingsEntryDisabled = !!tabPi && tabPi.disabled === true && closed;
+    }
     return { checks, missingKeys: Object.fromEntries(configs.map(view => [view.runtime,view.missingKeys])), entryUrl: location.href };
   })()`;
 }
