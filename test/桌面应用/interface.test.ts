@@ -83,8 +83,16 @@ function externalAiFixture(desktop: DesktopInterface, copyText: (text: string) =
 }
 
 function tempDir(prefix: string): { dir: string; cleanup: () => void } {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  // Match the native directory picker even when Windows TEMP uses an 8.3 alias.
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   return { dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
+
+function fixtureDirectory(parent: string, name: string): string {
+  // Recursive mkdir can return a namespaced Windows path, unlike the native picker.
+  const directory = path.join(parent, name);
+  fs.mkdirSync(directory);
+  return directory;
 }
 
 // ————————————————— ① BUG-2：偏好文件形状 / 合并 / 归一化 —————————————————
@@ -399,8 +407,8 @@ test("desktop direct delivery requires the native project and main frame and doe
 test("external AI MCP uses native project selection, exact IDs, and a revocable desktop-only grant", { timeout: 25_000 }, async () => {
   const fixture = tempDir("ans-external-ai-");
   const parent = fs.realpathSync(fixture.dir);
-  const projectRoot = fs.mkdirSync(path.join(parent, "one"), { recursive: true })!;
-  const otherRoot = fs.mkdirSync(path.join(parent, "two"), { recursive: true })!;
+  const projectRoot = fixtureDirectory(parent, "one");
+  const otherRoot = fixtureDirectory(parent, "two");
   const replacementRoot = path.join(parent, "replaced");
   const profileRoot = path.join(parent, "profile");
   const stat = fs.statSync(projectRoot);
@@ -560,7 +568,7 @@ test("external AI MCP uses native project selection, exact IDs, and a revocable 
 test("external AI project switching shares a window connection and rechecks transport and work-order races", { timeout: 25_000 }, async () => {
   const fixture = tempDir("ans-external-ai-switch-");
   const parent = fs.realpathSync(fixture.dir);
-  const roots = ["one", "two", "three"].map(name => fs.mkdirSync(path.join(parent, name), { recursive: true })!);
+  const roots = ["one", "two", "three"].map(name => fixtureDirectory(parent, name));
   const [first, second, third] = roots;
   const host = new DesktopDirectDelivery({ root: path.join(parent, "profile"), runRole: async ({ signal }) => {
     assert.ok(signal);
@@ -977,8 +985,8 @@ test("external AI registry retries an atomically replaced regular file without r
 test("external AI startup access proves a native import, rotates credentials and validates one-time Windows launch intents", async () => {
   const fixture = tempDir("ans-external-ai-launch-");
   const base = fs.realpathSync(fixture.dir);
-  const root = fs.mkdirSync(path.join(base, "project"), { recursive: true })!;
-  const profile = fs.mkdirSync(path.join(base, "profile"), { recursive: true })!;
+  const root = fixtureDirectory(base, "project");
+  const profile = fixtureDirectory(base, "profile");
   const executable = process.execPath;
   const installation = launchInstallation(executable, profile);
   const host = new DesktopDirectDelivery({ root: path.join(profile, "data") });
@@ -1093,8 +1101,8 @@ test("external AI popup invitations only bind after acknowledgement and stay wit
   const fixture = tempDir("ans-external-ai-project-invitation-");
   try {
     const profile = fs.realpathSync(fixture.dir);
-    const first = fs.mkdirSync(path.join(profile, "Project A"), { recursive: true })!;
-    const second = fs.mkdirSync(path.join(profile, "Project B"), { recursive: true })!;
+    const first = fixtureDirectory(profile, "Project A");
+    const second = fixtureDirectory(profile, "Project B");
     const directory = privateLaunchDirectory(profile);
     const installation = launchInstallation(process.execPath, profile);
     let copied = "";
@@ -1246,9 +1254,9 @@ test("external AI MCP client can authorize multiple directories with independent
   const fixture = tempDir("ans-external-ai-client-");
   try {
     const profile = fs.realpathSync(fixture.dir);
-    const first = fs.mkdirSync(path.join(profile, "Project A"), { recursive: true })!;
-    const second = fs.mkdirSync(path.join(profile, "Project B"), { recursive: true })!;
-    const third = fs.mkdirSync(path.join(profile, "Project C"), { recursive: true })!;
+    const first = fixtureDirectory(profile, "Project A");
+    const second = fixtureDirectory(profile, "Project B");
+    const third = fixtureDirectory(profile, "Project C");
     const directory = privateLaunchDirectory(profile);
     const installation = launchInstallation(process.execPath, profile);
     const registryFile = launchRegistryPath(directory, installation);
@@ -2518,8 +2526,8 @@ test("external AI startup callback authenticates the receiver even if its loopba
 test("two desktop windows own distinct projects, MCP connections and active work orders", { timeout: 25_000 }, async () => {
   const fixture = tempDir("ans-external-ai-windows-");
   const parent = fs.realpathSync(fixture.dir);
-  const first = fs.mkdirSync(path.join(parent, "one"), { recursive: true })!;
-  const second = fs.mkdirSync(path.join(parent, "two"), { recursive: true })!;
+  const first = fixtureDirectory(parent, "one");
+  const second = fixtureDirectory(parent, "two");
   const owners = createProjectWindowRegistry<object>();
   const signals = new Map<string, AbortSignal>();
   const host = new DesktopDirectDelivery({ root: path.join(parent, "profile"), runRole: async ({ project, signal }) => {
