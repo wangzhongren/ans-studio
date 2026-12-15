@@ -28,9 +28,6 @@ jobs:
           - os: macos-15
             platform: mac
             arch: arm64
-          - os: macos-15-intel
-            platform: mac
-            arch: x64
           - os: windows-2025
             platform: win
             arch: x64
@@ -107,16 +104,11 @@ jobs:
       - name: Ensure cross-platform ripgrep for POSIX integration tests
         shell: bash
         run: |
-          if [[ "$RUNNER_OS" == "macOS" && "$RUNNER_ARCH" == "X64" ]]; then
-            # Use the executable installed by npm ci instead of building ripgrep on Intel Macs.
-            rg_dir="$GITHUB_WORKSPACE/.release/source/node_modules/@openai/codex-darwin-x64/vendor/x86_64-apple-darwin/codex-path"
-            test -x "$rg_dir/rg"
-            export PATH="$rg_dir:$PATH"
-            echo "$rg_dir" >> "$GITHUB_PATH"
-          elif command -v rg >/dev/null 2>&1; then
+          if command -v rg >/dev/null 2>&1; then
             rg --version
             exit 0
-          elif [ "$RUNNER_OS" = "macOS" ]; then
+          fi
+          if [ "$RUNNER_OS" = "macOS" ]; then
             brew install ripgrep
           elif [ "$RUNNER_OS" = "Windows" ]; then
             choco install ripgrep -y --no-progress
@@ -204,7 +196,7 @@ jobs:
           test "$RELEASE_SOURCE_SHA" = "$GITHUB_SHA"
           test -n "$RELEASE_NOTES"
           cd release-assets
-          test "$(find . -maxdepth 1 -name '*.zip' | wc -l)" -eq 3
+          test "$(find . -maxdepth 1 -name '*.zip' | wc -l)" -eq 2
           for sums in SHA256SUMS-*.txt; do sha256sum -c "$sums"; done
           # Exact releases have an empty overlay, which GitHub rejects as a standalone asset.
           tar --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - \
