@@ -13,9 +13,9 @@ export const PROTOCOL_LITERALS: Readonly<Record<string, { count: number; sha256:
     reason: "Existing on-disk role-card directory excluded from project file delivery.",
   },
   "app/desktop/direct-delivery.ts": {
-    count: 76,
-    sha256: "580a29ff216d8080b75095e069e9d69117dda342d4b30017e77abb34ecb466de",
-    reason: "Persisted dispatch role identifiers and deadline and verification recovery markers, plus model prompts and reply formats for planning, dispatch, self-tests, rework, and verification.",
+    count: 78,
+    sha256: "b1b6384fd70ffcd4dc902b82eb29ebc506c055f5f05c1cc3431444b082195cf5",
+    reason: "Persisted dispatch role identifiers, current and historical deadlines, verification recovery markers, plus model prompts and reply formats for planning, shared contract corrections, dispatch, self-tests, rework, and verification.",
   },
   "app/desktop/durable-acceptance-workspace.ts": {
     count: 26,
@@ -37,10 +37,20 @@ export const PROTOCOL_LITERALS: Readonly<Record<string, { count: number; sha256:
     sha256: "c4c8e66bb34c9a5b5e45fce1be969d83b7b96df205f63ecc3eeb8460870f6393",
     reason: "Historical report diagnostics, worker dispatch instructions, and recorded Git evidence.",
   },
+  "app/desktop/external-ai-task-view.ts": {
+    count: 1,
+    sha256: "aa85d63176dc4a9c7607e1d30930a871f52e46d9319a7a19fdade325428ee469",
+    reason: "Chinese secret, internal context, and prompt markers in the external task redaction pattern must match regardless of locale.",
+  },
   "app/desktop/session/fixed-workflow/stage-dispatch.ts": {
     count: 34,
     sha256: "96525f965156516109709ea2a3e5446730d35a6bae82243c423b702e26454eb4",
     reason: "Historical dispatch payloads, work order prompts, and evidence receipt summaries.",
+  },
+  "app/desktop/shared-contract.ts": {
+    count: 7,
+    sha256: "2c4e234fbceb5141fc09de4007080e9f262c8f225c59e20b551b5f5458192dd4",
+    reason: "Read-only shared contract model instructions, compatibility evidence requirements, and source delimiters.",
   },
   "app/renderer/src/chat/DirectDeliveryPanel.tsx": {
     count: 3,

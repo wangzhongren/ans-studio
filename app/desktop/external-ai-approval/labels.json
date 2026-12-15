@@ -1,0 +1,40 @@
+{
+  "zh-CN": {
+    "project": {
+      "title": "MCP 项目授权",
+      "heading": "允许外部 AI 访问这个项目吗？",
+      "directoryLabel": "项目目录",
+      "runtimeLabel": "引擎",
+      "allow": "允许此项目",
+      "deny": "拒绝",
+      "close": "关闭授权窗口"
+    },
+    "decision": {
+      "title": "MCP 决策授权",
+      "heading": "允许外部 AI 代为处理这个项目的工单吗？",
+      "scope": "此授权适用于当前 MCP 配置。外部 AI 可决定执行契约、修订和工单异常的处理，也可在独立验收通过后批准写回项目。不包括命令审批。",
+      "duration": "仅本次后台服务有效。撤销项目授权、从托盘停止 MCP 服务或退出 ANS Studio 即可收回决策权。",
+      "allow": "允许代为决策",
+      "close": "关闭决策授权窗口"
+    }
+  },
+  "en-US": {
+    "project": {
+      "title": "MCP project access",
+      "heading": "Allow external AI to access this project?",
+      "directoryLabel": "Project folder",
+      "runtimeLabel": "Runtime",
+      "allow": "Allow this project",
+      "deny": "Decline",
+      "close": "Close project access dialog"
+    },
+    "decision": {
+      "title": "MCP decision access",
+      "heading": "Let external AI decide work orders for this project?",
+      "scope": "This MCP configuration can decide contracts, revisions and issues, and approve writing changes to this project after independent acceptance. Command approval is excluded.",
+      "duration": "Valid for this service session only. Revoke project access, stop MCP from the tray or quit ANS Studio to withdraw permission.",
+      "allow": "Allow decisions",
+      "close": "Close decision access dialog"
+    }
+  }
+}

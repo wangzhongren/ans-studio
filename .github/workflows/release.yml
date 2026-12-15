@@ -107,11 +107,16 @@ jobs:
       - name: Ensure cross-platform ripgrep for POSIX integration tests
         shell: bash
         run: |
-          if command -v rg >/dev/null 2>&1; then
+          if [[ "$RUNNER_OS" == "macOS" && "$RUNNER_ARCH" == "X64" ]]; then
+            # Use the executable installed by npm ci instead of building ripgrep on Intel Macs.
+            rg_dir="$GITHUB_WORKSPACE/.release/source/node_modules/@openai/codex-darwin-x64/vendor/x86_64-apple-darwin/codex-path"
+            test -x "$rg_dir/rg"
+            export PATH="$rg_dir:$PATH"
+            echo "$rg_dir" >> "$GITHUB_PATH"
+          elif command -v rg >/dev/null 2>&1; then
             rg --version
             exit 0
-          fi
-          if [ "$RUNNER_OS" = "macOS" ]; then
+          elif [ "$RUNNER_OS" = "macOS" ]; then
             brew install ripgrep
           elif [ "$RUNNER_OS" = "Windows" ]; then
             choco install ripgrep -y --no-progress

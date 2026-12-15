@@ -1,6 +1,8 @@
 import type { DirectDeliveryView } from '../../src/model/direct-delivery.ts';
 import type { ExternalAiRuntime } from './external-ai-access.ts';
 import type { DesktopInterface, ListProjectResult } from './interface.ts';
+import { mainLocale } from './i18n.ts';
+import text from './mcp-workbench-text.json' with { type: 'json' };
 
 export type McpWorkbenchStatus = 'idle' | 'planning' | 'execution' | 'verification' | 'attention' | 'delivered';
 type McpWorkbenchScope = { projectId: string; viewGeneration: number };
@@ -139,7 +141,7 @@ export function createMcpWorkbench(options: { changed: () => void; presentCard: 
       return true;
     },
     async invoke(channel: typeof workbenchDeliveryCalls[number], input: unknown, receiverCurrent: () => boolean) {
-      const denied = { ok: false as const, code: 'delivery-project-changed', message: '项目视图已切换，请在当前项目重试。' };
+      const denied = { ok: false as const, code: 'delivery-project-changed', message: text[mainLocale()].projectChanged };
       if (!receiverCurrent() || !record(input)) return denied;
       const { mcpWorkbench: scope, ...request } = input;
       const owner = match(scope);

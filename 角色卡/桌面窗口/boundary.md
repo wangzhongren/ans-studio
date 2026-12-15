@@ -90,6 +90,7 @@
 | 单文件 | `test/桌面应用/b3-fixed-baseline-pathb.test.ts` | A9 基线/A12 归档/路径 B 桌面接线测试（B29 触及） |
 | 单文件 | `test/测试/fixed-path-full-chain.test.ts` | fixed 两条路径确定性全链集成测试（B29 触及） |
 | 单文件 | `test/桌面应用/session-structure.test.ts` | B0 会话结构保护骨架——导出面/导入图/体量预算/openRoleSession 工具面快照（session.ts 重构批次保护层） |
+| 单文件 | `test/桌面应用/durable-acceptance-browser.test.ts` | 主进程侧回归测试，核对原生窗口创建及验收浏览器执行链路已移除 |
 | 单文件 | `角色卡/桌面窗口/feature-map.md` | 功能导航 |
 | 单文件 | `角色卡/桌面窗口/memo.md` | 本角色工作备忘录 |
 | 单文件 | `角色卡/桌面窗口/changelog.md` | 本角色治理变更记录 |

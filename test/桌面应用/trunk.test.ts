@@ -18,6 +18,7 @@ import {
   type DesktopInterface,
 } from "../../app/desktop/interface.ts";
 import { buildTrunkStatePayload } from "../../app/desktop/trunk.ts";
+import { workbenchDeliveryCalls } from "../../app/desktop/mcp-workbench.ts";
 import type { TrunkStatePayloadV1, TrunkUpgradePreviewV1 } from "../../app/desktop/trunk.ts";
 import type { VersionChangeStack } from "../../app/desktop/version-change.ts";
 import type { TrunkStatusView } from "../../src/service/trunk/public/trunk-service.ts";
@@ -445,11 +446,21 @@ test("桌面历史 Git 管理入口不暴露 IPC，直交付决定使用当前�
   ]) {
     assert.ok(!preload.includes(method + ":"), "旧方法应退役：" + method);
   }
-  assert.match(main, /"session:operator-response", \(event, input\) => isCurrentMainFrame\(event\)/);
+  assert.ok(main.includes('registerHandler("session:operator-response", (event, input) => respondCard(event, "session:operator-request", input))'));
+  assert.ok(main.includes("const registerHandler = createWindowIpcRegistrar(win, win.webContents.ipc, mainDiagnostic);"));
+  assert.ok(main.replace(/\s+/g, " ").includes("!win.isDestroyed() && event.sender === win.webContents && event.senderFrame !== null && event.senderFrame === win.webContents.mainFrame;"));
+  assert.ok(main.includes("workbenchWindow === win && isCurrentMainFrame(event)"));
+  const respond = main.match(/const respondCard = [\s\S]*?\n  \};/)?.[0];
+  assert.ok(respond, "决定卡回复必须经过主窗口和项目身份检查");
+  assert.match(respond, /if \(!isCurrentMainFrame\(event\)\) return denied;\s*const scoped = [^;]*"mcpWorkbench" in input;/);
+  assert.match(respond, /if \(isWorkbenchFrame\(event\) && \(scoped \|\| mcpWorkbench\.current\(\)\)\) return mcpWorkbench\.respond\(channel, input\) \?\? denied;\s*if \(scoped\) return denied;/);
   const directChannels = ["directDeliveryStart", "directDeliveryRead", "directDeliveryHistory", "directDeliveryRetry", "directDeliveryDecide"];
-  const registration = /for \(const channel of (\[[^\]]+\]) as const\) \{\s*registerHandler\(`ans:\$\{channel\}`, \(event, input\) => desktop\[channel\]\(input, \(\) => isCurrentMainFrame\(event\)\)/.exec(main);
+  assert.deepEqual(workbenchDeliveryCalls, directChannels);
+  const registration = main.match(/for \(const channel of workbenchDeliveryCalls\) \{\s*registerHandler\(`ans:\$\{channel\}`, async \(event, input\) => \{[\s\S]*?\n    \}\);/)?.[0];
   assert.ok(registration, "直交付通道必须经过当前主窗口校验");
-  assert.deepEqual(JSON.parse(registration[1]!), directChannels);
+  assert.match(registration, /if \(!isCurrentMainFrame\(event\)\) return denied;\s*const scope = [^;]*input\.mcpWorkbench : undefined;/);
+  assert.match(registration, /if \(win !== workbenchWindow \|\| scope === undefined && !mcpWorkbench\.current\(\)\) \{\s*if \(scope !== undefined\) return denied;\s*return desktop\[channel\]\(input, \(\) => isCurrentMainFrame\(event\)\);/);
+  assert.match(registration, /const documentEpoch = mainDocumentEpoch;\s*return mcpWorkbench\.invoke\(channel, input, \(\) => isWorkbenchFrame\(event\) && documentEpoch === mainDocumentEpoch\);/);
   for (const channel of directChannels) {
     assert.ok(preload.includes(`${channel}: input => ipcRenderer.invoke("ans:${channel}", input)`), channel);
   }
