@@ -1150,10 +1150,21 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   launchWindowConnections.set(win, async grant => {
     const owner = bindWorkbenchOwner(grant);
     const selected = desktop.externalAiSelection();
-    const active = () => !!owner && mcpIsOnline() && owner.authorized();
+    const epoch = externalAiEpoch;
+    const active = () => !!owner && epoch === externalAiEpoch && mcpIsOnline() && owner.authorized();
     if (!owner || !selected || !active()) return;
+    if (launchConnection && !launchConnection.active()) closeLaunchConnection();
     if (!launchConnection || launchConnection.grantId !== grant.id) {
+      const permissions = externalAiLaunchAccess?.decisionScope(grant);
       launchConnection = { ...createExternalAiLaunchEndpoint({ ...externalAccessOptions, selection: desktop.externalAiSelection,
+        decisions: permissions && {
+          ...permissions,
+          async decide(call, selection, runtime) {
+            const contractScope = externalAiLaunchAccess?.contractScope(selection.identity, grant);
+            if (!contractScope || !selection.decisionAccess?.active()) return externalAiFailure("access-revoked", "Project authorization changed.");
+            return desktop.externalAiDecide(call, { ...selection, contractScope }, runtime);
+          },
+        },
         dispatch(call, selection, runtime) {
           const contractScope = externalAiLaunchAccess?.contractScope(selection.identity, grant);
           if (grant.clientId && !contractScope) return externalAiFailure("access-revoked", "Project authorization changed.");
@@ -1569,6 +1580,17 @@ function requestProjectApproval(access: ReturnType<typeof createExternalAiLaunch
   });
 }
 
+async function askDecisionAccess(grant: LaunchGrant, controller: AbortController): Promise<boolean | "busy"> {
+  if (!mcpIsOnline() || !grant.clientId || !isProjectApprovalDirectory(grant.projectRoot)) return false;
+  if (activeProjectApproval) return "busy";
+  activeProjectApproval = controller;
+  try {
+    return await showProjectApproval(mainI18n.getLocale(), grant.projectRoot, grant.runtime, controller.signal, "decision");
+  } finally {
+    if (activeProjectApproval === controller) activeProjectApproval = undefined;
+  }
+}
+
 async function handleLaunch(nonce: string, cold = false, epoch = externalAiEpoch): Promise<boolean> {
   const access = externalAiLaunchAccess;
   if (!access || closingApplication) return false;
@@ -1663,6 +1685,7 @@ async function startTray(source: Parameters<typeof startupService>[0]) {
       setMode: async mode => {
         if (closingApplication || changingService || mode === externalAiMode) return;
         externalAiEpoch++;
+        externalAiLaunchAccess?.clearDecisions();
         if (mode === "paused") {
           activeProjectApproval?.abort();
           for (const disconnect of disconnectExternalAiConnections) disconnect();
@@ -1727,6 +1750,7 @@ const desktopReady = app.whenReady().then(async () => {
   if (supportsLaunchAccess) try {
     if (safeStorage.isEncryptionAvailable()) {
       externalAiLaunchAccess = createExternalAiLaunchAccess({ profile: fs.realpathSync(userDataPath), executable: process.execPath,
+        askDecisionAccess,
         seal: text => safeStorage.encryptString(text), unseal: bytes => safeStorage.decryptString(bytes), copyText: text => clipboard.writeText(text) });
     }
   } catch { mainDiagnostic.record("external-ai.launch.unavailable"); }
@@ -1874,6 +1898,7 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   if (closingApplication) return;
   closingApplication = true;
+  externalAiLaunchAccess?.clearDecisions();
   activeProjectApproval?.abort();
   externalAiTray?.destroy();
   for (const close of closeExternalAiConnections) close();

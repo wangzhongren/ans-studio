@@ -22,7 +22,7 @@ function approvalActivity(activity: DirectDeliveryActivity[], approval: Pick<Dir
 }
 
 function decisionActivity(activity: DirectDeliveryActivity[], decision: DirectDelivery['decisions'][number]): void {
-  appendActivity(activity, `${decision.id}:decision`, decision.actor === 'customer' ? 'decision-customer' : 'decision-delegated');
+  appendActivity(activity, `${decision.id}:decision`, `decision-${decision.actor}`);
 }
 
 function closedActivity(value: DirectDelivery, activity: DirectDeliveryActivity[]): void {
@@ -401,7 +401,40 @@ function addDeliveryInput(value: DirectDelivery, input: DirectInput): void {
   enqueue(value, 'planning', '规划', '更新执行契约');
 }
 
+const mcpOptions: Record<DirectApproval['kind'], readonly string[]> = {
+  contract: ['approve', 'revise'],
+  change: ['approve-change', 'retry-change', 'keep-current'],
+  issue: ['retry', 'repair', 'repair-plan', 'repair-investigate', 'reverify-baseline', 'revise'],
+  delivery: ['approve', 'repair'],
+};
+
 export class DirectDeliveryService {
+  static mcpChoices(value: DirectDelivery): DirectApproval['options'] {
+    const card = value.approval;
+    if (!card || value.closed || !Object.hasOwn(mcpOptions, card.kind) || value.decisions.some(row => row.id === card.id)
+      || directChangeFenced(value) && card.kind !== 'change') return [];
+    // Contract cards bind the planning job in their digest and historically omit jobId.
+    const job = card.kind === 'contract' ? value.jobs.find(row => row.kind === 'planning' && !row.changeId
+      && row.status === 'done' && row.revisionId === value.revisionId && value.draft
+      && card.id === contractApprovalId(value, value.draft.digest, row.id)) : value.jobs.find(row => row.id === card.jobId);
+    if (!job) return [];
+    return card.options.filter(({ id }) => {
+      if (!mcpOptions[card.kind].includes(id)) return false;
+      if (id === 'retry-change') return !value.change?.retried && job.status === 'attention' && card.recommendedOption === id;
+      if (id === 'retry' && (job.status !== 'attention' || job.kind !== 'delivery' && card.recommendedOption !== id)) return false;
+      if (id === 'approve' && card.kind === 'delivery' || id === 'retry' && job.kind === 'delivery') {
+        const verified = verifiedCandidate(value);
+        return !value.acceptedMissing && !!verified?.rows.length && verified.rows.every(row => row.status === 'pass')
+          && !!value.verificationEvidence && value.verificationEvidence.contractDigest === value.contract?.digest
+          && receiptDigest(value.verificationEvidence.rows) === receiptDigest(value.verification?.rows)
+          && !!value.verification?.rows.every(row => row.evidence?.length);
+      }
+      return true;
+    }).map(choice => ({ ...choice, requiresDetail: !!choice.requiresDetail
+      || ['revise', 'repair-plan', 'repair-investigate', 'retry-change'].includes(choice.id)
+      || card.kind === 'delivery' && choice.id === 'repair' }));
+  }
+
   readonly #ledger: DirectDeliveryLedger;
 
   constructor(root: string) {
@@ -623,15 +656,20 @@ export class DirectDeliveryService {
   }
 
   decide(value: DirectDelivery, approvalId: string, option: string, detail: string,
-    actor: 'customer' | 'delegated', applyIssue: (current: DirectDelivery, approval: DirectApproval, option: string, detail: string) => void): DirectDelivery {
+    actor: DirectDelivery['decisions'][number]['actor'],
+    applyIssue: (current: DirectDelivery, approval: DirectApproval, option: string, detail: string) => void,
+    authorizeMcp?: (current: DirectDelivery) => boolean): DirectDelivery {
     const prior = value.decisions.find(decision => decision.id === approvalId);
     if (prior) {
-      if (prior.option !== option || (prior.detail ?? '') !== detail) throw new Error('该决定已签发，不能更改。');
+      if (actor === 'mcp' || prior.option !== option || (prior.detail ?? '') !== detail) throw new Error('该决定已签发，不能更改。');
       return value;
     }
     const record = (current: DirectDelivery): DirectApproval => {
       const approval = current.approval;
-      const choice = approval?.options.find(row => row.id === option);
+      if (actor === 'mcp' && (!authorizeMcp?.(current) || detail.length > 6000 || detail !== detail.trim()))
+        throw new Error('该决定已失效。');
+      const choices = actor === 'mcp' ? DirectDeliveryService.mcpChoices(current) : approval?.options;
+      const choice = choices?.find(row => row.id === option);
       const textReply = actor === 'customer' && option === 'reply' && !!detail;
       if (!approval || approval.id !== approvalId || (!choice && !textReply) || (choice?.requiresDetail && !detail)
         || directChangeFenced(current) && approval.kind !== 'change')

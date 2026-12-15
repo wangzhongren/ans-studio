@@ -82,6 +82,22 @@
 
 尝试编号和失败状态由原账本保存。决定成功写入才算处理。模型返回时重新核对授权、卡、选项、修订、契约和候选，客户已先决定或上下文失效的返回作废。诊断事件使用 `reasonCode` 和格式字段 `errorCode`，不写模型原文或共享契约。
 
+## MCP 项目决策
+
+沿用[受托决策方案 v1.1](../../docs/planning/2026-12-15-mcp-decisions.md)。仅 Windows 和 macOS 后台服务的统一客户端提供两项新工具。原单项目配置、邀请和窗口连接都不能申请或执行决策。项目许可本身不含决策权。
+
+| 工具 | 参数与结果 |
+| --- | --- |
+| `ans_request_decision_access` | 仅收 `projectId`。桌面独立弹窗显示真实目录、引擎、契约与修订、异常处置和验收后写回范围、有效期及撤销办法。明确允许后返回 `{ok:true,value:{approved:true,projectId}}`。 |
+| `ans_get_task_status` | 保留 `id` 和 `idType`。持权客户端显式传入 `projectId` 才能读取 `decision.approvalId`、`decision.decisionDigest`、`decision.basis` 和 `options[].optionId`。各项的 `requiresDetail` 标明是否需要说明。核对证据仍用 `ans_get_task_result`。 |
+| `ans_decide_task` | 必传 `projectId`、`taskId`、`approvalId`、`decisionDigest`、`optionId`。摘要为 64 位小写十六进制。可选 `detail` 需非空，最多 6000 个 UTF-16 码元。成功返回工单编号、请求编号和状态。实际交付以 `delivered` 为准。 |
+
+申请和决定拒绝额外参数。弹窗最长 45 秒，同一时间只开一个，冲突返回 `busy`。拒绝、关闭、超时、断连或撤销均不授权。同一服务中同一客户端和同一项目授权可在多次连接间复用许可。撤销项目、停止后台服务或退出即清除。再次授权必须重读卡片。决策权不含命令审批、接受缺证、取消或授予权限。
+
+桌面沿用 `POST /v1/task`。主进程在 `launchWindowConnections` 中绑定已核验的客户端和项目。同步任务仍走 `externalAiTask`。异步 `externalAiDecide` 接收剔除项目编号的 `ExternalAiDecisionCall`、当前选择和引擎。仅主进程传递 `decisionAccess`，随机编号供摘要绑定，`active()` 复核当前请求连接、服务代次、所选目录与授权。决策由原工单服务结算并记录 MCP 来源。
+
+参数无效返回 `invalid-arguments`。缺少决策权返回 `decision-access-required`，连接或许可失效返回 `access-revoked`。卡片过期、选项不可用或工单校验失败分别返回 `decision-stale`、`decision-not-allowed`、`delivery-decision-rejected`。刷新项目和卡片后再决定。
+
 ## MCP 共享契约
 
 使用系统托盘复制的多项目客户端配置。先通过 `ans_request_project_access` 逐个取得本机用户授权，再用 `ans_list_projects` 查当前编号。同一客户端先发布一次，再逐项目绑定。发布项目如要采用这份契约，也需要绑定。单窗口和旧邀请配置保持原工具清单。

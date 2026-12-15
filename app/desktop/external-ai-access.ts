@@ -9,6 +9,10 @@ import type { LaunchEndpoint } from './external-ai-launch-protocol.ts';
 import { parseContractCall, type ContractCall, type ContractScope } from './shared-contract.ts';
 
 export type ExternalAiRuntime = Exclude<RuntimeKind, 'demo'>;
+export type ExternalAiDecisionCall = {
+  name: 'ans_decide_task';
+  arguments: { taskId: string; approvalId: string; decisionDigest: string; optionId: string; detail?: string };
+};
 type TaskLookup = { id: string; idType: 'taskId' | 'requestId' };
 export type ExternalAiTaskCall =
   | ContractCall
@@ -20,6 +24,7 @@ export const externalAiFailure = (code: string, message: string) => ({ ok: false
 type ExternalAiReply<T> = { ok: true; value: T } | ReturnType<typeof externalAiFailure>;
 
 export interface ExternalAiSelection {
+  decisionAccess?: { id: string; active: () => boolean };
   contractScope?: ContractScope;
   projectRoot: string;
   canonicalRoot: string;
@@ -37,6 +42,11 @@ interface AccessOptions {
   identityMatches: (selection: ExternalAiSelection) => boolean;
   switchProject: (selection: ExternalAiSelection, isGranted: () => boolean) => Promise<ExternalAiSwitchResult>;
   dispatch: (call: ExternalAiTaskCall, selection: ExternalAiSelection, runtime: ExternalAiRuntime) => ExternalAiReply<unknown>;
+  decisions?: {
+    id: () => string | undefined;
+    request: (controller: AbortController, active: () => boolean) => Promise<ExternalAiReply<{ approved: true; projectId: string }>>;
+    decide: (call: ExternalAiDecisionCall, selection: ExternalAiSelection, runtime: ExternalAiRuntime) => Promise<ExternalAiReply<unknown>>;
+  };
   copyText: (text: string) => void;
   executable: string;
   reportError?: (reason: 'listen' | 'server' | 'clipboard' | 'dispatch') => void;
@@ -51,6 +61,7 @@ type AccessGrant = {
 };
 
 type Connection = {
+  pending: Set<AbortController>;
   token: string;
   server: ReturnType<typeof createServer>;
   ready: Promise<number | undefined>;
@@ -74,6 +85,15 @@ const fields = (value: Record<string, unknown>, ...allowed: string[]) => Object.
 const id = (value: unknown): value is string => typeof value === 'string' && isAddress(value);
 const textInput = (value: unknown): value is string => typeof value === 'string' && value.length <= 32_000 && !!value.trim();
 const isRuntime = (value: unknown): value is ExternalAiRuntime => value === 'pi' || value === 'claude' || value === 'codex';
+
+function parseDecision(name: unknown, args: Record<string, unknown>): ExternalAiDecisionCall | undefined {
+  if (name !== 'ans_decide_task' || !fields(args, 'projectId', 'taskId', 'approvalId', 'decisionDigest', 'optionId', 'detail')) return;
+  const { taskId, approvalId, decisionDigest, optionId, detail } = args;
+  if (!id(args.projectId) || !id(taskId) || !id(approvalId) || !id(optionId)
+    || typeof decisionDigest !== 'string' || !/^[a-f0-9]{64}$/.test(decisionDigest)
+    || detail !== undefined && (!textInput(detail) || detail.length > 6_000)) return;
+  return { name, arguments: { taskId, approvalId, decisionDigest, optionId, ...(detail !== undefined && { detail }) } };
+}
 
 function parseTaskCall(value: unknown): ExternalAiTaskCall | undefined {
   if (!isRecord(value) || !fields(value, 'name', 'arguments') || !isRecord(value.arguments)) return;
@@ -136,6 +156,7 @@ export function createExternalAiAccess(options: AccessOptions) {
   function stopConnection(): void {
     const previous = connection;
     connection = undefined;
+    previous?.pending.forEach(controller => controller.abort());
     previous?.server.close();
   }
 
@@ -231,9 +252,16 @@ export function createExternalAiAccess(options: AccessOptions) {
         return;
       }
 
+      const requestAccess = call.name === 'ans_request_decision_access';
+      const decision = parseDecision(call.name, args);
       const task = parseTaskCall(call);
-      if (!task) return invalid();
-      if (args.projectId === undefined && (options.launchScope?.requiresProjectId?.()
+      if (requestAccess ? !fields(args, 'projectId') || !id(args.projectId) : !task && !decision) return invalid();
+      const decisions = options.launchScope && options.decisions;
+      if ((requestAccess || decision) && (!decisions || args.projectId !== options.launchScope?.projectId || !current())) {
+        reply(response, 403, revoked());
+        return;
+      }
+      if (task && args.projectId === undefined && (options.launchScope?.requiresProjectId?.()
         || incoming.requiresProjectId && (task.name === 'ans_submit_task' || task.name === 'ans_revise_task'))) {
         reply(response, 200, externalAiFailure('project-id-required', 'Pass the current project ID from ans_list_projects.'));
         return;
@@ -252,7 +280,38 @@ export function createExternalAiAccess(options: AccessOptions) {
         reply(response, 200, unselected());
         return;
       }
-      reply(response, 200, options.dispatch(task, selection, grant.runtime));
+      // A grant belongs to the service, but each invocation is also fenced by its own live socket and selection.
+      const active = () => current() && !request.socket.destroyed && !response.writableEnded
+        && grants.get(grant.projectId) === grant && options.selection()?.selectionId === selection.selectionId
+        && options.identityMatches(selection);
+      if (requestAccess && decisions) {
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        incoming.pending.add(controller);
+        response.once('close', abort);
+        try {
+          const result = await decisions.request(controller, active);
+          if (!response.destroyed) reply(response, 200, result);
+        } finally {
+          response.off('close', abort);
+          incoming.pending.delete(controller);
+        }
+        return;
+      }
+      const accessId = decisions && args.projectId === grant.projectId && (decision || task?.name === 'ans_get_task_status') && decisions.id();
+      const decisionAccess = accessId ? { id: accessId, active: () => decisions?.id() === accessId && active() } : undefined;
+      if (decision && decisions) {
+        if (!decisionAccess) {
+          reply(response, 200, externalAiFailure('decision-access-required', 'Request decision access for this project and refresh task status.'));
+          return;
+        }
+        const result = decisionAccess.active()
+          ? await decisions.decide(decision, { ...selection, decisionAccess }, grant.runtime) : revoked();
+        if (!response.destroyed) reply(response, 200, result);
+        return;
+      }
+      if (!task) return invalid();
+      reply(response, 200, options.dispatch(task, { ...selection, decisionAccess }, grant.runtime));
     } catch {
       options.reportError?.('dispatch');
       if (!response.headersSent && !response.destroyed) reply(response, 500, unavailable());
@@ -280,7 +339,7 @@ export function createExternalAiAccess(options: AccessOptions) {
         } else resolve(bound.port);
       });
     });
-    const incoming: Connection = { server, ready, token: randomBytes(32).toString('base64url'), requiresProjectId: false };
+    const incoming: Connection = { server, ready, pending: new Set(), token: randomBytes(32).toString('base64url'), requiresProjectId: false };
     connection = incoming;
     server.on('request', (request, response) => { void handle(request, response, incoming); });
     return incoming;

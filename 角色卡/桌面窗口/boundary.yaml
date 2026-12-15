@@ -1,6 +1,6 @@
 # 桌面窗口边界 —— Section 1 唯一写入白名单
 # 未列路径默认只读。新增目录、改动归属或增删逐条列出的路径，须先由 ANS Governance 更新本文件并经客户确认。
-# 本角色负责 Interface 层桌面主进程侧及 B 受限文档读取专属 Model/Pipeline/Service/Provider 精确文件；
+# 本角色负责 Interface 层桌面主进程侧、直交 Model/Service 和 B 受限文档读取专属 Model/Pipeline/Service/Provider 精确文件；
 # 不授权整个 src 或层目录。Electron 主进程、窗口生命周期、preload 受限桥与桌面会话装配；写资格判定一律调门禁引擎，Pi 调用一律经 Pi 适配器；渲染前端（app/renderer/）
 # 属「桌面UI」角色，本角色经 preload 白名单通道与主→渲染事件对外提供能力。
 role: 桌面窗口
@@ -14,6 +14,12 @@ entries:
   - kind: directory
     path: app/desktop/
     purpose: 桌面 Interface（主进程侧纯逻辑）：会话管理器、投递与队列、客户交互通道、shell 闸接线、会话历史解析、Pi 配置、项目装配、事件批推与诊断
+  - kind: file
+    path: src/model/direct-delivery.ts
+    purpose: 直交 Model 唯一主属，维护受托决策来源及审计活动类型
+  - kind: file
+    path: src/service/direct-delivery/public.ts
+    purpose: 直交 Service 公开入口，维护受托决策校验、原子结算与来源审计
   - kind: file
     path: src/model/project-document.ts
     purpose: B 专属 Model 唯一主属：版本、文档引用、可信导入类型、请求/结果与错误类型；不含 IO

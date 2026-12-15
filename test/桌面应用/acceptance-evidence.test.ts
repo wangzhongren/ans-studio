@@ -307,7 +307,11 @@ test("P4.4/F1–F3/F5：真实会话 evidence_check——collection 路由、角
 });
 
 import { execFileSync } from "node:child_process";
-import { createDirectFilePort } from "../../app/desktop/direct-delivery-files.ts";
+import { createDirectFilePort, directFileDeliveryDigest } from "../../app/desktop/direct-delivery-files.ts";
+import { DesktopDirectDelivery, directDeliveryWorkspace } from "../../app/desktop/direct-delivery.ts";
+import { storeTimeout, timeoutRecord } from "../../app/desktop/direct-delivery-recovery.ts";
+import type { ExternalAiDecisionCall, ExternalAiSelection } from "../../app/desktop/external-ai-access.ts";
+import { DirectDeliveryService, criterionFingerprints, settlePlanningContract } from "../../src/pipeline/orchestration/direct-delivery.ts";
 import * as revisions from "../../app/desktop/direct-delivery-change.ts";
 import * as verification from "../../app/desktop/direct-delivery-verification.ts";
 import { deliveryVerificationDigest, deriveExecutionContract, receiptDigest, reusableChangeJobIds } from "../../src/pipeline/orchestration/direct-delivery.ts";
@@ -334,12 +338,13 @@ function orderPlan(items: (typeof helm | typeof compact)[]): DurableExecutionCon
     }) };
 }
 
-async function orderFixture(t: import("node:test").TestContext) {
+async function orderFixture(t: import("node:test").TestContext, start?: (profile: string, projectRoot: string) => string) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "ans-evidence-")));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const project = { projectRoot: path.join(root, "project"), deliveryId: "order-fixture" };
   const profile = path.join(root, "profile");
   await Promise.all([fs.mkdir(project.projectRoot), fs.mkdir(profile)]);
+  if (start) project.deliveryId = start(profile, project.projectRoot);
   const port = createDirectFilePort(profile, { windowsLocalAppData: root });
   const base = verified(await port.prepareBaseline({ ...project, operationId: "base" }, currentWork));
   const contract = orderPlan([helm]);
@@ -694,4 +699,343 @@ test("WO-B-C only an exact historical application finding permits a single corre
   assert.equal(scope()?.correctedOutputBasis, basis);
   Object.assign(audit.verificationRecovery!, { correctedOutputBasis: basis });
   assert.equal(scope(), undefined);
+});
+
+async function mcpFixture(t: import("node:test").TestContext) {
+  let service!: DirectDeliveryService;
+  let host: DesktopDirectDelivery | undefined;
+  t.after(async () => { await host?.close(); service?.dispose(); });
+  const { order, project, profile, port } = await orderFixture(t, (root, projectRoot) => {
+    service = new DirectDeliveryService(root);
+    const created = service.startExternal(projectRoot, directDeliveryWorkspace(projectRoot).identity, "claude",
+      { id: "original-request", text: "Check the original work order." });
+    assert.ok(created.ok);
+    return created.value.id;
+  });
+  const { projectRoot, deliveryId: taskId } = project;
+  const { identity } = directDeliveryWorkspace(projectRoot);
+  const scope = { client: "test-client", target: identity, projects: new Map([[identity, "project"]]) };
+  let live = true;
+  const mode = { enabled: true, revision: 1 };
+  const ports = { project: { projectRoot, skillRoot: projectRoot, roles: {} }, decisionMode: () => mode };
+  const selection: ExternalAiSelection = { projectRoot, identity, canonicalRoot: projectRoot, selectedAt: "now",
+    selectionId: "selection", contractScope: scope, decisionAccess: { id: "grant", active: () => live } };
+  let duringRead: (() => void) | undefined;
+  const desktop = host = new DesktopDirectDelivery({ root: profile, contractScope: () => scope, runRole: async () => { throw Error("offline"); },
+    files: { ...port, async preview(input) {
+      const result = await port.preview(input);
+      duringRead?.();
+      duringRead = undefined;
+      return result;
+    } } });
+  const current = () => service.latest(projectRoot)!;
+  const edit = (apply: (value: DirectDelivery) => void) => service.modify(current(), apply);
+  type Card = { approvalId: string; kind: string; decisionDigest: string; basis: Record<string, unknown>;
+    options: { optionId: string; requiresDetail: boolean }[] };
+  const card = (selected = selection) => (verified<unknown>(desktop.externalAiTask({ name: "ans_get_task_status",
+    arguments: { id: taskId, idType: "taskId" } }, selected, "claude", ports)) as { decision: Card }).decision;
+  const choose = (read: Card, optionId: string, detail?: string, override?: Partial<ExternalAiDecisionCall["arguments"]>,
+    selected = selection) => desktop.externalAiDecide({ name: "ans_decide_task", arguments: { taskId, approvalId: read.approvalId,
+      decisionDigest: read.decisionDigest, optionId, detail, ...override } }, selected, "claude", ports);
+  const delivery = async () => {
+    const candidate = order.integrated!.snapshot;
+    const snapshot = verified(await port.preview({ ...project, baseline: order.base!, candidate, writePaths: helm.paths }));
+    const checked = verified(await port.readCandidate({ ...project, snapshot: candidate, paths: helm.paths, evidence: "verification" }));
+    edit(value => {
+      const contract = order.contract!;
+      Object.assign(value, { contract, base: order.base, integrated: order.integrated, jobs: order.jobs });
+      value.decisions.push({ actor: "customer", id: "fixture", option: "approve", at: new Date().toISOString() });
+      const job: DirectJob = { id: "verified", kind: "verification", role: "verifier", title: "Verify", status: "done",
+        attempt: 1, baseId: candidate.id, contractDigest: contract.digest };
+      value.jobs.push(job);
+      const proofs = verification.attachCommandArtifactEvidence(value,
+        verification.candidateProofs(value, candidate, checked, "verified-file-port-readback"), [], []);
+      assert.ok(proofs.every(check => check.proofs.length && !check.missing.length));
+      const rows = proofs.map(check => ({ id: check.criterionId, status: "pass" as const, detail: "verified",
+        evidence: check.proofs.map(proof => proof.id) }));
+      value.verification = { candidate: candidate.id, rows, summary: "Complete" };
+      value.verificationEvidence = { rows, fingerprints: criterionFingerprints(proofs), contractDigest: contract.digest };
+      const reportDigest = deliveryVerificationDigest(value.verification, null);
+      const digest = directFileDeliveryDigest(value.id, contract.digest, reportDigest, snapshot);
+      value.publication = { snapshot, digest, reportDigest };
+      value.approval = { kind: "delivery", id: receiptDigest([value.id, job.id, digest]), jobId: job.id,
+        options: ["approve", "repair", "cancel", "reply", "accept-missing"].map(id => ({ id, label: id })),
+        summary: "Approve", details: "internal context SECRET" };
+      Object.assign(value.approval, { delegation: { reason: "manual" } });
+    });
+  };
+  return { current, edit, card, choose, delivery, host, ports, order, service, selection, profile, projectRoot, mode,
+    revoke: () => { live = false; }, onRead: (fn: () => void) => { duringRead = fn; } };
+}
+
+function failedWith(result: DurableResult<unknown>, code: string) {
+  assert.equal(result.ok, false);
+  assert.equal(result.code, code);
+}
+
+test("MCP old handoff card binds grant, task and all decision inputs, writes once and recovers attribution", async t => {
+  const h = await mcpFixture(t);
+  await h.delivery();
+  const card = h.card();
+  assert.deepEqual(card.options.map(row => row.optionId), ["approve", "repair"]);
+  assert.match(card.decisionDigest, /^[a-f0-9]{64}$/);
+  assert.equal(JSON.stringify(card).includes("SECRET"), false);
+  assert.ok(card.basis.candidate && card.basis.verification && card.basis.executionContract);
+  const ordinary = { ...h.selection, decisionAccess: undefined };
+  assert.doesNotMatch(JSON.stringify(h.card(ordinary)), /approvalId|decisionDigest|optionId|basis/);
+  failedWith(await h.choose(card, "approve", undefined, {}, ordinary), "decision-access-required");
+  const renewed = { ...h.selection, decisionAccess: { id: "new-grant", active: () => true } };
+  failedWith(await h.choose(card, "approve", undefined, {}, renewed), "decision-stale");
+  for (const option of ["accept-missing", "reply", "cancel", "command", "retry-delegation", "other"])
+    failedWith(await h.choose(card, option), "decision-not-allowed");
+  for (const fields of [{ taskId: "other" }, { approvalId: "other" }, { decisionDigest: "a".repeat(64) }])
+    failedWith(await h.choose(card, "approve", undefined, fields), "decision-stale");
+  failedWith(await h.choose(card, "repair", "  "), "invalid-arguments");
+  assert.deepEqual(await fs.readdir(h.projectRoot), []);
+  const calls = await Promise.all([h.choose(card, "approve", "All criteria passed."), h.choose(card, "approve", "All criteria passed.")]);
+  assert.equal(calls.filter(row => row.ok).length, 1, JSON.stringify(calls));
+  for (let n = 0; !h.current().closed && n < 200; n++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(h.current().closed, "delivered", h.current().jobs.at(-1)?.detail ?? "writeback pending");
+  for (const entry of h.order.integrated!.snapshot.files)
+    assert.equal(frozenDigest(await fs.readFile(path.join(h.projectRoot, entry.path))), entry.sha256);
+  failedWith(await h.choose(card, "approve"), "decision-stale");
+  await h.host.close();
+  const restored = new DirectDeliveryService(h.profile);
+  try {
+    const task = restored.latest(h.projectRoot)!;
+    const records = task.decisions.filter(row => row.actor === "mcp");
+    assert.equal(records.length, 1);
+    assert.equal(records[0]!.id, card.approvalId);
+    assert.equal(records[0]!.detail, "All criteria passed.");
+    assert.equal(records[0]!.option, "approve");
+    assert.ok(Number.isFinite(Date.parse(records[0]!.at)));
+    assert.equal(task.activity!.filter(row => row.kind === "decision-mcp").length, 1);
+    assert.equal(restored.view(h.projectRoot)!.lastDecision?.actor, "mcp");
+  } finally { restored.dispose(); }
+});
+
+test("MCP rechecks authorization after file verification and before the atomic ledger update", async t => {
+  const h = await mcpFixture(t);
+  await h.delivery();
+  h.onRead(h.revoke);
+  failedWith(await h.choose(h.card(), "approve"), "access-revoked");
+  assert.equal(h.current().decisions.length, 1);
+  assert.equal(h.current().publication?.decisionId, undefined);
+  assert.deepEqual(await fs.readdir(h.projectRoot), []);
+});
+
+test("MCP stale approvals, invalid reports and missing proof never queue writeback", async t => {
+  const h = await mcpFixture(t);
+  await h.delivery();
+  const original = h.current();
+  const changes: ((value: DirectDelivery) => void)[] = [
+    value => { value.approval!.details = "changed"; },
+    value => { value.approval!.options.pop(); },
+    value => { value.contract!.digest = frozenDigest("changed"); },
+    value => { value.integrated!.snapshot.id = frozenDigest("different candidate"); },
+    value => { value.publication!.digest = frozenDigest("different publish"); },
+    value => { value.verification!.rows.pop(); },
+    value => { value.verification!.rows[0]!.status = "missing"; },
+    value => { value.verification!.rows[0]!.status = "defect"; },
+    value => { delete value.verificationEvidence; },
+    value => { value.verificationEvidence!.fingerprints["AC-1"] = frozenDigest("changed"); },
+    value => { value.acceptedMissing = { ids: ["AC-1"], approvalId: "waiver", candidate: value.verification!.candidate }; },
+  ];
+  for (const [n, change] of changes.entries()) {
+    const card = h.card();
+    h.edit(change);
+    failedWith(await h.choose(card, "approve"), "decision-stale");
+    if (n >= 2) assert.equal((await h.choose(h.card(), "approve")).ok, false);
+    h.edit(value => { delete value.acceptedMissing; Object.assign(value, original); });
+  }
+  h.onRead(() => h.edit(value => { value.verification!.summary = "another result"; }));
+  failedWith(await h.choose(h.card(), "approve"), "decision-stale");
+  assert.equal(h.current().decisions.length, 1);
+  assert.deepEqual(await fs.readdir(h.projectRoot), []);
+});
+
+test("MCP yields to a desktop decision signed during asynchronous candidate checks", async t => {
+  const h = await mcpFixture(t);
+  await h.delivery();
+  const card = h.card();
+  h.onRead(() => {
+    const current = h.current();
+    h.service.decide(current, card.approvalId, "cancel", "manual", "customer", () => assert.fail());
+  });
+  failedWith(await h.choose(card, "approve"), "decision-stale");
+  assert.equal(h.current().closed, "canceled");
+  assert.equal(h.current().decisions.at(-1)?.actor, "customer");
+  assert.deepEqual(await fs.readdir(h.projectRoot), []);
+});
+
+for (const action of ["approve", "revise"]) test("MCP local execution contract " + action, async t => {
+  const h = await mcpFixture(t);
+  h.edit(value => {
+    const job = value.jobs[0]!;
+    job.status = "done";
+    const contract = { ...orderPlan([helm]), objectives: ["Check C:\\Private\\token.txt", "api_key=HIDDEN", "/home/private/key", "prompt hidden"] };
+    settlePlanningContract(value, { contract, digest: deriveExecutionContract(contract).contractSha256 }, job.id);
+  });
+  const card = h.card();
+  assert.doesNotMatch(JSON.stringify(card), /private|hidden|prompt/i);
+  assert.deepEqual(card.options.map(row => row.optionId), ["approve", "revise"]);
+  failedWith(await h.choose(card, "revise"), "invalid-arguments");
+  assert.ok((await h.choose(card, action, "Check all paths")).ok);
+  assert.equal(h.current().decisions.at(-1)?.actor, "mcp");
+  assert.equal(h.current().decisions.at(-1)?.option, action);
+});
+
+for (const action of ["approve-change", "retry-change", "keep-current"]) test("MCP change " + action, async t => {
+  const h = await mcpFixture(t);
+  const retry = action === "retry-change";
+  h.edit(value => {
+    value.contract = h.order.contract;
+    const job = value.jobs[0]!;
+    job.status = retry ? "attention" : "done";
+    job.changeId = "change";
+    job.contractDigest = value.contract!.digest;
+    value.change = { ...h.order.change!, jobId: job.id, status: retry ? "reviewing" : "awaiting-approval" };
+    const primary = retry ? "retry-change" : "approve-change";
+    value.approval = { id: receiptDigest([job.id, "change"]), kind: "change", summary: "Update", jobId: job.id,
+      options: [primary, "keep-current", "cancel"].map(id => ({ id, label: id })), recommendedOption: primary };
+  });
+  const card = h.card();
+  assert.match(JSON.stringify(card.basis.change), /compact-view/);
+  assert.equal(card.options.length, 2);
+  if (retry) failedWith(await h.choose(card, action), "invalid-arguments");
+  assert.ok((await h.choose(card, action, "Check the update")).ok);
+  assert.equal(h.current().decisions.at(-1)?.option, action);
+});
+
+test("MCP issue retry respects delegation mode, recovery limits, and manual-only actions", async t => {
+  const h = await mcpFixture(t);
+  h.edit(value => {
+    const job = value.jobs[0]!;
+    job.status = "attention";
+    job.attempt = 1;
+    job.detail = "Connection failed bearer HIDDEN";
+    job.failures = [{ attempt: 1, at: new Date().toISOString(), detail: job.detail }];
+    value.approval = { id: receiptDigest([value.id, job.id, "recovery", 1, 1]), kind: "issue", summary: "Check", jobId: job.id,
+      options: ["retry", "revise", "cancel", "accept-missing", "reply"].map(id => ({ id, label: id })), recommendedOption: "retry" };
+  });
+  const card = h.card();
+  assert.match(JSON.stringify(card.basis), /Connection failed/);
+  assert.doesNotMatch(JSON.stringify(card), /HIDDEN/);
+  assert.deepEqual(card.options.map(row => row.optionId), ["retry", "revise"]);
+  h.mode.enabled = false;
+  failedWith(await h.choose(card, "retry"), "decision-stale");
+  failedWith(await h.choose(h.card(), "retry"), "decision-not-allowed");
+  h.mode.enabled = true;
+  h.edit(value => { delete value.approval!.recommendedOption; });
+  failedWith(await h.choose(h.card(), "retry"), "decision-not-allowed");
+  h.edit(value => { value.approval!.recommendedOption = "retry"; });
+  assert.ok((await h.choose(h.card(), "retry")).ok);
+  assert.equal(h.current().decisions.at(-1)?.actor, "mcp");
+});
+
+test("MCP handoff return for repair requires instructions and leaves project untouched", async t => {
+  const h = await mcpFixture(t);
+  await h.delivery();
+  const card = h.card();
+  failedWith(await h.choose(card, "repair"), "invalid-arguments");
+  assert.ok((await h.choose(card, "repair", "Repair the test entry")).ok);
+  assert.equal(h.current().verification, undefined);
+  assert.equal(h.current().decisions.at(-1)?.option, "repair");
+  assert.deepEqual(await fs.readdir(h.projectRoot), []);
+});
+
+test("MCP worker retry rejects changed write scope or retained bytes before recording a decision", async t => {
+  const h = await mcpFixture(t);
+  const worker = h.order.jobs[0]!;
+  const binding = worker.workerReceipt!.binding;
+  const detail = "Worker 达到应用运行时限（60 分钟），本轮已中止。";
+  const file = helm.paths[0]!;
+  h.edit(value => {
+    value.contract = h.order.contract;
+    value.decisions.push({ actor: "customer", id: "fixture", option: "approve", at: new Date().toISOString() });
+    value.base = h.order.base;
+    value.integrated = { snapshot: value.base!, itemIds: [] };
+    const job: DirectJob = { ...worker, binding, workerReceipt: undefined, tests: undefined, status: "attention", sent: true,
+      failures: [{ detail, attempt: 1, at: new Date().toISOString() }], detail,
+      writes: [{ id: "write", path: file, digest: frozenDigest(JSON.stringify(file)), outcome: "succeeded" }] };
+    value.jobs = [job];
+    value.approval = { kind: "issue", summary: "Worker timeout", jobId: job.id, recommendedOption: "retry",
+      id: receiptDigest([value.id, job.id, "recovery", 1, 1]), options: [{ id: "retry", label: "Retry" }] };
+  });
+  const read = h.card();
+  h.edit(value => { value.jobs[0]!.binding!.paths = ["elsewhere"]; });
+  failedWith(await h.choose(read, "retry"), "decision-stale");
+  failedWith(await h.choose(h.card(), "retry"), "delivery-decision-rejected");
+  h.edit(value => { value.jobs[0]!.binding = binding; });
+  await fs.writeFile(path.join(binding.workspaceRoot, file), "unexpected");
+  failedWith(await h.choose(h.card(), "retry"), "delivery-decision-rejected");
+  assert.equal(h.current().decisions.length, 1);
+});
+
+test("MCP writeback recovery requires the original signed full pass and still uses the publication port", async t => {
+  const h = await mcpFixture(t);
+  await h.delivery();
+  h.edit(value => {
+    const id = value.approval!.id;
+    value.publication!.decisionId = id;
+    value.decisions.push({ id, actor: "customer", at: new Date().toISOString(), option: "approve" });
+    const job: DirectJob = { id: "writeback", attempt: 1, kind: "delivery", role: "execution", title: "deliver", status: "attention",
+      failures: [{ detail: "busy", attempt: 1, at: new Date().toISOString() }], contractDigest: value.contract!.digest };
+    value.jobs.push(job);
+    value.approval = { id: receiptDigest([value.id, job.id, "recovery", 1, 1]), kind: "issue", jobId: job.id,
+      summary: "Writeback", options: [{ id: "retry", label: "Continue" }] };
+  });
+  const original = h.current();
+  h.edit(value => { value.verification!.rows.pop(); });
+  failedWith(await h.choose(h.card(), "retry"), "decision-not-allowed");
+  h.edit(value => { value.verification = original.verification; value.publication!.decisionId = "invalid"; });
+  failedWith(await h.choose(h.card(), "retry"), "delivery-decision-rejected");
+  assert.deepEqual(await fs.readdir(h.projectRoot), []);
+  h.edit(value => { value.publication = original.publication; });
+  assert.ok((await h.choose(h.card(), "retry")).ok);
+  for (let n = 0; !h.current().closed && n < 200; n++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(h.current().closed, "delivered");
+  assert.equal(h.current().decisions.at(-1)?.actor, "mcp");
+});
+
+test("MCP verification timeout respects the due time, basis, second-attempt diagnosis and customer-only retry", async t => {
+  const h = await mcpFixture(t);
+  await h.delivery();
+  const timeout = (attempt: number, at: string, drift = false) => h.edit(value => {
+    const job = value.jobs.at(-1)!;
+    const rows = value.verification!.rows;
+    const checks = rows.map(row => ({ criterionId: row.id, evidence: [...row.evidence!].sort(), missing: [], retestPaths: [] }))
+      .sort((a, b) => a.criterionId.localeCompare(b.criterionId));
+    const basis = receiptDigest([value.integrated!.snapshot.id, value.contract!.digest, checks]);
+    delete value.verification;
+    delete value.verificationEvidence;
+    delete value.publication;
+    Object.assign(job, { status: "attention", attempt, turnId: "turn-" + attempt, sent: true, detail: "first byte timeout",
+      verificationDraft: { basis: drift ? "changed" : basis, rows: [] } });
+    job.failures = [];
+    for (let n = 1; n <= attempt; n++) {
+      job.attempt = n;
+      job.failures.push({ detail: job.detail!, at, attempt: n });
+      const record = timeoutRecord(value, job, { errorCode: "MODEL_REQUEST_RETRY_EXHAUSTED", outcome: "failed",
+        timeoutKind: "first-byte", replaySafe: true, attempts: 3 });
+      assert.equal(record?.count, n);
+      storeTimeout(job, record);
+    }
+    value.approval = { kind: "issue", id: receiptDigest([value.id, job.id, "recovery", attempt, attempt]), jobId: job.id,
+      summary: "Timeout", recommendedOption: attempt > 1 ? "repair-investigate" : "retry",
+      options: [{ id: "retry", label: "Retry", requiresDetail: attempt > 1 },
+        ...(attempt === 2 ? [{ id: "repair-investigate", label: "Diagnose", requiresDetail: true }] : [])] };
+  });
+  const original = h.current();
+  timeout(1, new Date(Date.now() + 60000).toISOString());
+  failedWith(await h.choose(h.card(), "retry"), "delivery-decision-rejected");
+  h.edit(value => Object.assign(value, original));
+  timeout(1, new Date(0).toISOString(), true);
+  failedWith(await h.choose(h.card(), "retry"), "delivery-decision-rejected");
+  h.edit(value => Object.assign(value, original));
+  timeout(2, new Date(0).toISOString());
+  failedWith(await h.choose(h.card(), "retry", "manual"), "decision-not-allowed");
+  failedWith(await h.choose(h.card(), "repair-investigate"), "invalid-arguments");
+  assert.ok((await h.choose(h.card(), "repair-investigate", "Check service availability")).ok);
+  failedWith(await h.choose(h.card(), "retry", "manual"), "decision-not-allowed");
 });
