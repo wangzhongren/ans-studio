@@ -31,7 +31,7 @@ import { attachCommandArtifactEvidence, baselineReverificationOption, baselineRe
   dependencyReceiptPaths, publishedCandidateArtifacts, verificationBaselineComparison } from './direct-delivery-verification.ts';
 import { blockRecovery, recoveryBlocked, contentKey, recoveryText, savedTimeout, storeTimeout, timeoutRecord } from './direct-delivery-recovery.ts';
 import type { DesktopOperatorChannelFn, DesktopShellArming } from './operator-channel.ts';
-import { externalAiFailure, type ExternalAiRuntime, type ExternalAiSelection, type ExternalAiTaskCall } from './external-ai-access.ts';
+import { externalAiFailure, type ExternalAiDecisionCall, type ExternalAiRuntime, type ExternalAiSelection, type ExternalAiTaskCall } from './external-ai-access.ts';
 import { externalAiWorkspaceIdentity } from './external-ai-launch-protocol.ts';
 import { externalAiTaskReceipt, externalAiTaskResult, externalAiTaskStatus } from './external-ai-task-view.ts';
 import { ContractError, SharedContracts, type ContractScope } from './shared-contract.ts';
@@ -64,9 +64,9 @@ const maxRevisions = 3;
 // Legacy ledger signatures are compared independently of locale.
 const verificationFormatPrefix = '应用校验验收回交失败：';
 const maxWorkers = 4;
-const roleTimeoutMinutes = 10;
-const roleTimeoutMs = roleTimeoutMinutes * 60 * 1000;
-const workerDeadlineDetail = `Worker 达到应用运行时限（${roleTimeoutMinutes} 分钟），本轮已中止。`;
+const roleTimeoutMs = 10 * 60 * 1000;
+const workerTimeoutMinutes = 60;
+const workerDeadlineDetail = `Worker 达到应用运行时限（${workerTimeoutMinutes} 分钟），本轮已中止。`;
 const message = (error: unknown) => error instanceof Error ? error.message.slice(0, 6000) : mainT("main.directDelivery.workOrderUnsettled");
 const failure = (code: string, detail: string) => ({ ok: false as const, code, message: detail });
 const success = <T>(value: T) => ({ ok: true as const, value });
@@ -98,8 +98,14 @@ function refreshedApproval(previous: DesktopApproval, next: DirectApproval): Des
   return previous.id === next.id && previous.delegation !== undefined ? { ...next, delegation: delegationNotice(previous) } : next;
 }
 
+function workerDeadlineMinutes(detail: string | undefined): number | undefined {
+  if (detail === workerDeadlineDetail) return workerTimeoutMinutes;
+  return detail === 'Worker 达到应用运行时限（10 分钟），本轮已中止。' ? 10 : undefined;
+}
+
 function visibleFailureDetail(detail: string | undefined): string | undefined {
-  if (detail === workerDeadlineDetail) return mainT("main.directDelivery.workerDeadline", { minutes: roleTimeoutMinutes });
+  const minutes = workerDeadlineMinutes(detail);
+  if (minutes !== undefined) return mainT("main.directDelivery.workerDeadline", { minutes });
   if (detail?.startsWith(verificationFormatPrefix)) {
     return mainT("main.directDelivery.verificationFormatFailure", { detail: detail.slice(verificationFormatPrefix.length) });
   }
@@ -269,7 +275,7 @@ function successfulWorkerWrites(job: DirectJob) {
 
 function workerRecoveryAvailable(value: DirectDelivery, job: DirectJob, facts: ClaudeWorkerFailure | undefined): boolean {
   // Generic aborts and old interrupted work orders carry no desktop deadline evidence.
-  const deadline = job.failures?.at(-1)?.detail === workerDeadlineDetail;
+  const deadline = workerDeadlineMinutes(job.failures?.at(-1)?.detail) !== undefined;
   const transient = facts && isTransientClaudeWorkerFailure(facts) && typeof facts.replaySafe === 'boolean';
   if ((!deadline && !transient) || job.kind !== 'worker' || job.attempt !== 1
     || job.failures?.length !== 1 || job.response || job.workerReceipt) return false;
@@ -596,10 +602,80 @@ export class DesktopDirectDelivery {
     const shared = this.#contracts.feedback(value, scope);
     this.#attachContract(value);
     requestId ??= value.requestId;
-    if (call.name === 'ans_get_task_status') return success({ ...externalAiTaskStatus(value, requestId, this.#view(value)), ...shared });
+    if (call.name === 'ans_get_task_status') {
+      const access = selection.decisionAccess;
+      if (access && !access.active()) return externalAiFailure('access-revoked', 'Refresh the project authorization.');
+      const task = access && value.approval ? this.#service.current(root) ?? value : value;
+      if (task.id !== value.id || task.identity !== identity) return externalAiFailure('decision-stale', 'Refresh the task status.');
+      const decision = access?.id && task.approval ? this.#mcpCard(task, access.id, ports, shared) : undefined;
+      return success({ ...externalAiTaskStatus(task, requestId, this.#view(task), decision), ...shared });
+    }
     if (call.name === 'ans_get_task_result') return success({ ...externalAiTaskResult(value, requestId, this.#view(value)), ...shared });
     if (!value.closed) this.#kick(root, ports);
     return success({ ...externalAiTaskReceipt(value, requestId), ...shared });
+  }
+
+  #mcpCard(value: DirectDelivery, grant: string, ports: DirectDeliveryProjectPorts, shared: unknown) {
+    const mode = ports.decisionMode?.();
+    const job = value.jobs.find(row => row.id === value.approval?.jobId);
+    const choices = DirectDeliveryService.mcpChoices(value).filter(({ id }) => {
+      if (id === 'approve-change') return !!currentRevisionApproval(value);
+      if (['retry', 'retry-change', 'repair-plan', 'repair-investigate', baselineReverificationOption].includes(id)
+        && !mode?.enabled) return false;
+      if (id !== 'retry' || !job) return true;
+      const timeout = timeoutRecord(value, job);
+      if (recoveryBlocked(job) || savedTimeout(job) && !timeout || timeout && timeout.count !== 1) return false;
+      if (job.kind === 'delivery') return job.attempt === 1 && job.failures?.length === 1;
+      return !value.approval?.options.find(row => row.id === id)?.requiresDetail;
+    });
+    // Legacy tasks may acquire a reconstructed activity list inside modify(). It is not a decision input.
+    const { activity: _activity, ...basis } = value;
+    return { choices, decisionDigest: receiptDigest([grant, basis, shared, choices, mode]) };
+  }
+
+  async externalAiDecide(call: ExternalAiDecisionCall, selection: ExternalAiSelection, _runtime: ExternalAiRuntime,
+    ports: DirectDeliveryProjectPorts): Promise<DurableResult<unknown>> {
+    const access = selection.decisionAccess;
+    if (!access?.id) return externalAiFailure('decision-access-required', 'Request decision access for this project first.');
+    const invalid = () => externalAiFailure('invalid-arguments', 'Check the decision fields and required detail.');
+    const stale = () => externalAiFailure('decision-stale', 'The task or decision changed. Refresh the task status.');
+    const revoked = () => externalAiFailure('access-revoked', 'Refresh the project authorization.');
+    const rejected = () => externalAiFailure('delivery-decision-rejected', 'The work order failed validation. Refresh the task status.');
+    const active = () => {
+      try {
+        return !this.#closing && access.active() && (!selection.contractScope || selection.contractScope.target === selection.identity)
+          && identityFor(selection.projectRoot, ports).identity === selection.identity;
+      } catch { return false; }
+    };
+    try {
+      if (!active()) return revoked();
+      if (call?.name !== 'ans_decide_task' || !call.arguments) return invalid();
+      const { taskId, approvalId, optionId, decisionDigest, detail } = call.arguments;
+      if (![taskId, optionId, approvalId].every(id => typeof id === 'string' && isAddress(id))
+        || typeof decisionDigest !== 'string' || !isDigest(decisionDigest)
+        || detail !== undefined && (typeof detail !== 'string' || detail.length > 6000)) return invalid();
+      const root = identityFor(selection.projectRoot, ports).root;
+      const value = this.#service.current(root);
+      const cardFor = (task: DirectDelivery) => this.#mcpCard(task, access.id, ports, this.#contracts.feedback(task, selection.contractScope));
+      if (!value || value.id !== taskId || value.identity !== selection.identity || value.approval?.id !== approvalId) return stale();
+      const card = cardFor(value);
+      if (card.decisionDigest !== decisionDigest) return stale();
+      const option = card.choices.find(choice => choice.id === optionId);
+      if (!option) return externalAiFailure('decision-not-allowed', 'Choose a permitted option from the latest task status.');
+      const note = detail?.trim() ?? '';
+      if (option.requiresDetail && !note) return invalid();
+      const matches = (task: DirectDelivery | undefined) => !!task && task.id === taskId && task.approval?.id === approvalId
+        && task.identity === selection.identity && cardFor(task).decisionDigest === decisionDigest;
+      const eligible = await this.#mcpEligible(value, optionId, ports, active);
+      if (!active()) return revoked();
+      if (!matches(this.#service.current(root))) return stale();
+      if (!eligible) return rejected();
+      const decided = this.#decision(value, approvalId, optionId, note, 'mcp', current => matches(current) && active());
+      this.#unsavedNotices.delete(approvalId);
+      this.#unavailable.delete(approvalId);
+      this.#kick(root, ports);
+      return success(externalAiTaskReceipt(decided, decided.requestId));
+    } catch { return active() ? rejected() : revoked(); }
   }
 
   async read(projectRoot: string, ports?: DirectDeliveryProjectPorts, options?: { wake?: boolean }): Promise<DirectDeliveryResult> {
@@ -690,7 +766,8 @@ export class DesktopDirectDelivery {
     } catch (error) { return failure('delivery-decision-rejected', message(error)); }
   }
 
-  #decision(value: DirectDelivery, approvalId: string, option: string, detail: string, actor: 'customer' | 'delegated') {
+  #decision(value: DirectDelivery, approvalId: string, option: string, detail: string, actor: DirectDelivery['decisions'][number]['actor'],
+    authorizeMcp?: (current: DirectDelivery) => boolean) {
     return this.#service.decide(value, approvalId, option, detail, actor, (current, approval) => {
       const job = current.jobs.find(row => row.id === approval.jobId);
       if (approval.kind === 'issue' && job && planningFormatExhausted(job) && (option === 'repair-plan' || option === 'reply')) {
@@ -790,6 +867,78 @@ export class DesktopDirectDelivery {
         return;
       }
       throw new Error(mainT("main.directDelivery.decisionInsufficientRecords"));
+    }, authorizeMcp);
+  }
+
+  async #mcpEligible(value: DirectDelivery, option: string, ports: DirectDeliveryProjectPorts, active: () => boolean) {
+    const card = value.approval!;
+    if (card.kind === 'contract') return !!value.draft && deriveExecutionContract(value.draft.contract).contractSha256 === value.draft.digest;
+    const job = value.jobs.find(row => row.id === card.jobId);
+    if (!job || job.revisionId !== value.revisionId) return false;
+    const grant = value.contract;
+    if (grant && deriveExecutionContract(grant.value).contractSha256 !== grant.digest) return false;
+    if (card.kind === 'change') {
+      const change = value.change;
+      return !!grant && !!change && change.parentDigest === grant.digest && job.changeId === change.id
+        && (option !== 'approve-change' || !!change.proposal
+          && deriveExecutionContract(change.proposal.contract).contractSha256 === change.proposal.digest);
+    }
+    if (option === 'revise') return true;
+    if (option === 'repair-plan') return planningFormatExhausted(job) && !job.recoveredPlan;
+    if (option === 'retry' && job.kind === 'planning') return !grant && !planningFormatExhausted(job)
+      && question(value, job).recommendedOption === 'retry' && card.id === workOrderIssueId(value, job);
+    if (!grant || job.contractDigest !== grant.digest || !this.#recoveryAuthorized(value, ports)) return false;
+    if (card.kind === 'delivery' && option === 'approve' || option === 'retry' && job.kind === 'delivery')
+      return this.#mcpWriteback(value, job, active);
+    if (option === baselineReverificationOption) {
+      if (verifiedDiagnosis(value, job, card) || baselineReverificationScope(value, job)?.correctedOutputBasis)
+        return !!await this.#canCorrectOutputs(value, job, ports);
+      return this.#checkBaselineReverification(value, job);
+    }
+    if (option === 'repair-investigate') return timeoutRecord(value, job)
+      ? this.#eligibleRetry(value, job, ports, true, 'diagnose') : this.#checkInvestigation(value, job, ports);
+    if (option === 'repair') return this.#checkInvestigation(value, job, ports);
+    if (option !== 'retry' || card.id !== workOrderIssueId(value, job) || recoveryBlocked(job)) return false;
+    if (timeoutRecord(value, job) || savedTimeout(job)) return this.#eligibleRetry(value, job, ports, true, 'retry');
+    if (job.baseId && job.baseId !== value.integrated?.snapshot.id) return false;
+    if (job.kind === 'worker') {
+      const facts = value.runtime === 'claude' && !workerDeadlineMinutes(job.failures?.at(-1)?.detail)
+        ? await readClaudeWorkerFailure(job) : undefined;
+      if (job.binding || job.sent || job.writes?.length) {
+        if (!workerRecoveryAvailable(value, job, facts)) return false;
+        const expected = new Map(successfulWorkerWrites(job).map(write => [write.path, write.digest]));
+        for (const [file, digest] of expected) {
+          const target = await checkedFile(job.binding!.workspaceRoot, file);
+          if (!target || (await readRegular(target))?.hash !== digest) return false;
+        }
+      }
+      return question(value, job, facts).recommendedOption === 'retry';
+    }
+    return question(value, job).recommendedOption === 'retry';
+  }
+
+  // Re-read the frozen inputs and match every accepted proof. No model turn or command is run here.
+  async #mcpWriteback(value: DirectDelivery, job: DirectJob, active: () => boolean) {
+    const { publication, verification, contract } = value;
+    if (!publication || !verification || !contract || value.acceptedMissing || value.receipt) return false;
+    const retry = job.kind === 'delivery';
+    const audit = retry ? value.jobs.find(row => row.kind === 'verification'
+      && receiptDigest([value.id, row.id, publication.digest]) === publication.decisionId) : job;
+    if (!audit || audit.kind !== 'verification' || audit.status !== 'done' || audit.revisionId !== value.revisionId
+      || publication.snapshot.baselineId !== value.base?.id || publication.snapshot.candidateId !== verification.candidate
+      || (retry ? !value.decisions.some(row => row.id === publication.decisionId && row.option === 'approve')
+        : publication.decisionId || value.approval?.id !== receiptDigest([value.id, job.id, publication.digest]))) return false;
+    assertRequiredArtifacts(value);
+    const { preview, proofs, artifactEvidence } = await this.#verificationInputs(value, audit, active);
+    const rows = reusableVerificationRows(value, proofs);
+    if (!active() || rows.length !== contract.value.acceptance.length || rows.length !== verification.rows.length
+      || receiptDigest(artifactEvidence.artifacts) !== receiptDigest(publication.artifacts ?? [])
+      || receiptDigest(preview) !== receiptDigest(publication.snapshot)
+      || publication.digest !== directFileDeliveryDigest(value.id, contract.digest, publication.reportDigest, preview)) return false;
+    return rows.every(row => {
+      const saved = verification.rows.find(entry => entry.id === row.id);
+      return saved?.status === 'pass' && !!saved.evidence?.length
+        && receiptDigest([...saved.evidence].sort()) === receiptDigest([...(row.evidence ?? [])].sort());
     });
   }
 
@@ -990,7 +1139,7 @@ export class DesktopDirectDelivery {
       if (!value || value.identity !== selected.identity) return;
       const attention = !review && !directChangeFenced(value) && value.jobs.find(job => job.status === 'attention');
       let workerFailure: ClaudeWorkerFailure | undefined;
-      if (attention && attention.kind === 'worker' && attention.failures?.at(-1)?.detail !== workerDeadlineDetail && value.runtime === 'claude'
+      if (attention && attention.kind === 'worker' && workerDeadlineMinutes(attention.failures?.at(-1)?.detail) === undefined && value.runtime === 'claude'
         && (!value.approval || value.approval.kind === 'issue' && value.approval.jobId === attention.id)) {
         workerFailure = await readClaudeWorkerFailure(attention);
         if (signal.aborted || ports.isCurrent?.() === false) return;
@@ -1320,7 +1469,7 @@ export class DesktopDirectDelivery {
     const { value, job, ports, signal } = context;
     if (job.response) return job.response;
     this.#modify(context, (_value, row) => { row.sent = true; });
-    const deadline = AbortSignal.timeout(roleTimeoutMs);
+    const deadline = AbortSignal.timeout(job.kind === 'worker' ? workerTimeoutMinutes * 60 * 1000 : roleTimeoutMs);
     const roleSignal = AbortSignal.any([signal, deadline]);
     const handoff = [job.instructions && '本工单说明：\n' + job.instructions, job.detail && '前次应用反馈，请原位修正：\n' + job.detail];
     const turnText = (job.kind === 'assignment' ? [...handoff, prompt] : [prompt, ...handoff]).filter(Boolean).join('\n\n');
@@ -1564,7 +1713,7 @@ export class DesktopDirectDelivery {
       for (const [file, digest] of expected) {
         const target = await checkedFile(binding.workspaceRoot, file);
         if (target && (await readRegular(target))?.hash === digest) retained.push(file);
-        else if (continuation.actor === 'delegated') throw new Error(mainT("main.directDelivery.workerContinuationWriteChanged"));
+        else if (continuation.actor !== 'customer') throw new Error(mainT("main.directDelivery.workerContinuationWriteChanged"));
       }
     }
     this.#modify(context, (_value, row) => {

@@ -77,6 +77,8 @@ h1 {
 
 dt { color: #92a3b7; font-size: 13px; }
 dd { margin: 0; min-width: 0; }
+p { margin: 16px 0 0; line-height: 1.55; }
+#duration { color: #bdcbdc; }
 
 #directory {
   min-height: 0;

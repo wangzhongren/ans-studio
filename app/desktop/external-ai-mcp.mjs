@@ -33,6 +33,16 @@ const taskText = { type: 'string', minLength: 1, maxLength: 32_000 };
 const lookup = { id: identifier, idType: { type: 'string', enum: ['taskId', 'requestId'] } };
 const contractKey = { projectId: identifier, contractId: identifier };
 const contractVersion = { ...contractKey, version: identifier };
+const decisionDigest = /^[a-f0-9]{64}$/;
+const requestDecision = tool('ans_request_decision_access',
+  'Ask the local user to delegate contract, revision, issue and delivery decisions for this project until MCP stops or project access is revoked. Excludes commands.',
+  { projectId: identifier });
+const decideTask = tool('ans_decide_task',
+  'Choose one currently offered option after reading ans_get_task_status and checking evidence with ans_get_task_result. Use the exact projectId, taskId, approvalId and decisionDigest. Refresh status after any conflict. Delivery requires delivered status.',
+  { projectId: identifier, taskId: identifier, approvalId: identifier, decisionDigest: { type: 'string', pattern: decisionDigest.source }, optionId: identifier });
+decideTask.inputSchema.properties.detail = { type: 'string', minLength: 1, maxLength: 6_000, description: 'Explanation required for some options.' };
+decideTask.annotations.destructiveHint = true;
+decideTask.annotations.idempotentHint = false;
 const publish = tool('ans_publish_contract', 'Publish immutable read-only business data from its original project. Maximum 64 KiB of canonical JSON.',
   { ...contractVersion, body: { type: 'string', minLength: 1, maxLength: 65536 } });
 Object.assign(publish.inputSchema.properties, { schema: { type: 'object' }, examples: { type: 'array' }, cases: { type: 'array' } });
@@ -54,11 +64,12 @@ const tools = [
     { projectId: identifier }),
   tool('ans_submit_task', 'Submit a requirement for the project authorized in ANS Studio. Reuse the same requestId for retries.',
     { requestId: identifier, requirement: taskText }),
-  tool('ans_get_task_status', 'Get the current status, blocker, or pending desktop decision using an exact identifier.', lookup, true),
+  tool('ans_get_task_status', 'Get the current status, blocker, or pending desktop decision using an exact identifier.'
+    + (clientMode ? ' Include projectId to read delegated options and decisionDigest after decision access is granted.' : ''), lookup, true),
   tool('ans_revise_task', 'Submit a requirement revision for an existing task. Reuse the same requestId for retries.',
     { taskId: identifier, requestId: identifier, revision: taskText }),
   tool('ans_get_task_result', 'Get available verification evidence and the formal result after delivery using an exact identifier.', lookup, true),
-  ...clientMode ? contractTools : [],
+  ...clientMode ? [...contractTools, requestDecision, decideTask] : [],
 ];
 const projectApprovalTool = {
   name: 'ans_request_project_access',
@@ -73,7 +84,7 @@ const projectApprovalTool = {
 };
 
 function tool(name, description, properties, readOnlyHint = false) {
-  const task = name !== 'ans_list_projects' && name !== 'ans_switch_project' && !properties.contractId;
+  const task = name !== 'ans_list_projects' && !properties.projectId;
   if (clientMode && task) {
     description += ' Pass its projectId when two or more projects are authorized.';
   } else if (name === 'ans_submit_task' || name === 'ans_revise_task') {
@@ -232,10 +243,10 @@ function endpoint(projectId) {
   return connection.opening;
 }
 
-function callEndpoint({ port, token }, body) {
+function callEndpoint({ port, token }, body, signal, timeout) {
   return new Promise(resolve => {
     const lost = () => resolve({ value: unavailable, lost: true });
-    const call = request({ hostname: launchLoopback, port, method: 'POST', path: '/v1/task', agent: false,
+    const call = request({ hostname: launchLoopback, port, method: 'POST', path: '/v1/task', agent: false, signal,
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } },
     response => {
       const chunks = [];
@@ -257,7 +268,7 @@ function callEndpoint({ port, token }, body) {
         } catch { lost(); }
       });
     });
-    call.setTimeout(10_000, () => call.destroy());
+    call.setTimeout(timeout, () => call.destroy());
     call.on('error', error => resolve({ value: unavailable, lost: true, refused: error.code === 'ECONNREFUSED' }));
     call.end(body);
   });
@@ -293,12 +304,19 @@ async function clientProjectView(name, args, signal) {
 async function callDesktop(name, args, signal) {
   if (clientMode && (name === 'ans_list_projects' || name === 'ans_switch_project')) return clientProjectView(name, args, signal);
   const contract = contractTools.find(tool => tool.name === name);
+  const decision = name === requestDecision.name ? requestDecision : name === decideTask.name ? decideTask : undefined;
+  if (decision && (!clientMode || Object.keys(args).some(key => !Object.hasOwn(decision.inputSchema.properties, key))
+    || decision.inputSchema.required.some(key => key === 'decisionDigest'
+      ? typeof args[key] !== 'string' || !decisionDigest.test(args[key]) : !validIdentifier(args[key]))
+    || args.detail !== undefined && (typeof args.detail !== 'string' || !args.detail.trim() || args.detail.length > 6_000))) return invalidArguments;
   if (contract && (!validIdentifier(args.projectId) || !validIdentifier(args.contractId)
     || contract.inputSchema.required.some(key => !Object.hasOwn(args, key))
     || Object.keys(args).some(key => !Object.hasOwn(contract.inputSchema.properties, key)))) return invalidArguments;
   const body = JSON.stringify({ name, arguments: args });
   if (Buffer.byteLength(body) > 256 * 1024) return invalidArguments;
-  if (!launchMode) return validConfiguration ? (await callEndpoint({ port, token }, body)).value : unavailable;
+  const lifetime = AbortSignal.any([signal, stdioLifetime.signal]);
+  const send = endpoint => callEndpoint(endpoint, body, lifetime, decision ? launchRequestLifetime + 5_000 : 10_000);
+  if (!launchMode) return validConfiguration ? (await send({ port, token })).value : unavailable;
   let projectId;
   if (clientMode) {
     if (args.projectId !== undefined && !validIdentifier(args.projectId)) return invalidArguments;
@@ -316,7 +334,7 @@ async function callDesktop(name, args, signal) {
   }
   const active = await endpoint(projectId);
   if (!active || clientMode && signal.aborted) return unavailable;
-  const result = await callEndpoint(active, body);
+  const result = await send(active);
   const forgetIfLost = (endpoint, result) => {
     if ((result.lost || result.value.code === 'access-revoked') && endpoints.get(projectId)?.endpoint === endpoint) endpoints.delete(projectId);
   };
@@ -325,7 +343,7 @@ async function callDesktop(name, args, signal) {
   if (!result.refused || clientMode && signal.aborted) return result.value;
   const replacement = await endpoint(projectId);
   if (!replacement || clientMode && signal.aborted) return unavailable;
-  const retried = await callEndpoint(replacement, body);
+  const retried = await send(replacement);
   forgetIfLost(replacement, retried);
   return retried.value;
 }

@@ -478,7 +478,7 @@ import { WorkflowChiefStart, type DesktopWorkflowStartProposal } from "./workflo
 import { A11_STOP_COMMAND, BLOCKED_SCOPE_REPLY_COMMAND, EVIDENCE_FORMAL_RECOVERY_COMMAND, EVIDENCE_REVERIFICATION_COMMAND, openWorkflowBlockedScopeReply, openWorkflowStopConfirmation, requestDesktopEvidenceFormalRecovery, reverifyDesktopEvidenceCollection, submitDesktopA11BlockedReply } from "./durable-blocked-routing.ts";
 import { MERGE_MAIN_OPTION_IDS } from "./customer-input.ts";
 import { directDeliveryWorkspace, type DesktopDirectDelivery, type DirectDeliveryHistoryResult, type DirectDeliveryProjectPorts } from "./direct-delivery.ts";
-import { externalAiFailure, externalAiProjectChanged, type ExternalAiRuntime, type ExternalAiSelection,
+import { externalAiFailure, externalAiProjectChanged, type ExternalAiDecisionCall, type ExternalAiRuntime, type ExternalAiSelection,
   type ExternalAiSwitchResult, type ExternalAiTaskCall } from "./external-ai-access.ts";
 import { decisionCorrection, parseDelegatedDecision, type DelegationNotice } from "./direct-delivery-change.ts";
 import decisionText from "./direct-delivery-decision-text.json" with { type: "json" };
@@ -801,6 +801,7 @@ export interface DesktopInterface {
   switchExternalAiProject(selection: ExternalAiSelection, isGranted: () => boolean,
     onCommitted?: (snapshot: ListProjectResult) => void): Promise<ExternalAiSwitchResult>;
   externalAiTask(call: ExternalAiTaskCall, selection: ExternalAiSelection, runtime: ExternalAiRuntime): DurableResult<unknown>;
+  externalAiDecide(call: ExternalAiDecisionCall, selection: ExternalAiSelection, runtime: ExternalAiRuntime): Promise<DurableResult<unknown>>;
   listDurableWorkflows(input: unknown): Promise<DurableResult<{ definitions: DesktopDurableDefinition[]; controlPlane: DesktopDurableView["controlPlane"] }>>;
   validateDurableWorkflow(input: unknown): Promise<DurableResult<DesktopDurableDefinition>>;
   copyDurableWorkflowPreset(input: unknown): Promise<DurableResult<DesktopDurableDefinition>>;
@@ -2946,6 +2947,12 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
       if (!delivery || !ports) return externalAiFailure('project-unselected', 'The authorized project is no longer open.');
       // Keep the existing desktop lifecycle on accepted work, independent of the MCP grant.
       return delivery.externalAiTask(call, selection, runtime, ports);
+    },
+    async externalAiDecide(call, selection, runtime) {
+      const delivery = deps.directDelivery;
+      const ports = directPorts(selection.projectRoot);
+      if (!delivery || !ports) return externalAiFailure('access-revoked', 'The authorized project is no longer open.');
+      return delivery.externalAiDecide(call, selection, runtime, ports);
     },
     directDeliveryStart: (input, isCurrent) => directCall(input, isCurrent, async (delivery, request, ports) => {
       const { requestId, requirement, runtime, images } = request;

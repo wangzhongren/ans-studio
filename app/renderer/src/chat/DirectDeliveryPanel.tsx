@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { CircleCheck, RefreshCw } from "lucide-react";
-import { approvalLabels, jobLabels } from "@/chat/direct-delivery-labels";
+import { approvalLabels, jobLabels, latestDecisionSource } from "@/chat/direct-delivery-labels";
 import { DelegationNotice } from "@/chat/DelegationNotice";
 import { mcpWorkbenchScope, useChatStore } from "@/chat/chat-store";
 import { useT } from "@/i18n";
@@ -127,6 +127,7 @@ export function DirectDeliveryPanel({ projectRoot }: { projectRoot: string }) {
   };
 
   const approval = delivery?.approval;
+  const decisionSource = delivery && latestDecisionSource(delivery, t);
   const decide = (option: string, detail: string) => {
     if (!delivery || !approval || !bridge?.directDeliveryDecide) return;
     const decideDelivery = bridge.directDeliveryDecide;
@@ -185,15 +186,14 @@ export function DirectDeliveryPanel({ projectRoot }: { projectRoot: string }) {
               ) : null}
             </section>
           ) : null}
-          {delivery.lastDecision ? (
+          {decisionSource ? (
             <section className="task-card" aria-label={t("ui.directDelivery.latestDecision")}>
               <div className="task-head">
                 <h4 className="direct-delivery-heading">{t("ui.directDelivery.latestDecision")}</h4>
-                <span className="task-target">{t(delivery.lastDecision.actor === "delegated"
-                  ? "ui.directDelivery.decisionSource.delegated" : "ui.directDelivery.decisionSource.customer")}</span>
+                <span className="task-target">{decisionSource}</span>
               </div>
-              <p className="task-text">{delivery.lastDecision.label}</p>
-              {delivery.lastDecision.detail ? <p className="direct-delivery-body">{delivery.lastDecision.detail}</p> : null}
+              {delivery.lastDecision ? <p className="task-text">{delivery.lastDecision.label}</p> : null}
+              {delivery.lastDecision?.detail ? <p className="direct-delivery-body">{delivery.lastDecision.detail}</p> : null}
             </section>
           ) : null}
           <ul className="task-list">

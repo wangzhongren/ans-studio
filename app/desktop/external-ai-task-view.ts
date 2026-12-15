@@ -1,4 +1,4 @@
-import type { DirectDelivery, DirectDeliveryView, DirectJob } from '../../src/model/direct-delivery.ts';
+import type { DirectApproval, DirectDelivery, DirectDeliveryView, DirectJob } from '../../src/model/direct-delivery.ts';
 import { isAddress, isDigest, portableFilePath } from './direct-delivery-file-store.ts';
 
 const done = (job: DirectJob) => job.status === 'done';
@@ -24,7 +24,51 @@ function externalAiStatus(value: DirectDelivery): ReturnType<typeof externalAiPh
   return externalAiPhase(value);
 }
 
-export function externalAiTaskStatus(value: DirectDelivery, requestId: string, view: DirectDeliveryView) {
+// Only project the business fields. Raw card details can contain model output, prompts or diagnostics.
+function publicText(text: string, limit = 240): string {
+  return text.slice(0, limit + 512)
+    .replace(/(?:authorization|bearer|api[_ -]?key|password|token|secret|private[_ -]?key|prompt|internal[_ -]?context|密钥|内部上下文|提示词|\bsk-|\bgh[pousr]_)[\s\S]*/i, '[redacted]')
+    .replace(/(?:[a-z]:[\\/]|\\\\|(?:^|[\s"'(=：:])\/)[^\n]*/gim, ' [path]')
+    .slice(0, limit);
+}
+
+export type ExternalDecision = { decisionDigest: string; choices: DirectApproval['options'] };
+
+function decisionBasis(value: DirectDelivery, approval: DirectApproval) {
+  const job = value.jobs.find(row => row.id === approval.jobId);
+  const draft = approval.kind === 'contract' ? value.draft : approval.kind === 'change' ? value.change?.proposal : undefined;
+  const contract = draft?.contract ?? value.contract?.value;
+  const candidate = value.integrated?.snapshot;
+  const publication = value.publication;
+  const report = value.verification;
+  const proposal = value.change?.proposal;
+  return {
+    ...(contract ? { executionContract: {
+      digest: draft?.digest ?? value.contract?.digest,
+      objectives: contract.objectives.slice(0, 10).map(text => publicText(text)),
+      outOfScope: contract.outOfScope.slice(0, 10).map(text => publicText(text)),
+      roles: contract.roles.slice(0, 20).map(row => ({ id: publicText(row.id),
+        writePaths: row.writePaths.filter(portableFilePath).slice(0, 16).map(file => publicText(file, 160)) })),
+      acceptance: contract.acceptance.slice(0, 40).map(row => ({ id: publicText(row.id), behavior: publicText(row.behavior) })),
+    } } : {}),
+    ...(approval.kind === 'change' && proposal ? { change: {
+      parentDigest: value.change?.parentDigest, summary: publicText(proposal.summary, 600),
+      affectedItemIds: proposal.affectedItemIds.slice(0, 40).map(id => publicText(id)),
+    } } : {}),
+    ...(job && (approval.kind === 'issue' || job.status === 'attention') ? { issue: { jobKind: job.kind, attempt: job.attempt,
+      reason: publicText((job.status === 'attention' ? job.detail : undefined) ?? approval.summary, 500),
+    } } : {}),
+    ...(candidate && publication ? { candidate: { id: candidate.id, writebackDigest: publication.digest,
+      fileCount: publication.snapshot.changes.length,
+      files: publication.snapshot.changes.filter(row => projectFile(row.path)).slice(0, 80)
+        .map(({ path, after }) => ({ path: publicText(path), sha256: after })) } } : {}),
+    ...(report ? { verification: { candidateId: report.candidate, passed: report.rows.filter(row => row.status === 'pass').length,
+      total: report.rows.length, rows: report.rows.slice(0, 40).map(row => ({ id: publicText(row.id), status: row.status,
+        ...(row.status === 'pass' ? {} : { reason: publicText(row.detail) }) })) } } : {}),
+  };
+}
+
+export function externalAiTaskStatus(value: DirectDelivery, requestId: string, view: DirectDeliveryView, decision?: ExternalDecision) {
   const info = externalAiTaskReceipt(value, requestId);
   const jobs = currentJobs(value);
   const counts = { queued: 0, active: 0, done: 0, attention: 0 };
@@ -39,11 +83,16 @@ export function externalAiTaskStatus(value: DirectDelivery, requestId: string, v
     ...(info.status === 'attention' ? { blocker: {
       code: needsClarification ? 'clarification-required' : reason ?? 'work-order-attention',
       summary: needsClarification ? 'The planner requested clarification in ANS Studio.'
-        : view.approval?.summary ?? 'A work order requires attention in ANS Studio.',
+        : publicText(view.approval?.summary ?? 'A work order requires attention in ANS Studio.'),
       ...(blocked ? { jobId: blocked.id, jobKind: blocked.kind } : {}),
     } } : {}),
     ...(view.approval ? { decision: { source: 'desktop' as const, kind: view.approval.kind,
-      summary: view.approval.summary, options: view.approval.options.map(({ label, requiresDetail }) => ({ label, requiresDetail: !!requiresDetail })) } } : {}),
+      summary: publicText(view.approval.summary),
+      ...(decision ? { approvalId: view.approval.id, decisionDigest: decision.decisionDigest,
+        basis: decisionBasis(value, view.approval),
+        options: decision.choices.map(({ id, label, requiresDetail }) => ({ optionId: id, label: publicText(label), requiresDetail: !!requiresDetail })) }
+        : { options: view.approval.options.map(({ label, requiresDetail }) => ({ label: publicText(label), requiresDetail: !!requiresDetail })) }),
+    } } : {}),
   };
 }
 

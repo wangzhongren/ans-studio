@@ -101,7 +101,7 @@ export type DirectDeliveryActivity = {
   id: string;
   kind: 'planning-started' | 'planning-completed' | 'worker-assigned' | 'worker-reported'
     | 'verification-started' | 'verification-passed' | 'verification-attention' | 'contract-approval' | 'delivery-approval' | 'issue'
-    | 'decision-customer' | 'decision-delegated' | 'delivered' | 'closed';
+    | 'decision-customer' | 'decision-delegated' | 'decision-mcp' | 'delivered' | 'closed';
   role?: string;
 };
 
@@ -156,7 +156,7 @@ export type DirectDelivery = {
   retainedWorkerJobIds?: readonly string[];
   jobs: DirectJob[];
   activity?: DirectDeliveryActivity[];
-  decisions: { id: string; option: string; label?: string; detail?: string; at: string; actor: 'customer' | 'delegated' }[];
+  decisions: { id: string; option: string; label?: string; detail?: string; at: string; actor: 'customer' | 'delegated' | 'mcp' }[];
   approval?: DirectApproval;
   draft?: { contract: DurableExecutionContract; digest: string };
   contract?: DirectContract;
@@ -210,7 +210,7 @@ export type DirectDeliveryView = {
   approval?: DirectApproval;
   receipt?: DirectDelivery['receipt'];
   receiptRevisionInputId?: string | null;
-  lastDecision?: { id: string; actor: 'customer' | 'delegated'; label: string; detail?: string };
+  lastDecision?: { id: string; actor: DirectDelivery['decisions'][number]['actor']; label: string; detail?: string };
   canStart: boolean;
 };
 export type DirectDeliveryResult = DurableResult<DirectDeliveryView | null>;

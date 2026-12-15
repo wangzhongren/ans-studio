@@ -12,6 +12,8 @@
 | 单文件 | `app/main.ts` | Electron 主进程入口：建窗与窗口生命周期、IPC 注册、诊断与恢复接线 |
 | 单文件 | `app/preload.cjs` | 受限 IPC 桥（contextBridge 白名单） |
 | 目录 | `app/desktop/` | 桌面 Interface（主进程侧纯逻辑）：会话、项目装配、历史、交互、引擎配置、图片、批推与诊断 |
+| 单文件 | `src/model/direct-delivery.ts` | 直交 Model 唯一主属，维护受托决策来源及审计活动类型 |
+| 单文件 | `src/service/direct-delivery/public.ts` | 直交 Service 公开入口，维护受托决策校验、原子结算与来源审计 |
 | 单文件 | `src/model/project-document.ts` | B 专属 Model 唯一主属：版本、文档引用、可信导入类型、请求/结果与错误类型；不含 IO |
 | 单文件 | `src/pipeline/project-document/read-project-document.ts` | B Pipeline 公开入口：编排文档 reader 创建、scope 更新、读取与关闭 |
 | 单文件 | `src/service/project-document/abstract/document-reader.ts` | B Service 抽象：受限文档服务接口与 Provider 所需读取条件 |

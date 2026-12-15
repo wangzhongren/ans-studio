@@ -128,11 +128,13 @@ export interface DirectDeliveryChangeMessage {
   approvalId?: string;
 }
 
+export type DirectDeliveryDecisionActor = "customer" | "delegated" | "mcp";
+
 export interface DirectDeliveryActivity {
   id: string;
   kind: "planning-started" | "planning-completed" | "worker-assigned" | "worker-reported"
     | "verification-started" | "verification-passed" | "verification-attention"
-    | "contract-approval" | "delivery-approval" | "issue" | "decision-customer" | "decision-delegated"
+    | "contract-approval" | "delivery-approval" | "issue" | `decision-${DirectDeliveryDecisionActor}`
     | "delivered" | "closed";
   role?: string;
 }
@@ -192,7 +194,7 @@ export interface DirectDeliveryView {
   verification?: DirectDeliveryVerificationView;
   chatVerification?: readonly (DirectDeliveryVerificationView & { revisionInputId?: string | null })[];
   approval?: DirectDeliveryApproval;
-  lastDecision?: { id: string; actor: "customer" | "delegated"; label: string; detail?: string };
+  lastDecision?: { id: string; actor: DirectDeliveryDecisionActor; label: string; detail?: string };
   receipt?: { digest: string; summary: string; files?: readonly string[] };
   receiptRevisionInputId?: string | null;
 }

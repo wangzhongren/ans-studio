@@ -28,6 +28,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 import { DesktopDirectDelivery, type DirectDeliveryProjectPorts } from "../../app/desktop/direct-delivery.ts";
 import { DirectRoleRunError } from "../../app/desktop/direct-delivery-roles.ts";
+import { createMainI18n, mainLocale } from "../../app/desktop/i18n.ts";
 import { recordRepairAttempts, recordVerificationFailures, repairChoices } from "../../app/desktop/direct-delivery-repair.ts";
 import { createExternalAiAccess, createExternalAiLaunchEndpoint } from "../../app/desktop/external-ai-access.ts";
 import { createExternalAiLaunchAccess, returnLaunchEndpoint } from "../../app/desktop/external-ai-launch-access.ts";
@@ -1412,6 +1413,225 @@ test("shared contracts are discoverable on the multi-project MCP client only, wi
   } finally { await client.close(); }
 });
 
+test("MCP decision tools require explicit IDs, use closed schemas and are absent from legacy configurations", async () => {
+  for (const mode of ["CLIENT", "INVITATION", "ID"]) {
+    const client = new Client({ name: "decision-tools", version: "1" });
+    try {
+      await client.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(ROOT, "app/desktop/external-ai-mcp.mjs")],
+        env: { ["ANS_MCP_LAUNCH_" + mode]: "1" } }));
+      const tools = (await client.listTools()).tools.filter(tool => /decision|decide/.test(tool.name));
+      assert.deepEqual(tools.map(tool => tool.name), mode === "CLIENT" ? ["ans_request_decision_access", "ans_decide_task"] : []);
+      for (const tool of tools) {
+        assert.equal(tool.inputSchema.additionalProperties, false);
+        assert.deepEqual(tool.inputSchema.required, tool.name === "ans_decide_task"
+          ? ["projectId", "taskId", "approvalId", "decisionDigest", "optionId"] : ["projectId"]);
+        for (const args of [{}, { projectId: "A", extra: true }]) {
+          const result = await client.callTool({ name: tool.name, arguments: args });
+          assert.equal((result.structuredContent as { code: string }).code, "invalid-arguments");
+        }
+      }
+    } finally { await client.close(); }
+  }
+});
+
+test("MCP decision dialog displays scope, accepts only its own ready frame and rejects close or abort", async () => {
+  const mock = "data:text/javascript," + encodeURIComponent(`
+    import {EventEmitter} from 'node:events';
+    export const app = { focus() {} };
+    export const screen = { getCursorScreenPoint() {}, getDisplayNearestPoint: () => ({workArea:{x:0,y:0,width:1200,height:800}}) };
+    export class BrowserWindow extends EventEmitter {
+      constructor() {
+        super();
+        BrowserWindow.current = this;
+        const ipc = Object.assign(new EventEmitter(), { handle(name, fn) { this.details = fn; } });
+        this.webContents = Object.assign(new EventEmitter(), {ipc, mainFrame:{}, setWindowOpenHandler(){}});
+      }
+      async loadURL(url) { this.webContents.mainFrame.url = url; }
+      isDestroyed() { return !!this.closed; }
+      destroy() { this.closed = true; this.emit('closed'); }
+      show() { this.visible = true; }
+      focus() {}
+    }
+  `);
+  const hooks = registerHooks({ resolve(specifier, context, next) {
+    return specifier === "electron" ? { shortCircuit: true, url: mock } : next(specifier, context);
+  } });
+  try {
+    const { BrowserWindow } = await import(mock);
+    const { showProjectApproval } = await import("../../app/desktop/external-ai-approval-window.ts");
+    for (const action of ["allow", "deny", "close", "abort"]) {
+      const controller = new AbortController();
+      const answer = showProjectApproval("zh-CN", ROOT, "pi", controller.signal, "decision");
+      const win = BrowserWindow.current;
+      const sender = win.webContents;
+      const event = { sender, senderFrame: sender.mainFrame };
+      const details = sender.ipc.details(event);
+      assert.equal(details.directory, ROOT);
+      assert.match(details.scope, /契约.*修订.*异常.*验收通过.*写回.*不包括命令/);
+      assert.match(details.duration, /本次.*撤销项目授权.*停止 MCP/);
+      sender.ipc.emit("project-approval:decision", event, true);
+      sender.ipc.emit("project-approval:ready", event);
+      sender.ipc.emit("project-approval:decision", { sender, senderFrame: { ...sender.mainFrame } }, true);
+      assert.ok(win.visible && !win.isDestroyed());
+      if (action === "close") win.destroy();
+      else if (action === "abort") controller.abort();
+      else sender.ipc.emit("project-approval:decision", event, action === "allow");
+      assert.equal(await answer, action === "allow");
+      assert.ok(win.isDestroyed());
+    }
+  } finally { hooks.deregister(); }
+});
+
+test("MCP decision access follows the exact client grant and service across independent project connections", { timeout: 20_000 }, async t => {
+  const fixture = tempDir("ans-mcp-decisions-");
+  const listeners: ReturnType<typeof createExternalAiLaunchEndpoint>[] = [];
+  t.after(() => { for (const listener of listeners) listener.close(); fixture.cleanup(); });
+  const profile = fs.realpathSync(fixture.dir);
+  const installation = launchInstallation(process.execPath, profile);
+  let copied = "";
+  let dialogs = 0;
+  let prompt = async (_controller: AbortController) => false;
+  const options = {
+    profile, executable: process.execPath, seal: (value: string) => Buffer.from(value), unseal: (value: Buffer) => value.toString(),
+    copyText: (value: string) => { copied = value; },
+    async askDecisionAccess(grant: { projectRoot: string }, controller: AbortController) {
+      assert.equal(grant.projectRoot, path.join(profile, "A"));
+      dialogs++;
+      return prompt(controller);
+    },
+  };
+  const access = createExternalAiLaunchAccess(options);
+  assert.ok(await access.copyClientConfiguration(() => true));
+  const env = JSON.parse(copied).mcpServers["ans-studio"].env;
+  const approve = async (name: string) => {
+    const directory = path.join(profile, name);
+    fs.mkdirSync(directory, { recursive: true });
+    const request = signProjectApprovalRequest({ directory, id: env.ANS_MCP_LAUNCH_ID, port: 12345,
+      nonce: randomLaunchCredential(), callbackToken: randomLaunchCredential(), expires: Date.now() + 30_000 }, installation, env.ANS_MCP_LAUNCH_SECRET);
+    assert.equal(await access.approveProject(request, externalAiWorkspaceIdentity(directory)!, "pi", () => true, async () => true), "approved");
+    return access.projects().find(grant => grant.projectRoot === directory)!;
+  };
+  const a = await approve("A");
+  const b = await approve("B");
+  const projectId = launchProjectId(a.id);
+  const selected = { projectRoot: a.projectRoot, canonicalRoot: a.projectRoot, identity: a.identity, selectionId: "selection", selectedAt: "now" };
+  const request = "ans_request_decision_access";
+  const decide = "ans_decide_task";
+  const task = { taskId: "exact-task", approvalId: "current-card", decisionDigest: "e".repeat(64), optionId: "approve" };
+  const status = "ans_get_task_status";
+  const lookup = { projectId, id: task.taskId, idType: "taskId" };
+  let granted: string | undefined;
+  let decisions = 0;
+  let checkpoint = async () => {};
+  const open = async (legacy = false) => {
+    const scope = legacy ? undefined : access.decisionScope(a);
+    const listener = createExternalAiLaunchEndpoint({ currentRoot: () => a.projectRoot, projectVersion: () => 1, selection: () => selected,
+      executable: process.execPath, copyText: () => assert.fail(), switchProject: async () => assert.fail(),
+      identityMatches: () => externalAiWorkspaceIdentity(a.projectRoot)?.identity === a.identity,
+      dispatch(call, selection) {
+        assert.equal(call.name, status);
+        granted = selection.decisionAccess?.id;
+        return { ok: true, value: { visible: selection.decisionAccess?.active() ?? false } };
+      },
+      decisions: scope && { ...scope, async decide(call, selection, runtime) {
+        decisions++;
+        assert.equal(runtime, "pi");
+        assert.deepEqual(call, { name: decide, arguments: task });
+        assert.ok(selection.decisionAccess && selection.decisionAccess.active());
+        await checkpoint();
+        return selection.decisionAccess.active() ? { ok: true, value: { accepted: true } }
+          : { ok: false, code: "access-revoked", message: "revoked" };
+      } },
+    }, selected, "pi", projectId, () => access.authorized(a));
+    listeners.push(listener);
+    const endpoint = await listener.open();
+    assert.ok(endpoint);
+    return async (name: string, args: object, signal?: AbortSignal) => {
+      const response = await fetch("http://127.0.0.1:" + endpoint.port + "/v1/task", { method: "POST", signal,
+        headers: { Authorization: "Bearer " + endpoint.token }, body: JSON.stringify({ name, arguments: args }) });
+      return await response.json() as { ok: boolean; code?: string; value?: { visible?: boolean } };
+    };
+  };
+  const send = await open();
+  const reconnect = await open();
+  const legacy = await open(true);
+  assert.equal((await send(status, lookup)).value?.visible, false);
+  assert.equal((await send(decide, { ...task, projectId })).code, "decision-access-required");
+  assert.equal((await send(request, { projectId: launchProjectId(b.id) })).code, "access-revoked");
+  assert.equal((await send(request, {})).code, "invalid-arguments");
+  assert.equal((await send(request, { projectId, approved: true })).code, "invalid-arguments");
+  for (const args of [task, { ...task, projectId, detail: "  " }, { ...task, projectId, detail: "x".repeat(6001) },
+    { ...task, projectId, actor: "customer" }, { ...task, projectId, decisionDigest: "stale" }]) {
+    assert.equal((await send(decide, args)).code, "invalid-arguments");
+  }
+  assert.equal(decisions, 0);
+  assert.equal(dialogs, 0);
+  assert.equal((await send(request, { projectId })).code, "denied");
+  assert.equal((await send(status, lookup)).value?.visible, false);
+
+  const shown = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  prompt = controller => new Promise(resolve => {
+    controller.signal.addEventListener("abort", () => { resolve(true); closed.resolve(); }, { once: true });
+    shown.resolve();
+  });
+  const cancel = new AbortController();
+  const pending = send(request, { projectId }, cancel.signal);
+  await shown.promise;
+  assert.equal((await reconnect(request, { projectId })).code, "busy");
+  cancel.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  await closed.promise;
+  assert.equal((await reconnect(status, lookup)).value?.visible, false, "a late allow after disconnect cannot grant access");
+
+  const scope = access.decisionScope(a)!;
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const timeout = scope.request(new AbortController(), () => true);
+  t.mock.timers.tick(46_000);
+  assert.equal((await timeout).ok, false);
+  assert.equal(scope.id(), undefined);
+  t.mock.timers.reset();
+  prompt = async () => true;
+  assert.deepEqual(await send(request, { projectId }), { ok: true, value: { approved: true, projectId } });
+  assert.equal((await reconnect(status, lookup)).value?.visible, true);
+  const first = granted;
+  assert.ok(first);
+  assert.equal((await reconnect(request, { projectId })).ok, true);
+  assert.equal((await send(status, { id: task.taskId, idType: "taskId" })).value?.visible, false);
+  assert.equal(dialogs, 4);
+  assert.equal(scope.id(), first);
+  assert.equal(access.decisionScope(b)?.id(), undefined);
+  assert.equal(access.decisionScope({ ...a, clientId: randomLaunchCredential() }), undefined);
+  assert.equal(createExternalAiLaunchAccess(options).decisionScope(a)?.id(), undefined, "restart does not restore decision permission");
+  assert.equal((await legacy(status, lookup)).value?.visible, false);
+  assert.equal((await legacy(request, { projectId })).code, "access-revoked");
+  assert.equal((await legacy(decide, { ...task, projectId })).code, "access-revoked");
+  assert.equal((await reconnect(decide, { ...task, projectId })).ok, true);
+  assert.equal(decisions, 1);
+  checkpoint = async () => access.clearDecisions();
+  assert.equal((await send(decide, { ...task, projectId })).code, "access-revoked");
+  assert.equal((await send(status, lookup)).value?.visible, false);
+  assert.ok((await send(request, { projectId })).ok);
+  assert.notEqual(scope.id(), first);
+  checkpoint = async () => {
+    assert.ok((await access.request({ action: "disable", projectRoot: a.projectRoot }, () => selected, () => true, "pi", () => true)).ok);
+  };
+  assert.equal((await send(decide, { ...task, projectId })).code, "access-revoked");
+  assert.equal(scope.id(), undefined);
+  const fresh = await approve("A");
+  assert.notEqual(fresh.id, a.id);
+  assert.equal(access.decisionScope(fresh)?.id(), undefined);
+  assert.equal((await send(request, { projectId })).code, "access-revoked");
+  const freshScope = access.decisionScope(fresh)!;
+  prompt = async () => {
+    fs.renameSync(a.projectRoot, path.join(profile, "old"));
+    fs.mkdirSync(a.projectRoot);
+    return true;
+  };
+  assert.equal((await freshScope.request(new AbortController(), () => true)).ok, false);
+  assert.equal(freshScope.id(), undefined);
+});
+
 const sharedData = { body: "  只读订单\norders→pending。尾行保留。\n", cases: [{ expected: "pending" }],
   examples: [{ orders: [] }], schema: { orders: "array", state: "string" } };
 const sharedHash = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -1464,6 +1684,66 @@ function contractFixture(runRole: NonNullable<ConstructorParameters<typeof Deskt
     async restart() { await host.close(); host = open(); },
     async close() { for (const listener of listeners) listener.close(); await host.close(); db.close(); ledger.close(); fixture.cleanup(); } };
 }
+
+test("desktop worker deadline is one hour, with ten-minute governance and legacy recovery", async t => {
+  const locale = mainLocale();
+  createMainI18n("en-US");
+  t.after(() => { createMainI18n(locale); });
+  const deadlines: { ms: number; timer: AbortController }[] = [];
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const timer = new AbortController();
+    deadlines.push({ ms, timer });
+    return timer.signal;
+  });
+  const turns: [string, number][] = [];
+  const paths = ["orders.mjs"];
+  const fx = contractFixture(async input => {
+    turns.push([input.roleId, deadlines.at(-1)!.ms]);
+    input.onStart?.({ turnId: input.roleId + "-turn", roleId: input.roleId, runtime: input.runtime });
+    if (input.roleId === "chief") return JSON.stringify({
+      schemaVersion: 1, objectives: ["Implement orders"], outOfScope: [],
+      roles: [{ id: "order-owner", duty: "Implement orders", writePaths: paths }],
+      workItems: [{ id: "item-orders", roleId: "order-owner", paths, dependsOn: [] }],
+      acceptance: [{ id: "AC-1", behavior: "Orders are pending.", scope: "verification",
+        capability: "module-inspection", source: "candidate-file", evidence: ["file"], paths }],
+    });
+    if (input.roleId === "convener") return '{"assignments":[{"itemId":"item-orders","instructions":"Implement orders."}]}';
+    const reason = new DOMException("Deadline", "TimeoutError");
+    deadlines.at(-1)!.timer.abort(reason);
+    throw new DirectRoleRunError("role-turn-aborted", true, "Aborted", {}, { cause: input.signal?.reason });
+  });
+  const projectRoot = fx.b.projectRoot;
+  const ports = fx.ports(fx.b);
+  const read = () => fx.ledger.latest<DirectDelivery>(projectRoot)!;
+  try {
+    const started = await fx.host.start({ projectRoot, requestId: "deadline", runtime: "claude", requirement: "Implement orders" },
+      { ...ports, async decide({ recommendedOption }) {
+        if (recommendedOption !== "approve") return;
+        turns.push(["decision", deadlines.at(-1)!.ms]);
+        return { id: "approve", detail: "" };
+      } });
+    assert.ok(started.ok);
+    for (let i = 0; i < 250 && read().approval?.kind !== "issue"; i++) await tick();
+    assert.deepEqual(turns, [["chief", 600_000], ["decision", 600_000], ["convener", 600_000], ["order-owner", 3_600_000]]);
+    assert.match(read().approval?.details ?? "", /60-minute time limit/);
+    assert.equal(read().approval?.recommendedOption, "retry");
+
+    for (const detail of ["Worker 达到应用运行时限（10 分钟），本轮已中止。", "Aborted"]) {
+      await fx.restart();
+      fx.ledger.update<DirectDelivery>(projectRoot, task => {
+        const job = task.jobs.at(-1)!;
+        job.detail = job.failures![0]!.detail = detail;
+        delete task.approval;
+        return task;
+      });
+      await fx.host.resume(ports);
+      for (let i = 0; i < 250 && !read().approval; i++) await tick();
+      const card = read().approval!;
+      assert.match(card.details!, detail === "Aborted" ? /Aborted/ : /10-minute time limit/);
+      assert.equal(card.recommendedOption, detail === "Aborted" ? undefined : "retry");
+    }
+  } finally { await fx.close(); }
+});
 
 test("work order recovery checks the original verification, evidence and permissions across restart", async t => {
   for (const scenario of ["timeout", "old card", "revoked", "customer", "unsafe", "idle", "repeated defect", "damaged", "late revoke", "disabled", "handoff", "revoked in verification"] as const) await t.test(scenario, async () => {
