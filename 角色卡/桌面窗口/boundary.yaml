@@ -265,6 +265,9 @@ entries:
     path: test/桌面应用/session-structure.test.ts
     purpose: B0 会话结构保护骨架——导出面/导入图/体量预算/openRoleSession 工具面快照（session.ts 重构批次保护层）
   - kind: file
+    path: test/桌面应用/durable-acceptance-browser.test.ts
+    purpose: 主进程侧回归测试，核对原生窗口创建及验收浏览器执行链路已移除
+  - kind: file
     path: 角色卡/桌面窗口/feature-map.md
     purpose: 功能导航
   - kind: file

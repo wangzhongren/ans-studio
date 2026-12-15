@@ -913,7 +913,10 @@ test("冻结形状：五个 IPC/preload 名、directivesEnabled 握手、应用�
   assert.ok(main.includes('win.webContents.on("did-finish-load"'), "directivesEnabled 主进程先行 handshake");
   assert.ok(main.includes("directiveInput.replayPending()"), "focus/show/recovery-ready 重推未决面板");
   assert.ok(main.includes("directiveInput.cancelAll"), "关窗取消未决面板");
-  assert.ok(main.includes("directiveInput.setCurrentProject(res.projectRoot)"), "项目切换更新当前项目");
+  const listed = main.match(/const afterProjectListed = [\s\S]*?\n  \};/)?.[0];
+  assert.ok(listed, "项目列出后统一更新指令控制器");
+  assert.match(listed, /desktop\.projectViewGeneration\(\) === snapshot\.viewGeneration;\s*if \(!isCurrent\(\) \|\| win\.isDestroyed\(\)\) return;/);
+  assert.match(listed, /directiveInput\.setCurrentProject\(snapshot\.projectRoot\);\s*void pushDirectiveState\(isCurrent\);/, "项目切换后推送当前视图的指令状态");
 
   for (const method of [
     "onDirectiveConfirmRequest",

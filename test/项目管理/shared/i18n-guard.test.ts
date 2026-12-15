@@ -14,7 +14,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -196,16 +196,22 @@ test("协议文字只放行已核对的原字面量，新中文仍会被拦截",
 
   const dir = mkdtempSync(join(os.tmpdir(), "ans-i18n-protocol-"));
   try {
-    const path = "app/renderer/src/chat/decision-dialog.ts";
-    const source = readFileSync(join(ROOT, path), "utf8");
-    mkdirSync(join(dir, "app/renderer/src/chat"), { recursive: true });
-    const file = join(dir, path);
-    writeFileSync(file, source);
-    assert.equal(evaluateGuardFile(dir, file, new Set()).allowed, true);
-    writeFileSync(file, source + '\nconst unreviewedNotice = "未经审查的提示";\n');
-    const result = evaluateGuardFile(dir, file, new Set());
-    assert.equal(result.allowed, false);
-    assert.ok(result.hits.some((hit) => hit.text === "未经审查的提示"));
+    for (const path of [
+      "app/renderer/src/chat/decision-dialog.ts",
+      "app/desktop/direct-delivery.ts",
+      "app/desktop/external-ai-task-view.ts",
+      "app/desktop/shared-contract.ts",
+    ]) {
+      const source = readFileSync(join(ROOT, path), "utf8");
+      const file = join(dir, path);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, source);
+      assert.equal(evaluateGuardFile(dir, file, new Set()).allowed, true, path);
+      writeFileSync(file, source + '\nconst unreviewedNotice = "未经审查的提示";\n');
+      const result = evaluateGuardFile(dir, file, new Set());
+      assert.equal(result.allowed, false, path);
+      assert.ok(result.hits.some((hit) => hit.text === "未经审查的提示"), path);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

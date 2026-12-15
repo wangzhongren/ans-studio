@@ -4,6 +4,8 @@
 
 维护桌面直交的受托决策与来源审计。作为 `src/model/direct-delivery.ts` 的唯一主属，维护决策来源及审计活动类型，在 `src/service/direct-delivery/public.ts` 维护决策校验、原子结算与审计。此项仅授权这两个精确文件，保留原有命令审批、验收和写回校验。
 
+维护桌面原生窗口与验收浏览器移除回归测试，写入范围仅增补 `test/桌面应用/durable-acceptance-browser.test.ts` 单文件。
+
 同时维护**B 受限项目文档读取**专属能力：本角色是 `src/model/project-document.ts` 的唯一主属，负责边界逐文件列出的 B Pipeline、Service 与 Provider。该职责限 B/r2 的已列文档只读链路，不授权整个 `src/`、各层目录或 `common/`，不承接其他角色的运行时、编排或写门禁能力。
 
 渲染前端（`app/renderer/`）属「桌面UI」角色——本角色是渲染进程一切能力的提供方：渲染侧只经 preload 白名单通道拿到能力，写资格判定唯一来源是门禁引擎。

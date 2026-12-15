@@ -792,12 +792,17 @@ test("M-1：shell 确认**不再用原生对话框**——(a) 层为应用内卡
   const mainSrc = fs.readFileSync(path.join(APP_DIR, "main.ts"), "utf8");
   assert.ok(!mainSrc.includes("dialog.showMessageBox"), "main.ts 不得再用原生对话框做 shell 确认（客户：「这个太丑了」）");
   assert.ok(!mainSrc.includes("createElectronOperatorPresenter"), "旧原生 presenter 已退役");
-  assert.ok(
-    mainSrc.includes('win.webContents.send("shell:confirm-request", request)'),
-    "main 应把确认数据面推达渲染侧（应用内卡）"
-  );
-  assert.ok(mainSrc.includes('registerHandler("shell:confirm-response"'), "main 经窗口作用域注册器受理决定回包");
-  assert.ok(mainSrc.includes("rejectAllPending") && mainSrc.includes('win.on("closed"'), "关窗 ⇒ 全部挂起不放行（fail-closed）");
+  for (const name of ["shellConfirm", "shellEscalation"]) {
+    const presenter = mainSrc.split(`const ${name} = `)[1]?.split("\n  });")[0];
+    assert.ok(presenter?.includes('presentWorkbenchCard("shell:confirm-request", request)'), `${name} 应经工作台推送应用内卡`);
+    assert.ok(mainSrc.includes(`win.on("closed", () => ${name}.rejectAllPending(`), `关窗时拒绝所有挂起的 ${name}`);
+  }
+  assert.ok(mainSrc.includes("if (!win.isDestroyed() && (win !== workbenchWindow || !mcpWorkbench.current())) win.webContents.send(channel, payload);"),
+    "本地卡只能发送到未关闭且未切换至其他项目的窗口");
+  assert.ok(mainSrc.includes("if (workbenchOwner) mcpWorkbench.present(workbenchOwner, channel, payload);"),
+    "工作台转发须绑定原所属项目");
+  assert.ok(mainSrc.includes('registerHandler("shell:confirm-response", (event, input) => respondCard(event, "shell:confirm-request", input))'),
+    "main 经窗口作用域注册器受理决定回包");
   assert.ok(mainSrc.includes("buildDesktopOperatorChannel(shellConfirm.presenter,"), "arm 接线改用应用内卡 presenter");
   const preloadSrc = fs.readFileSync(path.join(APP_DIR, "preload.cjs"), "utf8");
   assert.ok(preloadSrc.includes('"shell:confirm-request"') && preloadSrc.includes("onShellConfirm"), "preload 应订阅确认请求");
