@@ -591,7 +591,6 @@ test('exact release collection rechecks the checkout, package version and packag
     };
     const packages = [];
     const targets = [{ platform: 'darwin', arch: 'arm64', distribution: 'mac' },
-      { platform: 'darwin', arch: 'x64', distribution: 'mac' },
       { platform: 'win32', arch: 'x64', distribution: 'win' }];
     for (const { platform, arch, distribution } of targets) {
       const target = `${platform}-${arch}`;
@@ -613,7 +612,7 @@ test('exact release collection rechecks the checkout, package version and packag
       await writeFile(manifest, JSON.stringify(value));
       await writeFile(path.join(assets, artifactName), bytes);
       await writeFile(path.join(assets, `SHA256SUMS-${target}.txt`), `${artifact.sha256}  ${artifactName}\n`);
-      const proof = path.join(proofs, target);
+      const proof = path.join(proofs, `provenance-${distribution}-${arch}`);
       await mkdir(proof);
       await writeFile(path.join(proof, 'overlay.patch'), '');
       await writeFile(path.join(proof, 'release-provenance.json'), JSON.stringify(provenance));
@@ -625,8 +624,9 @@ test('exact release collection rechecks the checkout, package version and packag
     });
     const verified = run();
     assert.equal(verified.status, 0, verified.stderr);
+    assert.match(verified.stdout, /RELEASE_ASSET_SET_VERIFIED darwin-arm64 win32-x64\s*$/);
     assert.match(run('b'.repeat(40)).stderr, /collection checkout must match/);
-    const selected = packages[2];
+    const selected = packages[1];
     for (const [change, failure] of [
       [{ sourceSha: 'a'.repeat(40) }, /source identity/],
       [{ actualTree: 'a'.repeat(40) }, /source, version or empty overlay differs/],
@@ -643,14 +643,14 @@ test('exact release collection rechecks the checkout, package version and packag
       assert.match(rejected.stderr, failure);
     }
     await writeFile(selected.manifest, JSON.stringify(selected.value));
-    await writeFile(path.join(proofs, 'win32-x64/overlay.patch'), 'nonempty overlay');
+    await writeFile(path.join(proofs, 'provenance-win-x64/overlay.patch'), 'nonempty overlay');
     assert.match(run().stderr, /unmodified frozen source tree/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test('release collection accepts three bound native results and rejects tampering or cross-platform drift', async () => {
+test('release collection requires exactly two bound native results and rejects tampering or cross-platform drift', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'ans-release-assets-contract-'));
   const assets = path.join(dir, 'assets'), proofs = path.join(dir, 'proofs');
   await mkdir(assets); await mkdir(proofs);
@@ -659,7 +659,7 @@ test('release collection accepts three bound native results and rejects tamperin
   const checks = {entry:true,rootMounted:true,driver:true,csp:true,cspViolations:true,dom:true,preload:true,ipc:true,importDisabled:true,missingConfiguration:true,settingsEntryDisabled:true,envPathMatches:true,console:true,load:true};
   const common = { sourceRef: SOURCE_REF, sourceSha: SOURCE_SHA, overlaySha: 'a'.repeat(40), actualTree: 'b'.repeat(40), lockSha256: 'c'.repeat(64), overlayPatchSha256: hash(patch), builder: '26.15.3' };
   const manifests: { name: string; value: any }[] = [];
-  for (const target of ['darwin-arm64','darwin-x64','win32-x64']) {
+  for (const [target, distribution] of [['darwin-arm64', 'mac-arm64'], ['win32-x64', 'win-x64']] as const) {
     const [platform, arch] = target.split('-');
     const file = `${target}.zip`, bytes = Buffer.from(`fixture ${target}`);
     const artifact = { file, size: bytes.length, sha256: hash(bytes) };
@@ -669,7 +669,7 @@ test('release collection accepts three bound native results and rejects tamperin
     await writeFile(path.join(assets,file),bytes);
     await writeFile(path.join(assets,name),JSON.stringify(value));
     await writeFile(path.join(assets,`SHA256SUMS-${target}.txt`),`${artifact.sha256}  ${file}\n`);
-    const proof = path.join(proofs,target); await mkdir(proof);
+    const proof = path.join(proofs, `provenance-${distribution}`); await mkdir(proof);
     await writeFile(path.join(proof,'overlay.patch'),patch);
     await writeFile(path.join(proof,'release-provenance.json'),JSON.stringify(common));
   }
@@ -677,6 +677,24 @@ test('release collection accepts three bound native results and rejects tamperin
   const run = () => spawnSync(process.execPath, [script, assets, proofs], {encoding:'utf8',env:{...process.env,GITHUB_SHA:common.overlaySha}});
   try {
     assert.equal(run().status,0);
+    for (const [folder, required, extra, failure] of [
+      [assets, 'manifest-win32-x64.json', 'manifest-darwin-x64.json', /Exactly two platform manifests/],
+      [assets, 'win32-x64.zip', 'darwin-x64.zip', /Unexpected archive set/],
+      [assets, 'SHA256SUMS-win32-x64.txt', 'SHA256SUMS-darwin-x64.txt', /Unexpected platform checksum set/],
+      [proofs, 'provenance-win-x64', 'provenance-mac-x64', /Both platform provenance artifacts/],
+    ] as const) {
+      const present = path.join(folder, required);
+      const unexpected = path.join(folder, extra);
+      const saved = path.join(dir, required);
+      await rename(present, saved);
+      assert.match(run().stderr, failure, `missing ${required}`);
+      await rename(saved, present);
+      if (folder === proofs) await mkdir(unexpected);
+      else await copyFile(present, unexpected);
+      assert.match(run().stderr, failure, `extra ${extra}`);
+      await rm(unexpected, { recursive: true });
+    }
+    assert.equal(run().status, 0);
     const original = manifests[0];
     for (const change of [{actualTree:'f'.repeat(40)},
       {smoke:{ok:true,isPackaged:false,platform:'darwin',arch:'arm64',checks}},
@@ -690,7 +708,7 @@ test('release collection accepts three bound native results and rejects tamperin
     await writeFile(path.join(assets,original.value.artifact.file),'tampered archive');
     assert.notEqual(run().status,0);
     await writeFile(path.join(assets,original.value.artifact.file),Buffer.from('fixture darwin-arm64'));
-    await writeFile(path.join(proofs,'win32-x64','overlay.patch'),'tampered overlay');
+    await writeFile(path.join(proofs,'provenance-win-x64','overlay.patch'),'tampered overlay');
     assert.notEqual(run().status,0);
   } finally { await rm(dir,{recursive:true,force:true}); }
 });

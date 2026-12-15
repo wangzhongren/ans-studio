@@ -14,7 +14,6 @@ ANS Studio 是一个面向软件项目的桌面 Agent 工作台。打开一个�
 | --- | --- | --- |
 | Windows · x64 | `ANS-Studio-<version>-win-x64.zip` | [校验文件](https://github.com/wangzhongren/ans-studio/releases/latest/download/SHA256SUMS-win32-x64.txt) |
 | macOS 13+ · Apple Silicon | `ANS-Studio-<version>-mac-arm64.zip` | [校验文件](https://github.com/wangzhongren/ans-studio/releases/latest/download/SHA256SUMS-darwin-arm64.txt) |
-| macOS 13+ · Intel | `ANS-Studio-<version>-mac-x64.zip` | [校验文件](https://github.com/wangzhongren/ans-studio/releases/latest/download/SHA256SUMS-darwin-x64.txt) |
 
 核对 ZIP 的 SHA-256，完整解压后打开 `ANS Studio.exe` 或 `ANS Studio.app`。运行包暂未签名或公证，Windows SmartScreen 或 macOS Gatekeeper 可能提示来源未验证。
 

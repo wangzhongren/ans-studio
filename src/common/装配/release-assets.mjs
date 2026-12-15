@@ -25,8 +25,13 @@ if (exactRelease) {
 }
 const names = await readdir(assets);
 const manifestNames = names.filter(name => /^manifest-.*\.json$/.test(name));
-const targets = new Set(['darwin-arm64', 'darwin-x64', 'win32-x64']);
-if (manifestNames.length !== 3) throw new Error('Exactly three platform manifests required');
+const targets = new Map([['darwin-arm64', 'mac-arm64'], ['win32-x64', 'win-x64']]);
+if (manifestNames.length !== targets.size) throw new Error('Exactly two platform manifests required');
+if (names.filter(name => name.endsWith('.zip')).length !== targets.size) throw new Error('Unexpected archive set');
+const checksums = names.filter(name => /^SHA256SUMS-.*\.txt$/.test(name) && name !== 'SHA256SUMS-overlay.txt');
+if (checksums.length !== targets.size || [...targets.keys()].some(target => !checksums.includes(`SHA256SUMS-${target}.txt`))) {
+  throw new Error('Unexpected platform checksum set');
+}
 const seen = new Set(), expectedZips = new Set();
 let canonical;
 for (const name of manifestNames) {
@@ -47,8 +52,8 @@ for (const name of manifestNames) {
   if (canonical && ['sourceRef','sourceSha','overlaySha','actualTree','lockSha256','overlayPatchSha256','builder'].some(key => canonical[key] !== m[key])) throw new Error('Cross-platform build provenance differs');
   canonical ??= m;
   const artifact = m.artifact;
-  if (!artifact || path.basename(artifact.file) !== artifact.file || !artifact.file.endsWith('.zip') || expectedZips.has(artifact.file)) throw new Error('Invalid artifact name');
-  if (exactRelease && artifact.file !== `ANS-Studio-${expectedVersion}-${m.platform === 'win32' ? 'win' : 'mac'}-${m.arch}.zip`) {
+  if (!artifact || path.basename(artifact.file) !== artifact.file || !artifact.file.endsWith('.zip') || !names.includes(artifact.file) || expectedZips.has(artifact.file)) throw new Error('Invalid artifact name');
+  if (exactRelease && artifact.file !== `ANS-Studio-${expectedVersion}-${targets.get(target)}.zip`) {
     throw new Error(`ZIP name does not match the exact package version: ${target}`);
   }
   expectedZips.add(artifact.file);
@@ -59,9 +64,11 @@ for (const name of manifestNames) {
   const sums = await readFile(path.join(assets, `SHA256SUMS-${target}.txt`), 'utf8');
   if (sums !== `${artifact.sha256}  ${artifact.file}\n`) throw new Error('Checksum file does not bind exact artifact');
 }
-if (names.filter(name => name.endsWith('.zip')).some(name => !expectedZips.has(name)) || expectedZips.size !== 3) throw new Error('Unexpected archive set');
 const dirs = await readdir(provenanceRoot, { withFileTypes: true });
-if (dirs.length !== 3 || dirs.some(dir => !dir.isDirectory())) throw new Error('Three independent provenance artifacts required');
+const proofNames = new Set([...targets.values()].map(distribution => `provenance-${distribution}`));
+if (dirs.length !== targets.size || dirs.some(dir => !dir.isDirectory() || !proofNames.has(dir.name))) {
+  throw new Error('Both platform provenance artifacts required');
+}
 let patchBytes, provenance;
 for (const dir of dirs) {
   const candidate = JSON.parse(await readFile(path.join(provenanceRoot, dir.name, 'release-provenance.json'), 'utf8'));
@@ -77,7 +84,7 @@ for (const dir of dirs) {
 await writeFile(path.join(assets, 'overlay.patch'), patchBytes);
 await writeFile(path.join(assets, 'release-provenance.json'), JSON.stringify(provenance, null, 2) + '\n');
 await writeFile(path.join(assets, 'SHA256SUMS-overlay.txt'), `${hash(patchBytes)}  overlay.patch\n${hash(await readFile(path.join(assets, 'release-provenance.json')))}  release-provenance.json\n`);
-console.log('RELEASE_ASSET_SET_VERIFIED darwin-arm64 darwin-x64 win32-x64');
+console.log('RELEASE_ASSET_SET_VERIFIED', ...targets.keys());
 
 function verifyPackagedDelivery(manifest, target) {
   const claude = manifest.nativeDependencies?.claudeNative;

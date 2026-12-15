@@ -14,7 +14,6 @@ Choose the ZIP and SHA-256 checksum file for your platform under Assets on the [
 | --- | --- | --- |
 | Windows · x64 | `ANS-Studio-<version>-win-x64.zip` | [Checksum](https://github.com/wangzhongren/ans-studio/releases/latest/download/SHA256SUMS-win32-x64.txt) |
 | macOS 13+ · Apple Silicon | `ANS-Studio-<version>-mac-arm64.zip` | [Checksum](https://github.com/wangzhongren/ans-studio/releases/latest/download/SHA256SUMS-darwin-arm64.txt) |
-| macOS 13+ · Intel | `ANS-Studio-<version>-mac-x64.zip` | [Checksum](https://github.com/wangzhongren/ans-studio/releases/latest/download/SHA256SUMS-darwin-x64.txt) |
 
 Verify the ZIP's SHA-256, extract the entire archive, and open `ANS Studio.exe` or `ANS Studio.app`. The bundles are unsigned and unnotarized, so Windows SmartScreen or macOS Gatekeeper may report that the source is unverified.
 
