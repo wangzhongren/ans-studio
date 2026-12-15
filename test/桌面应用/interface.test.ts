@@ -28,6 +28,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 import { DesktopDirectDelivery, type DirectDeliveryProjectPorts } from "../../app/desktop/direct-delivery.ts";
 import { DirectRoleRunError } from "../../app/desktop/direct-delivery-roles.ts";
+import { createMainI18n, mainLocale } from "../../app/desktop/i18n.ts";
 import { recordRepairAttempts, recordVerificationFailures, repairChoices } from "../../app/desktop/direct-delivery-repair.ts";
 import { createExternalAiAccess, createExternalAiLaunchEndpoint } from "../../app/desktop/external-ai-access.ts";
 import { createExternalAiLaunchAccess, returnLaunchEndpoint } from "../../app/desktop/external-ai-launch-access.ts";
@@ -1464,6 +1465,66 @@ function contractFixture(runRole: NonNullable<ConstructorParameters<typeof Deskt
     async restart() { await host.close(); host = open(); },
     async close() { for (const listener of listeners) listener.close(); await host.close(); db.close(); ledger.close(); fixture.cleanup(); } };
 }
+
+test("desktop worker deadline is one hour, with ten-minute governance and legacy recovery", async t => {
+  const locale = mainLocale();
+  createMainI18n("en-US");
+  t.after(() => { createMainI18n(locale); });
+  const deadlines: { ms: number; timer: AbortController }[] = [];
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const timer = new AbortController();
+    deadlines.push({ ms, timer });
+    return timer.signal;
+  });
+  const turns: [string, number][] = [];
+  const paths = ["orders.mjs"];
+  const fx = contractFixture(async input => {
+    turns.push([input.roleId, deadlines.at(-1)!.ms]);
+    input.onStart?.({ turnId: input.roleId + "-turn", roleId: input.roleId, runtime: input.runtime });
+    if (input.roleId === "chief") return JSON.stringify({
+      schemaVersion: 1, objectives: ["Implement orders"], outOfScope: [],
+      roles: [{ id: "order-owner", duty: "Implement orders", writePaths: paths }],
+      workItems: [{ id: "item-orders", roleId: "order-owner", paths, dependsOn: [] }],
+      acceptance: [{ id: "AC-1", behavior: "Orders are pending.", scope: "verification",
+        capability: "module-inspection", source: "candidate-file", evidence: ["file"], paths }],
+    });
+    if (input.roleId === "convener") return '{"assignments":[{"itemId":"item-orders","instructions":"Implement orders."}]}';
+    const reason = new DOMException("Deadline", "TimeoutError");
+    deadlines.at(-1)!.timer.abort(reason);
+    throw new DirectRoleRunError("role-turn-aborted", true, "Aborted", {}, { cause: input.signal?.reason });
+  });
+  const projectRoot = fx.b.projectRoot;
+  const ports = fx.ports(fx.b);
+  const read = () => fx.ledger.latest<DirectDelivery>(projectRoot)!;
+  try {
+    const started = await fx.host.start({ projectRoot, requestId: "deadline", runtime: "claude", requirement: "Implement orders" },
+      { ...ports, async decide({ recommendedOption }) {
+        if (recommendedOption !== "approve") return;
+        turns.push(["decision", deadlines.at(-1)!.ms]);
+        return { id: "approve", detail: "" };
+      } });
+    assert.ok(started.ok);
+    for (let i = 0; i < 250 && read().approval?.kind !== "issue"; i++) await tick();
+    assert.deepEqual(turns, [["chief", 600_000], ["decision", 600_000], ["convener", 600_000], ["order-owner", 3_600_000]]);
+    assert.match(read().approval?.details ?? "", /60-minute time limit/);
+    assert.equal(read().approval?.recommendedOption, "retry");
+
+    for (const detail of ["Worker 达到应用运行时限（10 分钟），本轮已中止。", "Aborted"]) {
+      await fx.restart();
+      fx.ledger.update<DirectDelivery>(projectRoot, task => {
+        const job = task.jobs.at(-1)!;
+        job.detail = job.failures![0]!.detail = detail;
+        delete task.approval;
+        return task;
+      });
+      await fx.host.resume(ports);
+      for (let i = 0; i < 250 && !read().approval; i++) await tick();
+      const card = read().approval!;
+      assert.match(card.details!, detail === "Aborted" ? /Aborted/ : /10-minute time limit/);
+      assert.equal(card.recommendedOption, detail === "Aborted" ? undefined : "retry");
+    }
+  } finally { await fx.close(); }
+});
 
 test("work order recovery checks the original verification, evidence and permissions across restart", async t => {
   for (const scenario of ["timeout", "old card", "revoked", "customer", "unsafe", "idle", "repeated defect", "damaged", "late revoke", "disabled", "handoff", "revoked in verification"] as const) await t.test(scenario, async () => {

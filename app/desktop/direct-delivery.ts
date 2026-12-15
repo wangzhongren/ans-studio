@@ -64,9 +64,9 @@ const maxRevisions = 3;
 // Legacy ledger signatures are compared independently of locale.
 const verificationFormatPrefix = '应用校验验收回交失败：';
 const maxWorkers = 4;
-const roleTimeoutMinutes = 10;
-const roleTimeoutMs = roleTimeoutMinutes * 60 * 1000;
-const workerDeadlineDetail = `Worker 达到应用运行时限（${roleTimeoutMinutes} 分钟），本轮已中止。`;
+const roleTimeoutMs = 10 * 60 * 1000;
+const workerTimeoutMinutes = 60;
+const workerDeadlineDetail = `Worker 达到应用运行时限（${workerTimeoutMinutes} 分钟），本轮已中止。`;
 const message = (error: unknown) => error instanceof Error ? error.message.slice(0, 6000) : mainT("main.directDelivery.workOrderUnsettled");
 const failure = (code: string, detail: string) => ({ ok: false as const, code, message: detail });
 const success = <T>(value: T) => ({ ok: true as const, value });
@@ -98,8 +98,14 @@ function refreshedApproval(previous: DesktopApproval, next: DirectApproval): Des
   return previous.id === next.id && previous.delegation !== undefined ? { ...next, delegation: delegationNotice(previous) } : next;
 }
 
+function workerDeadlineMinutes(detail: string | undefined): number | undefined {
+  if (detail === workerDeadlineDetail) return workerTimeoutMinutes;
+  return detail === 'Worker 达到应用运行时限（10 分钟），本轮已中止。' ? 10 : undefined;
+}
+
 function visibleFailureDetail(detail: string | undefined): string | undefined {
-  if (detail === workerDeadlineDetail) return mainT("main.directDelivery.workerDeadline", { minutes: roleTimeoutMinutes });
+  const minutes = workerDeadlineMinutes(detail);
+  if (minutes !== undefined) return mainT("main.directDelivery.workerDeadline", { minutes });
   if (detail?.startsWith(verificationFormatPrefix)) {
     return mainT("main.directDelivery.verificationFormatFailure", { detail: detail.slice(verificationFormatPrefix.length) });
   }
@@ -269,7 +275,7 @@ function successfulWorkerWrites(job: DirectJob) {
 
 function workerRecoveryAvailable(value: DirectDelivery, job: DirectJob, facts: ClaudeWorkerFailure | undefined): boolean {
   // Generic aborts and old interrupted work orders carry no desktop deadline evidence.
-  const deadline = job.failures?.at(-1)?.detail === workerDeadlineDetail;
+  const deadline = workerDeadlineMinutes(job.failures?.at(-1)?.detail) !== undefined;
   const transient = facts && isTransientClaudeWorkerFailure(facts) && typeof facts.replaySafe === 'boolean';
   if ((!deadline && !transient) || job.kind !== 'worker' || job.attempt !== 1
     || job.failures?.length !== 1 || job.response || job.workerReceipt) return false;
@@ -990,7 +996,7 @@ export class DesktopDirectDelivery {
       if (!value || value.identity !== selected.identity) return;
       const attention = !review && !directChangeFenced(value) && value.jobs.find(job => job.status === 'attention');
       let workerFailure: ClaudeWorkerFailure | undefined;
-      if (attention && attention.kind === 'worker' && attention.failures?.at(-1)?.detail !== workerDeadlineDetail && value.runtime === 'claude'
+      if (attention && attention.kind === 'worker' && workerDeadlineMinutes(attention.failures?.at(-1)?.detail) === undefined && value.runtime === 'claude'
         && (!value.approval || value.approval.kind === 'issue' && value.approval.jobId === attention.id)) {
         workerFailure = await readClaudeWorkerFailure(attention);
         if (signal.aborted || ports.isCurrent?.() === false) return;
@@ -1320,7 +1326,7 @@ export class DesktopDirectDelivery {
     const { value, job, ports, signal } = context;
     if (job.response) return job.response;
     this.#modify(context, (_value, row) => { row.sent = true; });
-    const deadline = AbortSignal.timeout(roleTimeoutMs);
+    const deadline = AbortSignal.timeout(job.kind === 'worker' ? workerTimeoutMinutes * 60 * 1000 : roleTimeoutMs);
     const roleSignal = AbortSignal.any([signal, deadline]);
     const handoff = [job.instructions && '本工单说明：\n' + job.instructions, job.detail && '前次应用反馈，请原位修正：\n' + job.detail];
     const turnText = (job.kind === 'assignment' ? [...handoff, prompt] : [prompt, ...handoff]).filter(Boolean).join('\n\n');
