@@ -1,80 +1,141 @@
 # ANS Studio
 
-[中文](README.md) · [Download the latest release](https://github.com/wangzhongren/ans-studio/releases/latest)
+[中文](README.md) · [Latest release](https://github.com/wangzhongren/ans-studio/releases/latest) · [Desktop quickstart](#desktop-quickstart) · [Coordinate projects over MCP](#coordinate-projects-over-mcp) · [Run from source](#run-from-source)
 
-ANS Studio is a desktop agent workspace for software projects. Open an empty folder or an existing project and describe the work to **Planning**. Planning drafts the execution contract, Execution assigns workers, and Verification checks the result independently. Once delivery is approved, the app writes the candidate files back to your project.
+**ANS Studio is a desktop workspace for software development with AI agents.** Describe a change in chat, or use an external AI client such as Codex to coordinate several projects over the Model Context Protocol (MCP).
 
-The desktop bundle includes Electron and SQLite. Projects are delivered through local working copies and require no separate service, database, or Docker installation.
+**Planning** defines the scope and acceptance criteria. **Execution** assigns workers to write code and run tests. **Acceptance** independently reviews the changes and the test results. You can revise the request in the same conversation, inspect the evidence, and decide when to write the changes back to your project.
 
-## Download
+![The chat shows the requirements and execution contract for a monthly sales report. Two workers are building the command-line export and monthly totals in parallel.](docs/screenshots/execution-orders.png)
 
-Choose the ZIP and SHA-256 checksum file for your platform under Assets on the [latest release](https://github.com/wangzhongren/ans-studio/releases/latest). In the filenames below, `<version>` is the release version.
+*The screenshots use the Chinese interface. The instructions below use the English labels.*
 
-| Platform | Bundle | SHA-256 checksum |
+## Download and launch
+
+| Platform | Download v2.4.0 | Checksum |
 | --- | --- | --- |
-| Windows · x64 | `ANS-Studio-<version>-win-x64.zip` | [Checksum](https://github.com/wangzhongren/ans-studio/releases/latest/download/SHA256SUMS-win32-x64.txt) |
-| macOS 13+ · Apple Silicon | `ANS-Studio-<version>-mac-arm64.zip` | [Checksum](https://github.com/wangzhongren/ans-studio/releases/latest/download/SHA256SUMS-darwin-arm64.txt) |
+| Windows x64 | [Windows ZIP](https://github.com/wangzhongren/ans-studio/releases/download/v2.4.0/ANS-Studio-2.4.0-win-x64.zip) | [SHA-256](https://github.com/wangzhongren/ans-studio/releases/download/v2.4.0/SHA256SUMS-win32-x64.txt) |
+| macOS 13+ · Apple Silicon | [Mac ZIP](https://github.com/wangzhongren/ans-studio/releases/download/v2.4.0/ANS-Studio-2.4.0-mac-arm64.zip) | [SHA-256](https://github.com/wangzhongren/ans-studio/releases/download/v2.4.0/SHA256SUMS-darwin-arm64.txt) |
 
-Verify the ZIP's SHA-256, extract the entire archive, and open `ANS Studio.exe` or `ANS Studio.app`. The bundles are unsigned and unnotarized, so Windows SmartScreen or macOS Gatekeeper may report that the source is unverified.
+Verify the ZIP’s SHA-256 checksum, extract the entire archive, and open `ANS Studio.exe` or `ANS Studio.app`. Starting with v2.4.0, ANS Studio no longer ships an Intel Mac build. The bundles are unsigned and the Mac app is not notarized, so your operating system may warn that it cannot verify the publisher.
 
-## Start with an empty folder
+ANS Studio includes Electron and SQLite. You can run it without deploying a service, installing a database, or setting up Docker. You’ll need access to a model endpoint, valid credentials, and any tools your project requires, such as a compiler or interpreter.
 
-1. Create an empty folder and select it as your project in the sidebar. Open **Settings** to configure your runtime and choose a model.
-2. Send a request directly to **Planning**. For example, “Build a local 3D browser racing game with keyboard controls and a three-lap race.”
-3. Review Planning’s contract, including the objectives, work items, writable files, and acceptance criteria, then approve the work. Turn on **Decide for me** to delegate eligible decisions to Planning.
-4. Use **Execution work orders** or **Independent acceptance** in the Planning header to see details. **Tasks**, to the right of **Independent acceptance**, opens the shared list of pending items and run logs.
-5. Review the verification findings and files slated for delivery. You or the authorized Planning role can approve delivery, and the app writes the approved candidate back to the selected project folder.
+Choose a startup mode on first launch. If you select **Remember my choice**, you can still change it later in **Settings**.
 
-![Planning demo with header buttons for execution orders, independent acceptance, and tasks](docs/screenshots/planning-change.png)
+| Startup mode | Use it to | When you close the last window |
+| --- | --- | --- |
+| **Standalone** | Chat with the team, review work orders, and inspect files before delivery | ANS Studio quits. |
+| **MCP background** | Let an external AI client submit tasks and track results | The service keeps running. Reopen the workspace from the Windows system tray or the macOS menu bar. |
 
-*Demo shown in the Chinese locale. Planning chat records the request, in-progress changes, and delivery events.*
+## Desktop quickstart
 
-## Planning, Execution, and Verification
+### 1. Choose a folder and a model
 
-| Role | Responsibility |
+Start in **Standalone** mode. Select **Import project** and choose an empty folder or the root of an existing project. Open **Settings** and configure Claude, Pi, or Codex. See [Model configuration](#model-configuration) for the required fields.
+
+### 2. Describe what you want
+
+Try this request in chat to build a monthly sales report.
+
+> Build a command-line tool that reads a CSV of transaction dates and sales amounts. Write monthly totals to a new CSV and leave the original file unchanged. Test it with two sales in January (120 and 80) and one in March (50). Include every month from January through March, with a total of 0 for February even though it has no sales.
+
+Planning drafts an **execution contract**. Expand it to review who owns each module, which files each worker can change, and how the team will check the result. For this example, look for checks that January totals 200, February appears with a zero, and the input file stays unchanged.
+
+ANS Studio saves approved role cards and file permissions in `.ans/roles/` so the same team can work on later requests in this project. Adding a role or expanding its write permissions requires confirmation.
+
+### 3. Follow the work and revise the request
+
+Once you approve the contract, workers edit files and write tests in separate working copies. Execution coordinates parallel work and integration checks. Open **Execution work orders** to see which files each worker is handling. Open **Tasks** for pending decisions and logs.
+
+To change the report while work is underway, send a follow-up in the same chat.
+
+> Sort the months from newest to oldest. Keep the amount format unchanged.
+
+If the change affects the approved scope, ANS Studio pauses delivery of the earlier result and requests approval for a revision. Execution then updates the affected work orders and can reuse test results that still apply to the revised code and requirements.
+
+<details>
+<summary>See how to change the sort order during development</summary>
+
+![The user confirms that the original CSV will be preserved and asks for the months in descending order in the same conversation.](docs/screenshots/planning-change.png)
+
+</details>
+
+### 4. Review the evidence and confirm delivery
+
+Open **Independent acceptance** to see the finding for each criterion. Workers choose test commands for their modules. Once a shell command is approved, ANS Studio records the actual result. Acceptance checks that the evidence matches the files proposed for delivery.
+
+![The acceptance report shows that monthly totals passed. Evidence is still missing for months with no transactions.](docs/screenshots/verification-report.png)
+
+In this report, the team verified the monthly totals but hasn’t shown that February appears with a zero. Open **Tasks** to request the missing test. If you choose to accept an unverified item, the delivery record identifies it separately.
+
+**Passing acceptance and writing files back are separate steps.** Check the output in your project folder once you see this message in chat.
+
+> The result was written back to the project and delivered.
+
+If work stops midway, reopen the same project to review its history. When a recovery action is available in **Tasks**, you can resume the original work order.
+
+## What you can delegate
+
+| Control | Who decides | Scope |
+| --- | --- | --- |
+| **Decide for me** | Planning | Chooses among the available options for starting work, revising a contract, resolving work order issues, and approving delivery. |
+| **Approve for me** | ANS Studio | Evaluates shell commands, including tests and builds, under the project’s permissions and execution rules. |
+| **MCP decision access** | An authorized external AI client | Handles contracts, revisions, and work order issues for one project. It can approve writing files back after independent acceptance passes. |
+
+The two desktop switches work independently. To keep control over which files may change while reducing prompts for test commands, turn on **Approve for me** alone. If ANS Studio needs your input, open **Tasks** to see why and review your options.
+
+## Coordinate projects over MCP
+
+An external client such as Codex can break down a goal and coordinate changes across projects. ANS Studio runs the work orders for each project. **One MCP configuration can connect to multiple projects. You authorize each folder separately.**
+
+1. Start ANS Studio in **MCP background** mode. Open **Settings** from the system tray or menu bar and check your model configuration.
+2. Select **Copy MCP configuration** from the same menu and import it into an MCP client on this computer. The configuration contains credentials. Keep it out of chat, public repositories, and issue reports.
+3. Ask the client to request access to an existing local folder. Check the path in the ANS Studio dialog before granting access. When several projects are connected, include the target `projectId` with each task.
+4. To delegate work order decisions, have the client request **MCP decision access** separately for that project. The grant lasts for the current service session. Revoking project access, stopping the MCP service, or quitting ANS Studio ends the grant.
+
+MCP decision access cannot approve shell commands, bypass independent acceptance, or accept missing evidence on your behalf. If you move the app during an upgrade, copy the configuration again from the new installation.
+
+### Share an interface between two projects
+
+Suppose Project A generates the monthly report and Project B charts the results. Give your external AI client this request.
+
+> Ask Team A to define the report columns and publish them with a sample as a shared contract. Have Team B bind that version before building the chart. If a field is missing, send the question back to Team A for revision. Show me the acceptance results and delivered files for each project separately.
+
+A shared contract records a versioned interface. Team B binds a specific version and SHA-256 digest. If Team A publishes an update, existing work orders keep their original version. To adopt the update, bind the new version before submitting a new task.
+
+<details>
+<summary>MCP tools and retrying requests</summary>
+
+| Operation | Tools |
 | --- | --- |
-| **Planning** | Receives your request, asks clarifying questions, and drafts the execution contract. Chat records intake, assignment, handbacks, verification, and delivery. Reopen the same project to read earlier conversations and delivery rounds. |
-| **Execution** | Assigns work within the approved write scope, coordinates workers in parallel, and collects handbacks. The Execution view shows work orders, active workers, related files, and handback results. |
-| **Verification** | Independently checks the candidate files and actual evidence against the acceptance criteria. Each item records a pass, a defect, or missing evidence. The report identifies any unverified items the customer accepted. |
+| Request folder access, list projects, or switch projects | `ans_request_project_access`, `ans_list_projects`, `ans_switch_project` |
+| Submit a task or revise an existing one | `ans_submit_task`, `ans_revise_task` |
+| Check status, evidence, and delivery results | `ans_get_task_status`, `ans_get_task_result` |
+| Publish or bind a shared contract, request changes, or check its status | `ans_publish_contract`, `ans_bind_contract`, `ans_request_change`, `ans_get_contract_status` |
+| Request decision access or submit a decision | `ans_request_decision_access`, `ans_decide_task` |
 
-Workers edit their own working copies and run approved module self-tests through governed Shell. Handbacks can include the actual command, its recorded result, and the relevant files. Verification checks whether the evidence applies to the current candidate. Approved project role cards and write boundaries are saved in `.ans/roles/`, and future work in the same project can reuse owners whose approvals can be verified. Adding a role or changing its write scope requires confirmation.
+Reuse the same `requestId` when retrying a submission or revision. Before making a decision, read the current task status and evidence. Choose only an option offered by the current decision card. If the card changes, refresh the status before trying again.
 
-![Execution demo showing worker assignments, files, and progress](docs/screenshots/execution-orders.png)
+[View the MCP tool definitions](app/desktop/external-ai-mcp.mjs)
 
-*Demo shown in the Chinese locale. Two workers are handling work orders in parallel.*
+</details>
 
-## Changes and missing evidence
+## Model configuration
 
-- **Change a request mid-run.** Tell Planning what you want to change in chat. When a change affects approved objectives, criteria, or write scope, the app holds writeback of the earlier candidate and requests approval. After approval, Execution updates the affected work orders and reuses receipts that still apply.
-- **Resolve missing evidence or defects.** Verification names the gaps. When a gap can be filled or a defect can be fixed, work resumes on the relevant order and keeps valid files and receipts. If the original criteria cannot be verified, use the pending decision to return to Planning to revise the approach or end the round. You can also confirm acceptance for items that are only missing evidence. The app records these as unverified.
-- **Resume interrupted work.** Reopen the project and find the original round in Planning chat. When a recovery decision is available, you can retry the original work order or continue an approved writeback.
-
-![Independent acceptance demo showing the candidate, itemized findings, and evidence](docs/screenshots/verification-report.png)
-
-*Demo shown in the Chinese locale. Monthly totals passed, and months with no transactions still need runtime evidence.*
-
-## Two switches
-
-- **Decide for me** authorizes Planning to handle eligible decisions about starting work, changing the contract, missing evidence, and delivery. The app records the decision source.
-- **Approve for me** authorizes the app to handle command approvals under its execution rules. Command execution stays within the project and work order permissions.
-
-The switches are independent. Turn off the relevant one to handle a pending item yourself.
-
-## Configure a runtime
-
-Enter the runtime credentials in desktop **Settings**. The desktop default is Claude, with Pi and Codex also available. Packaged builds read `.env` from the app’s user data directory, and source runs can use the repository-root `.env`. Keep real keys local. See [`.env.example`](.env.example) for the complete list.
+Enter credentials in **Settings** or use the corresponding environment variables below. See [`.env.example`](.env.example) for the full list.
 
 | Runtime | Required | Optional |
 | --- | --- | --- |
 | Claude | `ANTHROPIC_API_KEY` | `ANS_CLAUDE_MODEL`, `ANTHROPIC_BASE_URL` |
 | Pi | `ANTHROPIC_AUTH_TOKEN`, `ANS_PI_BASE_URL`, `ANS_PI_MODEL` | `ANS_PI_CONTEXT_WINDOW` |
-| Codex | `CODEX_API_KEY` or `OPENAI_API_KEY`, plus `ANS_CODEX_MODEL` | `ANS_CODEX_BASE_URL`, defaults to the OpenAI Responses API |
+| Codex | `CODEX_API_KEY` or `OPENAI_API_KEY`, plus `ANS_CODEX_MODEL` | `ANS_CODEX_BASE_URL` for a Responses API-compatible endpoint |
 
-Using a real model from the desktop app requires valid credentials and a reachable endpoint for the selected service.
+The packaged app reads `.env` from its user data directory. When running from source, you can use `.env` in the repository root. Keep your keys local. Even when Codex coordinates projects over MCP, ANS Studio uses its own model settings and credentials to run the work.
 
 ## Run from source
 
-Release builds use Node.js 24.14.0. With Node.js and npm installed, run these commands.
+Release builds use Node.js 24.14.0. With Node.js and npm installed, run the following commands.
 
 ```bash
 git clone https://github.com/wangzhongren/ans-studio.git
@@ -84,7 +145,8 @@ npm run build:renderer
 npm run app
 ```
 
-From the repository root, run `node bin/ans.js --help` for available CLI commands.
+<details>
+<summary>Type checks, regression tests, and local packaging</summary>
 
 ```bash
 npm run typecheck
@@ -94,10 +156,12 @@ npm run package:local
 npm run verify:local
 ```
 
-Local packages are written to `release-output/local/`. See [GitHub Actions](.github/workflows/release.yml) for the release build configuration.
+Local packages go to `release-output/local/`. Run `node bin/ans.js --help` from the repository root to list CLI commands. See the [GitHub Actions release workflow](.github/workflows/release.yml) for the release build steps.
+
+</details>
 
 ## Research and license
 
-ANS Studio uses a Role-First approach to agent authority. See Zhongren Wang, *Role-First Software Governance: Asymmetric Authority Boundaries for AI-Native Agent Systems* (2026). [Research paper](https://doi.org/10.5281/zenodo.22824700)
+ANS Studio assigns separate permissions to Planning, Execution, and Acceptance. For the design rationale, see Zhongren Wang’s [*Role-First Software Governance: Asymmetric Authority Boundaries for AI-Native Agent Systems*](https://doi.org/10.5281/zenodo.22824700) (2026).
 
 Licensed under the [MIT License](LICENSE).
