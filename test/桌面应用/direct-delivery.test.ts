@@ -9,7 +9,13 @@ import { setTimeout } from 'node:timers/promises';
 import { DesktopDirectDelivery, type DirectDeliveryProjectPorts, type DirectDeliveryStart } from '../../app/desktop/direct-delivery.ts';
 import { createDirectFilePort } from '../../app/desktop/direct-delivery-files.ts';
 import { repairChoices } from '../../app/desktop/direct-delivery-repair.ts';
-import { DirectRoleRunError, type DirectRoleInput } from '../../app/desktop/direct-delivery-roles.ts';
+import { DirectRoleRunError, runDirectRole, type DirectRoleInput } from '../../app/desktop/direct-delivery-roles.ts';
+import { createMainI18n, mainLocale } from '../../app/desktop/i18n.ts';
+import { progressOf, storeProgress } from '../../app/desktop/direct-delivery-session-recovery.ts';
+import { createEventQueue } from '../../src/common/pi-adapter/event-queue.ts';
+import { registerControlledDisplayProfile } from '../runtime-core/fixtures.ts';
+import type { RuntimeProviderFactory, SessionEvent, VerifierToolName, VerifierSessionEvent } from '../../src/model/runtime.ts';
+import { pathToFileURL } from 'node:url';
 import { baselineReverificationScope } from '../../app/desktop/direct-delivery-verification.ts';
 import type { DirectDelivery, DirectDeliveryResult, DirectDeliveryView } from '../../src/model/direct-delivery.ts';
 import { candidateProofs, deliveryView, deriveExecutionContract, enqueue, readPlan, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
@@ -36,8 +42,8 @@ function value(result: DirectDeliveryResult): DirectDeliveryView {
   return result.value;
 }
 
-async function observe(host: DesktopDirectDelivery, root: string, check: (current: DirectDeliveryView) => boolean): Promise<DirectDeliveryView> {
-  for (let count = 0; count < 300; count++) {
+async function observe(host: DesktopDirectDelivery, root: string, check: (current: DirectDeliveryView) => boolean, attempts = 300): Promise<DirectDeliveryView> {
+  for (let count = 0; count < attempts; count++) {
     const current = value(await host.read(root));
     if (check(current)) return current;
     await setTimeout(20);
@@ -86,6 +92,70 @@ async function fixture(t: TestContext, historical = true) {
   } };
 }
 
+type Turn = {
+  candidate: string; pending: string[]; saved: { id: string; status: string }[];
+  criteria: { id: string; paths?: string[]; missing: string[]; receipts: number; behavior?: boolean; workItemId?: string }[];
+};
+
+function readTurn(input: DirectRoleInput): Turn {
+  return JSON.parse(input.prompt.split('\n').at(-1)!);
+}
+
+type Entry = { id: string; path?: string; entry?: string; kind: string; size: number; items?: string[]; source: string };
+type Page = { ref: string; text: string; entries?: Entry[]; next?: Record<string, unknown>; pending?: string[] };
+
+function channel(input: DirectRoleInput) {
+  const { binding, exchange } = input.verifier!;
+  return async (tool: VerifierToolName, args: Record<string, unknown>, options: {
+    ok?: boolean; deliver?: boolean; callId?: string; candidateId?: string;
+  } = {}) => {
+    const event = { phase: 'request', binding: { ...binding, candidateId: options.candidateId ?? binding.candidateId },
+      requestId: randomUUID(), callId: options.callId ?? randomUUID(), tool, args } as VerifierSessionEvent;
+    const reply = await exchange(event);
+    assert.ok(reply);
+    assert.equal(reply.ok, options.ok ?? true, reply.ok ? tool : reply.message);
+    assert.ok(Buffer.byteLength(reply.message) <= 48 * 1024);
+    if (reply.ok && options.deliver !== false) await exchange({ ...event, phase: 'delivered' });
+    return JSON.parse(reply.message) as Page;
+  };
+}
+
+async function inspect(input: DirectRoleInput) {
+  const use = channel(input);
+  const packet = readTurn(input);
+  const entries: Entry[] = [];
+  let next: Record<string, unknown> | undefined = { id: 'index', items: [] };
+  let pages = 0;
+  while (next) {
+    const page = await use('verify_list', next);
+    entries.push(...page.entries!);
+    next = page.next;
+    pages++;
+  }
+  const data = new Map<Entry, Page>();
+  for (const entry of entries) {
+    const items = entry.items?.filter(id => packet.pending.includes(id)) ?? packet.pending;
+    if (!entry.id || !items.length || !['file', 'receipt'].includes(entry.kind)) continue;
+    const page = entry.kind === 'file' ? await use('verify_read', { id: entry.id, items })
+      : await use('verify_receipt', { id: entry.id, items, channel: 'stdout' });
+    data.set(entry, page);
+  }
+  const refs = (id: string) => {
+    const check = packet.criteria.find(row => row.id === id)!;
+    const receipt = entries.find(row => row.source === 'execution' && row.items?.includes(id));
+    return [...data].filter(([entry, page]) => page.text?.trim() && (entry.path
+      ? check.paths?.includes(entry.path) ?? !entry.path.startsWith('metadata-')
+      : entry.items?.includes(id) && (!receipt || receipt === entry)))
+      .map(([entry, page]) => ({ id: page.ref, use: !receipt ? 'evidence' : entry === receipt ? 'result'
+        : entry.path === receipt.entry ? 'assertion' : 'implementation' }));
+  };
+  const submit = async (id: string, status: string, detail: string, extra?: Record<string, unknown>) =>
+    use('verify_submit', { id, status, detail, refs: status === 'missing' ? [] : refs(id), ...extra });
+  return { use, packet, entries, pages, data, refs, submit, async finish(summary: string) {
+    await use('verify_finish', { summary });
+    return '';
+  } };
+}
 async function waitUntilReleased(gate: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
   if (signal?.aborted) throw new Error('Fixture turn aborted.');
   const interrupted = Promise.withResolvers<void>();
@@ -110,11 +180,10 @@ for (const confirmRevision of [true, false]) {
     const host = fx.open(async input => {
       if (input.roleId === 'verifier') {
         if (confirmRevision) {
-          const proofs = JSON.parse(input.prompt.split('\n').find(line => line.startsWith('应用核对的逐项证据和缺项：'))!
-            .slice('应用核对的逐项证据和缺项：'.length)) as { criterionId: string; proofs: { detail: string }[] }[];
-          const combined = proofs.find(row => row.criterionId === 'AC-1');
+          const packet = readTurn(input);
+          const combined = packet.criteria.find(row => row.id === 'AC-1');
           assert.match(input.prompt, /The arithmetic module doubles the sum/);
-          assert.deepEqual(combined?.proofs.map(proof => proof.detail.split(' · ')[0]), ['alpha.js', 'beta.js']);
+          assert.deepEqual(combined?.paths, ['alpha.js', 'beta.js']);
         }
         return previous.run(input);
       }
@@ -356,7 +425,7 @@ test('a real question interrupts an in-flight delegated writeback approval and l
 });
 
 function roleFixture({ failFirstPlanning = false, badHash = false, oldCandidate = false, partialEvidence = false,
-  beforeReply }: { failFirstPlanning?: boolean; badHash?: boolean; oldCandidate?: boolean; partialEvidence?: boolean;
+  alphaCode, beforeReply }: { failFirstPlanning?: boolean; badHash?: boolean; oldCandidate?: boolean; partialEvidence?: boolean; alphaCode?: string;
     beforeReply?: (input: DirectRoleInput) => Promise<void> } = {}) {
   let planning = 0;
   let verifying = 0;
@@ -384,14 +453,21 @@ function roleFixture({ failFirstPlanning = false, badHash = false, oldCandidate 
         return JSON.stringify({ assignments: selected.map(item => ({ itemId: item.id, instructions: 'Use the approved path.' })) });
       }
       if (input.roleId === 'verifier') {
+        const { use, packet, entries, submit, finish } = await inspect(input);
+        if (oldCandidate) {
+          verifying++;
+          await assert.rejects(channel(input)('verify_progress', {}, { candidateId: 'earlier-candidate' }));
+          assert.deepEqual((await use('verify_progress', {})).pending, packet.pending);
+          const file = entries.find(row => row.path === 'alpha.js')!;
+          const args = { id: file.id, items: ['AC-1'], line: 1, offset: 1 };
+          const unconfirmed = await use('verify_read', args, { callId: 'pending', deliver: false });
+          await use('verify_submit', { id: 'AC-1', status: 'pass', detail: 'Too early.',
+            refs: [{ id: unconfirmed.ref, use: 'evidence' }] }, { ok: false });
+          assert.deepEqual(await use('verify_read', args, { callId: 'pending' }), unconfirmed);
+        }
         verifying++;
-        const candidate = /^实际 candidate：([a-f0-9]+)$/m.exec(input.prompt)?.[1];
-        const raw = /^应用核对的逐项证据和缺项：(.+)$/m.exec(input.prompt)?.[1];
-        assert.ok(candidate && raw);
-        const proofs = JSON.parse(raw) as { criterionId: string; proofs: { id: string }[]; missing: string[] }[];
-        return JSON.stringify({ candidate: oldCandidate && verifying === 1 ? 'earlier-candidate' : candidate, summary: 'Verified direct delivery.',
-          rows: proofs.map(proof => ({ id: proof.criterionId, status: 'pass', detail: 'Checked actual bytes and matching claims.',
-            evidence: proof.proofs.map(item => item.id) })) });
+        for (const check of packet.criteria) await submit(check.id, check.missing.length ? 'missing' : 'pass', check.missing.join(' ') || 'Checked actual bytes and matching claims.');
+        return finish('Verified direct delivery.');
       }
       assert.ok(input.worker);
       const worker = input.worker;
@@ -404,7 +480,7 @@ function roleFixture({ failFirstPlanning = false, badHash = false, oldCandidate 
       if (partialEvidence && evidenceOnly) assert.deepEqual(worker.paths, ['alpha-extra.js']);
       for (const relative of worker.paths) {
         const file = path.join(worker.root, relative);
-        const content = relative === 'alpha.js' ? 'function sum(a, b) { return a + b; }\n' : relative === 'alpha-extra.js'
+        const content = relative === 'alpha.js' ? alphaCode ?? 'function sum(a, b) { return a + b; }\n' : relative === 'alpha-extra.js'
           ? 'function multiply(a, b) { return a * b; }\n' : 'function format(n) { return String(n); }\n';
         const digest = createHash('sha256').update(content).digest('hex');
         const claim = await worker.claimFileWrite({ targetPath: file, operation: 'write', operationId: randomUUID(), contentSha256: digest, signal: input.signal });
@@ -462,7 +538,10 @@ test('direct work uses one approval per gate, independent parallel copies, and a
   await assert.rejects(lstat(path.join(fx.projectRoot, 'alpha.js')), { code: 'ENOENT' });
   await initial.close();
 
-  const reopened = fx.open(runner.run);
+  const reopened = fx.open(runner.run, files => ({ ...files, publish: async (input, current) => {
+    await writeFile(path.join(fx.projectRoot, 'alpha.js'), 'actual external edit');
+    return files.publish(input, current);
+  } }));
   let selected = true;
   const selectedPorts = { ...fx.ports, isCurrent: () => selected };
   const inherited = value(await reopened.resume(selectedPorts));
@@ -523,7 +602,10 @@ test('direct work uses one approval per gate, independent parallel copies, and a
   await assert.rejects(lstat(path.join(fx.projectRoot, 'alpha.js')), { code: 'ENOENT' });
 
   const conflict = path.join(fx.projectRoot, 'alpha.js');
-  await writeFile(conflict, 'actual external edit');
+  await writeFile(conflict, 'edit before approval');
+  assert.equal((await reopened.decide(fx.projectRoot, report.id, report.approval!.id, 'approve', '', fx.ports)).ok, false);
+  assert.equal(await readFile(conflict, 'utf8'), 'edit before approval');
+  await unlink(conflict);
   value(await reopened.decide(fx.projectRoot, report.id, report.approval!.id, 'approve', '', fx.ports));
   const intervention = await observe(reopened, fx.projectRoot, view => view.approval?.kind === 'issue');
   assert.deepEqual(intervention.activity?.at(-1), { kind: 'issue', id: intervention.approval?.id });
@@ -688,7 +770,8 @@ test('evidence repair authorizes only the missing file and keeps the earlier val
   assert.deepEqual(evidenceJobs[0]?.paths, ['alpha-extra.js']);
 });
 
-test('new delivery sends missing behavioral evidence to the original owner and binds the approved script to the candidate', async t => {
+for (const runtime of ['pi', 'codex', 'claude'] as const)
+test('new delivery sends missing behavioral evidence to the original owner and binds the approved script to the candidate / ' + runtime, async t => {
   const fx = await fixture(t, false);
   const sourcePath = 'pricing.mjs';
   const scriptPath = 'pricing.spec.mjs';
@@ -725,14 +808,70 @@ test('new delivery sends missing behavioral evidence to the original owner and b
     }
     if (input.roleId === 'convener') return JSON.stringify({ assignments: [{ itemId, instructions: 'Confirm the discount with an assertion.' }] });
     if (input.roleId === 'verifier') {
-      const candidate = /^实际 candidate：(.+)$/m.exec(input.prompt)![1];
-      const observations = JSON.parse(/^应用核对的逐项证据和缺项：(.+)$/m.exec(input.prompt)![1]!) as typeof observedProofs;
-      const behavioral = observations.find(observation => observation.criterionId === 'AC-1');
-      assert.ok(behavioral);
-      observedProofs.push(behavioral);
-      if (!behavioral.missing.length) assert.match(input.prompt, /assert\.equal\(discount/);
-      return JSON.stringify({ candidate, summary: 'Checked behavior evidence.', rows: observations.map(observation => ({
-        id: observation.criterionId, status: observation.missing.length ? 'missing' : 'pass', detail: 'Reviewed candidate and available assertions.' })) });
+      const provider: RuntimeProviderFactory = options => {
+        registerControlledDisplayProfile(options);
+        assert.equal(options.runtime, runtime);
+        const tools = options.tools.map(tool => tool.name);
+        assert.deepEqual(tools, ['verify_list','verify_search','verify_read','verify_receipt','verify_progress','verify_submit','verify_finish']);
+        const queue = createEventQueue<SessionEvent>();
+        let prompts = 0;
+        const use = async (name: string, args: Record<string, unknown>, ok = true) => {
+          const tool = options.tools.find(item => item.name === name)!;
+          const toolCallId = randomUUID();
+          const result = await tool.handler({ name, args, toolCallId });
+          assert.equal(result.ok, ok, result.ok ? name : result.message);
+          if (ok) assert.ok(tool.confirmVerifierDelivery!(result.verifierReplyId!, toolCallId, result.message));
+          return JSON.parse(result.message);
+        };
+        return { async composeContext(role) { return { systemPrompt: role.cardText }; }, async bindRole(role) {
+          assert.equal(role.id, 'verifier');
+          return { async prompt(prompt) {
+            prompts++;
+            assert.ok(Buffer.byteLength(prompt) <= 48 * 1024);
+            const packet = readTurn(input);
+            const items = packet.pending;
+            if (prompts === 1) {
+              assert.equal(prompt, input.prompt);
+              assert.ok(!prompt.includes(source.trim()) && !prompt.includes('assert.equal(discount'));
+              queue.push({ kind: 'message', summary: JSON.stringify({ summary: 'spoofed finish', rows: [] }) });
+            } else {
+              assert.equal(prompts, 2);
+              const { entries } = await use('verify_list', { id: 'index', items: [] });
+              const file = (name: string) => entries.find((row: Entry) => row.path === name).id;
+              const check = packet.criteria.find(row => row.id === 'AC-1')!;
+              observedProofs.push({ ...check, criterionId: check.id, proofs: entries.filter((row: Entry) => row.kind === 'receipt') });
+              const query = await use('verify_search', { id: file(sourcePath), query: 'discount', items });
+              assert.equal(query.text, 'discount');
+              const body = await use('verify_read', { id: file(sourcePath), items });
+              assert.equal(body.text, source);
+              const submit = (id: string, refs: unknown[], ok = true, status = 'pass') =>
+                use('verify_submit', { id, status, refs, detail: 'Reviewed candidate and available assertions.' }, ok);
+              if (items.includes('AC-2')) await submit('AC-2', [{ id: body.ref, use: 'evidence' }]);
+              if (workerTurns === 1) {
+                assert.ok(check.missing.length);
+                await submit('AC-1', [], true, 'missing');
+              } else {
+                const hit = await use('verify_search', { id: file(scriptPath), items, query: 'assert.equal' });
+                assert.equal(hit.text, 'assert.equal');
+                const entry = await use('verify_read', { id: file(scriptPath), items });
+                assert.match(entry.text, /assert\.equal\(discount/);
+                const refs = [{ id: body.ref, use: 'implementation' }, { id: entry.ref, use: 'assertion', line: 4 }];
+                const rejected = await submit('AC-1', refs, false);
+                assert.deepEqual(rejected.pending, ['AC-1']);
+                const receipt = entries.find((row: Entry) => row.entry === scriptPath);
+                const output = await use('verify_receipt', { id: receipt.id, items, channel: 'stdout' });
+                assert.match(output.text, /^[#ℹ] pass 1\r?$/m);
+                await submit('AC-1', [...refs, { id: output.ref, use: 'result' }]);
+              }
+              assert.deepEqual((await use('verify_progress', {})).pending, []);
+              await use('verify_finish', { summary: workerTurns === 1 ? 'Missing execution.' : 'Checked behavior evidence.' });
+              t.diagnostic(JSON.stringify({ runtime, provider: 'fixture', tools, prompts }));
+            }
+            queue.push({ kind: 'settled', summary: 'completed', detail: { outcome: 'completed' } });
+          }, events: () => queue.stream, async abort() { queue.close(); }, async dispose() { queue.close(); } };
+        } };
+      };
+      return runDirectRole({ ...input, runtimeOptions: { providerFactories: { [runtime]: provider } } });
     }
     const worker = input.worker;
     assert.ok(worker);
@@ -764,16 +903,18 @@ test('new delivery sends missing behavioral evidence to the original owner and b
       writeAuditPassed: true, process: { started: true, transport: { kind: 'direct', executable: process.execPath, argv: argv.slice(1) } },
       inputPath: first ? '' : relative, inputSha256: first ? '' : sha256(content),
       profile: 'worker-test/v1', strictAudit: { status: 'passed', digest: sha256(content) },
+      output: { stdout: output, stderr: '', stdoutTruncated: false, stderrTruncated: false },
       inputs: [{ path: sourcePath, sha256: sha256(source) }, ...(!first ? [{ path: scriptPath, sha256: sha256(script) }] : [])],
       commandEvidence: { entries: first ? [] : [{ path: scriptPath, sha256: sha256(script) }] } });
     return '{"summary":"Reported work and actual test evidence."}';
   });
-  const started = value(await host.start({ projectRoot: fx.projectRoot, requestId: 'pricing-test', requirement: 'Implement pricing', runtime: 'claude' }, ports));
+  const started = value(await host.start({ projectRoot: fx.projectRoot, requestId: 'pricing-test', requirement: 'Implement pricing', runtime }, ports));
   const contract = await observe(host, fx.projectRoot, view => view.approval?.kind === 'contract');
   value(await host.decide(fx.projectRoot, started.id, contract.approval!.id, 'approve', '', ports));
   const missing = await observe(host, fx.projectRoot, view => view.approval?.kind === 'issue');
   assert.equal(missing.verification?.rows[0]?.status, 'missing');
   assert.ok(missing.approval?.options.some(option => option.id === 'repair'));
+  assert.equal(missing.approval?.recommendedOption, undefined, 'Writing a new test requires manual rework');
   assert.equal(observedProofs[0]?.proofs.length, 0);
   value(await host.decide(fx.projectRoot, started.id, missing.approval!.id, 'repair', '', ports));
   const ready = await observe(host, fx.projectRoot, view => view.approval?.kind === 'delivery');
@@ -783,9 +924,26 @@ test('new delivery sends missing behavioral evidence to the original owner and b
   const ledger = createDirectDeliveryLedger(fx.root);
   try {
     const stored = ledger.get<DirectDelivery>(fx.projectRoot);
+    const progress = progressOf(stored!.jobs.at(-1)!)!;
+    assert.equal(progress.version, 2);
+    assert.equal(progress.calls.filter(row => row.tool === 'verify_submit' && !row.ok).length, 1);
+    assert.deepEqual(progress.pending, []);
+    assert.ok(progress.calls.filter(row => row.ok).every(row => row.delivered && row.result));
+    assert.ok(progress.delivered.some(page => page.channel === 'stdout'));
+    assert.equal(progress.summary, 'Checked behavior evidence.');
     assert.equal(stored?.selfTestProfile, 'worker-test/v1');
     assert.deepEqual(stored?.jobs.flatMap(job => job.tests?.map(test => test.inputPath) ?? []), ['', scriptPath]);
   } finally { ledger.close(); }
+  await host.close();
+  const reopened = fx.open(async () => assert.fail('A signed publication may not issue another model turn.'));
+  value(await reopened.resume(ports));
+  value(await reopened.decide(fx.projectRoot, started.id, ready.approval!.id, 'approve', '', ports));
+  const delivered = await observe(reopened, fx.projectRoot, view => !!view.receipt || view.approval?.kind === 'issue');
+  assert.ok(delivered.receipt, delivered.approval?.details ?? '');
+  assert.deepEqual(delivered.verification, ready.verification);
+  assert.equal(await readFile(path.join(fx.projectRoot, sourcePath), 'utf8'), source);
+  assert.equal(await readFile(path.join(fx.projectRoot, scriptPath), 'utf8'), script);
+  assert.deepEqual(reviewed, [`node ${scriptPath}`]);
 });
 
 test('missing command artifacts return to the original owner with read-only source, and preflight protects source publication', async t => {
@@ -798,8 +956,8 @@ test('missing command artifacts return to the original owner with read-only sour
   const artifactContent = 'portable-package-fixture';
   const digest = (text: string) => createHash('sha256').update(text).digest('hex');
   const files = {
-    [source]: 'export const result = 42;\n',
-    [script]: `import assert from 'node:assert/strict';\nimport { writeFile } from 'node:fs/promises';\nimport path from 'node:path';\nimport { result } from './${source}';\nassert.equal(result, 42);\nawait writeFile(path.join(process.env.ANS_COMMAND_OUTPUT_DIR, '${artifact}'), '${artifactContent}');\n`,
+    [source]: 'export function calculate() { return 42; }\n',
+    [script]: `import assert from 'node:assert/strict';\nimport { writeFile } from 'node:fs/promises';\nimport path from 'node:path';\nimport { calculate } from './${source}';\nconst result = calculate();\nassert.equal(result, 42);\nconsole.log('asserted result',result);\nawait writeFile(path.join(process.env.ANS_COMMAND_OUTPUT_DIR, '${artifact}'), '${artifactContent}');\n`,
   };
   const entries = Object.entries(files).map(([path, content]) => ({ path, sha256: digest(content) }));
   const paths = Object.keys(files);
@@ -815,12 +973,13 @@ test('missing command artifacts return to the original owner with read-only sour
     if (input.roleId === 'chief') return JSON.stringify(packagePlan);
     if (input.roleId === 'convener') return JSON.stringify({ assignments: [{ itemId, instructions: 'Verify the approved package.' }] });
     if (input.roleId === 'verifier') {
-      const candidate = /^实际 candidate：(.+)$/m.exec(input.prompt)![1];
-      const checks = JSON.parse(/^应用核对的逐项证据和缺项：(.+)$/m.exec(input.prompt)![1]!) as { criterionId: string; missing: string[] }[];
-      if (workerTurns === 1) assert.ok(checks.every(check => check.missing.some(reason => reason.includes(artifact))));
-      else assert.ok(checks.every(check => check.missing.length === 0));
-      return JSON.stringify({ candidate, summary: 'Verified candidate', rows: checks.map(check =>
-        ({ id: check.criterionId, status: 'pass', detail: 'Verified the evidence.' })) });
+      const { packet, submit, finish } = await inspect(input);
+      for (const check of packet.criteria) {
+        if (workerTurns === 1) assert.ok(check.missing.some(reason => reason.includes(artifact)));
+        else assert.equal(check.missing.length, 0);
+        await submit(check.id, workerTurns === 1 ? 'missing' : 'pass', 'Verified the evidence.');
+      }
+      return finish('Verified candidate');
     }
     const worker = input.worker;
     assert.ok(worker?.commandOutputs);
@@ -846,13 +1005,20 @@ test('missing command artifacts return to the original owner with read-only sour
     const toolCallId = randomUUID();
     const context = await input.shellOperatorChannel?.({ command: argv.join(' '), argv, cwd: worker.root, toolCallId });
     assert.equal(context?.outcome, 'allow');
+    if (workerTurns === 2) {
+      for (const target of [script, source]) {
+        const second: { outcome: string } | null | undefined = await input.shellOperatorChannel?.({ command: 'node ' + target, argv: ['node', target],
+          cwd: worker.root, toolCallId: randomUUID() });
+        assert.equal(second?.outcome, 'unavailable');
+      }
+    }
     const outputRoot = await worker.commandOutputs.prepare();
     const inputFacts = { turnId, roleId, toolCallId, argv, reviewedBy: 'test fixture' };
     const auditDigest = digest(script);
-    let artifacts;
+    let artifacts, stdout;
     try {
       const env = { ...process.env, ANS_COMMAND_OUTPUT_DIR: outputRoot };
-      execFileSync(process.execPath, [script], { cwd: worker.root, windowsHide: true, env });
+      stdout = execFileSync(process.execPath, [script], { cwd: worker.root, windowsHide: true, env, encoding: 'utf8' });
       artifacts = await worker.commandOutputs.collect({ ...inputFacts, outputRoot, outputs: [artifact], entries, auditDigest,
         transport: { cwd: worker.root, argv: [script] } });
     } finally { await worker.commandOutputs.dispose(outputRoot); }
@@ -866,6 +1032,7 @@ test('missing command artifacts return to the original owner with read-only sour
     await input.onSelfTest?.({ ...inputFacts, cwd: worker.root, outcome: { exitCode: 0 }, writeAuditPassed: true,
       process: { started: true, transport: { kind: 'direct', executable: process.execPath, argv: [script] } },
       inputPath: script, inputSha256: digest(files[script]), profile: 'worker-test/v1', strictAudit: { status: 'passed', digest: auditDigest },
+      output: { stdout, stderr: '', stdoutTruncated: false, stderrTruncated: false },
       inputs: entries, commandEvidence: { entries: entries.filter(entry => entry.path === script), artifacts } });
     return '{"summary":"Generated and tested the package."}';
   });
@@ -878,12 +1045,12 @@ test('missing command artifacts return to the original owner with read-only sour
   const ready = await observe(host, fx.projectRoot, view => view.approval?.kind === 'delivery');
   assert.equal(workerTurns, 2);
   await unlink(savedPayload);
-  value(await host.decide(fx.projectRoot, started.id, ready.approval!.id, 'approve', '', fx.ports));
-  const rejected = await observe(host, fx.projectRoot, view => view.approval?.kind === 'issue');
-  assert.match(rejected.approval?.details ?? '', /Artifact portable\.zip is missing/);
+  const rejected = await host.decide(fx.projectRoot, started.id, ready.approval!.id, 'approve', '', fx.ports);
+  assert.equal(rejected.ok, false);
+  assert.equal(value(await host.read(fx.projectRoot)).approval?.id, ready.approval!.id);
   await assert.rejects(readFile(path.join(fx.projectRoot, source)), { code: 'ENOENT' });
   await writeFile(savedPayload, artifactContent);
-  value(await host.decide(fx.projectRoot, started.id, rejected.approval!.id, 'retry', '', fx.ports));
+  value(await host.decide(fx.projectRoot, started.id, ready.approval!.id, 'approve', '', fx.ports));
   const delivered = await observe(host, fx.projectRoot, view => !!view.receipt);
   assert.equal(workerTurns, 2);
   assert.equal(await readFile(path.join(fx.projectRoot, source), 'utf8'), files[source]);
@@ -1019,20 +1186,16 @@ test('repair runs all scoped owners in dependency waves and binds missing syntax
       return JSON.stringify({ assignments: tasks.map(({ id }) => ({ itemId: id, instructions: 'Handle the approved check.' })) });
     }
     if (input.roleId === 'verifier') {
-      const candidate = /^实际 candidate：([a-f0-9]+)$/m.exec(input.prompt)?.[1];
-      const raw = /^应用核对的逐项证据和缺项：(.+)$/m.exec(input.prompt)?.[1];
-      assert.ok(candidate && raw);
-      const proofs = JSON.parse(raw) as { criterionId: string; paths: string[]; missing: string[] }[];
+      const { packet, submit, finish } = await inspect(input);
       const initial = ++audits === 1;
       events.push('verify');
-      if (!initial) assert.ok(proofs.every(check => !check.missing.length));
-      return JSON.stringify({ candidate, summary: 'Verified current candidate.',
-        rows: proofs.map(({ criterionId: id, paths }) => initial && id !== 'AC-4'
-          ? { id, status: 'defect', detail: 'Incorrect behavior in ' + paths[0], repairPaths: paths }
-          : { id, status: initial ? 'missing' : 'pass', detail: initial ? 'Missing syntax receipt.' : 'Checked original behavior.' }),
-      });
+      for (const row of packet.criteria) {
+        if (!initial) assert.ok(!row.missing.length);
+        if (initial && row.id !== 'AC-4') await submit(row.id, 'defect', 'Incorrect behavior in ' + row.paths![0], { repairPaths: row.paths });
+        else await submit(row.id, initial ? 'missing' : 'pass', initial ? 'Missing syntax receipt.' : 'Checked original behavior.');
+      }
+      return finish('Verified current candidate.');
     }
-
     assert.ok(input.worker);
     const worker = input.worker;
     const turn = (turns.get(input.roleId) ?? 0) + 1;
@@ -1214,17 +1377,16 @@ test('an existing candidate can reverify large installed exports once after ordi
       { id: 'AC-3', behavior: 'The scene source creates a scene.', scope, capability, source, evidence, paths: [scene] },
     ] };
   const sha256 = (content: string) => createHash('sha256').update(content).digest('hex');
-  const candidateFrom = (input: DirectRoleInput) => /^实际 candidate：(.+)$/m.exec(input.prompt)![1]!;
-  const pendingFrom = (input: DirectRoleInput) => JSON.parse(/^本轮待补交的验收项：(.+)$/m.exec(input.prompt)![1]!) as string[];
   let originalVerifications = 0;
   const host = fx.open(async input => {
     input.onStart?.({ turnId: randomUUID(), roleId: input.roleId, runtime: input.runtime });
     if (input.roleId === 'chief') return JSON.stringify(dependencyPlan);
     if (input.roleId === 'convener') return JSON.stringify({ assignments: [{ itemId, instructions: 'Build the candidate fixture.' }] });
     if (input.roleId === 'verifier') {
+      const { packet, submit, finish } = await inspect(input);
       originalVerifications++;
-      return JSON.stringify({ candidate: candidateFrom(input), summary: 'Independent check.',
-        rows: pendingFrom(input).map(id => ({ id, status: 'pass', detail: `Original review of ${id}.` })) });
+      for (const id of packet.pending) await submit(id, id === 'AC-3' ? 'pass' : 'missing', `Original review of ${id}.`);
+      return finish('Independent check.');
     }
     assert.ok(input.worker);
     for (const [file, content] of Object.entries(files)) {
@@ -1288,14 +1450,17 @@ test('an existing candidate can reverify large installed exports once after ordi
   const reopened = fx.open(async input => {
     assert.equal(input.roleId, 'verifier');
     targetedVerifications++;
-    const pending = pendingFrom(input);
+    const packet = readTurn(input);
+    const { pending } = packet;
     assert.deepEqual(pending, ['AC-1', 'AC-2']);
-    assert.equal(candidateFrom(input), candidate.id);
-    assert.match(input.prompt, /"text":"new Library\.Scene\(\);"/);
-    assert.match(input.prompt, /"textOmission":"file-limit"/);
-    assert.match(input.prompt, /Verified npm export library@1\.0\.0/);
-    return JSON.stringify({ candidate: candidate.id, summary: 'Independently reviewed the dependency and scene.',
-      rows: pending.map(id => ({ id, status: 'pass', detail: `Verified ${id} with the attached candidate and app receipt.` })) });
+    assert.equal(packet.candidate, candidate.id);
+    const { entries, data, submit, finish } = await inspect(input);
+    assert.ok(entries.some(row => row.path === vendor && row.size === 128 * 1024));
+    assert.ok([...data.values()].some(row => row.text === 'new Library.Scene();'));
+    assert.ok([...data.values()].some(row => row.text?.startsWith('x'.repeat(20)) && row.text.length < files[vendor].length));
+    assert.ok([...data.values()].some(row => row.text?.includes('Verified npm export library@1.0.0')));
+    for (const id of pending) await submit(id, 'pass', `Verified ${id} with the attached candidate and app receipt.`);
+    return finish('Independently reviewed the dependency and scene.');
   });
   value(await reopened.resume(fx.ports));
   const offered = await observe(reopened, fx.projectRoot, view => view.approval?.recommendedOption === 'reverify-baseline');
@@ -1317,3 +1482,845 @@ test('an existing candidate can reverify large installed exports once after ordi
     assert.equal(baselineReverificationScope(state, latestAudit), undefined);
   } finally { completed.close(); }
 });
+
+test('verification snapshots replay once across restarts and remain invisible to an isolated R3 host', async t => {
+  t.after(() => ledger.close());
+  const fx = await fixture(t);
+  const fixtureRoles = roleFixture();
+  const ledger = createDirectDeliveryLedger(fx.root);
+  const snapshots = new Map<string, DirectDelivery>();
+  const proto: typeof ledger = Object.getPrototypeOf(ledger);
+  const update = proto.update;
+  t.mock.method(proto, 'update', function (this: typeof ledger, key: string, fn: (row: DirectDelivery) => DirectDelivery, id?: string) {
+    const value = update.call(this, key, fn as (row: unknown) => unknown, id) as DirectDelivery;
+    const audit = value.jobs.at(-1)!;
+    const state = progressOf(audit);
+    if (audit.status === 'active' && state) {
+      assert.equal(audit.response, undefined);
+      assert.equal(audit.verificationDraft, undefined);
+      const call = state.calls.at(-1);
+      if (audit.sent) snapshots.set('inflight' + state.rows.length, structuredClone(value));
+      if (call && !state.summary) {
+        if (!call.delivered && call.ok && !snapshots.has('received' + state.rows.length)) snapshots.set('received' + state.rows.length, structuredClone(value));
+        if (call.delivered && call.tool === 'verify_submit') snapshots.set('saved' + state.rows.length, structuredClone(value));
+      }
+    }
+    return value;
+  });
+  for (let i = 0; i < 235; i++) await writeFile(path.join(fx.projectRoot, 'metadata-' + 'x'.repeat(96) + i + '.txt'), 'metadata only');
+  const start = { projectRoot: fx.projectRoot, requestId: 'recover-verifier', requirement: 'original request', runtime: 'claude' as const };
+  const turns: string[][] = [];
+  let pages = 0;
+  async function respond(input: DirectRoleInput) {
+    if (input.roleId !== 'verifier') return fixtureRoles.run(input);
+    input.onStart?.({ roleId: 'verifier', turnId: randomUUID(), runtime: input.runtime });
+    const { pending, saved } = readTurn(input);
+    turns.push(pending);
+    const use = channel(input);
+    if (!pending.length) {
+      assert.deepEqual(saved.map(row => row.id), ['AC-1', 'AC-2']);
+      await use('verify_finish', { summary: 'All verified.' });
+      return '';
+    }
+    const entries: Entry[] = [];
+    let next: Record<string, unknown> | undefined = { id: 'index', items: [] };
+    while (next) {
+      const page = await use('verify_list', next, { callId: 'page-' + entries.length });
+      pages++;
+      entries.push(...page.entries!);
+      next = page.next;
+    }
+    assert.ok(entries.filter(row => row.path?.startsWith('metadata-')).every(row => !row.id));
+    const read = async (name: string) => use('verify_read', { id: entries.find(row => row.path === name)!.id,
+      items: ['AC-1','AC-2'] }, { callId: name });
+    const alpha = await read('alpha.js');
+    if (pending.includes('AC-1')) {
+      const item = { id: 'AC-1', status: 'pass', detail: 'Confirmed by both functions.', refs: [
+        { id: alpha.ref, use: 'evidence' }, { id: (await read('beta.js')).ref, use: 'evidence' }] };
+      const result = await use('verify_submit', item, { callId: 'first' });
+      assert.deepEqual(result.pending, ['AC-2']);
+      await use('verify_submit', { ...item, id: 'AC-2' }, { ok: false });
+      const prior = await use('verify_submit', item, { callId: 'first' });
+      assert.deepEqual(prior.pending, ['AC-2']);
+      await use('verify_submit', { ...item, detail: 'Conflict' }, { callId: 'first', ok: false });
+    }
+    const receipt = entries.find(row => row.kind === 'receipt' && row.items?.includes('AC-2'))!;
+    const result = await use('verify_receipt', { id: receipt.id, items: ['AC-2'], channel: 'stdout' }, { callId: 'syntax' });
+    await use('verify_submit', { id: 'AC-2', status: 'pass', detail: 'Observed check.', refs: [
+      { id: alpha.ref, use: 'evidence' }, { id: result.ref, use: 'result' }] });
+    await use('verify_finish', { summary: 'All verified.' });
+    return '';
+  }
+  const host = fx.open(respond);
+  const order = value(await host.start(start, fx.ports));
+  const contract = await observe(host, fx.projectRoot, view => view.approval?.kind === 'contract');
+  value(await host.decide(fx.projectRoot, order.id, contract.approval!.id, 'approve', '', fx.ports));
+  const original = await observe(host, fx.projectRoot, view => view.approval?.kind === 'delivery' || view.approval?.kind === 'issue', 1500);
+  assert.equal(original.verification?.summary, 'All verified.', original.approval?.details ?? '');
+  assert.ok(pages >= 2);
+  await host.close();
+  const copies = new Map(snapshots);
+  const deadline = progressOf(copies.get('received0')!.jobs.at(-1)!)!.deadline;
+  for (const phase of ['received0', 'saved1', 'received1', 'saved2', 'inflight1', 'expired', 'version']) {
+    const expired = phase === 'expired', version = phase === 'version';
+    const prior = structuredClone(copies.get(expired || version || phase === 'inflight1' ? 'saved1' : phase)!);
+    const state = progressOf(prior.jobs.at(-1)!)!;
+    if (expired) state.deadline = Date.now() - 1000;
+    if (version) Object.assign(state, { version: 3 });
+    if (phase === 'inflight1') {
+      prior.jobs.at(-1)!.sent = true;
+      assert.ok(!state.delivered.some(row => row.request.op === 'receipt'));
+    }
+    ledger.update(fx.projectRoot, () => prior);
+    turns.length = 0;
+    const reopened = fx.open(respond);
+    value(await reopened.resume(fx.ports));
+    value(await reopened.resume(fx.ports));
+    const result = await observe(reopened, fx.projectRoot, view => !!view.approval, 1500);
+    await reopened.close();
+    const current = ledger.get<DirectDelivery>(fx.projectRoot)!;
+    const job = current.jobs.at(-1)!;
+    assert.equal(job.attempt, 1);
+    assert.equal(progressOf(job)!.deadline, expired ? state.deadline : deadline);
+    if (expired || version || phase === 'inflight1') {
+      assert.equal(result.verification, undefined);
+      assert.equal(result.approval?.kind, 'issue');
+      assert.deepEqual(turns, []);
+    } else {
+      assert.deepEqual(result.verification, original.verification);
+      assert.deepEqual(turns, phase === 'received0' ? [['AC-1', 'AC-2']] : phase === 'saved2' ? [[]] : [['AC-2']]);
+    }
+    t.diagnostic(JSON.stringify({ phase, deadline, turns, attempt: job.attempt, outcome: result.approval?.kind }));
+  }
+  const app = path.resolve('release-output/city-joint-1216-r3-final-win/win-unpacked/resources/app/app/desktop');
+  const entry = path.join(app, 'direct-delivery.ts');
+  const available = await lstat(entry).then(() => true, () => false);
+  await t.test('R3 loads received and partially saved ledgers', { skip: available ? false : 'R3 comparison package unavailable' }, async () => {
+    const legacy = await import(pathToFileURL(entry).href) as typeof import('../../app/desktop/direct-delivery.ts');
+    const port = await import(pathToFileURL(path.join(app, 'direct-delivery-files.ts')).href) as typeof import('../../app/desktop/direct-delivery-files.ts');
+    for (const phase of ['received0', 'saved1']) {
+      ledger.update(fx.projectRoot, () => structuredClone(copies.get(phase)!));
+      const prompts: string[] = [];
+      const old = new legacy.DesktopDirectDelivery({ root: fx.root, files: port.createDirectFilePort(fx.root,
+        { windowsLocalAppData: path.dirname(fx.root) }), runRole: async input => {
+        prompts.push(input.prompt);
+        throw new Error('R3 comparison only');
+      } });
+      try {
+        value(await old.resume(fx.ports));
+        const result = await observe(old, fx.projectRoot, row => !!row.approval);
+        assert.equal(result.verification, undefined);
+        assert.equal(result.approval?.kind, 'issue');
+        assert.equal(prompts.length, 1);
+        assert.match(prompts[0]!, /本轮待补交的验收项：\["AC-1","AC-2"\]/);
+        assert.doesNotMatch(prompts[0]!, /Confirmed by both functions|Too early/);
+        t.diagnostic(JSON.stringify({ phase, entry, pending: ['AC-1', 'AC-2'], outcome: result.approval?.kind }));
+      } finally { await old.close(); }
+    }
+  });
+});
+
+const originalApp = path.resolve('release-output/verifier-explore-1216-r2-win/win-unpacked/resources/app/app/desktop');
+const originalHost = path.join(originalApp, 'direct-delivery.ts');
+test('original desktop migration through project MCP and reverse loading of v2 states', async t => {
+  if (!await lstat(originalHost).then(() => true, () => false)) return t.skip('Original desktop package unavailable');
+  assert.equal(createHash('sha256').update(await readFile(originalHost)).digest('hex'),
+    '0d3410597533f051d7e90194c9199ab61ce2a2ee8bde7cbd30c67a0b9c3be41a');
+  const legacy = await import(pathToFileURL(originalHost).href) as typeof import('../../app/desktop/direct-delivery.ts');
+  const port = await import(pathToFileURL(path.join(originalApp, 'direct-delivery-files.ts')).href) as typeof import('../../app/desktop/direct-delivery-files.ts');
+  t.after(() => ledger.close());
+  const fx = await fixture(t);
+  const { root, projectRoot } = fx;
+  const ledger = createDirectDeliveryLedger(root);
+  const { identity } = legacy.directDeliveryWorkspace(projectRoot);
+  const initial: DirectDelivery = { id: 'direct-' + randomUUID(), requestId: 'legacy', projectRoot, identity,
+    runtime: 'claude', inputs: [{ id: 'legacy', text: 'original request' }], jobs: [], activity: [], decisions: [] };
+  enqueue(initial, 'planning', 'chief', 'draft');
+  ledger.create(projectRoot, initial.requestId, initial);
+  const roles = roleFixture();
+  const oldHost = (runRole: typeof runDirectRole) => new legacy.DesktopDirectDelivery({ root, runRole,
+    files: port.createDirectFilePort(root, { windowsLocalAppData: path.dirname(root) }) });
+  const old = oldHost(async input => input.roleId === 'verifier' ? '{}' : roles.run(input));
+  t.after(() => old.close());
+  value(await old.resume(fx.ports));
+  const contract = await observe(old, projectRoot, row => row.approval?.kind === 'contract');
+  value(await old.decide(projectRoot, initial.id, contract.approval!.id, 'approve', '', fx.ports));
+  const firstIssue = await observe(old, projectRoot, row => row.approval?.kind === 'issue');
+  assert.equal(firstIssue.approval!.recommendedOption, 'retry');
+  value(await old.retry(projectRoot, firstIssue.approval!.jobId!, fx.ports));
+  const issue = await observe(old, projectRoot, row => row.approval?.kind === 'issue' && row.approval.id !== firstIssue.approval!.id);
+  assert.equal(issue.approval!.recommendedOption, undefined);
+  await old.close();
+  const legacyJob = ledger.get<DirectDelivery>(projectRoot)!.jobs.at(-1)!;
+  assert.equal(legacyJob.kind, 'verification');
+  const scope = { target: identity, client: 'fixture', projects: new Map([[identity, 'project']]),
+    roots: new Map([[identity, projectRoot]]), grants: new Map([[identity, 'scope']]) };
+  let active = true;
+  const selection = { identity, projectRoot, canonicalRoot: projectRoot, selectionId: 'fixture', selectedAt: 'now',
+    contractScope: scope, decisionAccess: { id: 'grant', active: () => active, currentScope: () => scope } };
+  const ports = { ...fx.ports, decisionMode: () => ({ enabled: false }) };
+  for (const savedRow of [false, true]) await t.test('H M1-M3 restart an archived read failure through the same MCP card / saved=' + savedRow, async t => {
+    const oldApp = path.resolve('release-output/verifier-session-1216-win/win-unpacked/resources/app/app/desktop');
+    const entry = path.join(oldApp, 'direct-delivery.ts');
+    if (!await lstat(entry).then(() => true, () => false)) return t.skip('v2 comparison package unavailable');
+    assert.equal(createHash('sha256').update(await readFile(entry)).digest('hex'),
+      '1b8d122a7b620650f9224c75d2ba6d1f56d0d955bd15a5a7891ecda33c7a6176');
+    const previous = await import(pathToFileURL(entry).href) as typeof import('../../app/desktop/direct-delivery.ts');
+    const oldFiles = await import(pathToFileURL(path.join(oldApp, 'direct-delivery-files.ts')).href) as typeof import('../../app/desktop/direct-delivery-files.ts');
+    const read = () => ledger.get<DirectDelivery>(projectRoot)!;
+    const legacy = read();
+    const restore = (state: DirectDelivery) => ledger.update(projectRoot, () => structuredClone(state));
+    t.after(() => { restore(legacy); });
+    const status = (host: DesktopDirectDelivery) => {
+      const result = host.externalAiTask({ name: 'ans_get_task_status', arguments: { id: initial.id, idType: 'taskId' } },
+        selection, 'claude', ports);
+      assert.ok(result.ok);
+      return (result.value as unknown as { decision?: { decisionDigest: string; options: { optionId: string }[] } }).decision;
+    };
+    const card = async (host: DesktopDirectDelivery) => {
+      for (let i = 0; i < 60; i++) {
+        const result = status(host);
+        if (result?.options.some(row => row.optionId === 'retry')) return result.decisionDigest;
+        await setTimeout(30);
+      }
+      assert.fail('Expected a verified MCP retry choice');
+    };
+    const decide = (host: DesktopDirectDelivery, approvalId: string, decisionDigest: string) =>
+      host.externalAiDecide({ name: 'ans_decide_task', arguments: { taskId: initial.id, approvalId, optionId: 'retry', decisionDigest } },
+        selection, 'claude', ports);
+    const prior = new previous.DesktopDirectDelivery({ root, files: oldFiles.createDirectFilePort(root,
+      { windowsLocalAppData: path.dirname(root) }), contractScope: () => scope, runRole: async input => {
+        input.onStart?.({ turnId: randomUUID(), runtime: input.runtime, roleId: input.roleId });
+        const use = channel(input);
+        const list = await use('verify_list', { id: 'index', items: [] });
+        const id = list.entries!.find(row => row.path === 'alpha.js')!.id;
+        const args = { id, items: ['AC-1','AC-2'] };
+        if (savedRow) {
+          const alpha = await use('verify_read', args);
+          const beta = await use('verify_read', { ...args, id: list.entries!.find(row => row.path === 'beta.js')!.id });
+          await use('verify_submit', { id: 'AC-1', status: 'pass', detail: 'Checked both files before the stop.',
+            refs: [alpha, beta].map(page => ({ id: page.ref, use: 'evidence' })) });
+        }
+        for (let i = 0; i < 4; i++) {
+          await use('verify_read', { ...args, end: 98 + i }, { ok: false });
+          if (i < 3) await use('verify_read', { ...args, offset: i + 1 });
+        }
+        await input.verifier!.settled();
+        assert.fail('The historical host must exhaust cumulative corrections');
+      } });
+    t.after(() => prior.close());
+    const oldDigest = await card(prior);
+    assert.ok((await decide(prior, issue.approval!.id, oldDigest)).ok);
+    const stopped = await observe(prior, projectRoot, view => view.approval?.kind === 'issue');
+    await prior.close();
+    const frozen = read();
+    const original = frozen.jobs.at(-1)!;
+    const archived = progressOf(original)!;
+    const approval = stopped.approval!.id;
+    assert.deepEqual([archived.corrections, archived.stalled], [4, 1]);
+    assert.equal(archived.calls.filter(row => !row.ok && row.tool === 'verify_read' && !row.page).length, 4);
+    assert.equal(stopped.approval!.recommendedOption, undefined);
+    const captured = new Map<string, DirectDelivery>();
+    const proto: typeof ledger = Object.getPrototypeOf(ledger);
+    const update = proto.update;
+    const patch = t.mock.method(proto, 'update', function (this: typeof ledger, key: string, fn: (row: DirectDelivery) => DirectDelivery, id?: string) {
+      const state = update.call(this, key, fn as (row: unknown) => unknown, id) as DirectDelivery;
+      const job = state.jobs.at(-1)!;
+      if (job.verifierReadRetry && progressOf(job)?.seal === archived.seal && !captured.has(job.status))
+        captured.set(job.status, structuredClone(state));
+      return state;
+    });
+    let launches = 0;
+    const open = (exhaust = false) => {
+      const host = new DesktopDirectDelivery({ root, files: createDirectFilePort(root, { windowsLocalAppData: path.dirname(root) }),
+        contractScope: () => scope, runRole: async input => {
+          launches++;
+          assert.deepEqual(readTurn(input).pending, savedRow ? ['AC-2'] : ['AC-1', 'AC-2']);
+          const progress = progressOf(read().jobs.at(-1)!)!;
+          assert.deepEqual([progress.calls.length, progress.delivered.length, progress.stalled, progress.corrections, progress.feedback],
+            [0, savedRow ? 2 : 0, 0, 0, undefined]);
+          assert.ok(progress.delivered.every(page => page.carried));
+          assert.deepEqual(progress.rows, archived.rows);
+          if (exhaust) {
+            for (let i = 0; i < 4; i++) await channel(input)('verify_progress', {});
+            await input.verifier!.settled();
+            assert.fail('Expected a fourth idle request to stop');
+          }
+          return roles.run(input);
+        } });
+      t.after(() => host.close());
+      return host;
+    };
+    const renewed = open();
+    assert.equal((await renewed.retry(projectRoot, original.id, ports)).ok, false);
+    assert.equal((await renewed.decide(projectRoot, initial.id, approval, 'reply', 'untrusted', ports)).ok, false);
+    assert.ok(!status(renewed)?.options.some(row => row.optionId === 'retry'));
+    const digest = await card(renewed);
+    assert.equal((await decide(renewed, approval, oldDigest)).ok, false);
+    assert.equal((await decide(renewed, issue.approval!.id, digest)).ok, false);
+    active = false;
+    assert.equal((await decide(renewed, approval, digest)).ok, false);
+    active = true;
+    const drift = path.join(projectRoot, 'changed-after-recheck');
+    await writeFile(drift, 'drift');
+    assert.equal((await decide(renewed, approval, digest)).ok, false);
+    await unlink(drift);
+    for (const changed of ['digest', 'result'] as const) {
+      const copy = structuredClone(frozen);
+      const job = copy.jobs.at(-1)!;
+      const state = progressOf(job)!;
+      state.calls.find(row => row.page)![changed] = '0'.repeat(64);
+      storeProgress(job, state);
+      restore(copy);
+      assert.ok(!status(renewed)?.options.some(row => row.optionId === 'retry'));
+      await setTimeout(100);
+      assert.ok(!status(renewed)?.options.some(row => row.optionId === 'retry'));
+    }
+    restore(frozen);
+    const latest = await card(renewed);
+    const results = await Promise.all([decide(renewed, approval, latest), decide(renewed, approval, latest)]);
+    assert.equal(results.filter(row => row.ok).length, 1);
+    assert.equal((await decide(renewed, approval, latest)).ok, false);
+    const check = async (host: DesktopDirectDelivery, phase: string, exhausted = false) => {
+      const result = await observe(host, projectRoot, view => !!view.approval);
+      const now = read();
+      const job = now.jobs.at(-1)!;
+      const renewal = job.verifierReadRetry!;
+      const progress = progressOf(job)!;
+      assert.equal(result.approval!.kind, exhausted ? 'issue' : 'delivery', result.approval!.details ?? '');
+      assert.equal(now.decisions.filter(row => row.id === approval && row.actor === 'mcp').length, 1);
+      assert.equal(job.id, original.id);
+      assert.equal(job.attempt, original.attempt + 1);
+      assert.equal(launches, 1);
+      assert.deepEqual(job.failures!.slice(0, original.failures!.length), original.failures);
+      assert.deepEqual(job.verifierMigration, original.verifierMigration);
+      assert.deepEqual(renewal.previous, archived);
+      assert.equal(renewal.turnId, original.turnId);
+      assert.equal(renewal.seal, archived.seal);
+      assert.equal(progress.deadline, renewal.deadline);
+      if (phase === 'active') assert.equal(progress.deadline, captured.get(phase)!.jobs.at(-1)!.verifierReadRetry!.deadline);
+      assert.equal((await decide(host, approval, latest)).ok, false);
+      if (exhausted) {
+        assert.ok(!status(host)?.options.some(row => row.optionId === 'retry'));
+        assert.equal((await host.retry(projectRoot, original.id, ports)).ok, false);
+      }
+      assert.equal(result.receipt, undefined);
+      t.diagnostic(JSON.stringify({ phase, savedRow, old: original.attempt, attempt: job.attempt, launches, deadline: progress.deadline,
+        oldCorrections: archived.corrections, oldStalled: archived.stalled, oldSeal: renewal.seal, outcome: result.approval!.kind }));
+      await host.close();
+    };
+    await check(renewed, 'concurrent');
+    patch.mock.restore();
+    for (const damage of ['seal','record','deadline','decision']) {
+      const bad = structuredClone(captured.get('active')!);
+      const work = bad.jobs.at(-1)!;
+      if (damage === 'seal') work.verifierReadRetry!.seal = '0'.repeat(64);
+      if (damage === 'record') delete work.verifierReadRetry;
+      if (damage === 'deadline') delete work.verifierReadRetry!.deadline;
+      if (damage === 'decision') delete bad.decisions.at(-1)!.verifierReadRetry;
+      restore(bad);
+      launches = 0;
+      const restarted = open();
+      value(await restarted.resume(ports));
+      const result = await observe(restarted, projectRoot, view => !!view.approval);
+      assert.equal(result.approval!.kind, 'issue', damage);
+      assert.equal(launches, 0, damage);
+      await restarted.close();
+    }
+    for (const phase of ['queued', 'active', 'exhausted']) {
+      const checkpoint = captured.get(phase === 'exhausted' ? 'active' : phase)!;
+      const job = checkpoint.jobs.at(-1)!;
+      assert.equal(job.attempt, original.attempt + (phase === 'queued' ? 0 : 1));
+      assert.equal(job.verifierReadRetry!.deadline === undefined, phase === 'queued');
+      restore(checkpoint);
+      launches = 0;
+      const restarted = open(phase === 'exhausted');
+      value(await restarted.resume(ports));
+      value(await restarted.resume(ports));
+      await check(restarted, phase === 'exhausted' ? 'active' : phase, phase === 'exhausted');
+    }
+  });
+  let partial: DirectDelivery | undefined;
+  let late: ReturnType<typeof channel> | undefined;
+  const host = new DesktopDirectDelivery({ root, files: createDirectFilePort(root, { windowsLocalAppData: path.dirname(root) }),
+    contractScope: () => scope, runRole: async input => {
+      assert.equal(input.roleId, 'verifier');
+      late = channel(input);
+      const { submit, finish } = await inspect(input);
+      await submit('AC-1', 'pass', 'Verified files.');
+      partial = ledger.get<DirectDelivery>(projectRoot);
+      await submit('AC-2', 'pass', 'Verified syntax.');
+      return finish('Both items verified.');
+    } });
+  t.after(() => host.close());
+  const status = () => {
+    const result = host.externalAiTask({ name: 'ans_get_task_status', arguments: { id: initial.id, idType: 'taskId' } },
+      selection, 'claude', ports);
+    assert.ok(result.ok);
+    return (result.value as unknown as { decision: { decisionDigest: string; options: { optionId: string }[] } }).decision;
+  };
+  const card = async () => {
+    for (let i = 0; i < 50; i++) {
+      const decision = status();
+      if (decision.options.some(row => row.optionId === 'retry')) return decision;
+      await setTimeout(30);
+    }
+    assert.fail('Migration not offered on rechecked legacy card');
+  };
+  assert.ok(!status().options.some(row => row.optionId === 'retry'));
+  const { decisionDigest } = await card();
+  const drift = path.join(projectRoot, 'changed-after-preview');
+  await writeFile(drift, 'drift');
+  const decide = (digest: string) => host.externalAiDecide({ name: 'ans_decide_task', arguments: {
+    taskId: initial.id, approvalId: issue.approval!.id, optionId: 'retry', decisionDigest: digest } }, selection, 'claude', ports);
+  assert.equal((await decide(decisionDigest)).ok, false);
+  await unlink(drift);
+  active = false;
+  assert.equal((await decide(decisionDigest)).ok, false);
+  active = true;
+  assert.equal((await decide('0'.repeat(64))).ok, false);
+  const choices = await Promise.all([decide(decisionDigest), decide(decisionDigest)]);
+  assert.equal(choices.filter(row => row.ok).length, 1, JSON.stringify(choices));
+  assert.equal((await decide(decisionDigest)).ok, false);
+  const ready = await observe(host, projectRoot, row => !!row.approval);
+  assert.equal(ready.approval!.kind, 'delivery', ready.approval!.details ?? '');
+  await assert.rejects(late!('verify_progress', {}));
+  const awaiting = ledger.get<DirectDelivery>(projectRoot)!;
+  const job = awaiting.jobs.at(-1)!;
+  assert.equal(job.id, legacyJob.id);
+  assert.equal(job.attempt, legacyJob.attempt + 1);
+  assert.deepEqual(job.failures, legacyJob.failures);
+  assert.deepEqual(job.verifierMigration?.legacy, progressOf(legacyJob));
+  assert.equal(awaiting.decisions.filter(row => row.id === issue.approval!.id).length, 1);
+  for (const damage of ['exploration','session','verificationVersion','seal','digest']) {
+    const bad = structuredClone(awaiting);
+    const audit = bad.jobs.at(-1)!;
+    if (damage === 'exploration') Reflect.deleteProperty(audit, 'exploration');
+    if (damage === 'session') delete bad.verification!.session;
+    if (damage === 'verificationVersion') delete audit.verificationVersion;
+    if (damage === 'seal') progressOf(audit)!.seal = '';
+    if (damage === 'digest') bad.publication!.reportDigest = '0'.repeat(64);
+    ledger.update(projectRoot, () => bad);
+    assert.equal((await host.decide(projectRoot, initial.id, ready.approval!.id, 'approve', '', ports)).ok, false, damage);
+  }
+  await host.close();
+  const approved = structuredClone(awaiting);
+  approved.decisions.push({ id: ready.approval!.id, actor: 'customer', option: 'approve', label: 'isolated fixture', at: new Date().toISOString() });
+  approved.publication!.decisionId = ready.approval!.id;
+  delete approved.approval;
+  enqueue(approved, 'delivery', 'convener', 'isolated test');
+  for (const [phase, snapshot] of [['partial', partial!], ['approval', awaiting], ['writeback', approved]] as const) {
+    ledger.update(projectRoot, () => structuredClone(snapshot));
+    let launched = 0;
+    const previous = oldHost(async () => { launched++; return '{}'; });
+    try {
+      if (phase === 'approval') {
+        assert.equal(value(await previous.read(projectRoot)).verification, undefined);
+        await previous.decide(projectRoot, initial.id, ready.approval!.id, 'approve', '', ports);
+      } else value(await previous.resume(ports));
+      const blocked = await observe(previous, projectRoot, row => row.approval?.kind === 'issue');
+      assert.equal(launched, 0);
+      assert.equal(blocked.receipt, undefined);
+      assert.equal(blocked.verification, undefined);
+      await assert.rejects(readFile(path.join(projectRoot, 'alpha.js')), { code: 'ENOENT' });
+      t.diagnostic(JSON.stringify({ phase, originalHost, lastDecision: blocked.lastDecision?.label, blocked: blocked.approval?.kind }));
+    } finally { await previous.close(); }
+  }
+});
+
+// Real governance + transport + SQLite. Only the provider and non-verifier
+// roles are controlled. Never replay a customer request in this suite.
+for (const [scenario, locale] of [
+  ['idle', 'zh-CN'], ['mixed-stop', 'zh-CN'], ['no-hits', 'zh-CN'], ['empty-file', 'zh-CN'],
+  ['long', 'zh-CN'], ['alternating', 'zh-CN'], ['no-progress', 'zh-CN'], ['both', 'zh-CN'], ['corrected', 'zh-CN'],
+  ['items', 'zh-CN'], ['query', 'zh-CN'], ['receipt', 'zh-CN'], ['index', 'zh-CN'],
+  ['alternating', 'en-US'], ['no-progress', 'en-US'], ['unicode', 'en-US'],
+] as const) {
+  test('H R1-R6 verifier feedback through governed tools / ' + scenario + ' / ' + locale, async t => {
+    const previous = mainLocale();
+    createMainI18n(locale);
+    t.after(() => { createMainI18n(previous); });
+    t.after(() => ledger.close());
+    const fx = await fixture(t);
+    const ledger = createDirectDeliveryLedger(fx.root);
+    const snapshot = () => ledger.get<DirectDelivery>(fx.projectRoot)!;
+    const state = () => progressOf(snapshot().jobs.at(-1)!)!;
+    const six = ['function sum(a, b) { return a + b; }', '//2', '//3', '//4', '//5', '//6'].join('\n');
+    const long = six + '\n//' + '汉😀'.repeat(16000);
+    const alphaCode = scenario === 'unicode' ? 'function sum(a, b) { return a + b; }\n//😀'
+      : scenario === 'alternating' ? six : scenario === 'mixed-stop' ? six + '\n'
+      : scenario === 'empty-file' ? '' : scenario === 'long' ? long : undefined;
+    const historical = roleFixture({ alphaCode });
+    const trace: { name: string; stalled: number; corrections: number; feedback: boolean }[] = [];
+    const marker = 'UNTRUSTED_REJECTED_VALUE';
+    const observed: { field: string; reason: string; action: string; range?: { min: number; max: number } }[] = [];
+    let stopped: DirectDelivery | undefined;
+    let error: unknown;
+    let turns = 0;
+    const provider: RuntimeProviderFactory = options => {
+      registerControlledDisplayProfile(options);
+      const queue = createEventQueue<SessionEvent>();
+      const call = async (name: VerifierToolName, args: Record<string, unknown>, expected: 'ok' | 'bad' | 'schema' | 'unconfirmed' = 'ok') => {
+        const tool = options.tools.find(row => row.name === name)!;
+        const toolCallId = randomUUID();
+        const before = state().calls.length;
+        const result = await tool.handler({ name, args, toolCallId });
+        assert.equal(result.ok, expected === 'ok' || expected === 'unconfirmed', name + ' ' + expected);
+        assert.ok(Buffer.byteLength(result.message) <= 48 * 1024);
+        if (expected === 'schema') {
+          assert.match(result.message, /invalid (line|items|channel)/);
+          assert.equal(state().calls.length, before);
+          t.diagnostic(JSON.stringify({ scenario, locale, layer: 'provider', reason: result.message }));
+          return;
+        }
+        const saved = state();
+        assert.equal(saved.calls.length, before + 1);
+        const last = saved.calls.at(-1)!;
+        assert.equal(last.callId, toolCallId);
+        assert.equal(last.result, receiptDigest(result.message));
+        assert.equal(last.ok, result.ok);
+        if (result.ok) {
+          if (expected !== 'unconfirmed') {
+            assert.ok(tool.confirmVerifierDelivery!(result.verifierReplyId!, toolCallId, result.message));
+            assert.equal(tool.confirmVerifierDelivery!(result.verifierReplyId!, toolCallId, result.message), false);
+            for (let i = 0; i < 200 && !state().calls.at(-1)!.delivered; i++) await setTimeout(10);
+            assert.ok(state().calls.at(-1)!.delivered);
+          }
+        } else {
+          assert.equal(last.page, undefined);
+          assert.equal(result.verifierReplyId, undefined);
+          assert.equal(last.message, result.message);
+          const { field, reason, action, range, pending } = JSON.parse(result.message);
+          assert.deepEqual(pending, ['AC-1', 'AC-2']);
+          assert.ok(field && reason && action);
+          assert.ok(reason.includes(field));
+          assert.equal(saved.feedback, reason + '\n' + action);
+          assert.doesNotMatch(JSON.stringify([last, saved.feedback]), /UNTRUSTED_REJECTED_VALUE|function sum|function format/);
+          observed.push({ field, reason, action, range });
+          if (saved.corrections === 4) stopped = snapshot();
+        }
+        const after = state();
+        trace.push({ name, stalled: after.stalled, corrections: after.corrections, feedback: !!after.feedback });
+        return JSON.parse(result.message) as Page & { line?: number; end?: number; offset?: number };
+      };
+      const exercise = async () => {
+        if (scenario === 'idle') {
+          for (let i = 0; i < 2; i++) await call('verify_read', { id: marker, items: [] }, 'schema');
+          assert.equal(state().stalled, turns - 1);
+          return;
+        }
+        const index = { id: 'index', items: [] };
+        const entries = (await call('verify_list', index))!.entries!;
+        const id = entries.find(row => row.path === 'alpha.js')!.id;
+        const read = { id, items: ['AC-1'] };
+        const receipt = { id: entries.find(row => row.source === 'syntax')!.id, items: ['AC-2'], channel: 'stdout' };
+        const bad = async (name: VerifierToolName, args: Record<string, unknown>, key: string, range?: [number, number]) => {
+          await call(name, args, 'bad');
+          const last = observed.at(-1)!;
+          assert.equal(last.field, key);
+          assert.deepEqual(last.range, range && { min: range[0], max: range[1] });
+        };
+        if (scenario === 'mixed-stop') {
+          const page = await call('verify_read', { ...read, line: 7 });
+          assert.deepEqual([page!.line, page!.end, page!.text], [7, 7, '']);
+          await call('verify_list', { ...index, items: ['AC-2'] });
+          await call('verify_progress', {});
+          await call('verify_read', { ...read, line: 1 }, 'unconfirmed');
+          assert.deepEqual(trace.map(row => row.stalled), [0, 1, 2, 3, 3]);
+          return;
+        }
+        if (scenario === 'no-hits') {
+          for (const line of [1, 2]) await call('verify_search', { ...read, line, query: 'absent' });
+          for (const location of [{ line: 2 }, { line: 1, end: 1, offset: 36 }])
+            assert.equal((await call('verify_read', { ...read, ...location }))!.text, '');
+          assert.deepEqual(trace.map(row => row.stalled), [0, 1, 2, 3, 4]);
+          return;
+        }
+        if (scenario === 'empty-file') {
+          const empty = await call('verify_read', { ...read, line: 1, offset: 0 });
+          assert.deepEqual([empty!.line, empty!.end, empty!.text], [1, 1, '']);
+          await bad('verify_read', { ...read, line: 2 }, 'line', [1, 1]);
+          await bad('verify_read', { ...read, offset: 1 }, 'offset', [0, 0]);
+          const submit = options.tools.find(row => row.name === 'verify_submit')!;
+          const result = await submit.handler({ name: 'verify_submit', toolCallId: randomUUID(),
+            args: { id: 'AC-1', status: 'pass', detail: 'Unsupported', refs: [{ id: empty!.ref, use: 'evidence' }] } });
+          assert.equal(result.ok, false);
+          assert.equal(state().rows.length, 0);
+          return;
+        }
+        if (scenario === 'alternating') {
+          await bad('verify_read', { ...read, line: 7 }, 'line', [1, 6]);
+          const first = (await call('verify_read', { ...read, line: 4, end: 99 }))!;
+          assert.deepEqual([first.line, first.end, first.text, first.next], [4, 6, '//4\n//5\n//6', undefined]);
+          await bad('verify_read', { ...read, line: 2, end: 1 }, 'end', [2, Number.MAX_SAFE_INTEGER]);
+          await call('verify_read', { ...read, offset: 2 });
+          await bad('verify_read', { ...read, offset: 999 }, 'offset', [0, 36]);
+          await call('verify_read', { ...read, offset: 3 });
+          await bad('verify_read', { ...read, line: 99, end: 999 }, 'line', [1, 6]);
+          assert.deepEqual(trace.slice(1).map(row => [row.stalled, row.corrections, row.feedback]),
+            [1, 0, 1, 0, 1, 0, 1].map(n => [n, n, !!n]));
+          stopped = snapshot();
+        }
+        if (scenario === 'no-progress' || scenario === 'both') {
+          for (let i = 0; i < 4; i++) {
+            if (scenario === 'both') await bad('verify_read', { ...read, id: marker, line: 999 }, 'id');
+            else await call('verify_progress', {});
+          }
+          return;
+        }
+        if (scenario === 'long') {
+          let next: Record<string, unknown> | undefined = { ...read, line: 7, end: 99 };
+          let content = '';
+          let count = 0;
+          while (next) {
+            const page: Page & { offset?: number } = (await call('verify_read', next))!;
+            assert.equal(page.offset, content.length);
+            if (page.next) assert.equal(page.next.end, 7);
+            content += page.text;
+            next = page.next;
+            assert.ok(++count < 10);
+          }
+          assert.equal(content, long.split('\n').at(-1));
+          assert.ok(count > 1);
+        } else if (scenario === 'corrected') {
+          await call('verify_read', { ...read, line: 0 }, 'schema');
+          await call('verify_read', { ...read, items: [] }, 'schema');
+          await call('verify_receipt', { id: receipt.id, items: receipt.items }, 'schema');
+          assert.equal(state().corrections, 0);
+          await bad('verify_read', { ...read, line: 3 }, 'line', [1, 2]);
+        } else if (scenario === 'items') {
+          await bad('verify_read', { ...read, items: [marker] }, 'items');
+          await bad('verify_read', { ...read, items: ['AC-1', 'AC-1'] }, 'items');
+          await bad('verify_read', { ...read, id: marker }, 'id');
+        } else if (scenario === 'query') {
+          await bad('verify_search', { ...read, query: marker + '\nsecret' }, 'query', [1, 256]);
+          await bad('verify_search', { ...read, query: marker.repeat(15) }, 'query', [1, 256]);
+          assert.equal((await call('verify_search', { ...read, query: 'sum' }))?.text, 'sum');
+        } else if (scenario === 'unicode') {
+          await bad('verify_read', { ...read, line: 2, offset: 3 }, 'offset', [0, 4]);
+          assert.match(observed.at(-1)!.reason, /surrogate/);
+          assert.equal((await call('verify_read', { ...read, line: 2, offset: 2 }))?.text, '😀');
+        } else if (scenario === 'index') {
+          await bad('verify_list', { ...index, id: marker }, 'id');
+          await bad('verify_list', { ...index, offset: 999 }, 'offset', [0, entries.length - 1]);
+        } else if (scenario === 'receipt') {
+          await bad('verify_receipt', { ...receipt, channel: 'stderr' }, 'channel');
+          await bad('verify_receipt', { ...receipt, items: read.items }, 'items');
+          await bad('verify_read', { ...read, id: receipt.id }, 'id');
+        }
+        const alpha = (await call('verify_read', read))!;
+        assert.match(alpha.text, /^function sum/);
+        const beta = (await call('verify_read', { ...read, id: entries.find(row => row.path === 'beta.js')!.id }))!;
+        const evidence = (page: Page) => ({ id: page.ref, use: 'evidence' });
+        await call('verify_submit', { id: 'AC-1', status: 'pass', detail: 'Checked both files.', refs: [evidence(alpha), evidence(beta)] });
+        assert.equal(state().feedback, undefined);
+        assert.deepEqual(state().pending, ['AC-2']);
+        const proof = (await call('verify_receipt', receipt))!;
+        await call('verify_submit', { id: 'AC-2', status: 'pass', detail: 'Checked syntax.', refs: [evidence(alpha), { id: proof.ref, use: 'result' }] });
+        await call('verify_finish', { summary: 'Verified after corrections.' });
+      };
+      return { async composeContext(role) { return { systemPrompt: role.cardText }; }, async bindRole() {
+        return { async prompt() {
+          turns++;
+          try { await exercise(); }
+          catch (cause) { error = cause; throw cause; }
+          queue.push({ kind: 'settled', summary: 'completed', detail: { outcome: 'completed' } });
+        }, events: () => queue.stream, async abort() { queue.close(); }, async dispose() { queue.close(); } };
+      } };
+    };
+    const host = fx.open(input => input.roleId === 'verifier'
+      ? runDirectRole({ ...input, runtimeOptions: { providerFactories: { claude: provider } } }) : historical.run(input));
+    const order = value(await host.start({ projectRoot: fx.projectRoot, requestId: scenario,
+      requirement: 'original request', runtime: 'claude' }, fx.ports));
+    const contract = await observe(host, fx.projectRoot, view => view.approval?.kind === 'contract');
+    value(await host.decide(fx.projectRoot, order.id, contract.approval!.id, 'approve', '', fx.ports));
+    const result = await observe(host, fx.projectRoot, view => !!view.approval);
+    await host.close();
+    if (error) throw error;
+    assert.equal(turns, scenario === 'idle' ? 4 : 1);
+    const { corrections, stalled, deadline, pending } = state();
+    const detail = result.approval!.details ?? '';
+    if (scenario !== 'empty-file') assert.equal(state().calls.filter(row => !row.ok).length, observed.length);
+    assert.doesNotMatch(detail, /UNTRUSTED_REJECTED_VALUE|function sum|function format/);
+    t.diagnostic(JSON.stringify({ scenario, locale, layer: 'governed desktop', observed, trace, corrections, stalled, pending,
+      outcome: result.approval!.kind, stop: result.approval!.kind === 'issue' ? detail : undefined }));
+    if (['no-progress', 'both', 'mixed-stop', 'idle', 'no-hits', 'empty-file'].includes(scenario)) {
+      assert.equal(result.approval!.kind, 'issue');
+      assert.equal(result.verification, undefined);
+      assert.equal(result.receipt, undefined);
+      assert.equal(stalled, 4);
+      assert.ok(detail.includes(locale === 'zh-CN' ? '连续 4 次未推进' : '4 consecutive actions'));
+      assert.doesNotMatch(detail, /十分钟|ten-minute|累计纠错|corrections in total/);
+      assert.ok(detail.includes(state().feedback!));
+      if (scenario === 'both') assert.equal(corrections, 4);
+      if (scenario === 'mixed-stop') {
+        assert.equal(state().calls.at(-1)!.delivered, undefined);
+        assert.ok(!state().delivered.some(row => row.callId === state().calls.at(-1)!.callId));
+      }
+      if (scenario === 'idle') assert.equal(state().calls.length, 0);
+      return;
+    }
+    if (scenario === 'alternating') {
+      assert.equal(deadline, progressOf(stopped!.jobs.at(-1)!)!.deadline);
+      for (const expire of [false, true]) {
+        const copy = structuredClone(stopped!);
+        const audit = copy.jobs.at(-1)!;
+        const progress = progressOf(audit)!;
+        if (expire) {
+          progress.deadline = Date.now() - 1000;
+          storeProgress(audit, progress);
+        }
+        ledger.update(fx.projectRoot, () => copy);
+        const restarted = fx.open(async input => {
+          turns++;
+          assert.deepEqual([state().corrections, state().stalled, state().feedback], [1, 1, progress.feedback]);
+          return historical.run(input);
+        });
+        value(await restarted.resume(fx.ports));
+        const issue = await observe(restarted, fx.projectRoot, view => !!view.approval);
+        await restarted.close();
+        const after = state();
+        assert.equal(turns, 2);
+        assert.equal(after.deadline, expire ? progress.deadline : deadline);
+        assert.equal(after.attempt, 1);
+        if (expire) {
+          assert.equal(issue.approval!.kind, 'issue');
+          assert.match(issue.approval!.details!, locale === 'zh-CN' ? /十分钟/ : /ten-minute/);
+        } else assert.equal(issue.approval!.kind, 'delivery', issue.approval?.details ?? '');
+        t.diagnostic(JSON.stringify({ scenario, locale, restart: true, expired: expire, deadline: after.deadline,
+          attempt: after.attempt, turns, corrections: after.corrections, stalled: after.stalled, outcome: issue.approval?.kind }));
+      }
+    }
+    assert.equal(result.approval!.kind, 'delivery');
+    assert.equal(result.verification?.summary, 'Verified after corrections.');
+    assert.deepEqual(result.verification?.rows.map(row => row.status), ['pass', 'pass']);
+    assert.deepEqual(pending, []);
+    assert.equal(stalled, 0);
+  });
+}
+
+for (const mode of ['replay','late','revoked','changed','cancel'] as const) {
+  test('H R5-R6 single settlement and stopped callbacks / ' + mode, async t => {
+    t.after(() => ledger.close());
+    const fx = await fixture(t);
+    const { projectRoot, root, ports } = fx;
+    const ledger = createDirectDeliveryLedger(root);
+    const state = () => progressOf(ledger.get<DirectDelivery>(projectRoot)!.jobs.at(-1)!)!;
+    const roles = roleFixture();
+    const planner = fx.open(roles.run);
+    const order = value(await planner.start({ projectRoot, requestId: mode, requirement: 'original request', runtime: 'claude' }, ports));
+    const contract = await observe(planner, projectRoot, row => row.approval?.kind === 'contract');
+    await planner.close();
+    const { identity } = ledger.get<DirectDelivery>(projectRoot)!;
+    const scope = { target: identity, client: 'fixture', projects: new Map([[identity, 'project']]),
+      roots: new Map([[identity, projectRoot]]), grants: new Map([[identity, 'scope']]) };
+    let late: (() => Promise<unknown>) | undefined;
+    let reached = false;
+    const host = new DesktopDirectDelivery({ root, files: createDirectFilePort(root, { windowsLocalAppData: path.dirname(root) }),
+      contractScope: () => scope, runRole: async input => {
+        if (input.roleId !== 'verifier') return roles.run(input);
+        const { binding, exchange, settled } = input.verifier!;
+        const page = (tool: VerifierToolName, args: Record<string, unknown>) => ({
+          requestId: randomUUID(), callId: randomUUID(), binding, phase: 'request', tool, args } as VerifierSessionEvent);
+        const index = page('verify_list', { id: 'index', items: [] });
+        const answer = await exchange(index);
+        assert.ok(answer?.ok);
+        const entries = (JSON.parse(answer.message) as Page).entries!;
+        const id = entries.find(row => row.path === 'alpha.js')!.id;
+        const confirm = (event: VerifierSessionEvent) => exchange({ ...event, phase: 'delivered' });
+        assert.deepEqual(await exchange(index), answer);
+        assert.equal(state().calls.length, 1);
+        await confirm(index);
+        await confirm(index);
+        assert.deepEqual([state().delivered.length, state().stalled], [1, 0]);
+        const read = page('verify_read', { id, items: ['AC-1'] });
+        const body = await exchange(read);
+        assert.ok(body?.ok);
+        const ref = (JSON.parse(body.message) as Page).ref;
+        late = () => confirm(read);
+        if (mode === 'revoked') {
+          scope.grants.set(identity, 'different');
+          reached = true;
+          await confirm(read);
+        } else if (mode === 'changed') {
+          await writeFile(path.join(projectRoot, 'changed-during-verification'), 'external drift');
+          reached = true;
+          await confirm(read);
+        } else if (mode === 'cancel') {
+          reached = true;
+          throw new DirectRoleRunError('role-turn-aborted', true, 'Synthetic abort', { outcome: 'aborted' });
+        } else if (mode === 'late') {
+          const use = channel(input);
+          for (let i = 0; i < 3; i++) await use('verify_progress', {});
+          assert.equal(state().stalled, 3);
+          reached = true;
+          await settled();
+        } else {
+          await settled();
+          assert.deepEqual([state().stalled, state().delivered.length], [1, 1]);
+          await confirm(read);
+          await confirm(read);
+          assert.deepEqual([state().stalled, state().delivered.length], [1, 1]);
+          const bad = page('verify_submit', { id: 'AC-1', status: 'pass', detail: 'Unconfirmed.',
+            refs: [{ id: ref, use: 'evidence' }] });
+          const refusal = await exchange(bad);
+          assert.equal(refusal?.ok, false);
+          assert.deepEqual(await exchange(bad), refusal);
+          assert.equal(state().stalled, 2);
+          // Fresh transport request can re-obtain the unconfirmed tool reply.
+          const again = { ...read, requestId: randomUUID() };
+          assert.deepEqual((await exchange(again))?.message, body.message);
+          assert.equal(state().stalled, 2);
+          await confirm(again);
+          assert.deepEqual([state().stalled, state().corrections, state().feedback], [0, 0, undefined]);
+          await confirm(again);
+          const next = { ...again, requestId: randomUUID() };
+          await exchange(next);
+          assert.equal(state().stalled, 0);
+          await confirm(next);
+          await confirm(next);
+          assert.deepEqual([state().stalled, state().delivered.length], [1, 2]);
+          // A new ID with different associated items still delivers the same content.
+          const same = page('verify_read', { id, items: ['AC-2'] });
+          await exchange(same);
+          await confirm(same);
+          assert.equal(state().stalled, 2);
+          const other = page('verify_read', { id: entries.find(row => row.path === 'beta.js')!.id, items: ['AC-1'] });
+          const b = await exchange(other);
+          await confirm(other);
+          assert.equal(state().stalled, 0);
+          const submit = page('verify_submit', { id: 'AC-1', status: 'pass', detail: 'Both implementations.',
+            refs: [ref, (JSON.parse(b!.message) as Page).ref].map(id => ({ id, use: 'evidence' })) });
+          const saved = await exchange(submit);
+          assert.equal(saved?.ok, true);
+          assert.deepEqual(await exchange(submit), saved);
+          await confirm(submit);
+          await confirm(submit);
+          assert.deepEqual([state().rows.length, state().stalled], [1, 0]);
+          reached = true;
+          const remaining = await inspect(input);
+          await remaining.submit('AC-2', 'pass', 'Checked syntax.');
+          return remaining.finish('Both items saved once.');
+        }
+        assert.fail('Unsafe callback was accepted');
+      } });
+    t.after(() => host.close());
+    value(await host.decide(projectRoot, order.id, contract.approval!.id, 'approve', '', ports));
+    const result = await observe(host, projectRoot, row => !!row.approval);
+    const detail = result.approval!.details ?? '';
+    assert.ok(reached, detail);
+    assert.equal(result.approval!.kind, mode === 'replay' ? 'delivery' : 'issue', detail);
+    if (mode === 'revoked') assert.match(detail, /授权已变化/);
+    if (mode === 'changed') assert.match(detail, /验收实物/);
+    if (mode === 'cancel') assert.match(detail, /取消/);
+    if (mode === 'late') assert.match(detail, /未确认交付/);
+    if (mode !== 'replay') assert.equal(state().delivered.length, 1);
+    const before = state();
+    await assert.rejects(late!());
+    assert.deepEqual(state(), before);
+    t.diagnostic(JSON.stringify({ mode, calls: before.calls.length, exchanges: before.exchanges?.length,
+      delivered: before.delivered.length, stalled: before.stalled, saved: before.rows.length,
+      outcome: result.approval!.kind, stop: mode === 'replay' ? undefined : detail }));
+    await host.close();
+  });
+}

@@ -30,7 +30,7 @@ import { accessSync, constants, mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { ResolvedRole } from "../../model/role.ts";
-import { isChiefDecisionExecutionContext } from "../../model/runtime.ts";
+import { isChiefDecisionExecutionContext, VERIFIER_TOOL_NAMES } from "../../model/runtime.ts";
 import type {
   WriteGate, RoleSession, RuntimeAdapter, SessionEvent, PromptImage, PromptOptions,
   RuntimeProviderOptions, RuntimeSessionStorage, RuntimeContextSource,
@@ -390,6 +390,7 @@ interface PiCallFacts {
   error?: RuntimeToolErrorFactsV1;
 }
 interface PiToolEventContext {
+  verifierReplies?: PiVerifierReply[];
   currentTurnId?: () => string | undefined;
   diagnostics?: DiagnosticLog;
   projectToolEvent?: RuntimeToolEventProjector;
@@ -531,6 +532,12 @@ export function toPiTool(tool: Pick<GovernedTool, "name" | "handler"> & Partial<
         ? `${result.message}（Pi 适配器：工具结果中的图片数据非法，未向模型提供任何图片；本轮不要假装已看到。）`
         : result.message;
       const isError = !result.ok || imageMapping.invalid;
+      if (!isError && result.verifierReplyId && tool.confirmVerifierDelivery && !signal?.aborted) {
+        context?.verifierReplies?.push({
+          tool: tool.name, toolCallId, text, signal,
+          replyId: result.verifierReplyId, confirm: tool.confirmVerifierDelivery,
+        });
+      }
       const details = {
         turnId, toolCallId, toolName: tool.name, path, ok: result.ok,
         status: isError ? "failed" : "completed", durationMs: Date.now() - began,
@@ -984,10 +991,41 @@ export function extractReasoningFacts(message: unknown): { text: string; status:
   return { text: visible.map((b) => b.text).join("\n\n"), status: "complete" };
 }
 
+interface PiVerifierReply {
+  tool: string;
+  toolCallId: string;
+  text: string;
+  signal?: AbortSignal;
+  replyId: string;
+  confirm: NonNullable<GovernedTool["confirmVerifierDelivery"]>;
+}
+
+// Check the final serialized Anthropic request. History can repeat IDs, so only
+// the current assistant/user pair can acknowledge a freshly executed tool.
+async function verifierResultsSent(request: Request, replies: PiVerifierReply[]): Promise<PiVerifierReply[]> {
+  type Block = { type?: string; id?: string; name?: string; tool_use_id?: string; is_error?: boolean; content?: unknown };
+  type Message = { role?: string; content?: Block[] };
+  const { messages } = await request.clone().json() as { messages?: Message[] };
+  if (!Array.isArray(messages)) return [];
+  const assistant = messages.at(-2), user = messages.at(-1);
+  if (assistant?.role !== "assistant" || user?.role !== "user") return [];
+  const calls = assistant.content, results = user.content;
+  if (!Array.isArray(calls) || !Array.isArray(results)) return [];
+  return replies.filter(({ tool, toolCallId, text }) => {
+    const uses = calls.filter(block => block.type === "tool_use" && block.id === toolCallId);
+    const echoes = results.filter(block => block.type === "tool_result" && block.tool_use_id === toolCallId);
+    if (uses.length !== 1 || uses[0].name !== tool || echoes.length !== 1 || echoes[0].is_error !== false) return false;
+    const content = echoes[0].content;
+    if (typeof content === "string") return content === text;
+    return Array.isArray(content) && content.length === 1 && content[0]?.type === "text" && content[0].text === text;
+  });
+}
+
 /** 请求内状态不持久化；只有正常助手结果才确认当前活会话的兼容策略。 */
 interface PiReasoningCompatibility {
   confirmedProfile?: string;
-  request?: { profile: string; compatible: boolean; signal?: AbortSignal };
+  verifierReplies?: PiVerifierReply[];
+  request?: { profile: string; compatible: boolean; signal?: AbortSignal; sent?: PiVerifierReply[] };
   notice?: (summary: string, state: string) => void;
   canConfirm?: () => boolean;
 }
@@ -1038,9 +1076,20 @@ function withReasoningCompatibility(api: ProviderStreams, state: PiReasoningComp
   const wrap = (method: "stream" | "streamSimple"): ProviderStreams["streamSimple"] => (model, context, options = {}) => {
     const profile = JSON.stringify([model.provider, model.id, model.baseUrl]);
     if (state.confirmedProfile !== undefined && state.confirmedProfile !== profile) state.confirmedProfile = undefined;
-    const requestState = { profile, compatible: state.confirmedProfile === profile, signal: options.signal };
+    const requestState: NonNullable<PiReasoningCompatibility["request"]> = {
+      profile, compatible: state.confirmedProfile === profile, signal: options.signal,
+    };
+    const replies = state.verifierReplies?.splice(0);
     state.request = requestState;
     const nativeFetch = options.fetch ?? globalThis.fetch;
+    const send = async (request: Request): Promise<Response> => {
+      if (!replies?.length) return nativeFetch(request);
+      requestState.sent = undefined;
+      const matches = await verifierResultsSent(request, replies);
+      const response = await nativeFetch(request);
+      if (response.ok && !request.signal.aborted) requestState.sent = matches;
+      return response;
+    };
     const fetch: typeof globalThis.fetch = async (input, init) => {
       const original = new Request(input, init);
       // 原 Request 留给本次请求的兼容副本；正文只在需要删参数时解析。
@@ -1052,7 +1101,7 @@ function withReasoningCompatibility(api: ProviderStreams, state: PiReasoningComp
         return new Request(original, { headers, body: JSON.stringify(body) });
       };
       const sent = requestState.compatible ? await withoutThinking() : original.clone();
-      const response = await nativeFetch(sent);
+      const response = await send(sent);
       if (requestState.compatible || original.signal.aborted || (response.status !== 400 && response.status !== 422)) return response;
       const body = await original.clone().json() as Record<string, unknown>;
       if (body["thinking"] === undefined || !isThinkingParameterRejection(response.status, await readReasoningError(response))) return response;
@@ -1060,7 +1109,7 @@ function withReasoningCompatibility(api: ProviderStreams, state: PiReasoningComp
       requestState.compatible = true; // 本 provider 调用只切换一次；失败也不恢复本次已拒字段。
       state.notice?.(REASONING_COMPATIBILITY_ATTEMPT, "compatibility-attempt");
       void response.body?.cancel().catch(() => {});
-      return nativeFetch(await withoutThinking());
+      return send(await withoutThinking());
     };
     return api[method](model, context, { ...options, fetch });
   };
@@ -1109,7 +1158,13 @@ export function buildReasoningExtension(opts: {
         if (message.role !== "assistant") return;
         const request = opts.state.request;
         opts.state.request = undefined;
-        if (!request?.compatible || request.signal?.aborted || opts.state.canConfirm?.() === false || !["stop", "length", "toolUse"].includes(message.stopReason ?? "")) return;
+        if (!request || request.signal?.aborted || opts.state.canConfirm?.() === false || !["stop", "length", "toolUse"].includes(message.stopReason ?? "")) return;
+        // A successful handler or HTTP status alone is insufficient. The SDK
+        // rejects incomplete SSE streams before reporting a normal message_end.
+        for (const reply of request.sent ?? []) {
+          if (!reply.signal?.aborted) reply.confirm(reply.replyId, reply.toolCallId, reply.text);
+        }
+        if (!request.compatible) return;
         if (opts.state.confirmedProfile === request.profile) return;
         opts.state.confirmedProfile = request.profile;
         opts.state.notice?.(REASONING_COMPATIBILITY_SUCCESS, "compatibility-confirmed");
@@ -1581,6 +1636,9 @@ const CHIEF_DECISION_TOOL_NAME = "decide_pending_request";
 export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependencies: PiAdapterDependencies = {}): RuntimeAdapter {
   const opts = { ...input };
   const judgeMode = opts.judgeMode === true;
+  const verifierMode = opts.verifierSession === true;
+  const isolated = judgeMode || verifierMode;
+  if (verifierMode) opts.projectSkills = false;
   const chiefDecision = isChiefDecisionExecutionContext(opts.chiefDecisionContext)
     ? structuredClone(opts.chiefDecisionContext) : undefined;
   const assertChiefDecisionBinding = (role: ResolvedRole, tools: readonly GovernedTool[]): void => {
@@ -1607,6 +1665,18 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         ...(tool.promptGuidelines ? { promptGuidelines: [...tool.promptGuidelines] } : {}),
       }));
       if (opts.runtime !== "pi") throw new Error("Pi 适配器只能建立 Pi 会话");
+      const verifierNames = new Set<string>(VERIFIER_TOOL_NAMES);
+      if (verifierMode) {
+        if (requestedRole.id !== "verifier" || requestedRole.kind !== "built-in-governance"
+          || judgeMode || opts.chiefDecisionContext || opts.storage || opts.sessionDir
+          || governedTools.length !== verifierNames.size
+          || !governedTools.every(tool => verifierNames.delete(tool.name) && typeof tool.confirmVerifierDelivery === "function"
+            && typeof tool.handler === "function" && tool.executionMode === "sequential" && tool.inputSchema)) {
+          throw new Error("Pi verifier requires an isolated in-memory session with all seven verifier tools");
+        }
+      } else if (governedTools.some(tool => verifierNames.has(tool.name))) {
+        throw new Error("Pi verifier tools require a bound verifier session");
+      }
       // 只读判断与有界幕僚决策各自核对注入集合，共用 judgeMode 的原生能力、MCP 和会话隔离。
       const boundedChief = opts.chiefDecisionContext !== undefined || governedTools.some(tool => tool.name === CHIEF_DECISION_TOOL_NAME);
       if (boundedChief) {
@@ -1637,7 +1707,10 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         // （一句话明确、不静默半开；与「缺 baseUrl 即抛」同口径）——在任何网络请求发生之前失败。
         // 判断会话**强制关闭**：服务端工具（web_search/web_fetch）是网络/提供方能力，judge 只读
         // 工具集之外一律不得出现，也不因宿主 env 被打开（PM 评审 §7.1「不得注册任何网络/抓取工具」）。
-        const serverToolConfig = judgeMode ? { enabled: [] } : parseServerToolConfig(profileEnv);
+        // Core supplies no tools for an unbound snapshot. An environment opt-in
+        // must not turn that empty surface into a network-enabled verifier.
+        const emptySnapshot = opts.webSearch === false && governedTools.length === 0;
+        const serverToolConfig = isolated || emptySnapshot ? { enabled: [] } : parseServerToolConfig(profileEnv);
         opts.registerToolDisplayProfile?.({ apiKeyEnvVar: cfg.apiKeyEnvVar, credentials: [...new Set([cfg.apiKeyEnvVar, ...(opts.toolDisplayCredentialEnvNames ?? [])])].map(name => ({ name, value: profileEnv[name] })) });
         log.trace(`构造单步时限=${constructMs}ms，检查时限=${promptMs}ms，最后兜底=${turnLastResortMs}ms`);
 
@@ -1662,7 +1735,8 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         // 分段进度：构造显式 provider（baseUrl/model，内存凭据）。绝不打印凭据。
         diagnostics.record("session.construct.step", { state: "provider" });
         log.stage("构造显式 provider…");
-        const reasoningState: PiReasoningCompatibility = {};
+        const verifierReplies: PiVerifierReply[] | undefined = verifierMode ? [] : undefined;
+        const reasoningState: PiReasoningCompatibility = { verifierReplies };
         const { runtime, model } = await withTimeout(
           (dependencies.buildRuntime ?? buildExplicitRuntime)(cfg, reasoningState),
           constructMs,
@@ -1692,7 +1766,7 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         const callFacts = new Map<string, PiCallFacts>();
         // F-3-a：成功 submit_report 的 turnId 记账（「本轮已交报告」判据；同轮 = 同一 turnId）。
         let reportTurnId: string | undefined;
-        const turnContext: PiToolEventContext = { currentTurnId: lifecycle.currentTurnId, diagnostics, projectToolEvent: opts.projectToolEvent, callFacts, roleId: role.id, inputRules: new Map(governedTools.map(tool => [tool.name, tool.displayInputRule])), noteReportSubmitted: (submittedTurnId) => { if (submittedTurnId !== undefined) reportTurnId = submittedTurnId; } };
+        const turnContext: PiToolEventContext = { verifierReplies, currentTurnId: lifecycle.currentTurnId, diagnostics, projectToolEvent: opts.projectToolEvent, callFacts, roleId: role.id, inputRules: new Map(governedTools.map(tool => [tool.name, tool.displayInputRule])), noteReportSubmitted: (submittedTurnId) => { if (submittedTurnId !== undefined) reportTurnId = submittedTurnId; } };
         // 缺失上下文窗口的可见提示也进入事件流，确保界面/用户看得到（不只留在日志里）。
         if (contextWindowNotice !== undefined) emit({ kind: "message", summary: contextWindowNotice });
         // 服务端工具启用行（一次）：日志 + 聊天流各一条 + 诊断（只落计数与状态，不落工具清单外任何内容）。
@@ -1713,7 +1787,7 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         // —— G-4 V2：按角色安装的外来 MCP（stdio 限定；纯消费注入面——不读任何盘上来源）——
         // 缺省（无声明）⇒ 零装配：MCP 扩展不加载、bindExtensions 不调用、放行面＝原快照集 ⇒ 既有行为逐字不变。
         // 隔离会话强制置空外来 MCP，只开放本轮核验过的注入工具。
-        const installedMcp = !judgeMode && Array.isArray(opts.installedMcpServers) ? [...opts.installedMcpServers] : [];
+        const installedMcp = !isolated && Array.isArray(opts.installedMcpServers) ? [...opts.installedMcpServers] : [];
         const mcpActive = installedMcp.length > 0;
         // env:NAME 展开（只自 process.env；缺失即抛——先于任何子进程/网络）。值只进内存与子进程环境。
         const resolvedMcpServers = mcpActive ? resolveInstalledMcpServers(installedMcp, process.env) : [];
@@ -1868,7 +1942,12 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         // G-4 V2：硬校验按放行面判（前缀面参数化）。置于 bindExtensions **之前**⇒构造期快照只可能看到
         // 注入名（MCP 尚未建连）——确定性安全；前缀面为「未来把 bindExtensions 挪到校验前」留防。
         // 运行期唯一活口闸＝门禁（499-504 同判据，逐调用执行前拦）。
-        const unexpected = session.getActiveToolNames().filter((name) => !allowedSurface.has(name));
+        const activeNames = session.getActiveToolNames();
+        if (verifierMode && VERIFIER_TOOL_NAMES.some(name => !activeNames.includes(name))) {
+          session.dispose();
+          throw new Error("Pi verifier tool registration incomplete");
+        }
+        const unexpected = activeNames.filter((name) => !allowedSurface.has(name));
         if (unexpected.length) {
           session.dispose();
           throw new Error(`Pi 注册了非注入工具：${unexpected.join(", ")}`);

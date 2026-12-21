@@ -247,6 +247,10 @@ export function hasStartupPreferences(): boolean {
 
 /** preload 暴露面的本阶段子集；方法逐个探测，不假定整体存在。 */
 export interface DesktopBridge {
+  isSettingsWindow?: boolean;
+  openSettings?: (runtime?: RuntimeId) => Promise<boolean>;
+  onSettingsRuntime?: (callback: (runtime: RuntimeId) => void) => () => void;
+  onRuntimeConfigChanged?: (callback: (runtime: RuntimeId) => void) => () => void;
   getStartupMode?: () => Promise<StartupMode>;
   setStartupMode?: (mode: StartupMode) => Promise<boolean>;
   onTrayAction?: (callback: (action: "settings" | "import") => void) => () => void;

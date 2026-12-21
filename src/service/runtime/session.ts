@@ -30,11 +30,12 @@ import type {
   RuntimeNativeFactoryPreparation, RuntimeNativeFactoryPlanFacts, RuntimeRolePreparation, RuntimePreparedRoleToken,
   RuntimeCreationPlanFacts, RuntimeCoreRegistryFacts, RuntimeApprovalChainPlanFacts,
   RuntimeBlockedRoleCapabilityCallbacks, RuntimeBlockedRoleCapabilityFacts, RuntimeRoleCapabilityTool, InstallSkillFn,
-  RuntimeCoreConstructionFacts, RuntimeCoreConstructionFailureRef,
+  RuntimeCoreConstructionFacts, RuntimeCoreConstructionFailureRef, VerifierSessionBinding,
 } from "../../model/runtime.ts";
 import { RUNTIME_KINDS } from "../../common/shared/runtime-shared.ts";
 import { inspectShellApproval, probeShellApproval, type FrozenShellApprovalFacts } from "../../common/shared/shell-approval-binding.ts";
-import { buildChiefDecisionTools, buildGovernedTools, createDemoRuntimeAdapter, createRuntimeToolLifecycle, isFileEditReadProbe, inspectFileGateContext, loadBuiltinChiefWorkflow, type RuntimeToolLifecycle } from "../../provider/runtime/tools.ts";
+import { buildChiefDecisionTools, buildGovernedTools, createDemoRuntimeAdapter, createRuntimeToolLifecycle, createVerifierTransport, isFileEditReadProbe, inspectFileGateContext, loadBuiltinChiefWorkflow, type RuntimeToolLifecycle } from "../../provider/runtime/tools.ts";
+import { isVerifierSessionBinding } from "../../common/runtime-core/verifier-session.ts";
 import type { FileGateStage, FileGateFacts, WriteGateOperation } from "../../model/runtime.ts";
 import { buildShellJudgeTools } from "../../common/runtime-core/shell-judge/tools.ts";
 import { buildGovernanceJudgeTools } from "../../common/runtime-core/governance-judge/tools.ts";
@@ -53,6 +54,8 @@ import { createBackgroundTaskManager } from "../../common/runtime-core/backgroun
 import { beginGitHostAction, endGitHostAction, checkGitHostAction, recordGitHostInterruption } from "../../provider/trunk/public/trunk-store.ts";
 
 export interface RuntimeSessionOptions extends Omit<GovernedToolsOptions, "currentTurnId" | "roleId" | "runtime" | "interactionGate" | "backgroundTasks" | "viewImagePolicy"> {
+  /** One live direct-delivery verification attempt. No replay store or general tools. */
+  verifierSession?: VerifierSessionBinding;
   runtime: RuntimeKind;
   gate: WriteGate;
   projectRoot: string;
@@ -439,6 +442,16 @@ export function createBlockedRoleCapabilityCallbacks(): RuntimeBlockedRoleCapabi
 
 
 export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAdapter {
+  const verifierBinding = options.verifierSession === undefined ? undefined : structuredClone(options.verifierSession);
+  if (verifierBinding !== undefined) {
+    if (!isVerifierSessionBinding(verifierBinding) || options.directDeliveryReadOnly !== "snapshot"
+      || options.persistSession || options.executionContractWorker || options.evidenceAuditAccess
+      || (options.runtime === "demo" && !options.providerFactories?.demo)) {
+      throw new Error("Verifier tools require a live, isolated snapshot session");
+    }
+    options = { ...options, verifierSession: verifierBinding };
+  }
+  let verifierBound = false;
   const chiefDecision = options.chiefDecisionContext === undefined ? undefined : structuredClone(options.chiefDecisionContext);
   const directReadOnly = options.directDeliveryReadOnly !== undefined;
   const directWorker = options.directDeliveryWorker !== undefined;
@@ -469,12 +482,15 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
     throw new Error("shellJudge 与 governanceJudge 互斥：判断会话只能注入其中一种判断能力");
   }
   const providers = new Map<ResolvedRole, Promise<{
+    verifier?: Awaited<ReturnType<typeof createVerifierTransport>>;
     adapter: RuntimeAdapter; options: RuntimeProviderOptions; display: ReturnType<typeof createToolDisplayContext>; backgroundTasks?: BackgroundTaskCapability; lifecycle: RuntimeToolLifecycle; factoryProvenance: "default-production" | "custom-override" | "demo"; initialAppTools: string[]; initialToolHandlers: RuntimeProviderOptions["tools"][number]["handler"][]; initialMcpServers: string[]; protectedGitRoots?: readonly string[]; registry: CoreRegistryEntry; prepareNative(): Promise<RuntimeNativeFactoryPreparation | undefined>; isCurrent(): boolean; setAdmissionGuard(guard: () => void): void; setTurn(id?: string, controller?: AbortController): void;
     roleCapabilityGuards(binding?: Pick<RuntimeBlockedRoleCapabilityFacts, "corePlanId" | "nativePlanId" | "nativeConfigDigest" | "sessionId">): RuntimeBlockedRoleCapabilityFacts | undefined;
     revoke(): void; beginContinuation(): () => void;
     setAdmittedPlan(plan: RuntimeCreationPlanFacts): void; verifyApprovalChainBinding(plan: RuntimeCreationPlanFacts | undefined): Promise<void>;
   }>>();
   const providerFor = (role: ResolvedRole) => {
+    if (verifierBinding && (role.kind !== "built-in-governance" || role.id !== "verifier"))
+      throw new Error("Verifier session binding requires the built-in verifier");
     if (chiefDecision !== undefined && role.id !== "chief") throw new Error("Chief decision context requires trusted chief role");
     if (contractProfile && !evidenceScoped && role.kind === "project" && !worker)
       throw new Error("Execution contract Worker requires its verified task worktree");
@@ -537,7 +553,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
       // 后台任务管理器（2026-10-22 B1/B3）：只在**普通受治理会话**（走 buildGovernedTools）且注入了
       // `ShellGate` 时创建——与四工具注册同判据；判断会话不创建管理器（结构性看不到四工具）。
       // `RuntimeSessionOptions` 已 Omit `backgroundTasks`，外部调用方不能自行注入。
-      const backgroundTasks = !evidenceScoped && !worker && !directWorker && chiefDecision === undefined && judgeTools === undefined && options.shellGate !== undefined
+      const backgroundTasks = !directReadOnly && !evidenceScoped && !worker && !directWorker && chiefDecision === undefined && judgeTools === undefined && options.shellGate !== undefined
         ? createBackgroundTaskManager({ diagnostics: options.diagnostics })
         : undefined;
       // 2026-10-27 同轮看图设计：按运行时策略决定 `view_image` 的交付方式（唯一开关＝
@@ -574,7 +590,8 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
               ? { ...governedFileGateProtection, projectRoot: executionRoot } : undefined;
           } catch { governedFileGateProtection = undefined; }
         }
-        const sessionTools = chiefDecision !== undefined
+        const verifier = verifierBinding && await createVerifierTransport(verifierBinding, options.runtime, lifecycle);
+        const sessionTools = verifier?.tools ?? (chiefDecision !== undefined
           ? buildChiefDecisionTools(options.decidePendingRequest!, chiefDecision).map(tool => ({ ...tool, async handler(call: Parameters<typeof tool.handler>[0]) {
             const signal = controller?.signal;
             if (turnId === undefined || signal?.aborted) return { ok: false, message: "chief decision turn inactive or aborted" };
@@ -610,8 +627,9 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
               const signal = controller?.signal;
               if (turnId === undefined || signal?.aborted) return { ok: false, message: `${tool.name}：本轮未运行或已中止，未执行` };
               return tool.handler({ ...call, signal: signal && call.signal ? AbortSignal.any([signal, call.signal]) : signal ?? call.signal });
-            } }));
-        const tools = sessionTools.map(tool => ({ ...tool, async handler(call: Parameters<typeof tool.handler>[0]) {
+            } })));
+        // Verifier handlers and lifecycle are owned by the Provider mailbox, including delivery confirmation.
+        const tools = verifier ? sessionTools : sessionTools.map(tool => ({ ...tool, async handler(call: Parameters<typeof tool.handler>[0]) {
           const end = lifecycle.beginTool(tool.name, turnId);
           try { return await tool.handler(call); } finally { end(); }
         } }));
@@ -625,7 +643,8 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
         }
         const providerOptions: RuntimeProviderOptions = {
           runtime: options.runtime, projectRoot: workerRoot ?? options.projectRoot, skillRoot: options.skillRoot,
-          tools, storage, interactionGate, currentTurnId: () => turnId,
+          tools, storage, interactionGate, currentTurnId: verifier?.currentTurnId ?? (() => turnId),
+          ...(verifier ? { verifierSession: true as const } : {}),
           protectedGitRoots,
           toolDisplayMode:"required-v1", projectToolEvent:display.projectToolEvent, registerToolDisplayProfile:display.registerToolDisplayProfile, toolDisplayCredentialEnvNames:display.credentialEnvNames,
           modelId: options.modelId, baseUrl: options.baseUrl, providerId: options.providerId, apiKeyEnvVar: options.apiKeyEnvVar,
@@ -787,10 +806,13 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
           nativePreparation = prepared; return prepared;
           } finally { end(); }
         };
-        return { adapter, display, options: providerOptions, backgroundTasks, lifecycle, factoryProvenance, initialAppTools, initialToolHandlers, initialMcpServers, protectedGitRoots, registry, prepareNative, isCurrent, roleCapabilityGuards,
+        return { adapter, verifier, display, options: providerOptions, backgroundTasks, lifecycle, factoryProvenance, initialAppTools, initialToolHandlers, initialMcpServers, protectedGitRoots, registry, prepareNative, isCurrent, roleCapabilityGuards,
           revoke, beginContinuation, setAdmittedPlan, verifyApprovalChainBinding,
           setAdmissionGuard(guard: () => void) { assertAdmission = guard; },
-          setTurn(id?: string, nextController?: AbortController) { turnId = id; controller = nextController; } };
+          setTurn(id?: string, nextController?: AbortController) {
+            turnId = id; controller = nextController;
+            verifier?.setTurn(id, nextController?.signal);
+          } };
       } catch (error) {
         revoke(); bindConstructionFailure(error, registry);
         updateCoreRegistry(registry, "failed", ["core-preparation-failed-resource-coverage-unknown"]);
@@ -804,6 +826,10 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
   };
   const preparedTokens = new WeakMap<object, { role: ResolvedRole; plan: RuntimeCreationPlanFacts; used: boolean; provider: Awaited<ReturnType<typeof providerFor>> }>();
   const bindRole = async (role: ResolvedRole, creationPlan: RuntimeCreationPlanFacts | undefined, assertHeld: () => void): Promise<RoleSession> => {
+      if (verifierBinding) {
+        if (verifierBound) throw new Error("Verifier attempt already bound");
+        verifierBound = true;
+      }
       const provider = await providerFor(role);
       provider.setAdmissionGuard(assertHeld);
       const storage = provider.options.storage;
@@ -838,7 +864,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
       try { nativeLifecycle = inner.nativeLifecycle; nativeInstanceId = nativeLifecycle?.instanceId; }
       catch { /* An unreadable hook remains unknown; do not infer no native processes. */ }
       providers.delete(role); // Each bound session owns its own turn/controller/tool closure.
-      const queue = createEventQueue<SessionEvent>();
+      const queue = provider.verifier?.queue ?? createEventQueue<SessionEvent>();
       const recordId = previous?.id ?? randomUUID();
       const sessionId = randomUUID();
       const createdAt = previous?.createdAt ?? new Date().toISOString();
@@ -1000,6 +1026,8 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
       const pump = (async () => {
         try {
           for await (const event of inner.events()) {
+            // Only the private provider mailbox can originate verifier traffic.
+            if (event.verifier !== undefined) continue;
             const turn = active ?? (event.kind === "settled" ? latestTurn : undefined);
             if (!turn || (event.turnId && event.turnId !== turn.id)) continue;
             if (event.kind === "settled") {
@@ -1027,6 +1055,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
       })();
       const wrapper: RoleSession = {
         sessionId,
+        ...(provider.verifier ? { respondVerifier: provider.verifier.respond } : {}),
         inspectLifecycle,
         inspectToolSurface() {
           let appTools: string[] = [], configuredForeignMcpServers: string[] = [];
@@ -1301,7 +1330,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
           if (manager === undefined) return { ok: false, reason: "closed", message: "当前会话未启用后台任务能力（未注入 ShellGate 或属于判断会话），未停止任何任务" };
           return manager.stop(taskId, stopOptions);
         },
-        ...(inner.abort ? { async abort() {
+        ...(inner.abort || provider.verifier ? { async abort() {
           if (!active) return;
           const turn = active;
           recordGitHostInterruption({ projectRoot: options.projectRoot, reason: "core-abort-requested", coreSessionId: sessionId });

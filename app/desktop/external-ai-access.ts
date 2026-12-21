@@ -24,7 +24,7 @@ export const externalAiFailure = (code: string, message: string) => ({ ok: false
 type ExternalAiReply<T> = { ok: true; value: T } | ReturnType<typeof externalAiFailure>;
 
 export interface ExternalAiSelection {
-  decisionAccess?: { id: string; active: () => boolean };
+  decisionAccess?: { id: string; active: () => boolean; currentScope?: () => ContractScope | undefined };
   contractScope?: ContractScope;
   projectRoot: string;
   canonicalRoot: string;
@@ -44,7 +44,7 @@ interface AccessOptions {
   dispatch: (call: ExternalAiTaskCall, selection: ExternalAiSelection, runtime: ExternalAiRuntime) => ExternalAiReply<unknown>;
   decisions?: {
     id: () => string | undefined;
-    request: (controller: AbortController, active: () => boolean) => Promise<ExternalAiReply<{ approved: true; projectId: string }>>;
+    currentScope: () => ContractScope | undefined;
     decide: (call: ExternalAiDecisionCall, selection: ExternalAiSelection, runtime: ExternalAiRuntime) => Promise<ExternalAiReply<unknown>>;
   };
   copyText: (text: string) => void;
@@ -61,7 +61,6 @@ type AccessGrant = {
 };
 
 type Connection = {
-  pending: Set<AbortController>;
   token: string;
   server: ReturnType<typeof createServer>;
   ready: Promise<number | undefined>;
@@ -156,7 +155,6 @@ export function createExternalAiAccess(options: AccessOptions) {
   function stopConnection(): void {
     const previous = connection;
     connection = undefined;
-    previous?.pending.forEach(controller => controller.abort());
     previous?.server.close();
   }
 
@@ -284,25 +282,19 @@ export function createExternalAiAccess(options: AccessOptions) {
       const active = () => current() && !request.socket.destroyed && !response.writableEnded
         && grants.get(grant.projectId) === grant && options.selection()?.selectionId === selection.selectionId
         && options.identityMatches(selection);
-      if (requestAccess && decisions) {
-        const controller = new AbortController();
-        const abort = () => controller.abort();
-        incoming.pending.add(controller);
-        response.once('close', abort);
-        try {
-          const result = await decisions.request(controller, active);
-          if (!response.destroyed) reply(response, 200, result);
-        } finally {
-          response.off('close', abort);
-          incoming.pending.delete(controller);
-        }
+      const accessId = decisions && args.projectId === grant.projectId
+        && (requestAccess || decision || task?.name === 'ans_get_task_status') && decisions.id();
+      const authorized = () => !!accessId && active() && decisions?.id() === accessId;
+      const decisionAccess = accessId && decisions ? {
+        id: accessId, active: authorized, currentScope: () => authorized() ? decisions.currentScope() : undefined,
+      } : undefined;
+      if (requestAccess) {
+        reply(response, 200, authorized() ? { ok: true, value: { approved: true, projectId: grant.projectId } } : revoked());
         return;
       }
-      const accessId = decisions && args.projectId === grant.projectId && (decision || task?.name === 'ans_get_task_status') && decisions.id();
-      const decisionAccess = accessId ? { id: accessId, active: () => decisions?.id() === accessId && active() } : undefined;
       if (decision && decisions) {
         if (!decisionAccess) {
-          reply(response, 200, externalAiFailure('decision-access-required', 'Request decision access for this project and refresh task status.'));
+          reply(response, 200, externalAiFailure('decision-access-required', 'Use the unified MCP client with valid project access and refresh task status.'));
           return;
         }
         const result = decisionAccess.active()
@@ -339,7 +331,7 @@ export function createExternalAiAccess(options: AccessOptions) {
         } else resolve(bound.port);
       });
     });
-    const incoming: Connection = { server, ready, pending: new Set(), token: randomBytes(32).toString('base64url'), requiresProjectId: false };
+    const incoming: Connection = { server, ready, token: randomBytes(32).toString('base64url'), requiresProjectId: false };
     connection = incoming;
     server.on('request', (request, response) => { void handle(request, response, incoming); });
     return incoming;

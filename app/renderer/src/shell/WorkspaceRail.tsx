@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import { Folder, LayoutGrid, MessagesSquare, Settings } from "lucide-react";
+import { Folder, LayoutGrid, MessagesSquare, Settings, ShieldCheck } from "lucide-react";
 import ansIcon from "@/assets/ans-studio-ans-icon.png";
 import { useChatStore } from "@/chat/chat-store";
 import { roleDisplayName, type ProjectNavigation } from "@/chat/role-view";
@@ -14,8 +14,9 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useLocaleState, useT } from "@/i18n";
 import { OpenProjectButton } from "@/shell/OpenProjectButton";
-import { hasStartupPreferences } from "@/lib/platform";
-import { openSettingsDrawer } from "@/stores/drawer-store";
+import { getDesktopBridge, hasStartupPreferences } from "@/lib/platform";
+import { openDrawerTab, openSettings } from "@/stores/drawer-store";
+import settingsCopy from "@/i18n/settings-window.json";
 import { useUiStore } from "@/stores/ui-store";
 
 export function WorkspaceRail({ navigation }: {
@@ -31,7 +32,7 @@ export function WorkspaceRail({ navigation }: {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const workspace = t("ui.sidebar.workspace");
   const settingsLabel = t("ui.sidebar.settings");
-  const settingsAvailable = !!projectRoot || hasStartupPreferences();
+  const settingsAvailable = !!getDesktopBridge()?.openSettings || !!projectRoot || hasStartupPreferences();
   const projectName = projectRoot?.split(/[\\/]/).filter(Boolean).at(-1) || projectRoot || t("ui.sidebar.noProject");
   const restoreMenuFocus = () => {
     const trigger = triggerRef.current;
@@ -83,9 +84,16 @@ export function WorkspaceRail({ navigation }: {
         </DropdownMenuContent>
       </DropdownMenu>
       <OpenProjectButton compact />
+      {projectRoot && getDesktopBridge()?.openSettings ? (
+        <button id="tab-project-access" className="workspace-rail-button" type="button"
+          title={settingsCopy[locale].projectAccess} aria-label={settingsCopy[locale].projectAccess}
+          onClick={(event) => openDrawerTab("project-access", event.currentTarget)}>
+          <ShieldCheck size={21} strokeWidth={1.65} aria-hidden="true" />
+        </button>
+      ) : null}
       <button id="tab-pi" className="workspace-rail-button workspace-rail-settings" type="button" aria-label={settingsLabel}
         title={settingsAvailable ? settingsLabel : t("ui.sidebar.settingsDisabled")} disabled={!settingsAvailable}
-        onClick={(event) => openSettingsDrawer(undefined, event.currentTarget)}>
+        onClick={(event) => void openSettings(undefined, event.currentTarget)}>
         <Settings size={21} strokeWidth={1.65} aria-hidden="true" />
       </button>
     </aside>

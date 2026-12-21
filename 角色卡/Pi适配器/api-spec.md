@@ -1,5 +1,9 @@
 # Pi 公开接口（ANS-RUNTIME-V2 revision 1 / P1）
 
+## 2026-12-16 直交验收专用会话
+
+运行时核心通过 `RuntimeProviderOptions.verifierSession === true` 标记已绑定的内置 verifier。Pi 只接受 Model 定义的七个顺序工具，检查确认回调与 SDK 活动清单，强制内存会话和原生能力隔离。工具执行时原样传入 Pi 调用号。私有答复号留在内存，后续请求中调用与结果逐字匹配且 SDK 正常收尾才调用 `confirmVerifierDelivery`。同一会话可补问。详见[变更说明与自测](docs/change/2026-12-16-verifier-session.md)。
+
 ## 2026-11-05 T1.1 原生停止事实（owner 已实施，未独立验收）
 
 真实 RoleSession.nativeLifecycle 消费 Model 唯一 RuntimeNativeLifecycle/Facts；每 bind 的 instanceId 与实际 nativeSessionId/roleId/runtime=pi 绑定，coreTurnId 在 raw SDK prompt 开始时捕获并保留。inspect 跟踪 raw promise 最终返回、公开 SDK streaming/compacting/pending getters、tool start/end、自持 MCP transport 的公开 PID/真实 child close。legacy wrapper 原样透传同一 hook。

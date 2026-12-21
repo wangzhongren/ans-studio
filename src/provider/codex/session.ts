@@ -1,17 +1,17 @@
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { randomUUID, createHash } from "node:crypto";
 import type { ResolvedRole } from "../../model/role.ts";
-import { isChiefDecisionExecutionContext } from "../../model/runtime.ts";
+import { isChiefDecisionExecutionContext, VERIFIER_TOOL_NAMES } from "../../model/runtime.ts";
 import type { RuntimeAdapter, RuntimeProviderOptions, RoleSession, SessionEvent, ToolDefinition, ToolResult, RuntimeTurnOutcome, RuntimeToolEventFactsV1, RuntimeToolResultFactsV1, RuntimeToolErrorFactsV1, InstalledMcpServerV1, RuntimeNativeLifecycleFacts, RuntimeActiveToolFact, RuntimeNativeFactoryPreparation, RuntimeNativeFactoryPlanFacts } from "../../model/runtime.ts";
 import { object, deferred, eventQueue, pausedDeadline, bounded, webSearchRow, mcpToolName, mcpToolCallNative, reasoningRejection, observeNativeStop } from "../../common/codex-adapter/protocol.ts";
 import type { CodexRpcConnection, CodexEngineInput, CodexEngineFactory } from "../../common/codex-adapter/protocol.ts";
 import { settings, safetyConfig, safetyOverrides, effectiveConfig, verifyThread, reasoningEffortOverride, chatCompletionsEndpoint, type CodexWireApi } from "../../common/codex-adapter/config.ts";
-import { prepareReasoningCatalog, type TemporaryReasoningCatalog } from "../../common/codex-adapter/reasoning-catalog.ts";
+import { prepareReasoningCatalog, readInstalledReasoningCatalog, type TemporaryReasoningCatalog } from "../../common/codex-adapter/reasoning-catalog.ts";
 // 工具结果同轮附图（2026-10-27 设计 §5.3/§6.4）：`ToolResult.images` → MCP image block →
 // 动态工具 `inputImage` data URL。图片字节绝不经过 redact/日志/诊断（映射纪律见该模块头注释）。
 import { mapCodexToolResultImages, mapCodexDynamicContent, CODEX_IMAGE_UNAVAILABLE_NOTE } from "../../common/codex-adapter/tool-result-images.ts";
@@ -155,6 +155,18 @@ function assertJudgeToolSet(tools: readonly ToolDefinition[]): JudgeToolFlavor {
 
 /** Chief's bounded decision context is a separate closed capability, never a judge tool set. */
 function assertIsolatedToolSet(options: RuntimeProviderOptions, role?: ResolvedRole): void {
+  const verifierTools = options.tools.filter(tool => VERIFIER_TOOL_NAMES.some(name => name === tool.name));
+  if (options.verifierSession) {
+    if (options.judgeMode || options.chiefDecisionContext || options.storage ||
+        (role && (role.id !== "verifier" || role.kind !== "built-in-governance")) ||
+        options.tools.length !== VERIFIER_TOOL_NAMES.length ||
+        new Set(verifierTools.map(tool => tool.name)).size !== VERIFIER_TOOL_NAMES.length ||
+        verifierTools.some(tool => typeof tool.confirmVerifierDelivery !== "function" || typeof tool.handler !== "function")) {
+      throw new Error("Codex verifier requires the isolated built-in verifier and seven delivery-aware tools");
+    }
+    return;
+  }
+  if (verifierTools.length) throw new Error("Codex verifier tools require a bound verifier session");
   if (options.chiefDecisionContext !== undefined) {
     if (!isChiefDecisionExecutionContext(options.chiefDecisionContext) || options.judgeMode !== true
         || options.tools.length !== 1 || options.tools[0]?.name !== "decide_pending_request") {
@@ -370,11 +382,30 @@ interface TurnState {
   reasoningStarted: Map<string, number>;
 }
 
+const verifierDisabledFeatures = ["view_image", "image_generation", "goals", "default_mode_request_user_input", "sleep_tool", "skill_search", "tool_suggest"];
+
+// Model metadata can add apply_patch and other tools even when the process features are off.
+// Use only the pinned CLI's metadata (including an existing effort-compatibility candidate).
+async function verifierCatalog(workRoot: string, compatibility?: TemporaryReasoningCatalog) {
+  let catalog: Record<string, unknown>;
+  if (compatibility) catalog = object(JSON.parse(await readFile(compatibility.path, "utf8")));
+  else catalog = object(await readInstalledReasoningCatalog());
+  if (!Array.isArray(catalog.models) || !catalog.models.length) throw new Error("Codex verifier model metadata unavailable");
+  const models = catalog.models.map(entry => ({
+    ...object(entry), apply_patch_tool_type: null, experimental_supported_tools: [], tool_mode: null,
+    multi_agent_version: null, multi_agent_reasoning_effort: null, supports_reasoning_effort_updates: false,
+    supports_parallel_tool_calls: false, use_responses_lite: false, truncation_policy: { mode: "bytes", limit: 65536 },
+  }));
+  const file = path.join(workRoot, "verifier-" + randomUUID() + ".json");
+  await writeFile(file, JSON.stringify({ ...catalog, models }), { mode: 0o600, flag: "wx" });
+  return file;
+}
+
 function resolveCodexBinding(options: CodexRuntimeAdapterOptions) {
   const environmentSnapshot = { ...(options.env ?? process.env) };
-  const judgeMode = options.judgeMode === true;
-  const config = settings(judgeMode ? { ...options, webSearch: false } : options, environmentSnapshot);
-  const installedServers = prepareInstalledMcpServers(judgeMode ? [] : options.installedMcpServers ?? [], environmentSnapshot);
+  const isolated = options.judgeMode === true || options.verifierSession === true;
+  const config = settings(isolated ? { ...options, webSearch: false } : options, environmentSnapshot);
+  const installedServers = prepareInstalledMcpServers(isolated ? [] : options.installedMcpServers ?? [], environmentSnapshot);
   return { environmentSnapshot, config, installedServers };
 }
 
@@ -466,10 +497,12 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
     throw new Error("Codex required-v1 tool display requires projector/register capabilities");
   }
   const judgeMode = options.judgeMode === true;
+  const verifier = options.verifierSession === true;
   // 判断模式：装配前做结构性工具集校验（零副作用）；普通角色会话不受影响。
   assertIsolatedToolSet(options);
   const chiefDecision = options.chiefDecisionContext === undefined ? undefined : structuredClone(options.chiefDecisionContext);
   const assertMode = (role: ResolvedRole) => {
+    if (Boolean(options.verifierSession) !== verifier) throw new Error("Codex verifier mode changed before binding");
     assertIsolatedToolSet(options, role);
     if (JSON.stringify(options.chiefDecisionContext) !== JSON.stringify(chiefDecision)) throw new Error("Codex bounded Chief context changed before binding");
   };
@@ -482,6 +515,14 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
     assertMode(role);
     if (prepared && !prepared.isCurrent(role)) throw new Error("Codex prepared configuration is stale");
     if (prepared) role = prepared.role;
+    if (verifier) {
+      return { systemPrompt: [
+        role.cardText,
+        "Use only ans_verify_* tools for this verification attempt. Submit each item and finish with ans_verify_finish.",
+        ...(options.contextSections ?? []),
+        ...options.tools.flatMap(tool => tool.promptGuidelines ?? []),
+      ].join("\n\n") };
+    }
     // 判断会话不拼接项目技能注入节：判断只按稳定 rubric + 按需 judge_read_file 读证据，
     // 不让角色/技能文本进入系统提示（普通角色会话逐字不变）。
     const installedSkills = judgeMode || options.projectSkills === false ? "" : renderInstalledSkillsSection(options.projectRoot, role.id);
@@ -551,6 +592,7 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
           role,
           systemPrompt: context.systemPrompt,
           tools: options.tools,
+          verifierSession: verifier,
           model: config.model,
           endpoint: chatCompletionsEndpoint(config.baseUrl),
           apiKey: config.key,
@@ -597,6 +639,19 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
       const runningTools = new Map<string, RuntimeActiveToolFact>();
       const nativeTools = new Map<string, RuntimeActiveToolFact>();
       const calls = new Map<string, { turn: TurnState; name: string; callId: string }>();
+      // The SDK echoes a result before posting it. Keep the private token off both wires.
+      const pendingReplies = new Map<string, {
+        tool: ToolDefinition; replyId: string; message: string;
+        stage: "prepared" | "mapped" | "echoed" | "awaiting-model";
+      }>();
+      const confirmReplies = (turn: TurnState, terminal: boolean) => {
+        for (const [callId, reply] of pendingReplies) {
+          if (reply.stage !== "awaiting-model" && !(terminal && reply.stage === "echoed")) continue;
+          if (turn.controller.signal.aborted || !reply.tool.confirmVerifierDelivery?.(reply.replyId, callId, reply.message))
+            throw new Error("Codex verifier delivery refused");
+          pendingReplies.delete(callId);
+        }
+      };
       let sequential: Promise<unknown> = Promise.resolve();
       const scrub = (value: unknown): unknown => {
         if (typeof value === "string") return config.redact(value);
@@ -661,13 +716,22 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
           // G-4 V2：白名单定义＋禁用集编入**同一条** `-c mcp_servers={…}`（P0 探针铁律：连续 -c 同根键覆盖不合并）。
           // G-5：`model_reasoning_effort` 为顶层标量键、独立一条（探针实证叠加无冲突）；去参数重发＝该条缺席。
           const reasoningOverride = injectReasoning ? reasoningEffortOverride(config.reasoningEffort) : undefined;
-          const connected = await engineFactory({ cwd, nativeHome, env: environment, configOverrides: [...safetyOverrides(cwd, disabled, config.webSearch, installedServers), ...(reasoningOverride !== undefined ? [reasoningOverride] : []), ...(reasoningCatalog ? [`model_catalog_json=${JSON.stringify(reasoningCatalog.path)}`] : []), providerDefinition, `model_provider=${JSON.stringify(provider)}`], timeoutMs: options.constructTimeoutMs ?? 30000 });
+          const restricted: string[] = [];
+          let catalogPath = reasoningCatalog?.path;
+          if (verifier) {
+            restricted.push(...verifierDisabledFeatures.map(name => `features.${name}=false`),
+              "tools.experimental_request_user_input.enabled=false", "tool_output_token_limit=65536");
+            catalogPath = await verifierCatalog(workRoot, reasoningCatalog);
+          }
+          const connected = await engineFactory({ cwd, nativeHome, env: environment, configOverrides: [...safetyOverrides(cwd, disabled, config.webSearch, installedServers), ...restricted, ...(reasoningOverride !== undefined ? [reasoningOverride] : []), ...(catalogPath ? [`model_catalog_json=${JSON.stringify(catalogPath)}`] : []), providerDefinition, `model_provider=${JSON.stringify(provider)}`], timeoutMs: options.constructTimeoutMs ?? 30000 });
           ownedEngines.push(connected);
           // Preflight has no model, thread, MCP connections, or native approval handlers.
           try {
             await connected.request("initialize", { clientInfo: { name: "ans_codex_adapter", version: "2.0.0" }, capabilities: { experimentalApi: true, explicitGatewayOauth: true } });
             connected.notify("initialized", {});
             const inspected = effectiveConfig(await connected.request("config/read", { includeLayers: false, cwd }), config.webSearch);
+            if (verifier && verifierDisabledFeatures.some(name => object(inspected.config.features)[name] !== false))
+              throw new Error("Codex verifier native capability isolation failed");
             return { connected, inspected };
           } catch (error) { await connected.close(); throw error; }
         };
@@ -730,6 +794,12 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
           const imageMapping = mapCodexToolResultImages(result);
           const deliveredOk = result.ok && !imageMapping.invalid;
           const modelMessage = imageMapping.invalid ? `${result.message}${CODEX_IMAGE_UNAVAILABLE_NOTE}` : result.message;
+          if (verifier && result.ok) {
+            if (!result.verifierReplyId || !deliveredOk || imageMapping.images.length || Buffer.byteLength(modelMessage) > 65536 ||
+                config.redact(modelMessage) !== modelMessage)
+              throw new Error("Codex verifier result cannot be sent unchanged");
+            pendingReplies.set(callId, { tool, replyId: result.verifierReplyId, message: modelMessage, stage: "prepared" });
+          }
           const resultFacts: RuntimeToolResultFactsV1 = { ok: deliveredOk, message: modelMessage, ...(result.execution !== undefined ? { execution: result.execution } : {}) };
           // A late callback cannot append an apparent success after that turn's settled event.
           if (!turn.completed && active === turn && (handlerStarted || !options.projectToolEvent)) {
@@ -764,11 +834,12 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
           if (params.turnId !== expectedTurn || active !== original || original.controller.signal.aborted || original.completed) return denied("ANS refused unknown or stale native turn");
           const proxyName = typeof params.tool === "string" ? params.tool : "";
           const name = proxyName.startsWith("ans_") ? proxyName.slice(4) : "";
-          if (!toolMap.has(name) || typeof params.callId !== "string" || !params.callId) return denied("ANS refused an unregistered tool");
+          if (!toolMap.has(name) || typeof params.callId !== "string" || !params.callId.trim()) return denied("ANS refused an unregistered tool");
           if (original.calls.has(params.callId)) return denied("ANS refused a repeated native tool call");
           original.calls.add(params.callId);
           const token = randomUUID();
-          const callId = `codex:${instanceId}:${original.ansId}:${params.turnId}:${params.callId}`;
+          let callId = params.callId;
+          if (!verifier) callId = `codex:${instanceId}:${original.ansId}:${params.turnId}:${params.callId}`;
           calls.set(token, { turn: original, name, callId });
           const cancelledUpstream = () => {
             if (original.controller.signal.aborted) return;
@@ -783,6 +854,14 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
             // （0.162.1 只接受 data URL；图片字节绝不经过 redact、绝不落临时文件/远程 URL）。
             // 未知块/非法图片 ⇒ 整个动态响应 fail-closed（success:false + 诚实注记，不部分交付）。
             const mapped = mapCodexDynamicContent(result.content, config.redact, { includeImages: !result.isError });
+            if (verifier && !result.isError) {
+              const pending = pendingReplies.get(callId);
+              const content = mapped.items[0];
+              if (!pending || mapped.invalid || mapped.items.length !== 1 || content?.type !== "inputText" ||
+                  content.text !== pending.message || active !== original || original.completed || original.controller.signal.aborted)
+                return denied("Codex verifier result unavailable");
+              pending.stage = "mapped";
+            }
             if (mapped.invalid) return { success: false, contentItems: [{ type: "inputText", text: config.redact(CODEX_IMAGE_UNAVAILABLE_NOTE) }] };
             return { success: !result.isError, contentItems: mapped.items };
           } catch (error) { return denied(error); }
@@ -791,7 +870,12 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
         engine.onServerRequest(nativeToolHandler);
         const context = await composeContext(role);
         // G-4 V2：线程级恰等——白名单外显式 enabled=false 不变；白名单内 enabled=true（白名单空＝逐字现状）。
-        const threadConfig = { ...safetyConfig(cwd, config.webSearch), mcp_servers: Object.fromEntries(allServers.map(name => [name, { enabled: allowedServers.has(name) }])) };
+        const threadConfig: Record<string, unknown> = { ...safetyConfig(cwd, config.webSearch), mcp_servers: Object.fromEntries(allServers.map(name => [name, { enabled: allowedServers.has(name) }])) };
+        if (verifier) {
+          // thread/start replaces the features table, even with process overrides in effect.
+          Object.assign(object(threadConfig.features),
+            Object.fromEntries(verifierDisabledFeatures.map(name => [name, false])));
+        }
         const threadParams = { model: config.model, modelProvider: provider, cwd, sandbox: "read-only", approvalPolicy: "never", approvalsReviewer: "user", config: threadConfig, developerInstructions: context.systemPrompt };
         let contextSource: RoleSession["contextSource"] = storage ? "fresh" : "in-memory";
         let contextWarning: string | undefined;
@@ -833,6 +917,37 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
             const ready = turn.ready;
             void ready.promise.then(expected => {
               if (ready !== turn.ready || typeof notifyId !== "string" || notifyId !== expected || active !== turn || turn.completed) return;
+              if (verifier && (turn.controller.signal.aborted || turn.reason) && method !== "turn/completed") return;
+              // One response may contain several tool calls. A usage boundary alone proves
+              // nothing, wait for the next model output or a successful native turn end.
+              if (verifier && method === "thread/tokenUsage/updated") {
+                for (const reply of pendingReplies.values()) {
+                  if (reply.stage === "echoed") reply.stage = "awaiting-model";
+                }
+              }
+              if (verifier && (method === "item/started" || method === "item/completed")) {
+                const item = object(params.item, "native verifier item");
+                if (["commandExecution", "fileChange", "mcpToolCall", "webSearch", "imageView", "imageGeneration", "collabAgentToolCall"].includes(String(item.type))) {
+                  quarantineForbidden(turn, "Codex reported a forbidden native verifier tool");
+                  return;
+                }
+                if (method === "item/completed" && item.type === "dynamicToolCall") {
+                  const callId = String(item.id);
+                  const pending = pendingReplies.get(callId);
+                  if (!pending && item.success !== true) return; // native rejection has no successful reply
+                  const content = item.contentItems;
+                  if (pending?.stage !== "mapped" || typeof item.id !== "string" || item.namespace != null ||
+                      item.tool !== "ans_" + pending.tool.name || item.status !== "completed" || item.success !== true ||
+                      !Array.isArray(content) || content.length !== 1 || content[0]?.type !== "inputText" ||
+                      content[0].text !== pending.message) {
+                    quarantineForbidden(turn, "Codex verifier result was not confirmed");
+                    return;
+                  }
+                  pending.stage = "echoed";
+                }
+                if (method === "item/started" && ["agentMessage", "dynamicToolCall"].includes(String(item.type)))
+                  confirmReplies(turn, false);
+              }
               if (method === "item/completed") {
                 const item = object(params.item, "native item");
                 if (typeof item.id === "string") nativeTools.delete(item.id);
@@ -902,6 +1017,13 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
               } else if (method === "turn/completed") {
                 const completed = object(params.turn);
                 const outcome = turn.reason ?? (completed.status === "completed" ? "completed" : completed.status === "interrupted" ? "aborted" : "failed");
+                if (verifier && outcome === "completed") {
+                  if (completed.error || [...pendingReplies.values()].some(reply => reply.stage === "prepared" || reply.stage === "mapped")) {
+                    quarantineForbidden(turn, "Codex verifier result completion missing");
+                    return;
+                  }
+                  confirmReplies(turn, true);
+                }
                 turn.reason = outcome;
                 if (completed.error) { turn.failureFacts = completed.error; turn.failure = config.redact(object(completed.error).message ?? "Codex turn failed"); }
                 turn.terminal.resolve();
@@ -1070,6 +1192,7 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
             } finally {
               if (activeReasoningCatalog && !compatibilityConfirmed) restoreOriginalCatalog = true;
               stopTimer(); turn.completed = true; turn.controller.abort(); turn.ready.resolve("");
+              pendingReplies.clear();
               emit(turn, "settled", `Codex turn ${turn.reason ?? "completed"}`, { outcome: turn.reason ?? "completed", ...(turn.failure ? { error: turn.failure } : {}), ...(turn.searchCalls ? { searchCalls: turn.searchCalls } : {}) });
               if (active === turn) active = undefined;
               settledAt = new Date().toISOString(); turn.rawSettled?.resolve();

@@ -40,7 +40,31 @@ flowchart TD
 
 设置字段来自共享 `RUNTIME_SETTINGS`。视图反映文件、环境、明确 fallback 或默认来源；秘密字段永远是空 value 加 isSet。空白认证和模型不算已设置，Codex 可按真实适配器约定使用 OPENAI_API_KEY fallback。提交只接受选定引擎字段里的字符串，拒绝含用户名/密码的地址。文件经共享原子写成功后才增加 revision；失败保持原 revision。
 
-保存后的 application 为 next-session，若该引擎仍忙则 after-active-turn。Pi 保存只写文件；任何旧 Pi 轮次忙时不更新 ambient 凭据。最后一个旧 Pi 轮次结束会唤醒各项目中等待该安全点的队列，重建后才投递新输入。Codex/Claude 的创建快照由各适配器保证。未配置或构造失败明确返回错误，不换引擎。
+### 无项目时切换模型
+
+从托盘或工作台齿轮打开设置，选引擎、改模型并保存。再次点击入口会恢复同一扇窗。缺配入口会定位到对应引擎，切换标签不会修改项目使用的引擎。授权操作仍留在项目工作台。
+
+```mermaid
+flowchart TD
+  click[托盘设置或工作台入口] --> win{已有设置窗}
+  win -->|有| focus[恢复并聚焦]
+  win -->|无| create[打开受限设置窗]
+  create -->|加载失败| retry[提示后可重新打开]
+  create -->|就绪| focus
+  focus --> read{成功读取目标引擎配置}
+  read -->|否| reread[提示并允许重读] --> read
+  read -->|是| edit[编辑并点击保存]
+  edit --> commit{主进程校验与原子写入成功}
+  commit -->|否| keep[保留草稿和原配置] --> edit
+  commit -->|是| update[更新进程配置与版本]
+  update --> summary[工作台重读摘要和缺配信息]
+  update --> adapter[直交和 MCP 新建适配器取得新模型]
+  update --> busy{普通会话仍忙}
+  busy -->|是| finish[保留当前轮次至结束] --> next[下一次使用时重建]
+  busy -->|否| next
+```
+
+主进程按 `resolveDesktopEnvPath` 定位同一份配置。开发使用仓库根目录的 `.env`，打包应用使用当前用户数据目录的 `.env`。没有待更新会话时返回 current，空闲会话等待重建时返回 next-session，仍有忙碌轮次时返回 after-active-turn。Pi 忙碌时保留旧令牌至安全点。Codex 和 Claude 适配器在创建时取得快照。未配置或构造失败会返回错误，保留原引擎。
 
 历史入口 `getSessionHistory` 读取核心 ANS 回放，包含用户、模型与工具行；可用的工具 target 和交互锚点随行传递。每个 ANS 用户行复制原 entry.turnId，每个事件行保留 entry.turnId ?? event.turnId及原event.kind（顶层eventKind），工具activity.turnId与顶层一致。逐事件保留delta片段与次序，同文但不同轮次分别保留，UI据这些真实字段判断history/live对应。旧Pi没有这些权威字段时仍缺省。Pi 没有 ANS 回放时可显示旧 JSONL；Codex/Claude 从不走此兼容路径。历史存在不等于模型恢复。开会话以及轮次后读取 handle 的动态 contextSource；native resumed 转桌面 recovered，native recovered 转 fresh 加警告。
 
@@ -49,6 +73,8 @@ flowchart TD
 关键代码：`app/desktop/session.ts`、`runtime-config.ts`、`runtime-history.ts`、`customer-input.ts`、`operator-channel.ts`；IPC 接线在 `app/main.ts` 和 `app/preload.cjs`。完整渲染契约见 [API](../../api-spec.md)。
 
 ## 历史与证据
+
+- [2026-12-16 从托盘和工作台打开独立设置窗](../change/2026-12-16-settings-window.md)
 
 - [已批准总设计](../../../项目管理/docs/design/2026-10-14_design_multi-runtime-integration.md)
 - [窗口独立设计与影响评估](../design/2026-10-14_design_multi-runtime-window.md)

@@ -1,10 +1,10 @@
 import type { DirectDelivery, DirectFileDeliverySnapshot, DirectFileSnapshot, DirectJob, DirectSelfTest } from '../../src/model/direct-delivery.ts';
 import type { DirectCommandArtifact, ProjectDependencyReceipt } from '../../src/model/runtime.ts';
-import { candidateDependencyInstalls, candidateProofs as serviceProofs, deliveryVerificationDigest, deriveExecutionContract, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { candidateDependencyInstalls, candidateProofs as serviceProofs, deliveryVerificationDigest, deriveExecutionContract, receiptDigest, verificationFormat } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { mainT } from './i18n.ts';
 import { translate } from '../../src/common/shared/i18n/index.ts';
-import { frozenAuthors } from './direct-delivery-change.ts';
 import { coversFile, stable } from './direct-delivery-file-store.ts';
+import { jointDeclarations, jointExecutionChecks } from './direct-delivery-joint-proof-data.ts';
 import packageTerms from './direct-delivery-package-terms.json' with { type: 'json' };
 
 export const baselineReverificationOption = 'reverify-baseline';
@@ -44,23 +44,23 @@ export function legacyAttachCommandArtifactEvidence(value: DirectDelivery, proof
   });
 }
 
-function entryProof(candidate: DirectFileSnapshot, criterion: string, job: DirectJob, test: DirectSelfTest, path: string) {
-  return receiptDigest([candidate.id, criterion, job.id, test.turnId, test.toolCallId, ...(test.commandEvidence ? [path] : [])]);
+export function entryProof(candidate: DirectFileSnapshot, criterion: string, job: DirectJob, test: DirectSelfTest, path: string) {
+  return receiptDigest([candidate.id, criterion, job.id, test.turnId, test.toolCallId, ...(test.commandEvidence ? [path] : []),
+    ...(test.joint?.criterionIds.includes(criterion) ? [test.joint.digest] : [])]);
 }
 
-/** Supply the service with original script authorship but never revive tests from a superseded assignment. */
-export function candidateProofs(...[value, candidate, checked, mode]: Parameters<typeof serviceProofs>) {
+/** Keep the actual author and execution records on their original work items. */
+export function candidateProofs(...[value, candidate, checked, mode, , version]: Parameters<typeof serviceProofs>) {
+  const joint = jointExecutionChecks(value);
+  // v2 verifies provenance and superseded attempts in Service, including old
+  // discovery receipts with no explicit inputPath. Do not pre-filter that history.
+  if (version === 2) return serviceProofs(value, candidate, checked, mode, joint, version);
   if (value.selfTestProfile !== 'worker-test/v1') return serviceProofs(value, candidate, checked, mode);
-  const retained = new Set(value.retainedWorkerJobIds);
-  const authors = new Set(value.revisionId ? frozenAuthors(value).map(job => job.id) : []);
   const jobs = value.jobs.map(job => {
-    if (authors.has(job.id) && job.revisionId !== value.revisionId && !retained.has(job.id)) {
-      retained.add(job.id);
-      return { ...job, tests: undefined, dependencyInstalls: undefined };
-    }
     if (!job.tests?.length) return job;
     const item = value.contract?.value.workItems.find(item => item.id === job.itemId && item.roleId === job.role);
     const tests = job.tests.filter(test => {
+      if (job.evidenceOnly && job.turnId && !job.corrections && job.turnId !== test.turnId) return false;
       if (test.failure && test.strictAudit?.status === 'passed') return false;
       const entries = test.commandEvidence?.entries;
       if (!entries?.length) return true;
@@ -70,9 +70,10 @@ export function candidateProofs(...[value, candidate, checked, mode]: Parameters
     });
     return { ...job, tests };
   });
-  const view = { ...value, jobs, retainedWorkerJobIds: [...retained] };
-  const checks = serviceProofs(view, candidate, checked, mode);
-  // A failed or stale run for the same entry cannot undo a verified execution, in either order.
+  const view = { ...value, jobs };
+  const checks = serviceProofs(view, candidate, checked, mode, joint);
+  // Only a successful run on the same work item can supersede its stale execution.
+  const entryKey = (job: DirectJob, path: string) => JSON.stringify([job.itemId, path]);
   const confirmed = new Set<string>();
   const valid = new Set<DirectSelfTest>();
   for (const check of checks) {
@@ -82,7 +83,7 @@ export function candidateProofs(...[value, candidate, checked, mode]: Parameters
     for (const job of jobs.filter(job => job.itemId === criterion.workItemId)) for (const test of job.tests ?? []) {
       for (const entry of test.commandEvidence?.entries ?? [{ path: test.inputPath }]) {
         if (!ids.has(entryProof(candidate, criterion.id, job, test, entry.path))) continue;
-        confirmed.add(entry.path);
+        confirmed.add(entryKey(job, entry.path));
         valid.add(test);
       }
     }
@@ -92,12 +93,12 @@ export function candidateProofs(...[value, candidate, checked, mode]: Parameters
   const filtered = jobs.map(job => {
     if (!job.tests?.length) return job;
     const tests = job.tests.filter(test => valid.has(test)
-      || !(test.commandEvidence?.entries ?? [{ path: test.inputPath }]).every(entry => confirmed.has(entry.path)));
+      || !(test.commandEvidence?.entries ?? [{ path: test.inputPath }]).every(entry => confirmed.has(entryKey(job, entry.path))));
     if (tests.length === job.tests.length) return job;
     changed = true;
     return { ...job, tests };
   });
-  return changed ? serviceProofs({ ...view, jobs: filtered }, candidate, checked, mode) : checks;
+  return changed ? serviceProofs({ ...view, jobs: filtered }, candidate, checked, mode, joint) : checks;
 }
 
 export function candidateCommandArtifactReceipts(value: DirectDelivery) {
@@ -190,8 +191,19 @@ export function assertRequiredArtifacts(value: DirectDelivery): void {
   const receipts = candidateCommandArtifactReceipts(value);
   const verified = publishedCandidateArtifacts(value);
   const candidate = value.integrated?.snapshot;
+  // The v2 preflight separately reopens the complete scripts and replays
+  // submissions. Legacy proof IDs cannot represent a derived entry.
+  if (value.verification?.session && verificationFormat(value) !== 'v2')
+    throw new Error(mainT('main.directDelivery.independentVerificationMissingEvidence'));
   const checks = value.selfTestProfile === 'worker-test/v1' && candidate
     ? candidateProofs(value, candidate, candidate.files) : [];
+  for (const joint of value.contract ? jointDeclarations(value.contract.value) : []) {
+    const check = checks.find(item => item.criterionId === joint.criterionId);
+    const row = value.verification?.rows.find(item => item.id === joint.criterionId);
+    if (!candidate || value.verification?.candidate !== candidate.id || !check?.proofs.length || check.missing.length
+      || row?.status !== 'pass' || check.proofs.some(proof => !row.evidence?.includes(proof.id)))
+      throw new Error(mainT('main.directDelivery.independentVerificationMissingEvidence'));
+  }
   for (const rule of value.contract?.value.acceptance ?? []) {
     const { missing } = requiredOutputs(value, rule.id, receipts, verified);
     if (missing.length) throw new Error(mainT('main.directDelivery.commandArtifactReceiptMissing', { path: missing.join(', ') }));
@@ -200,6 +212,10 @@ export function assertRequiredArtifacts(value: DirectDelivery): void {
     const rule = value.contract!.value.acceptance.find(row => row.id === check.criterionId)!;
     if (rule.capability !== 'module-shell') continue;
     const row = value.verification?.rows.find(row => row.id === rule.id);
+    if (value.verification?.session && row?.status === 'pass' && !check.proofs.length) {
+      const submission = value.verification.session.submissions.find(item => item.id === rule.id);
+      if (row.evidence?.length && submission?.refs.some(ref => ref.use === 'result')) continue;
+    }
     const unchanged = value.revisionId && value.jobs.some(job => job.revisionId === value.revisionId && job.itemId === rule.workItemId
       && !job.evidenceOnly && job.workerReceipt?.changes.length === 0);
     if ((row?.status === 'pass' || unchanged) && (check.missing.length || !check.proofs.length

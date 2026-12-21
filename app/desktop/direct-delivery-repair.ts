@@ -97,15 +97,25 @@ function reportedFindings(value: DirectDelivery) {
     const missingArtifacts = workerTests && approvedOwner ? missingCommandArtifactReceipts(value, approvedOwner.id) : [];
     const artifactRetest = missingArtifacts.some(({ entryPaths }) => entryPaths.some(file => row.retestPaths?.includes(file)));
     const canRetest = approvedOwner && (rule.capability === 'module-shell' && rule.source === 'task-command' || artifactRetest);
+    // The criterion names the execution owner. A later writer of the same script
+    // does not acquire this item's obligation to run it.
+    const bound = workerTests && mode === 'syntax' && canRetest ? approvedOwner : undefined;
+    const role = bound && contract.value.roles.find(role => role.id === bound.roleId);
+    const outside = bound && (!role || bound.paths.some(path => !coversFile(path, role.writePaths))
+      || row.retestPaths?.some(file => !portableFilePath(file) || file.endsWith('/') || !coversFile(file, bound.paths)
+        || orderedOwners.some(item => coversFile(file, item.paths) && item.roleId !== bound.roleId)));
+    const targetOwner = bound ? () => bound : ownerOf;
     const paths = mode === 'write' ? explicit?.length ? explicit : directMention.length ? directMention : legacyPaths
       : canRetest
         ? (row.retestPaths ?? []).filter(file => files.includes(file) && coversFile(file, approvedOwner.paths)
-          && (workerTests ? ownerOf(file)?.id === approvedOwner.id : /\.(?:js|mjs|cjs)$/i.test(file)))
+          && (workerTests || /\.(?:js|mjs|cjs)$/i.test(file)))
         : [];
     const criterion = { id: row.id, detail: row.detail };
-    const targets: DirectRepairTarget[] = workerTests && mode === 'syntax' && canRetest && !paths.length
-      ? [{ itemId: approvedOwner.id, mode: 'test-write', paths: [...approvedOwner.paths], criteria: [criterion] }]
-      : groupTargets(paths.filter(permitted), ownerOf, workerTests && mode === 'syntax' ? 'self-test' : mode, criterion)
+    const onlyRetest = verification.session && bound && value.jobs.some(job => job.verifierMigration
+      || job.itemId === bound.id && job.tests?.some(test => test.inputPath || test.commandEvidence?.entries.length));
+    const targets: DirectRepairTarget[] = outside || onlyRetest && !paths.length ? [] : bound && !paths.length
+      ? [{ itemId: bound.id, mode: 'test-write', paths: [...bound.paths], criteria: [criterion] }]
+      : groupTargets(paths.filter(permitted), targetOwner, workerTests && mode === 'syntax' ? 'self-test' : mode, criterion)
         .map(target => {
           if (target.mode !== 'self-test' || target.itemId !== approvedOwner?.id) return target;
           const artifactPaths = [...new Set(missingArtifacts.filter(receipt => receipt.entryPaths.some(file => target.paths.includes(file)))
@@ -142,7 +152,8 @@ export function repairChoices(value: DirectDelivery): { fresh: Finding[]; stalle
       if (row.targets.length) selection.fresh.push(finding);
     } else {
       selection.stalled.push(finding);
-      if (!attempts.some(attempt => attempt.mode === 'investigate')) selection.investigate.push(finding);
+      if (!(value.verification?.session && finding.previous.includes('self-test'))
+        && !attempts.some(attempt => attempt.mode === 'investigate')) selection.investigate.push(finding);
     }
   }
   return selection;

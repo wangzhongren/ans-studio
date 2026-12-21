@@ -116,3 +116,5 @@
   - 补证输入：D2 supplement v1 **302 / `68e2fe2b…`**（140/140 checks、16 张 1360×860 截图、shell 审计 3 行 / `aef4541b…` 含 `by:"directive:d-1"`+`directive:{id,scope}`、真实重启 expired app-restart/unused-once、真实坏账本 3 坏行/消费者回落/账本不变）；B1 ledger samples **200 / `ed9076dd…`**（11 行主账本 / `fbf56b48…` 含 created/consumed/revoked/expired 全类、坏行/轮转样例、独立回放 22/22、badLines=1/ignoredLines=1/errors=1）。候选 54/54 前后一致；E2 独立复算 54/54、140/140、16/16 截图、B1 回放 22/22。
   - 复判：**AC-1/2/3/6/8/11/16 全部转 pass**。AC-3 派发示例 `@审批 允许 shell "npm install" 加急` 实际把尾词并入命令、未列未识别、确认可用——按 P1.1 §4.2「命令=引号内原文（或 `shell` 后全部文本）」判**不构成 fail/insufficient**，附非阻断 UX 注记；未识别片段路径由变体 `@审批 允许 加急` 覆盖（列出「加急」、确认禁用）。
   - 最终：**23 pass / 0 fail / 0 insufficient / 1 N/A**（AC-23 整体；AC-24 仅 O11 子句 N/A）→ 总体 **通过（pass）**，仅对当前候选（HEAD `4c3a6e4` + 54 文件）；T3/typecheck/受影响证据因候选未变复用有效。非阻断项沿用 v1（面板撤销无选中角色边界、api-spec EOF、多引擎、write-sequencing 排除、未录屏、无 task_ops）。未 commit/push；不授权提交/推送/合并/发布。
+- 2026-12-16 [设置窗口 B1](2026-12-16-settings-window-b1.md) 已按 P1.1 固定 W1–W5，B2 待候选及原始证据，限隔离配置。
+- 2026-12-16 [设置窗口 B2](2026-12-16-settings-window-b2.md) W1–W5 通过，37 项候选 85B521C78CC1，隔离实包 sw-ZIyMve，客户原配置启动由沟通衔接。

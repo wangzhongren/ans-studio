@@ -2825,7 +2825,9 @@ app.whenReady().then(async () => {
     // 保留默认 resizable（Windows 上无边框窗口仍有缩放边框）。
     frame: false,
     webPreferences: {
-      preload: path.join(APP_DIR, "preload.cjs"),
+      // This first window exercises the legacy embedded drawer. The packaged
+      // smoke and startup-modes tests cover the separate settings window.
+      preload: path.resolve(HERE, "../../桌面UI/legacy-settings-preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,

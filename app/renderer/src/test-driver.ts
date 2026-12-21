@@ -15,7 +15,7 @@ import {
 import { switchRuntime } from "@/chat/ipc";
 import { saveSettingsFormFromDom } from "@/shell/SettingsPanel";
 import { useConfirmStore } from "@/stores/confirm-store";
-import { useDrawerStore, openSettingsDrawer, type DrawerTab } from "@/stores/drawer-store";
+import { useDrawerStore, openSettings, type DrawerTab } from "@/stores/drawer-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import {
   RUNTIME_OPTIONS,
@@ -255,7 +255,7 @@ function createDriver(): AnsRendererDriver {
     },
     openPiPanel: async (tab) => {
       const engine = isRuntimeId(tab) ? tab : useUiStore.getState().runtime;
-      openSettingsDrawer(engine);
+      await openSettings(engine);
       await useSettingsStore.getState().load(engine);
     },
     loadPiConfig: async () => {

@@ -1,6 +1,6 @@
 import { mainT } from "./i18n.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, lstatSync, realpathSync, type Stats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type Stats } from "node:fs";
 import { link, lstat, mkdir, open, readdir, realpath, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { sensitiveClass } from "../../src/common/runtime-core/shell-judge/policy.ts";
@@ -105,6 +105,27 @@ export async function checkedDirectory(root: string, segments: readonly string[]
 
 function unchanged(a: Stats, b: Stats): boolean {
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+}
+
+/** Synchronous, bounded verification for the last authorization check before launch and publication. */
+export function deliveredModuleMatches(root: string, file: FileEntry): boolean {
+  if (file.size < 0 || file.size > maxFileSize || !localFilePathAllowed(root, file.path)) return false;
+  const target = path.join(root, file.path);
+  const before = lstatSync(target);
+  if (!before.isFile() || before.nlink !== 1 || before.size !== file.size) return false;
+  const fd = openSync(target, process.platform === "win32" ? "r" : constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    if (!unchanged(before, fstatSync(fd))) return false;
+    const bytes = Buffer.alloc(file.size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const n = readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (!n) break;
+      offset += n;
+    }
+    return offset === file.size && unchanged(before, fstatSync(fd)) && unchanged(before, lstatSync(target))
+      && fileDigest(bytes.subarray(0, offset)) === file.sha256;
+  } finally { closeSync(fd); }
 }
 
 const privateFileOperations = new Map<string, Promise<unknown>>();

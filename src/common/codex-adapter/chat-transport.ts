@@ -35,6 +35,7 @@ export interface CodexChatSessionOptions {
   role: ResolvedRole;
   systemPrompt: string;
   tools: readonly ToolDefinition[];
+  verifierSession?: boolean;
   model: string;
   endpoint: string;
   apiKey: string;
@@ -85,10 +86,15 @@ function parseArguments(raw: unknown): Record<string, unknown> | undefined {
   } catch { return undefined; }
 }
 
-function normalizeToolCalls(raw: unknown): NormalizedToolCall[] {
+function normalizeToolCalls(raw: unknown, verifier = false): NormalizedToolCall[] {
+  if (verifier && raw != null && !Array.isArray(raw)) throw new Error("Codex chat malformed verifier tool calls");
   if (!Array.isArray(raw)) return [];
   const calls: NormalizedToolCall[] = [];
   for (const entry of raw) {
+    if (verifier && (entry?.type !== "function" || typeof entry.id !== "string" || !entry.id.trim() ||
+        typeof entry.function?.name !== "string" || typeof entry.function.arguments !== "string" ||
+        !entry.function.arguments.trim() || calls.some(call => call.id === entry.id)))
+      throw new Error("Codex chat invalid verifier tool call or missing native call ID");
     if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
     const record = entry as Record<string, unknown>;
     const fn = record.function;
@@ -201,7 +207,13 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
     try { parsed = JSON.parse(body); } catch { throw new Error("Codex chat transport returned invalid JSON"); }
     const choices = object(parsed, "chat completion").choices;
     if (!Array.isArray(choices) || choices.length === 0) throw new Error("Codex chat transport returned no choices");
-    return object(object(choices[0], "chat choice").message, "chat message");
+    const choice = object(choices[0], "chat choice");
+    const message = object(choice.message, "chat message");
+    if (options.verifierSession && (message.role !== "assistant" ||
+        (choice.finish_reason !== "stop" && choice.finish_reason !== "tool_calls") ||
+        (choice.finish_reason === "tool_calls" && (!Array.isArray(message.tool_calls) || !message.tool_calls.length))))
+      throw new Error("Codex chat verifier request has no complete response");
+    return message;
   };
   const requestModel = async (signal: AbortSignal): Promise<Record<string, unknown>> => {
     requestsInFlight++;
@@ -214,7 +226,8 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
    * text + `image_url` data-URL parts when the tool result carries valid images (same-turn附图).
    * Fail-closed: failed result / invalid payload ⇒ no image part + honest note.
    */
-  const runToolCall = async (turnId: string, call: NormalizedToolCall, signal: AbortSignal): Promise<string | ChatContentPart[]> => {
+  type PendingReply = { tool: ToolDefinition; replyId: string; callId: string; message: string };
+  const runToolCall = async (turnId: string, call: NormalizedToolCall, signal: AbortSignal, pending: PendingReply[]): Promise<string | ChatContentPart[]> => {
     const proxyName = call.function.name;
     const name = proxyName.startsWith(TOOL_PREFIX) ? proxyName.slice(TOOL_PREFIX.length) : "";
     const tool = toolMap.get(name);
@@ -244,6 +257,11 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
     if (displayError !== undefined) source = { ...facts, phase: "result", origin: "handler-result", error: displayError };
     emitTool(turnId, source, deliveredOk ? "accepted" : "denied", modelMessage, { toolName: name, name, toolCallId: call.id, ok: deliveredOk });
     const text = redact(modelMessage);
+    if (options.verifierSession && result.ok) {
+      if (!result.verifierReplyId || !deliveredOk || mapping.images.length || text !== result.message)
+        throw new Error("Codex chat verifier result cannot be sent unchanged");
+      pending.push({ tool, replyId: result.verifierReplyId, callId: call.id, message: text });
+    }
     if (mapping.images.length === 0) return text;
     // 工具消息附图：Pi 网关真机探针接受的形状（text + image_url data URL）；图片字节不过 redact。
     return [
@@ -333,12 +351,20 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
         messages.push(userMessage(text, promptOptions?.images));
         const maxRounds = options.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS;
         let rounds = 0;
+        const pending: PendingReply[] = [];
         while (!controller.signal.aborted) {
           const message = await requestModel(controller.signal);
           if (controller.signal.aborted) break;
+          const toolCalls = normalizeToolCalls(message.tool_calls, options.verifierSession);
+          // A handler returning only prepares a result. A valid reply to the POST containing the
+          // tool messages is our first transport acknowledgement. Confirm before any next tool.
+          for (const reply of pending) {
+            if (controller.signal.aborted || !reply.tool.confirmVerifierDelivery?.(reply.replyId, reply.callId, reply.message))
+              throw new Error("Codex chat verifier delivery could not be confirmed");
+          }
+          pending.length = 0;
           const contentText = typeof message.content === "string" ? message.content : "";
           if (contentText !== "") emit(turnId, "message", contentText, { text: contentText });
-          const toolCalls = normalizeToolCalls(message.tool_calls);
           if (toolCalls.length > 0 && ++rounds > maxRounds) throw new Error(`Codex chat tool loop exceeded ${maxRounds} rounds`);
           // DeepSeek 思考模式要求把 reasoning_content 原样回传；不携带会 400。
           messages.push({
@@ -350,7 +376,7 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
           if (toolCalls.length === 0) break;
           for (const call of toolCalls) {
             if (controller.signal.aborted) break;
-            const parts = await runToolCall(turnId, call, controller.signal);
+            const parts = await runToolCall(turnId, call, controller.signal, pending);
             messages.push({ role: "tool", tool_call_id: call.id, content: parts });
           }
         }

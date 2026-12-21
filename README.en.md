@@ -81,7 +81,7 @@ If work stops midway, reopen the same project to review its history. When a reco
 | --- | --- | --- |
 | **Decide for me** | Planning | Chooses among the available options for starting work, revising a contract, resolving work order issues, and approving delivery. |
 | **Approve for me** | ANS Studio | Evaluates shell commands, including tests and builds, under the project’s permissions and execution rules. |
-| **MCP decision access** | An authorized external AI client | Handles contracts, revisions, and work order issues for one project. It can approve writing files back after independent acceptance passes. |
+| **MCP project access** | An external AI using the authorized configuration | Handles contracts, revisions, and work order issues. It can approve writing files back once all independent acceptance checks pass. |
 
 The two desktop switches work independently. To keep control over which files may change while reducing prompts for test commands, turn on **Approve for me** alone. If ANS Studio needs your input, open **Tasks** to see why and review your options.
 
@@ -91,10 +91,13 @@ An external client such as Codex can break down a goal and coordinate changes ac
 
 1. Start ANS Studio in **MCP background** mode. Open **Settings** from the system tray or menu bar and check your model configuration.
 2. Select **Copy MCP configuration** from the same menu and import it into an MCP client on this computer. The configuration contains credentials. Keep it out of chat, public repositories, and issue reports.
-3. Ask the client to request access to an existing local folder. Check the path in the ANS Studio dialog before granting access. When several projects are connected, include the target `projectId` with each task.
-4. To delegate work order decisions, have the client request **MCP decision access** separately for that project. The grant lasts for the current service session. Revoking project access, stopping the MCP service, or quitting ANS Studio ends the grant.
+3. Ask the client to request access to an existing local folder. On the first request, check the resolved path and runtime, then select **Allow access and decisions**. **Approve each folder once. Valid approvals from before an upgrade still apply.** Declining, closing the dialog, timing out, or disconnecting leaves the folder unauthorized.
+4. Ask the client to specify the project ID, read the latest decision card, check the evidence, and submit one of the available options. ANS Studio never selects an option for the client. **Commands require separate approval.** The client cannot approve commands, accept missing evidence, or bypass independent acceptance. Open **Tasks** to handle decisions that require your input.
 
-MCP decision access cannot approve shell commands, bypass independent acceptance, or accept missing evidence on your behalf. If you move the app during an upgrade, copy the configuration again from the new installation.
+Decisions require **MCP background** mode on Windows or macOS and the configuration copied above. Each client can decide only for its own authorized projects. Standalone mode, temporary window connections, legacy single-project configurations, and legacy invitations do not support delegated decisions. If you move the app during an upgrade, copy the configuration again from the new installation.
+
+- **Pausing the service, leaving background mode, or quitting** invalidates old connections and decision digests. Disconnecting ends requests in progress. External requests cannot wake a paused service. Once you resume or restart, a client with valid project access can read a fresh card and submit its choice.
+- **To revoke access**, open the project and select **Project permissions** → **Revoke launch permission**. Reconnecting or restarting cannot restore access. You must approve the folder again and the client must read a fresh card. Revoking or replacing a source project’s authorization also invalidates cards that depend on its shared contracts or joint work orders. Independent projects are unaffected.
 
 ### Share an interface between two projects
 
@@ -113,9 +116,12 @@ A shared contract records a versioned interface. Team B binds a specific version
 | Submit a task or revise an existing one | `ans_submit_task`, `ans_revise_task` |
 | Check status, evidence, and delivery results | `ans_get_task_status`, `ans_get_task_result` |
 | Publish or bind a shared contract, request changes, or check its status | `ans_publish_contract`, `ans_bind_contract`, `ans_request_change`, `ans_get_contract_status` |
-| Request decision access or submit a decision | `ans_request_decision_access`, `ans_decide_task` |
+| Submit a decision for the current card | `ans_decide_task` |
+| Optional compatibility check for existing access. It never prompts or grants access. | `ans_request_decision_access` |
 
-Reuse the same `requestId` when retrying a submission or revision. Before making a decision, read the current task status and evidence. Choose only an option offered by the current decision card. If the card changes, refresh the status before trying again.
+Reuse the same `requestId` when retrying a submission or revision. If a regular worker’s first model request fails, the client can choose to retry the original work order when the card offers that option. This works even if there is no recommendation and **Decide for me** is off. ANS Studio checks the failure evidence from that turn and the file state before retrying.
+
+Pass `projectId` explicitly to `ans_get_task_status` to read the card, then check the evidence with `ans_get_task_result`. Submit `projectId`, `taskId`, `approvalId`, `decisionDigest`, and the selected `optionId`. Include an explanation in `detail` when required. Read the card again if it changes. Only the `delivered` status confirms delivery.
 
 [View the MCP tool definitions](app/desktop/external-ai-mcp.mjs)
 

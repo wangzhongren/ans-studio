@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDesktopInterface } from "../../app/desktop/interface.ts";
 import { SessionManager, type SessionManagerDeps, type SessionEventEnvelope } from "../../app/desktop/session.ts";
-import { getRuntimeConfig, saveRuntimeConfig } from "../../app/desktop/runtime-config.ts";
+import { createRuntimeProfiles, getRuntimeConfig, saveRuntimeConfig } from "../../app/desktop/runtime-config.ts";
 import { RUNTIME_SETTINGS, type RuntimeSettingField } from "../../src/common/shared/runtime-settings.ts";
 import { RUNTIME_LABELS } from "../../src/common/shared/runtime-shared.ts";
 import { createMainI18n } from "../../app/desktop/i18n.ts";
@@ -451,6 +451,60 @@ for (const runtime of ["demo", "pi", "codex", "claude"] as const) {
     } finally { await desktop.stopSession(); temp.cleanup(); }
   });
 }
+
+test("SW1 W2 two project windows use the committed model, preserving a busy turn through adapter replacement", async () => {
+  const a = fixture({ trio: true }), b = fixture({ trio: true });
+  const env = { ANS_CLAUDE_MODEL: "previous" };
+  const changes: string[] = [];
+  const profiles = createRuntimeProfiles(a.envPath, env, runtime => changes.push(runtime));
+  fs.writeFileSync(a.envPath, "ANS_CLAUDE_MODEL=previous\nANTHROPIC_API_KEY=placeholder\nANS_CODEX_MODEL=other\n");
+  const release = Promise.withResolvers<void>();
+  const prompts: string[] = [];
+  const windows: ReturnType<typeof createDesktopInterface>[] = [];
+  const open = async (projectRoot: string) => {
+    const desktop = createDesktopInterface({ pickDirectory: async () => null, emitEvent: () => {}, envFilePath: a.envPath,
+      runtimeProfiles: profiles, piConfigEnv: env, runtimeOptions: { providerFactories: { claude: options => {
+        options.registerToolDisplayProfile?.({ credentials: [] });
+        const snapshot = options.modelId ?? env.ANS_CLAUDE_MODEL;
+        return { async composeContext() { return { systemPrompt: "" }; }, async bindRole() {
+          const stream = queue<SessionEvent>();
+          return { runtime: options.runtime, async prompt(text) {
+            prompts.push(text + ":" + snapshot);
+            if (text === "first") await release.promise;
+            stream.push({ kind: "settled", summary: "done", detail: { outcome: "completed" } });
+          }, events: () => stream.events(), async dispose() { stream.close(); } };
+        } };
+      } } } });
+    windows.push(desktop);
+    await desktop.listProject({ projectRoot });
+    const target = { projectRoot, roleId: "chief", runtime: "claude" as const };
+    assert.equal((await desktop.openSession(target)).ok, true);
+    return (text: string) => desktop.sendSession({ text, target });
+  };
+  try {
+    const sendA = await open(a.root);
+    const first = sendA("first");
+    await until(() => prompts.length === 1);
+    const result = await profiles.save({ runtime: "claude", updates: { ANS_CLAUDE_MODEL: "updated" } });
+    assert.equal(result.application, "after-active-turn");
+    assert.deepEqual(changes, ["claude"]);
+    assert.equal((await sendA("queued")).queued, true);
+    const sendB = await open(b.root);
+    await sendB("second");
+    assert.deepEqual(prompts, ["first:previous", "second:updated"]);
+    assert.deepEqual(await Promise.all(windows.map(async win => (await win.listLiveSessionViews())[0].profileRevision)), [0, 1]);
+    release.resolve();
+    await first;
+    await until(() => prompts.length === 3);
+    assert.equal(prompts[2], "queued:updated");
+    assert.equal((await windows[0].listLiveSessionViews())[0].profileRevision, 1);
+    assert.equal(fs.readFileSync(a.envPath, "utf8"), "ANS_CLAUDE_MODEL=updated\nANTHROPIC_API_KEY=placeholder\nANS_CODEX_MODEL=other\n");
+  } finally {
+    release.resolve();
+    for (const win of windows) { await win.stopSession(); win.disposeProjectDocuments(); }
+    a.cleanup(); b.cleanup();
+  }
+});
 
 test("D1 profile success rebuilds same engine after busy old Pi finishes; ambient token remains old until safe; failure is unchanged", async () => {
   const temp = fixture();

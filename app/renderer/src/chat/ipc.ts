@@ -26,9 +26,10 @@ import { installJudgePauseBridge } from "@/chat/judge-row-view";
 import { shellConfirmKind } from "@/chat/judge";
 import { useUiStore, type RuntimeId } from "@/stores/ui-store";
 import { useSettingsStore, invalidatePendingSaves } from "@/stores/settings-store";
+import { useLocaleStore } from "@/i18n";
 import { useReportStore } from "@/stores/report-store";
 import {
-  openSettingsDrawer,
+  openSettings,
   useDrawerStore,
 } from "@/stores/drawer-store";
 import {
@@ -766,6 +767,16 @@ export function installChatRuntime(): void {
   bridge.onExternalAiProjectChanged?.((snapshot) => {
     useChatStore.getState().applyProjectSnapshot(snapshot);
   });
+  bridge.onRuntimeConfigChanged?.((runtime) => {
+    if (isViewRuntime(runtime)) void useSettingsStore.getState().refreshRuntime(runtime);
+  });
+  if (bridge.openSettings) {
+    useLocaleStore.subscribe((state, previous) => {
+      if (state.locale !== previous.locale && useSettingsStore.getState().notice.visible) {
+        void useSettingsStore.getState().refreshRuntime(useUiStore.getState().runtime);
+      }
+    });
+  }
 
   // 角色/引擎切换使进行中的文档读取失效（迟到回包只丢弃）。
   let lastRole = useUiStore.getState().selectedRoleId;
@@ -823,7 +834,7 @@ export function installChatRuntime(): void {
       bridge.onTrayAction?.((action) => {
         if (action === "settings") {
           if (!useUiStore.getState().drawerOpen || useDrawerStore.getState().tab !== "pi") {
-            openSettingsDrawer(undefined, document.getElementById("tab-pi"));
+            void openSettings(undefined, document.getElementById("tab-pi"));
           }
           document.getElementById("pi-panel")?.scrollTo(0, 0);
         } else if (action === "import") {

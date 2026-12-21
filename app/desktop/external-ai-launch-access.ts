@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicWrite } from '../../src/common/shared/atomic-write.ts';
 import { externalAiFailure, type ExternalAiSelection, type ExternalAiRuntime } from './external-ai-access.ts';
 import type { ContractScope } from './shared-contract.ts';
+import { withJointCommit } from './direct-delivery-joint-source-lock.ts';
 import { consumeClientLaunchRequest, consumeLaunchRequest, consumeProjectApprovalRequest, externalAiWorkspaceIdentity, isLaunchRuntime,
   launchCallbackAcknowledgement, launchCredential, launchDigest, launchInstallation, launchLoopback, launchProjectId, launchPublicKey,
   launchRegistryLimit, launchRegistryPath, launchRequestCurrent, launchRequestLifetime, privateLaunchDirectory, projectApprovalSignatureMatches, randomLaunchCredential,
@@ -18,7 +19,6 @@ type LaunchOptions = {
   seal: (value: string) => Buffer;
   unseal: (value: Buffer) => string;
   copyText: (value: string) => void;
-  askDecisionAccess?: (project: LaunchGrant, controller: AbortController) => Promise<boolean | 'busy'>;
 };
 
 const unavailable = () => externalAiFailure('access-unavailable', 'Startup access is unavailable.');
@@ -40,16 +40,8 @@ export function createExternalAiLaunchAccess(options: LaunchOptions) {
   const directory = () => privateLaunchDirectory(options.profile);
   const registry = () => readLaunchRegistry(directory(), installation);
   let pending: Promise<unknown> = Promise.resolve();
-  // Never persist this map. The signed grant digest includes the client, fresh grant ID and canonical directory identity.
-  const decisions = new Map<string, string>();
-  let asking: { binding: string; controller: AbortController } | undefined;
-
-  function revokeDecisions(grant?: LaunchGrant) {
-    const binding = grant && digest(grant);
-    if (binding) decisions.delete(binding);
-    else decisions.clear();
-    if (asking && (!binding || asking.binding === binding)) asking.controller.abort();
-  }
+  // A service generation is never stored. A new grant has a fresh signed ID, even on the same directory.
+  let generation = randomUUID();
 
   function digest({ id, identity, projectRoot, runtime, publicKey, secretHash, popup, clientId }: Omit<LaunchGrant, 'ownerProof'>) {
     return launchDigest([installation, id, identity, projectRoot, runtime, publicKey, secretHash,
@@ -75,40 +67,14 @@ export function createExternalAiLaunchAccess(options: LaunchOptions) {
       const current = stored.grants.find(item => item.id === grant.id);
       if (current && current.ownerProof === grant.ownerProof && digest(current) === digest(grant) && allowedProject(current, stored)) return true;
     } catch { /* Fail closed on an unreadable project or registry. */ }
-    revokeDecisions(grant);
     return false;
   }
 
   function decisionScope(grant: LaunchGrant) {
-    const ask = options.askDecisionAccess;
-    if (!ask || !grant.clientId || !authorized(grant)) return;
-    const binding = digest(grant);
-    const approved = { ok: true as const, value: { approved: true as const, projectId: launchProjectId(grant.id) } };
-    const revoked = () => externalAiFailure('access-revoked', 'The connection or project authorization changed. Refresh the project list.');
-    const busy = () => externalAiFailure('busy', 'Another access dialog is open. Try again after it closes.');
-    return {
-      id: () => decisions.get(binding),
-      async request(controller: AbortController, active: () => boolean) {
-        const current = () => !controller.signal.aborted && active() && authorized(grant);
-        if (!current()) return revoked();
-        if (decisions.has(binding)) return approved;
-        if (asking) return busy();
-        asking = { binding, controller };
-        const expires = Date.now() + launchRequestLifetime;
-        const timeout = setTimeout(() => controller.abort(), launchRequestLifetime);
-        try {
-          const result = await ask(grant, controller);
-          if (!current() || Date.now() >= expires) return revoked();
-          if (result === 'busy') return busy();
-          if (result !== true) return externalAiFailure('denied', 'The local user declined decision access.');
-          decisions.set(binding, randomUUID());
-          return approved;
-        } finally {
-          clearTimeout(timeout);
-          if (asking?.controller === controller) asking = undefined;
-        }
-      },
-    };
+    if (!grant.clientId || !authorized(grant)) return;
+    const epoch = generation;
+    const id = launchDigest([epoch, digest(grant)]);
+    return { id: () => generation === epoch && authorized(grant) ? id : undefined };
   }
 
   function clientDigest({ id, publicKey, secretHash, sealedDefaultSecret }: Omit<LaunchClient, 'ownerProof'>) {
@@ -212,16 +178,21 @@ export function createExternalAiLaunchAccess(options: LaunchOptions) {
   return {
     authorized,
     decisionScope,
-    clearDecisions: () => revokeDecisions(),
+    clearDecisions() { generation = randomUUID(); },
     contractScope(identity: string, expected?: LaunchGrant): ContractScope | undefined {
       try {
         const stored = registry();
         const target = stored.grants.find(item => item.identity === identity);
         if (!target?.clientId || expected && (target.id !== expected.id || target.ownerProof !== expected.ownerProof
           || digest(target) !== digest(expected)) || !allowedProject(target, stored)) return;
-        const projects = new Map(stored.grants.filter(item => item.clientId === target.clientId && matchesProject(item))
-          .map(item => [item.identity, launchProjectId(item.id)]));
-        if (projects.get(identity) === launchProjectId(target.id)) return { client: target.clientId, target: identity, projects };
+        const grants = stored.grants.filter(item => item.clientId === target.clientId && matchesProject(item));
+        const projects = new Map(grants.map(item => [item.identity, launchProjectId(item.id)]));
+        if (projects.size !== grants.length || new Set(projects.values()).size !== grants.length) return;
+        const roots = new Map(grants.map(item => [item.identity, item.projectRoot]));
+        if (projects.get(identity) === launchProjectId(target.id)) return {
+          client: target.clientId, target: identity, projects, roots,
+          grants: new Map(grants.map(item => [item.identity, digest(item)])),
+        };
       } catch { /* An unreadable registry cannot authorize sharing. */ }
     },
     requiresProjectId(grant: LaunchGrant): boolean {
@@ -250,7 +221,8 @@ export function createExternalAiLaunchAccess(options: LaunchOptions) {
     async takeProjectApproval(nonce: string) {
       try {
         const intent = await consumeProjectApprovalRequest(directory(), installation, nonce);
-        if (intent && (intent.client && clientMatches(intent.client) || intent.invitation && invitationMatches(intent.invitation))) return intent.request;
+        if (intent?.client && clientMatches(intent.client)) return { ...intent.request, source: 'client' as const };
+        if (intent?.invitation && invitationMatches(intent.invitation)) return { ...intent.request, source: 'invitation' as const };
       } catch { /* Invalid or inaccessible request files cannot trigger an approval. */ }
     },
     async takeClient(nonce: string) {
@@ -263,7 +235,7 @@ export function createExternalAiLaunchAccess(options: LaunchOptions) {
     },
     copyProjectInvitation,
     copyClientConfiguration,
-    approveProject(request: ProjectApprovalRequest, project: { root: string; identity: string }, runtime: ExternalAiRuntime,
+    approveProject(request: ProjectApprovalRequest & { source: 'client' | 'invitation' }, project: { root: string; identity: string }, runtime: ExternalAiRuntime,
       isCurrent: () => boolean, acknowledge: (decision: 'approved' | { decision: 'approved'; projectId: string }) => Promise<boolean>) {
       const result = pending.then(async (): Promise<ProjectApprovalDecision> => {
         const current = () => isCurrent() && launchRequestCurrent(request);
@@ -276,7 +248,7 @@ export function createExternalAiLaunchAccess(options: LaunchOptions) {
         const stored = registry();
         const client = stored.clients?.find(item => item.id === request.id && clientMatches(item));
         const invitation = stored.invitations?.find(item => item.id === request.id && invitationMatches(item));
-        const credential = client ?? invitation;
+        const credential = request.source === 'client' ? client : invitation;
         if (!credential || !projectApprovalSignatureMatches(request, installation, credential)) return 'unavailable';
         if (stored.grants.some(grant => grant.id === request.id || matchesProject(grant) && grant.identity === project.identity)) return 'already-authorized';
         const next = { id: client ? randomLaunchCredential() : request.id, identity: project.identity, projectRoot: project.root, runtime,
@@ -287,7 +259,6 @@ export function createExternalAiLaunchAccess(options: LaunchOptions) {
         if (!await acknowledge(client ? { decision: 'approved', projectId: launchProjectId(grant.id) } : 'approved') || !current()
           || invitation && !invitationMatches(invitation)) return 'unavailable';
         if (!currentProject()) return 'invalid-directory';
-        for (const old of stored.grants) if (old.identity === project.identity) revokeDecisions(old);
         await writeRegistry(file, { ...stored,
           grants: [...stored.grants.filter(item => item.identity !== project.identity), grant],
           invitations: stored.invitations?.filter(item => item.id !== request.id),
@@ -321,7 +292,6 @@ export function createExternalAiLaunchAccess(options: LaunchOptions) {
         if (action === 'copy' && current?.clientId) return externalAiFailure('access-client-bound', 'Use the MCP configuration from the system tray for this project.');
         if (action === 'enable' && current) return externalAiFailure('access-already-enabled', 'Startup access is already enabled.');
         if (action === 'disable' && !current) return state(available, false);
-        if (current) revokeDecisions(current);
 
         const secret = action === 'disable' ? undefined : randomLaunchCredential();
         const next = action === 'disable' ? undefined : {
@@ -336,7 +306,7 @@ export function createExternalAiLaunchAccess(options: LaunchOptions) {
         const grants = stored.grants.filter(item => item.identity !== project.identity);
         if (next) grants.push({ ...next, ownerProof: options.seal(digest(next)).toString('base64url') });
         const path = launchRegistryPath(target, installation);
-        await writeRegistry(path, { ...stored, grants });
+        await withJointCommit([project.identity], () => writeRegistry(path, { ...stored, grants }));
         if (next && secret) {
           try {
             if (!isCurrent() || selection()?.selectionId !== project.selectionId) throw new Error('Project changed');

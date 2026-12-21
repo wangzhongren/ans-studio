@@ -1,6 +1,6 @@
 // Desktop settings consume the shared registry and the single atomic env-file writer.
 import { readFile } from "node:fs/promises";
-import { readEnvFile, saveEnvFile, isSecretKey, type EnvMap, type EnvTarget } from "../../src/common/shared/env-file.ts";
+import { parseEnvFile, saveEnvFile, isSecretKey, type EnvMap, type EnvTarget } from "../../src/common/shared/env-file.ts";
 import { getRuntimeSettingsDefinition, type RuntimeSettingField } from "../../src/common/shared/runtime-settings.ts";
 import { RUNTIME_KINDS, RUNTIME_LABELS, RUNTIME_LABEL_KEYS, type RuntimeKind } from "../../src/common/shared/runtime-shared.ts";
 import { resolveRepoEnvPath } from "./pi-config.ts";
@@ -64,12 +64,11 @@ export function isRuntimeKind(value: unknown): value is RuntimeKind {
 }
 async function readOptionalEnv(envPath: string): Promise<EnvMap> {
   try {
-    await readFile(envPath, "utf8");
+    return parseEnvFile(await readFile(envPath, "utf8"));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw new Error(mainT("main.runtimeConfig.readFileFailed"));
   }
-  return readEnvFile(envPath);
 }
 function safeDisplayValue(key: string, raw: string): string {
   if (isSecretKey(key)) return "";
@@ -132,10 +131,15 @@ export async function getRuntimeConfig(runtime: RuntimeKind, options: {
     missingKeys: fields.filter((field) => field.required && !field.isSet).map((field) => field.key),
     revision: options.revision ?? 0, application: options.application ?? "current" };
 }
-// Saving does not mutate ambient credentials. The session manager chooses the safe application point.
+// Keep the standalone file API free of process state. Only the main-process profile owner publishes changes.
 export async function saveRuntimeConfig(input: { runtime: RuntimeKind; updates: unknown }, options: {
   envPath?: string; revision?: number;
 } = {}): Promise<RuntimeConfigSaveResult> {
+  return writeRuntimeConfig(input, options);
+}
+
+async function writeRuntimeConfig(input: { runtime: RuntimeKind; updates: unknown },
+  options: { envPath?: string; revision?: number }, committed?: (updates: EnvMap) => void): Promise<RuntimeConfigSaveResult> {
   const base = { runtime: input.runtime, appliedKeys: [] as string[], revision: options.revision ?? 0, application: "current" as ProfileApplication };
   if (!isRuntimeKind(input.runtime)) return { ...base, ok: false, error: mainT("main.common.unknownRuntime") };
   const definition = getRuntimeSettingsDefinition(input.runtime);
@@ -145,7 +149,7 @@ export async function saveRuntimeConfig(input: { runtime: RuntimeKind; updates: 
   for (const [key, value] of Object.entries(input.updates)) {
     const field = definition.fields.find((candidate) => candidate.key === key);
     if (field === undefined) continue;
-    if (typeof value !== "string") return { ...base, ok: false, error: mainT("main.runtimeConfig.valueMustBeString") };
+    if (typeof value !== "string" || value.includes("\0")) return { ...base, ok: false, error: mainT("main.runtimeConfig.valueMustBeString") };
     if (key.includes("URL") && value.trim() !== "") {
       try {
         const url = new URL(value);
@@ -203,11 +207,78 @@ export async function saveRuntimeConfig(input: { runtime: RuntimeKind; updates: 
   if (Object.keys(filtered).length === 0) return { ...base, ok: true };
   try {
     await saveEnvFile(options.envPath ?? resolveRepoEnvPath(), filtered);
-    return { ...base, ok: true, appliedKeys: Object.keys(filtered) };
   } catch (error) {
     return { ...base, ok: false, error: mainT("main.runtimeConfig.notSaved") };
   }
+  committed?.(filtered);
+  return { ...base, ok: true, appliedKeys: Object.keys(filtered) };
 }
+
+interface RuntimeSessions {
+  hasBusyRuntime(runtime: RuntimeKind): boolean;
+  hasStaleProfile(runtime: RuntimeKind): boolean;
+}
+
+/** One owner per desktop profile, including when only the tray exists. Never publish a draft or re-read after commit. */
+export function createRuntimeProfiles(envPath: string, env: EnvTarget = process.env, changed?: (runtime: RuntimeKind) => void) {
+  const revisions = new Map<RuntimeKind, number>();
+  const sessions = new Set<RuntimeSessions>();
+  const busy = (runtime: RuntimeKind) => [...sessions].some(manager => manager.hasBusyRuntime(runtime));
+  let deferredPiToken: string | undefined;
+  let writes = Promise.resolve();
+  function applyIdleCredentials() {
+    if (deferredPiToken !== undefined && !busy("pi")) {
+      env.ANTHROPIC_AUTH_TOKEN = deferredPiToken;
+      deferredPiToken = undefined;
+    }
+  }
+  function application(runtime: RuntimeKind): ProfileApplication {
+    if ((runtime === "pi" && deferredPiToken !== undefined) || [...sessions].some(manager => manager.hasStaleProfile(runtime)))
+      return busy(runtime) ? "after-active-turn" : "next-session";
+    return "current";
+  }
+  return {
+    revisions,
+    track(manager: RuntimeSessions) {
+      sessions.add(manager);
+      return () => { sessions.delete(manager); applyIdleCredentials(); };
+    },
+    applyIdleCredentials,
+    async prepare(runtime: RuntimeKind) {
+      if (runtime !== "pi") return;
+      applyIdleCredentials();
+      if (deferredPiToken !== undefined) throw new Error(mainT("main.interface.piBusy"));
+    },
+    get(runtime: RuntimeKind) {
+      return getRuntimeConfig(runtime, { envPath, env, revision: revisions.get(runtime), application: application(runtime) });
+    },
+    save(input: { runtime: RuntimeKind; updates: unknown }, current: () => boolean = () => true): Promise<RuntimeConfigSaveResult> {
+      const pending = writes.then(async (): Promise<RuntimeConfigSaveResult> => {
+        if (!input || !isRuntimeKind(input.runtime)) return { ok: false, runtime: "demo", appliedKeys: [], revision: 0, application: "current", error: mainT("main.common.unknownRuntime") };
+        const { runtime } = input;
+        const revision = revisions.get(runtime) ?? 0;
+        if (!current()) return { ok: false, runtime, appliedKeys: [], revision, application: application(runtime), error: mainT("main.runtimeConfig.notSaved") };
+        const result = await writeRuntimeConfig(input, { envPath, revision }, updates => {
+          // New direct and MCP adapters take their own snapshots from this environment.
+          // The Pi SDK can still read its token during an existing turn.
+          for (const [key, value] of Object.entries(updates)) {
+            if (key === "ANTHROPIC_AUTH_TOKEN") deferredPiToken = value;
+            else env[key] = value;
+          }
+          applyIdleCredentials();
+          revisions.set(runtime, revision + 1);
+          changed?.(runtime);
+        });
+        return { ...result, revision: revisions.get(runtime) ?? 0, application: application(runtime) };
+      });
+      writes = pending.then(() => {}, () => {});
+      return pending;
+    },
+    settled: () => writes,
+  };
+}
+
+export type RuntimeProfiles = ReturnType<typeof createRuntimeProfiles>;
 export async function applyRuntimeConfig(runtime: RuntimeKind, envPath: string, env: EnvTarget): Promise<void> {
   const file = await readOptionalEnv(envPath);
   const definition = getRuntimeSettingsDefinition(runtime);

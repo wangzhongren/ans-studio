@@ -171,6 +171,7 @@ import type {
   SubmitExecutionContractFn,
   WriteGateContext,
   RoleSession,
+  VerifierSessionBinding,
   RuntimeAdapter,
   SessionEvent,
   WriteGate,
@@ -178,6 +179,7 @@ import type {
   ShellReviewRequest,
   ShellPostAuditFn,
   DirectWorkerTestInput,
+  ImplementationSelfTestObservation,
   DirectCommandArtifact,
   DirectWorkerTestProfile,
   ReadonlyGitCapability,
@@ -1303,9 +1305,13 @@ const directDeliveryDuties = new Map([
 ]);
 
 /** Read-only roles need the registry identity and project bytes, with no legacy state or Git authority. */
-export async function openDirectDeliveryGovernanceSession(input: { roleId: string; project: ProjectConfig; runtime: RuntimeKind },
+export async function openDirectDeliveryGovernanceSession(input: {
+  roleId: string; project: ProjectConfig; runtime: RuntimeKind; verifierSession?: VerifierSessionBinding;
+},
   runtimeOptions?: RuntimeAdapterFactoryOptions): Promise<RoleSession> {
   const { roleId, project, runtime } = input;
+  const verifierSession = structuredClone(input.verifierSession);
+  if (verifierSession !== undefined && roleId !== "verifier") throw new Error("验收会话只能绑定独立验收角色。");
   const duty = directDeliveryDuties.get(roleId);
   const spec = governanceRoleOf(roleId, "execution-contract/v1");
   if (!duty || !spec) throw new Error("Unavailable direct-delivery governance role");
@@ -1315,8 +1321,14 @@ export async function openDirectDeliveryGovernanceSession(input: { roleId: strin
     location: { card: "", boundary: "" }, boundarySource, governanceFunction: spec.function,
     boundary: { entries: [], boundarySource, acceptance: { accepted: false, source: boundarySource } } };
   const gate: WriteGate = () => ({ allowed: false, reason: "当前角色会话只读。", allowedByRoot: { skill: [], project: [] } });
-  return createRuntimeAdapter({ ...runtimeOptions, runtime, gate, projectRoot, skillRoot: projectRoot, persistSession: false,
+  const session = await createRuntimeAdapter({ ...runtimeOptions, runtime, gate, projectRoot, skillRoot: projectRoot, persistSession: false,
+    verifierSession,
     directDeliveryReadOnly: roleId === "verifier" ? "snapshot" : "project" }).bindRole(role);
+  if (verifierSession && !session.respondVerifier) {
+    await session.dispose();
+    throw new Error("本次验收会话没有工具应答通道。");
+  }
+  return session;
 }
 
 export interface DirectDeliveryWorkerScope {
@@ -1523,7 +1535,8 @@ export async function openDirectDeliveryWorkerSession(input: {
     return facts.stage === "final-write" ? resolveWriteFinal(target, role.boundary, permissions, facts)
       : resolveWriteReadPreflight(target, role.boundary, permissions, facts);
   };
-  const receipts = new Map<string, Pick<DirectSyntaxCheck, "inputPath" | "inputSha256" | "profile" | "inputs" | "commandEvidence">>();
+  type TestEvidence = Pick<DirectSyntaxCheck, "inputPath" | "inputSha256" | "profile" | "inputs" | "commandEvidence">;
+  const receipts = new Map<string, TestEvidence & { matchesLaunch?: (facts: ImplementationSelfTestObservation) => boolean }>();
   const digestFile = async (relative: string) => {
     const abs = path.join(root, relative);
     try {
@@ -1554,11 +1567,20 @@ export async function openDirectDeliveryWorkerSession(input: {
       const isTestPath = (file: string) => testPaths.some(approved => approved === file || approved.endsWith("/") && file.startsWith(approved));
       const deny = (reason: string) => ({ allow: false as const, by: "application", reason });
       const excludedRoots = [root, projectRoot];
-      const save = (id: string, entry: ApprovedTest, valid: boolean, artifacts?: readonly DirectCommandArtifact[]) => {
-        const evidence = valid ? entry.entries : [];
+      const save = (id: string, entry: ApprovedTest, audit?: { digest: string; outcome: string }, artifacts?: readonly DirectCommandArtifact[]) => {
+        const evidence = audit ? entry.entries : [];
         const primary = evidence[0];
         receipts.set(id, { inputPath: primary?.path ?? "", inputSha256: primary?.sha256 ?? "", profile: "worker-test/v1",
-          ...(valid ? { inputs: entry.before.inputs } : {}), commandEvidence: { entries: evidence, ...(artifacts ? { artifacts } : {}) } });
+          ...(audit ? { inputs: entry.before.inputs } : {}), commandEvidence: { entries: evidence, ...(artifacts ? { artifacts } : {}) },
+          matchesLaunch: audit ? facts => {
+            const transport = facts.process?.transport;
+            return facts.process?.started === true && !!transport && facts.cwd === root && facts.roleId === roleId
+              && facts.turnId === entry.turnId && facts.reviewedBy === entry.reviewedBy
+              && JSON.stringify(facts.argv) === JSON.stringify(entry.argv)
+              && JSON.stringify([transport.executable, ...transport.argv]) === JSON.stringify(entry.runtime.argv)
+              && facts.writeAuditPassed && facts.strictAudit?.status === "passed" && facts.strictAudit.digest === audit.digest
+              && JSON.stringify(facts.outcome) === audit.outcome;
+          } : undefined });
       };
       shellGate = async request => {
         if (path.relative(root, request.cwd) || request.entry !== "run_shell" || request.roleId !== roleId
@@ -1577,7 +1599,7 @@ export async function openDirectDeliveryWorkerSession(input: {
           const executionRuntime = await directWorkerCommand(request.argv, excludedRoots);
           if (!executionRuntime) return deny("应用未找到可用于此命令的可信前台程序。");
           const before = await directWorkerTestTree(root);
-          const approval = await buildShellApprovalContext({ request, projectRoot: root, captureCommandEntries: true,
+          const approval = await buildShellApprovalContext({ request, projectRoot: root, captureCommandEntries: true, directInputs: before.inputs,
             checkWrite: name => ({ allowed: isTestPath(name) }) });
           if (!approval.ok) return deny(approval.reason);
           const byPath = new Map(before.inputs.map(file => [file.path, file]));
@@ -1589,8 +1611,9 @@ export async function openDirectDeliveryWorkerSession(input: {
             approvedInputs.set(file.path, file);
           }
           const outputs = request.directWorkerOutputs;
-          const approvalContext = outputs ? { ...approval.context, note: [approval.context.note,
-            "本次命令可通过 ANS_COMMAND_OUTPUT_DIR 回交 " + JSON.stringify(outputs)].filter(Boolean).join("\n") } : approval.context;
+          const approvalContext = { ...approval.context, note: [approval.context.note,
+            "将在一次性隔离副本根目录运行 " + JSON.stringify(executionRuntime.argv),
+            outputs && "本次命令可通过 ANS_COMMAND_OUTPUT_DIR 回交 " + JSON.stringify(outputs)].filter(Boolean).join("\n") };
           const decision = await operatorGate({ ...request, approvalContext });
           if (!decision.allow || !decision.by?.trim()) return decision;
           if (!await scope.isCurrent()) return deny("批准时原自测工单已变更。");
@@ -1626,7 +1649,7 @@ export async function openDirectDeliveryWorkerSession(input: {
               entry.ready = JSON.stringify(currentRuntime) === JSON.stringify(executionRuntime)
                 && await checkDirectWorkerCopy(entry.cwd, before.inputs) && (await directWorkerTestTree(root)).digest === before.digest
                 && await scope.isCurrent();
-              return entry.ready ? { argv: executionRuntime.argv, env, cwd: entry.cwd } : undefined;
+              return entry.ready ? { argv: [...executionRuntime.argv], env, cwd: entry.cwd } : undefined;
             },
             async release() {
               if (pending.get(request.toolCallId) === entry) pending.delete(request.toolCallId);
@@ -1641,7 +1664,7 @@ export async function openDirectDeliveryWorkerSession(input: {
       shellPostAudit = async (request, outcome) => {
         const entry = pending.get(request.toolCallId);
         const failed = (reason: string) => {
-          if (entry) save(request.toolCallId, entry, false);
+          if (entry) save(request.toolCallId, entry);
           return { violations: [], strictAudit: { status: "failed" as const, reason } };
         };
         if (!entry?.ready || !entry.cwd || root !== request.cwd || roleId !== request.roleId || entry.turnId !== request.turnId
@@ -1657,7 +1680,8 @@ export async function openDirectDeliveryWorkerSession(input: {
             return failed("执行期间源文件或执行器发生变化，无法证明结果属于原候选。");
           }
           const digest = createHash("sha256").update(JSON.stringify(["worker-test/v1", root, roleId, request.turnId, request.toolCallId,
-            request.argv, entry.reviewedBy, entry.runtime, entry.approvedInputs, entry.outputs, entry.before.digest, after.digest, outcome])).digest("hex");
+            request.argv, entry.reviewedBy, entry.runtime, entry.cwd, entry.approvedInputs, entry.entries, entry.outputs,
+            entry.before.digest, after.digest, outcome])).digest("hex");
           let artifacts: readonly DirectCommandArtifact[] | undefined;
           if (entry.outputs && entry.outputRoot && outcome.exitCode === 0 && !outcome.timedOut && !outcome.error && !outcome.signal) {
             try {
@@ -1667,7 +1691,7 @@ export async function openDirectDeliveryWorkerSession(input: {
               if (!await scope.isCurrent()) return failed("产物回交期间工单已变更。");
             } catch (error) { return failed(directWorkerArtifactFailure(error)); }
           }
-          save(request.toolCallId, entry, true, artifacts);
+          save(request.toolCallId, entry, { digest, outcome: JSON.stringify(outcome) }, artifacts);
           return { violations: [], strictAudit: { status: "passed", digest } };
         } catch { return failed("自测结束后无法完整核对副本，无法签发成功回执。"); }
       };
@@ -1688,7 +1712,7 @@ export async function openDirectDeliveryWorkerSession(input: {
       };
     }
   }
-  const adapter = createRuntimeAdapter({ ...runtimeOptions, runtime, gate, projectRoot: root, skillRoot: root,
+  const adapter = createRuntimeAdapter({ ...runtimeOptions, verifierSession: undefined, runtime, gate, projectRoot: root, skillRoot: root,
     readRoot: root, writeRoot: root, shellCwd: root, persistSession: false,
     directDeliveryWorker: { paths: Object.freeze([...scope.paths]), isCurrent: () => scope.isCurrent(), selfTestProfile: scope.selfTestProfile },
     fileGateProtocol: "host-facts-v1", fileGateProtection: protection,
@@ -1696,8 +1720,14 @@ export async function openDirectDeliveryWorkerSession(input: {
     shellGate, shellPostAudit, observeImplementationSelfTest: async facts => {
       const tested = receipts.get(facts.toolCallId);
       receipts.delete(facts.toolCallId);
-      if (tested && await scope.isCurrent() && (tested.commandEvidence || tested.inputSha256 === await digestFile(tested.inputPath)))
-        await input.onSelfTest?.({ ...facts, ...tested });
+      if (tested && await scope.isCurrent() && (tested.commandEvidence || tested.inputSha256 === await digestFile(tested.inputPath))) {
+        const { matchesLaunch, ...evidence } = tested;
+        if (matchesLaunch && !matchesLaunch(facts)) {
+          const reason = "实际自测进程、执行参数或审计结果与批准记录不符。";
+          await input.onSelfTest?.({ ...facts, inputPath: "", inputSha256: "", profile: "worker-test/v1", commandEvidence: { entries: [] },
+            writeAuditPassed: false, strictAudit: { status: "failed", reason }, failure: facts.failure ?? reason });
+        } else await input.onSelfTest?.({ ...facts, ...evidence });
+      }
       else if (!tested && scope.selfTestProfile === "worker-test/v1" && facts.process?.started === false && facts.failure && await scope.isCurrent())
         await input.onSelfTest?.({ ...facts, inputPath: "", inputSha256: "", profile: "worker-test/v1", commandEvidence: { entries: [] } });
     },
@@ -5439,7 +5469,7 @@ export async function prepareChiefDecisionEvidence(input: DecisionEvidenceInput 
   return { baseDigest, evidenceRefs, context, isCurrent: () => service.checkDecisionEvidence(verification) };
 }
 export type AdapterFactoryBuilder = (project: ProjectConfig, shellGate?: ShellGate) => RuntimeAdapterFactory;
-export type RuntimeAdapterFactoryOptions = Omit<RuntimeSessionOptions, "runtime" | "gate" | "projectRoot" | "skillRoot">;
+export type RuntimeAdapterFactoryOptions = Omit<RuntimeSessionOptions, "runtime" | "gate" | "projectRoot" | "skillRoot" | "verifierSession">;
 export type RuntimeAdapterFactoryBuilder = (project: ProjectConfig, runtime: RuntimeKind, options?: RuntimeAdapterFactoryOptions) => RuntimeAdapterFactory;
 export interface RoleSessionDeps {
   createAdapter?: RuntimeAdapterFactory;
@@ -5510,6 +5540,7 @@ export function createRuntimeAdapterFactory(
   if (!(RUNTIME_KINDS as readonly string[]).includes(runtime)) throw new Error(`未知运行时：${runtime}`);
   const factory: RuntimeAdapterFactory = (gate, capabilities) => createRuntimeAdapter({
     ...options,
+    verifierSession: undefined,
     runtime, gate, projectRoot: project.projectRoot, skillRoot: project.skillRoot,
     durableFixedWorkflow: capabilities?.durableFixedWorkflow,
     readRoot: capabilities?.executionContractWorker?.binding.worktreeRoot ?? project.projectRoot,

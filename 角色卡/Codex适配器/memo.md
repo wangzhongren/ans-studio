@@ -54,3 +54,5 @@
 2026-11-07 N6：仅chat-transport.ts/test，无tool break原先早于assistant append导致第二HTTP[system,user,user]；现在统一append再break、只非空tool_calls。23真实HTTP三例首红保留；24全Chat22/22/0skip自然exit0，25TS0；原工具/reasoning/abort/fail/timeout边界不变。source FROZEN3E4E4D…9BCA8、testB1558E…53348，已交S/Q接普通澄清新case，不重NEW。
 
 2026-11-07 P1-B：角色卡范围任务（Codex适配器侧）。仅 chat-transport.ts ＋新增 application-surface.test.ts；同闭包 inspectApplicationToolSurface 应用面事实（appTools＝实际 toolMap 键含受控 shell；foreign/nativeBuiltin 恒空；native 缺失/身份不符/自身 unknown 一律 status unknown fail-closed），inspectNativeToolSurface 原条件逐字未改。新增4例；codex套件123/122/0/1（写前119/118/0/1，新失败0、新skip0）自然exit0；typecheck0。证据见 docs/change/2026-11-07_P1-B_codex-application-surface-evidence.md；未提交/未暂存/未运行真实模型；P1-C 门接线未做。
+
+2026-12-16 A2 · [直交验收](docs/change/2026-12-16-verifier-session.md)。固定 CLI 的完成回显早于模型 POST，仍需核下一批输出或成功终态。进程和线程都要关原生工具，内嵌模型目录副本另关闭补丁与协作。真实 SDK + 本机假服务，七工具和 48 KiB 正文已核，18 个新例通过。后续升级 CLI 须复测三类出站清单和帧顺序。

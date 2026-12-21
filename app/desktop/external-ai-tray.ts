@@ -14,10 +14,18 @@ type Options = {
   status: (grant: LaunchGrant) => keyof typeof labels['en-US']['status'];
   openProject: (grant: LaunchGrant) => void;
   openWorkbench: (action?: TrayAction) => void;
+  openSettings: () => void;
   copyConfiguration?: () => Promise<boolean>;
   quit: () => void;
   onSaveError: () => void;
 };
+
+export function updateTrayTooltip(tray: Tray, locale: keyof typeof labels, mode: ExternalAiMode): void {
+  if (tray.isDestroyed()) return;
+  const text = labels[locale];
+  const detail = mode === 'background' ? text.running : text[mode];
+  tray.setToolTip(`ANS Studio · ${detail}`);
+}
 
 export function createExternalAiTray(options: Options, platform: NodeJS.Platform = process.platform): Tray {
   const mac = platform === 'darwin';
@@ -26,13 +34,7 @@ export function createExternalAiTray(options: Options, platform: NodeJS.Platform
   const tray = new Tray(image);
   let saving = false;
 
-  function updateTooltip(): void {
-    if (tray.isDestroyed()) return;
-    const text = labels[options.locale()];
-    const mode = options.mode();
-    const detail = mode === 'background' ? text.running : text[mode];
-    tray.setToolTip(`ANS Studio · ${detail}`);
-  }
+  const updateTooltip = () => updateTrayTooltip(tray, options.locale(), options.mode());
 
   async function changeService(mode: 'background' | 'paused'): Promise<void> {
     if (saving) return;
@@ -70,7 +72,7 @@ export function createExternalAiTray(options: Options, platform: NodeJS.Platform
       { label: text.workbench, click: () => options.openWorkbench() },
       { label: text.import, click: () => options.openWorkbench('import') },
       { label: text.projects, submenu: items.length ? items : [{ label: text.none, enabled: false }] },
-      { label: text.settings, click: () => options.openWorkbench('settings') },
+      { label: text.settings, click: options.openSettings },
       { type: 'separator' },
       { label: saving ? text.saving : service, enabled: false },
       ...actions,

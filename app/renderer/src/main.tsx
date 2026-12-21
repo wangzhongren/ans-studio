@@ -1,6 +1,8 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
+import { SettingsWindow } from "./shell/SettingsWindow";
+import { getDesktopBridge } from "./lib/platform";
 import { translate, useLocaleStore } from "./i18n/index.ts";
 import "./index.css";
 import "./shell/shell.css";
@@ -38,6 +40,6 @@ window.addEventListener("securitypolicyviolation", (event) => {
 
 createRoot(host).render(
   <StrictMode>
-    <App />
+    {getDesktopBridge()?.isSettingsWindow === true ? <SettingsWindow /> : <App />}
   </StrictMode>,
 );

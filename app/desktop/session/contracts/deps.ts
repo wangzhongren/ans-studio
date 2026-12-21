@@ -201,6 +201,7 @@ export interface SessionManagerDeps {
    */
   createDirectiveInterpreter?: typeof realCreateDirectiveInterpreter;
   prepareRuntimeProfile?: (runtime: RuntimeKind) => Promise<void>;
+  profileRevisions?: Map<RuntimeKind, number>;
   createPiAdapterFactory: (
     project: ProjectConfig,
     shellGate?: ShellGate,

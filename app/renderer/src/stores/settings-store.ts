@@ -90,8 +90,7 @@ const EMPTY_MENU: Record<RuntimeId, MenuConfigSummary> = {
 };
 
 // 菜单摘要的在途请求（每引擎一次；项目切换后旧回包只丢弃）。
-const menuPending = new Set<RuntimeId>();
-let menuProjectRoot: string | null = null;
+const menuPending = new Map<RuntimeId, symbol>();
 
 interface SettingsState {
   /** 面板当前配置视图（仅切换配置视图，不切换会话引擎）。 */
@@ -102,6 +101,8 @@ interface SettingsState {
   loading: boolean;
   saving: boolean;
   readError: string;
+  openError: { engine?: RuntimeId } | null;
+  refreshRuntime: (runtime: RuntimeId) => Promise<void>;
   status: SettingsStatus;
   notice: ConfigNotice;
   viewsProjectRoot: string | null;
@@ -264,7 +265,7 @@ async function readView(runtime: RuntimeId): Promise<RuntimeConfigView> {
     throw new Error(translate(currentLocale(), "ui.settingsStore.configChannelUnavailable"));
   }
   const validation = validateRuntimeConfigView(raw, runtime, currentLocale());
-  if (!validation.ok || !validation.view) {
+  if (!validation.ok || !validation.view || (bridge.isSettingsWindow && !validation.view.fields.length)) {
     throw new Error(
       validation.error || translate(currentLocale(), "ui.runtimeConfig.summaryNotReady"),
     );
@@ -279,6 +280,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   loading: false,
   saving: false,
   readError: "",
+  openError: null,
   status: { text: "", kind: "", title: "", code: "" },
   notice: hiddenNotice(),
   viewsProjectRoot: null,
@@ -294,26 +296,12 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     const token = nextLoadToken(loadVersion, engine, root);
     loadVersion = token.version;
     lastLoad = token;
-    if (root) {
-      if (get().engine === engine) {
-        set({ loading: true, readError: "" });
-        setStatus(
-          readingNoticeText(runtimeLabel(engine, currentLocale()), currentLocale()),
-          "",
-          undefined,
-          "reading",
-        );
-        applyNotice(engine, null);
-        if (engine === currentRuntime()) {
-          set({
-            notice: {
-              visible: true,
-              kind: "",
-              message: readingNoticeText(runtimeLabel(engine, currentLocale()), currentLocale()),
-              actionable: false,
-            },
-          });
-        }
+    if (get().engine === engine) {
+      set({ loading: true, readError: "" });
+      const reading = readingNoticeText(runtimeLabel(engine, currentLocale()), currentLocale());
+      setStatus(reading, "", undefined, "reading");
+      if (root && engine === currentRuntime()) {
+        set({ notice: { visible: true, kind: "", message: reading, actionable: false } });
       }
     }
     let view: RuntimeConfigView | null = null;
@@ -326,7 +314,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         views: { ...state.views, [engine]: view! },
         viewsProjectRoot: root,
       }));
-      menuProjectRoot = root;
+      menuPending.delete(engine);
       setMenuSummary(engine, summaryFromView(view, root));
       applyPanelView(engine, view);
       applyNotice(engine, view);
@@ -335,11 +323,23 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       if (!loadTokenCurrent(token, lastLoad, engine, projectRoot())) {
         return undefined;
       }
-      menuProjectRoot = root;
+      menuPending.delete(engine);
       setMenuSummary(engine, { status: "unknown", missing: [], projectRoot: root });
       applyPanelError(engine, error);
       applyNotice(engine, null, error instanceof Error ? error.message : String(error ?? ""));
       return undefined;
+    }
+  },
+
+  refreshRuntime: async (runtime) => {
+    const root = projectRoot();
+    if (!root) return;
+    menuPending.delete(runtime);
+    setMenuSummary(runtime, { status: "unknown", missing: [], projectRoot: root });
+    if (runtime === currentRuntime()) {
+      await get().load(runtime);
+    } else {
+      await get().ensureMenuSummaries([runtime]);
     }
   },
 
@@ -352,7 +352,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       // 已缓存且属于当前项目 ⇒ 不重复读取；在途引擎只等待一次。
       if (summary.projectRoot === root && summary.status !== "unknown") continue;
       if (menuPending.has(runtime)) continue;
-      menuPending.add(runtime);
+      const request = Symbol();
+      menuPending.set(runtime, request);
       setMenuSummary(runtime, { ...summary, status: "checking", projectRoot: root });
       tasks.push(
         (async () => {
@@ -361,9 +362,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
             view = await readView(runtime);
           } catch {
             view = null;
-          } finally {
-            menuPending.delete(runtime);
           }
+          if (menuPending.get(runtime) !== request) return;
+          menuPending.delete(runtime);
           if (projectRoot() !== root) return; // 项目切换：旧回包丢弃
           setMenuSummary(
             runtime,
@@ -407,7 +408,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         return false;
       }
       set({ saving: false });
-      setStatus(saveExceptionStatusText(error), "err", undefined, "save-exception");
+      setStatus(saveExceptionStatusText(error, currentLocale()), "err", undefined, "save-exception");
       return false;
     }
     if (!saveTokenCurrent(token, lastSave, runtime, projectRoot())) {
@@ -416,7 +417,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
     if (res.ok !== true) {
       set({ saving: false });
-      setStatus(saveFailureStatusText(res.error), "err", undefined, "save-failed");
+      setStatus(saveFailureStatusText(res.error, currentLocale()), "err", undefined, "save-failed");
       return false;
     }
     const appliedKeys = Array.isArray(res.appliedKeys)
@@ -452,13 +453,13 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     lastLoad = nextLoadToken(loadVersion, "", root);
     loadVersion = lastLoad.version;
     menuPending.clear();
-    menuProjectRoot = root;
     set({
       views: { ...EMPTY_VIEWS },
       menu: { ...EMPTY_MENU },
       loading: false,
       saving: false,
       readError: "",
+      openError: null,
       status: { text: "", kind: "", title: "", code: "" },
       notice: hiddenNotice(),
       viewsProjectRoot: root,

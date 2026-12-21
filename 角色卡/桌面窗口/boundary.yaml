@@ -16,10 +16,16 @@ entries:
     purpose: 桌面 Interface（主进程侧纯逻辑）：会话管理器、投递与队列、客户交互通道、shell 闸接线、会话历史解析、Pi 配置、项目装配、事件批推与诊断
   - kind: file
     path: src/model/direct-delivery.ts
-    purpose: 直交 Model 唯一主属，维护受托决策来源及审计活动类型
+    purpose: 直交 Model 唯一主属，维护受托决策来源及审计活动类型。连续会话方案 P1.1 另限 v2 进度、依据、报告与续验类型。验收读取补充方案 P1.1 另限一次性续验及旧尝试保留类型
   - kind: file
     path: src/service/direct-delivery/public.ts
-    purpose: 直交 Service 公开入口，维护受托决策校验、原子结算与来源审计
+    purpose: 直交 Service 公开入口，维护受托决策校验、原子结算与来源审计。连续会话方案 P1.1 另限验收进度、重放、续验及写回校验。验收读取补充方案 P1.1 另限续验资格、封存轨迹与决定入队的原子校验
+  - kind: file
+    path: src/service/direct-delivery/reports.ts
+    purpose: 核对同属主脚本来源与本工作项实际执行，以及真实联合测试的完整输入。连续会话方案 P1.1 另限普通与联合逐项证明、回执派生、结果与复用校验
+  - kind: file
+    path: src/service/direct-delivery/job-state.ts
+    purpose: 仅限连续会话方案 P1.1 的正式报告摘要、v2 识别及旧摘要兼容。验收读取补充方案 P1.1 另限按需识别一次性续验记录，防止报告降级并兼容旧摘要
   - kind: file
     path: src/model/project-document.ts
     purpose: B 专属 Model 唯一主属：版本、文档引用、可信导入类型、请求/结果与错误类型；不含 IO
@@ -56,6 +62,9 @@ entries:
   - kind: file
     path: test/桌面应用/diagnostics.test.ts
     purpose: 主进程侧测试——窗口/渲染诊断与交互通道（diagnostics/customer-input/operator-channel）
+  - kind: file
+    path: test/桌面应用/direct-delivery.test.ts
+    purpose: 仅限直交验收回归
   - kind: file
     path: test/桌面应用/dispatch-delivery.test.ts
     purpose: 主进程侧测试——su 派发投递机（session）

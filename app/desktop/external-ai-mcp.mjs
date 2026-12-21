@@ -35,8 +35,8 @@ const contractKey = { projectId: identifier, contractId: identifier };
 const contractVersion = { ...contractKey, version: identifier };
 const decisionDigest = /^[a-f0-9]{64}$/;
 const requestDecision = tool('ans_request_decision_access',
-  'Ask the local user to delegate contract, revision, issue and delivery decisions for this project until MCP stops or project access is revoked. Excludes commands.',
-  { projectId: identifier });
+  'Optional compatibility check for an authorized project. Returns approved and projectId without prompting, granting access or choosing an option.',
+  { projectId: identifier }, true);
 const decideTask = tool('ans_decide_task',
   'Choose one currently offered option after reading ans_get_task_status and checking evidence with ans_get_task_result. Use the exact projectId, taskId, approvalId and decisionDigest. Refresh status after any conflict. Delivery requires delivered status.',
   { projectId: identifier, taskId: identifier, approvalId: identifier, decisionDigest: { type: 'string', pattern: decisionDigest.source }, optionId: identifier });
@@ -65,7 +65,7 @@ const tools = [
   tool('ans_submit_task', 'Submit a requirement for the project authorized in ANS Studio. Reuse the same requestId for retries.',
     { requestId: identifier, requirement: taskText }),
   tool('ans_get_task_status', 'Get the current status, blocker, or pending desktop decision using an exact identifier.'
-    + (clientMode ? ' Include projectId to read delegated options and decisionDigest after decision access is granted.' : ''), lookup, true),
+    + (clientMode ? ' Include projectId to read delegated options and decisionDigest for an authorized project.' : ''), lookup, true),
   tool('ans_revise_task', 'Submit a requirement revision for an existing task. Reuse the same requestId for retries.',
     { taskId: identifier, requestId: identifier, revision: taskText }),
   tool('ans_get_task_result', 'Get available verification evidence and the formal result after delivery using an exact identifier.', lookup, true),
@@ -74,7 +74,7 @@ const tools = [
 const projectApprovalTool = {
   name: 'ans_request_project_access',
   description: clientMode
-    ? 'Ask the local user to approve one existing local folder in the ANS Studio dialog and get its project ID. Reuse this configuration to request other folders.'
+    ? 'Ask once for access to a local folder, including contract, revision, issue and post-acceptance delivery decisions. Commands need separate approval. Use the returned projectId directly with ans_get_task_status.'
     : 'Ask the local user to approve one existing local folder in a native ANS Studio dialog. This configuration binds only to that project after approval.',
   inputSchema: { type: 'object', properties: {
     directory: { type: 'string', description: 'Absolute local directory on the ANS Studio host', maxLength: 1024 },
@@ -210,7 +210,7 @@ async function launchDesktop({ approval, projectId, signal } = {}) {
       ? signProjectApprovalRequest({ ...packet, ...approval }, installation, secret)
       : clientMode ? signClientLaunchRequest({ ...packet, projectId }, installation, secret) : signLaunchRequest(packet, installation, secret);
     await atomicWrite(launchFile, JSON.stringify(handoff), { mode: 0o600, signal: requestSignal });
-    if (Date.now() >= expires || stopped()) return;
+    if (Date.now() >= expires || stopped() || readExternalAiMode(directory, installation) === 'paused') return;
     const child = spawn(executable, [`${launchArgumentPrefix}${nonce}`], {
       cwd: path.dirname(executable), detached: true, stdio: 'ignore', windowsHide: false, env: cleanMcpEnvironment(process.env),
     });
@@ -315,7 +315,7 @@ async function callDesktop(name, args, signal) {
   const body = JSON.stringify({ name, arguments: args });
   if (Buffer.byteLength(body) > 256 * 1024) return invalidArguments;
   const lifetime = AbortSignal.any([signal, stdioLifetime.signal]);
-  const send = endpoint => callEndpoint(endpoint, body, lifetime, decision ? launchRequestLifetime + 5_000 : 10_000);
+  const send = endpoint => callEndpoint(endpoint, body, lifetime, decision === decideTask ? launchRequestLifetime + 5_000 : 10_000);
   if (!launchMode) return validConfiguration ? (await send({ port, token })).value : unavailable;
   let projectId;
   if (clientMode) {

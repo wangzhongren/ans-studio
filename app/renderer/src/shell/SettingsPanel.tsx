@@ -10,7 +10,7 @@
  * - 面板只切换配置视图，不切换当前会话引擎；.env 写入全走主进程。
  */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { ChevronRight, CircleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
@@ -19,6 +19,7 @@ import { useUiStore, type RuntimeId } from "@/stores/ui-store";
 import { useChatStore } from "@/chat/chat-store";
 import { getDesktopBridge, hasStartupPreferences, type ExternalAiAccessAction, type ExternalAiAccessState } from "@/lib/platform";
 import { StartupModeSection } from "./StartupModeSection";
+import settingsCopy from "@/i18n/settings-window.json";
 import { ExternalAiLaunchSection } from "./ExternalAiLaunchSection";
 import { languageOptions, useLocaleState, useT } from "@/i18n";
 import { translate } from "@/i18n";
@@ -62,30 +63,47 @@ function readDomValues(fields: readonly ConfigField[]): Record<string, string> {
 export async function saveSettingsFormFromDom(): Promise<boolean> {
   const store = useSettingsStore.getState();
   const view = store.views[store.engine];
-  if (!view) return false;
-  return store.saveValues(store.engine, view.fields, readDomValues(view.fields));
+  if (!view?.fields.length || store.loading || store.saving) return false;
+  const values = readDomValues(view.fields);
+  if (getDesktopBridge()?.isSettingsWindow) {
+    // Unchanged values may be masked URLs or come from environment fallbacks.
+    // Never turn those display values into explicit .env overrides.
+    const baseline = initialFieldValues(view.fields);
+    for (const key of Object.keys(values)) {
+      if (values[key] === baseline[key]) delete values[key];
+    }
+  }
+  return store.saveValues(store.engine, view.fields, values);
 }
 
 function SecretField({
   field,
+  initial,
   shown,
   onToggle,
 }: {
   field: ConfigField;
+  initial: string;
   shown: boolean;
   onToggle: () => void;
 }) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
+  const input = useRef<HTMLInputElement>(null);
+  const draft = useRef(initial);
+  useLayoutEffect(() => {
+    // Restore only the in-memory edit. Never serialize it as a defaultValue attribute.
+    if (input.current) input.current.value = draft.current;
+  }, []);
   return (
     <span className="pi-input-wrap">
       <input
+        ref={input}
         id={"pi-inp-" + field.key}
         className="pi-input"
         type={shown ? "text" : "password"}
         autoComplete="off"
         spellCheck={false}
-        defaultValue=""
         placeholder={
           field.isSet ? t("ui.settings.placeholderSet") : t("shared.common.notSet")
         }
@@ -241,6 +259,7 @@ function FieldRow({
     body = (
       <SecretField
         field={field}
+        initial={initial}
         shown={secretShown}
         onToggle={onToggleSecret}
       />
@@ -467,7 +486,26 @@ function ExternalAiAccessSection({
   );
 }
 
-export function SettingsPanel({ hidden }: { hidden: boolean }) {
+export function ProjectAccessPanel() {
+  const projectRoot = useChatStore((s) => s.projectRoot);
+  const projectViewRevision = useChatStore((s) => s.projectViewRevision);
+  const runtime = useUiStore((s) => s.runtime);
+  if (!projectRoot) return null;
+  return (
+    <>
+      <ExternalAiAccessSection key={`${projectViewRevision}:${projectRoot}`}
+        projectRoot={projectRoot} projectViewRevision={projectViewRevision} />
+      {typeof getDesktopBridge()?.externalAiLaunchAccess === "function" ? (
+        <ExternalAiLaunchSection key={`${projectViewRevision}:${projectRoot}:${runtime}`}
+          projectRoot={projectRoot} projectViewRevision={projectViewRevision} runtime={runtime} />
+      ) : null}
+    </>
+  );
+}
+
+const ENGINES: RuntimeId[] = ["pi", "codex", "claude"];
+
+export function SettingsPanel({ hidden, standalone = false }: { hidden: boolean; standalone?: boolean }) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const engine = useSettingsStore((s) => s.engine);
@@ -478,7 +516,6 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
   const currentRuntime = useUiStore((s) => s.runtime);
   const drawerOpen = useUiStore((s) => s.drawerOpen);
   const projectRoot = useChatStore((s) => s.projectRoot);
-  const projectViewRevision = useChatStore((s) => s.projectViewRevision);
   const setEngine = useSettingsStore((s) => s.setEngine);
   const view = views[engine];
   const [drafts, setDrafts] = useState<Record<string, EngineDraft>>({});
@@ -489,11 +526,13 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
     claude: 0,
   });
   const lastReset = useRef<Record<string, RuntimeConfigView | null>>({});
+  const queuedEngine = useRef<RuntimeId | null>(null);
+  const [labelsPending, setLabelsPending] = useState(false);
 
   const draft = drafts[engine];
 
   // 首次/刷新视图：未编辑的草稿从视图重建；已编辑草稿保留（跨 tab 不丢）。
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!view) return;
     const previous = lastReset.current[engine];
     if (previous === view) return;
@@ -519,7 +558,7 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
   // 保存成功：清空机密输入并从最新视图重置（失败保留草稿）。
   // 结构化状态码（不再解析本地化文案）。
   const saved = status.code === "saved";
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!saved || !view) return;
     setDrafts((current) => ({
       ...current,
@@ -536,12 +575,14 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [saved, view]);
 
-  const syncDraftFromDom = (markDirty = true) => {
+  const syncDraftFromDom = () => {
     if (!view) return;
     const values = readDomValues(view.fields);
+    const baseline = initialFieldValues(view.fields);
+    const dirty = Object.keys(values).some((key) => values[key] !== baseline[key]);
     setDrafts((current) => ({
       ...current,
-      [engine]: { values, dirty: markDirty },
+      [engine]: { values, dirty },
     }));
   };
 
@@ -552,13 +593,52 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
   const epoch = epochs[engine] || 0;
 
   const switchEngine = (next: RuntimeId) => {
-    if (next === engine) return;
-    // 只切换配置视图不算用户编辑：保留已捕获值，但不阻止随后到达的新配置视图刷新字段。
-    syncDraftFromDom(false);
+    if (next === engine || saving) return;
+    syncDraftFromDom();
+    setSecretShown({});
     setEngine(next);
   };
 
-  const ENGINES: RuntimeId[] = ["pi", "codex", "claude"];
+  const showEngine = useEffectEvent((next: RuntimeId) => {
+    if (!ENGINES.includes(next)) return;
+    if (saving) {
+      queuedEngine.current = next;
+      return;
+    }
+    switchEngine(next);
+    document.getElementById("pi-engine-tab-" + next)?.focus();
+  });
+
+  useEffect(() => {
+    if (!standalone) return;
+    const off = getDesktopBridge()?.onSettingsRuntime?.(showEngine);
+    const state = useSettingsStore.getState();
+    if (!state.loading && !state.views[state.engine]) void state.load();
+    return off;
+  }, [standalone]);
+
+  useEffect(() => {
+    if (!saving && queuedEngine.current) {
+      showEngine(queuedEngine.current);
+      queuedEngine.current = null;
+    }
+  }, [saving]);
+
+  // Field labels and choices are localized by the main process after it persists
+  // the language preference. Wait for its broadcast, not the optimistic UI change.
+  useEffect(() => {
+    if (!standalone) return;
+    return getDesktopBridge()?.onLocaleChanged?.(() => setLabelsPending(true));
+  }, [standalone]);
+  const reloadLabels = useEffectEvent(() => {
+    syncDraftFromDom();
+    void useSettingsStore.getState().load();
+  });
+  useEffect(() => {
+    if (!labelsPending || saving) return;
+    setLabelsPending(false);
+    reloadLabels();
+  }, [labelsPending, saving]);
 
   // WAI-ARIA Tabs：←/→ 循环、Home/End 首尾；roving tabindex；移动即切换并聚焦。
   const onTabKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -578,31 +658,30 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
   };
 
   const save = async () => {
-    if (!view) return;
+    if (!view || saving || loading) return;
     syncDraftFromDom();
-    await saveSettingsFormFromDom();
+    if (await saveSettingsFormFromDom()) {
+      // Even if the post-save read fails, never restore an already submitted secret.
+      setDrafts((current) => {
+        const next = { ...current };
+        delete next[engine];
+        return next;
+      });
+    }
   };
 
   return (
     <div id="pi-panel" className="pi-panel workbench-settings" hidden={hidden}>
-      {hasStartupPreferences() ? <StartupModeSection active={!hidden && drawerOpen} /> : null}
-      <LanguageSection />
-      {projectRoot || !hasStartupPreferences() ? <>
-      {!hidden && drawerOpen ? (
-        <ExternalAiAccessSection
-          key={`${projectViewRevision}:${projectRoot ?? ""}`}
-          projectRoot={projectRoot}
-          projectViewRevision={projectViewRevision}
-        />
-      ) : null}
-      {!hidden && drawerOpen && typeof getDesktopBridge()?.externalAiLaunchAccess === "function" ? (
-        <ExternalAiLaunchSection
-          key={`${projectViewRevision}:${projectRoot ?? ""}:${currentRuntime}`}
-          projectRoot={projectRoot}
-          projectViewRevision={projectViewRevision}
-          runtime={currentRuntime}
-        />
-      ) : null}
+      <div className="settings-preferences">
+        {hasStartupPreferences() ? <StartupModeSection active={standalone || (!hidden && drawerOpen)} /> : null}
+        <LanguageSection />
+      </div>
+      {standalone || projectRoot || !hasStartupPreferences() ? <>
+      {!standalone && !hidden && drawerOpen ? <ProjectAccessPanel /> : null}
+      {standalone ? <header className="settings-heading">
+        <h1>{t("ui.settings.engineSettingsAria")}</h1>
+        <p>{settingsCopy[locale].shared}</p>
+      </header> : null}
       <div
         className="pi-engine-tabs"
         role="tablist"
@@ -615,23 +694,24 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
             id={"pi-engine-tab-" + id}
             type="button"
             role="tab"
+            disabled={saving}
             className={
               "pi-engine-tab" + (id === engine ? " active" : "") +
-              (id === currentRuntime ? " is-current" : "")
+              (!standalone && id === currentRuntime ? " is-current" : "")
             }
             aria-selected={id === engine}
             aria-controls="pi-engine-panel"
             tabIndex={id === engine ? 0 : -1}
             data-engine={id}
             title={
-              id === currentRuntime
+              !standalone && id === currentRuntime
                 ? t("ui.settings.runtimeConfigCurrent", { runtime: runtimeLabel(id, locale) })
                 : t("ui.settings.runtimeConfig", { runtime: runtimeLabel(id, locale) })
             }
             onClick={() => switchEngine(id)}
           >
             {runtimeLabel(id, locale)}
-            {id === currentRuntime ? (
+            {!standalone && id === currentRuntime ? (
               <span className="pi-engine-dot" aria-hidden="true" />
             ) : null}
           </button>
@@ -643,19 +723,19 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
         id="pi-engine-panel"
         aria-labelledby={"pi-engine-tab-" + engine}
       >
-      <p className="pi-panel-note">{t("ui.settings.panelNote")}</p>
+      {!standalone ? <p className="pi-panel-note">{t("ui.settings.panelNote")}</p> : null}
       <div className="pi-scroll">
         <div
           id="pi-panel-path"
           className="pi-panel-path"
           title={view?.path || ""}
         >
+          {standalone ? <strong>{settingsCopy[locale].path} </strong> : null}
           {view?.path || t("ui.settings.pathNotReported")}
         </div>
-        <p className="pi-panel-hint">
-          {t("ui.settings.saveNote")}
+        {!standalone ? <p className="pi-panel-hint">
           {applicationLabel(view?.application || "next-session", locale)}
-        </p>
+        </p> : null}
         {!view && !loading ? (
           <div className="pi-alert is-err" role="alert">
             <CircleAlert size={14} strokeWidth={1.5} aria-hidden="true" />
@@ -677,6 +757,7 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
             <span>{configWarningText(label, missing, locale)}</span>
           </div>
         ) : null}
+        <fieldset disabled={loading || saving} className="settings-engine-fields" key={engine}>
         <div className="pi-fields">
           {main.map((field) => (
             <FieldRow
@@ -714,22 +795,24 @@ export function SettingsPanel({ hidden }: { hidden: boolean }) {
             ))}
           </div>
         </details>
-        <div className="pi-engine-status" role="status" aria-live="polite">
+        </fieldset>
+        {!standalone ? <div className="pi-engine-status" role="status" aria-live="polite">
           {label} · {engineStatusText(view, loading, locale)}
-        </div>
+        </div> : null}
       </div>
       <div className="pi-save-bar">
         <Button
           id="pi-save"
           type="button"
           size="sm"
-          disabled={!view || saving || loading}
+          disabled={!view?.fields.length || saving || loading}
           onClick={() => void save()}
         >
           {t("ui.settings.saveToEnv")}
         </Button>
         <span
           id="pi-status"
+          data-status={status.code}
           className={"pi-status" + (status.kind ? " is-" + status.kind : "")}
           role="status"
           aria-live="polite"

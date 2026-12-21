@@ -1,14 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { DIRECT_EXECUTION_JOB_KINDS, type DirectApproval, type DirectDelivery, type DirectDeliveryActivity, type DirectDeliveryPlanning, type DirectDeliveryView,
-  type DirectInput, type DirectJob, type DirectRoleRoster, type DirectVerification } from '../../model/direct-delivery.ts';
+  type DirectInput, type DirectJob, type DirectRoleRoster, type DirectSessionSubmission, type DirectVerification } from '../../model/direct-delivery.ts';
+import type { VerifierSessionBinding, VerifierToolName } from '../../model/runtime.ts';
 import type { DurableExecutionContractWorkItem } from '../../model/durable-workflow.ts';
 import type { RuntimeKind } from '../../common/shared/runtime-shared.ts';
 import { createDirectDeliveryLedger, DirectDeliveryLedgerError, type DirectDeliveryLedger } from '../../provider/direct-delivery/public.ts';
 import { alignTaskRoles, applyRosterChanges, approvedRosterFrom, reusesApprovedRoles, rosterChangeDetails } from './role-roster.ts';
-import { deliveryVerificationDigest, enqueue, receiptDigest } from './job-state.ts';
+import { deliveryVerificationDigest, enqueue, receiptDigest, verificationFormat } from './job-state.ts';
+import { deriveExecutionContract } from '../durable-workflow/execution-contract.ts';
 import { admitChangeInput, changeView, decideChange, directChangeFenced } from './midrun-change.ts';
 
-export { deliveryVerificationDigest, enqueue, receiptDigest } from './job-state.ts';
+export { deliveryVerificationDigest, enqueue, receiptDigest, verificationFormat } from './job-state.ts';
+export { sessionVerificationReport, candidateProofs, type DirectCriterionProof } from './reports.ts';
 
 export const roleRosterDigest = (roster: DirectRoleRoster): string => receiptDigest(roster.roles);
 
@@ -58,6 +61,7 @@ export function recordDeliveryActivity(value: DirectDelivery, kind: DirectDelive
 }
 
 function verifiedCandidate(value: DirectDelivery): DirectDeliveryView['verification'] {
+  if (verificationFormat(value) === 'invalid') return;
   const { contract, integrated, publication, verification } = value;
   if (!contract || !verification || !publication || verification.candidate !== integrated?.snapshot.id || verification.candidate !== publication.snapshot.candidateId
     || publication.reportDigest !== deliveryVerificationDigest(verification, value.acceptedMissing, publication.artifacts)) return;
@@ -303,7 +307,7 @@ export function settlePlanningContract(value: DirectDelivery, plan: NonNullable<
   const roster = value.approvedRoleRoster;
   const draft = alignTaskRoles(plan, roster?.roles ?? []);
   value.draft = draft;
-  if (roster && reusesApprovedRoles(roster.roles, draft.contract.roles)) {
+  if (roster && !draft.contract.objectives.some(text => text.startsWith('joint/')) && reusesApprovedRoles(roster.roles, draft.contract.roles)) {
     value.contract = { value: draft.contract, digest: draft.digest,
       roleReuse: { ...roster.source, rosterDigest: roleRosterDigest(roster) } };
     enqueue(value, 'baseline', '执行', '沿用项目角色并准备代码基线');
@@ -408,7 +412,261 @@ const mcpOptions: Record<DirectApproval['kind'], readonly string[]> = {
   delivery: ['approve', 'repair'],
 };
 
+type LegacyVerification = {
+  version: number; attempt: number; deadline: number; fingerprint: string; corrections: number; stalled: number;
+  rows: DirectVerification['rows']; seen: unknown[]; received?: string; summary?: string;
+  trace: { attempt: number; round: number; bytes: number; from: number; count: number; responseDigest: string;
+    elapsed: number; responseBytes: number; accepted: string[] }[];
+};
+const privateExploration = (job: DirectJob) => (job as DirectJob & { exploration?: LegacyVerification }).exploration;
+const exhaustedLegacy = (state?: LegacyVerification) => state?.version === 1 && (state.corrections > 3 || state.stalled > 3);
+const legacyStalled = (reason?: string) =>
+  /^(?:重复取件或回交未推进验收，已停止本次尝试。|Verification stopped after repeated requests or replies without progress\.)(?:\n|$)/.test(reason ?? '');
+const needsMigration = (job: DirectJob) => job.kind === 'verification'
+  && (exhaustedLegacy(privateExploration(job)) || !job.verificationVersion && legacyStalled(job.failures?.at(-1)?.detail));
+
+function legacyTraceMatches(state: LegacyVerification) {
+  if (!Array.isArray(state.trace) || !Array.isArray(state.seen) || !Array.isArray(state.rows)
+    || !Number.isFinite(state.deadline) || !/^[a-f0-9]{64}$/.test(state.fingerprint)
+    || !Number.isInteger(state.corrections) || !Number.isInteger(state.stalled)
+    || state.corrections < 0 || state.stalled < 0 || state.corrections > 4 || state.stalled > 4
+    || state.summary !== undefined || state.received !== undefined) return false;
+  let start = 0;
+  let attempt = 0;
+  let rounds = 0;
+  const accepted: string[] = [];
+  for (const [index, turn] of state.trace.entries()) {
+    if (!turn || turn.round !== index + 1 || !Number.isSafeInteger(turn.attempt)
+      || turn.attempt < 1 || turn.attempt < attempt || turn.attempt > state.attempt
+      || turn.from !== start || !Number.isSafeInteger(turn.count) || turn.count < 0
+      || !(turn.bytes > 0 && turn.bytes <= 48 * 1024) || !Number.isFinite(turn.elapsed) || turn.elapsed < 0
+      || !/^[a-f0-9]{64}$/.test(turn.responseDigest) || !Number.isSafeInteger(turn.responseBytes)
+      || turn.responseBytes < 0 || !Array.isArray(turn.accepted)) return false;
+    start += turn.count;
+    attempt = turn.attempt;
+    if (attempt === state.attempt) rounds++;
+    accepted.push(...turn.accepted);
+  }
+  return rounds >= Math.max(state.stalled, state.corrections) && state.seen.length === start
+    && receiptDigest(accepted) === receiptDigest(state.rows.map(row => row?.id));
+}
+
+type ArchivedPage = {
+  callId: string; binding: string; digest: string; ref: string; carried?: boolean;
+  request: { op: string }; channel?: string;
+};
+type ArchivedCall = {
+  callId: string; tool: VerifierToolName; digest: string; result: string; ok: boolean; message?: string;
+  delivered?: boolean; page?: ArchivedPage;
+};
+type ArchivedProgress = {
+  version: 2; binding: VerifierSessionBinding; attempt: number; deadline: number; fingerprint: string;
+  corrections: number; stalled: number; calls: ArchivedCall[]; delivered: ArchivedPage[];
+  submissions: DirectSessionSubmission[]; rows: DirectVerification['rows']; pending: string[];
+  feedback?: string; summary?: string; seal: string;
+};
+const archivedProgress = (job: DirectJob) => (job as DirectJob & { exploration?: ArchivedProgress }).exploration;
+const digestField = (field: unknown): field is string => typeof field === 'string' && /^[0-9a-f]{64}$/.test(field);
+const textField = (field: unknown): field is string => typeof field === 'string' && !!field.trim();
+
+function savedReply(call: ArchivedCall): Record<string, unknown> | undefined {
+  if (!textField(call.message) || Buffer.byteLength(call.message) > 48 * 1024 || receiptDigest(call.message) !== call.result) return;
+  try {
+    const reply = JSON.parse(call.message);
+    if (reply && typeof reply === 'object' && !Array.isArray(reply) && JSON.stringify(reply) === call.message) return reply;
+  } catch (error) {
+    // An invalid archived message is ineligible. Do not emit private JSON through the status response.
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+}
+
+// Reconstruct only the old accounting and the order of the recorded acknowledgements.
+// The desktop separately reopens every successful page and checks its argument and response digests.
+// For a rejection there was never a persisted request body to reconstruct.
+function archivedReadTrace(state: ArchivedProgress, criteria: string[]) {
+  if (!Array.isArray(state.calls) || !Array.isArray(state.delivered) || !Array.isArray(state.rows)
+    || !Array.isArray(state.submissions) || !Array.isArray(state.pending) || state.summary !== undefined || Object.hasOwn(state, 'exchanges')
+    || state.corrections !== 4 || !textField(state.feedback) || state.submissions.length !== state.rows.length
+    || state.rows.some((row, index) => !row || row.id !== state.submissions[index]?.id
+      || row.status !== state.submissions[index]?.status || !criteria.includes(row.id))
+    || new Set(state.rows.map(row => row.id)).size !== state.rows.length) return false;
+  const replies = new Map<string, Record<string, unknown>>();
+  const submitted = new Set<string>();
+  const seenCalls = new Set<string>();
+  for (const call of state.calls) {
+    if (!call || !textField(call.callId) || seenCalls.has(call.callId) || typeof call.ok !== 'boolean'
+      || !digestField(call.digest) || !digestField(call.result)) return false;
+    seenCalls.add(call.callId);
+    if (call.page) continue;
+    const reply = savedReply(call);
+    if (!reply) return false;
+    replies.set(call.callId, reply);
+    if (call.tool === 'verify_submit' && call.ok) {
+      if (!textField(reply.accepted) || submitted.has(reply.accepted) || !state.rows.some(row => row.id === reply.accepted)) return false;
+      submitted.add(reply.accepted);
+    }
+  }
+  const accepted = new Set(state.rows.filter(row => !submitted.has(row.id)).map(row => row.id));
+  const pending = () => criteria.filter(id => !accepted.has(id));
+  const seenPages = new Set<string>();
+  let delivered = 0;
+  while (state.delivered[delivered]?.carried === true) {
+    seenPages.add(state.delivered[delivered]!.digest);
+    delivered++;
+  }
+  let rejected = 0;
+  let stalled = 0;
+  let feedback: string | undefined;
+  for (const call of state.calls) {
+    if (rejected >= 4 || stalled > 3) return false;
+    if (call.ok && call.page) {
+      const page = call.page;
+      const recorded = state.delivered[delivered++];
+      if (!recorded || call.delivered !== true || page.carried || call.message !== undefined
+        || !['verify_list', 'verify_read', 'verify_search', 'verify_receipt'].includes(call.tool)
+        || page.request?.op !== call.tool.slice(7) || page.callId !== call.callId || !digestField(page.binding)
+        || !digestField(page.digest) || !textField(page.ref) || receiptDigest(page) !== receiptDigest(recorded)) return false;
+      if (seenPages.has(page.digest)) stalled++;
+      else stalled = 0;
+      seenPages.add(page.digest);
+      continue;
+    }
+    const reply = replies.get(call.callId);
+    if (!reply || !textField(reply.next) || !Array.isArray(reply.saved) || !Array.isArray(reply.pending)) return false;
+    if (!call.ok) {
+      if (call.tool !== 'verify_read' || call.delivered !== undefined || call.page !== undefined
+        || reply.field !== call.tool || !textField(reply.action) || !textField(reply.reason) || reply.reason.length > 400
+        || reply.accepted !== undefined || reply.complete !== undefined) return false;
+      feedback = reply.reason;
+      rejected++;
+      stalled++;
+    } else if (call.tool === 'verify_submit') {
+      accepted.add(reply.accepted as string);
+      feedback = undefined;
+      stalled = 0;
+    } else if (call.tool === 'verify_progress' && reply.feedback === feedback) stalled++;
+    else return false;
+    const saved = state.rows.filter(row => accepted.has(row.id)).map(({ id, status }) => ({ id, status }));
+    if (receiptDigest(saved) !== receiptDigest(reply.saved) || receiptDigest(pending()) !== receiptDigest(reply.pending)) return false;
+  }
+  return rejected === 4 && stalled <= 3 && stalled === state.stalled && feedback === state.feedback
+    && delivered === state.delivered.length && receiptDigest(pending()) === receiptDigest(state.pending);
+}
+
+function readRetryCandidate(job: DirectJob) {
+  return job.kind === 'verification' && job.verifierMigration !== undefined && job.verificationVersion === 2
+    && legacyStalled(job.failures?.at(-1)?.detail) && archivedProgress(job)?.corrections === 4;
+}
+
+// A missing marker or a damaged counter cannot turn this into a normal recommended
+// retry. Old v1 attempts and unrelated v2 failures keep their existing routes.
+function usedReadRetry(value: DirectDelivery, job: DirectJob) {
+  return job.verifierReadRetry !== undefined || value.decisions.some(row => row.verifierReadRetry?.jobId === job.id);
+}
+
+function protectedReadRetry(value: DirectDelivery, job: DirectJob) {
+  if (job.kind !== 'verification') return false;
+  if (usedReadRetry(value, job)) return true;
+  const state = archivedProgress(job);
+  if (job.verificationVersion !== 2 && state?.version !== 2) return false;
+  const previous = job.attempt - 1;
+  const priorId = receiptDigest([value.id, job.id, 'recovery', previous, previous]);
+  if (!job.verifierMigration && !value.decisions.some(row => row.id === priorId && row.option === 'retry')) return false;
+  const rejected = Array.isArray(state?.calls) && state.calls.filter(call => call?.tool === 'verify_read' && call.ok === false).length === 4;
+  return (legacyStalled(job.detail) || legacyStalled(job.failures?.at(-1)?.detail)) && (rejected || state?.corrections === 4 || !state)
+    || rejected && state?.corrections === 4 && state.stalled <= 3;
+}
+
+function priorMigrationMatches(value: DirectDelivery, job: DirectJob) {
+  const migration = job.verifierMigration;
+  const failures = job.failures;
+  if (!migration || migration.version !== 2 || !Number.isSafeInteger(migration.attempt)
+    || migration.attempt < 1 || migration.attempt + 1 !== job.attempt || !Array.isArray(failures)
+    || failures.length !== job.attempt || failures.some((failure, index) => !failure || failure.attempt !== index + 1
+      || !Number.isFinite(Date.parse(failure.at)) || !textField(failure.detail))) return false;
+  const legacy = migration.legacy as LegacyVerification | undefined;
+  const previous = failures.at(-2)! as NonNullable<DirectJob['failures']>[number] & {
+    timeout?: unknown; recoveryBlocked?: boolean; jointInterrupted?: boolean;
+  };
+  const decision = value.decisions.at(-1);
+  const expected = receiptDigest([value.id, job.id, 'recovery', migration.attempt, failures.length - 1]);
+  return !!legacy && exhaustedLegacy(legacy) && legacy.attempt === migration.attempt
+    && legacy.fingerprint === migration.fingerprint && legacyTraceMatches(legacy) && legacyStalled(previous.detail)
+    && !previous.timeout && !previous.recoveryBlocked && !previous.jointInterrupted
+    && migration.approvalId === expected && decision?.id === expected && decision.option === 'retry'
+    && (decision.actor === 'mcp' || decision.actor === 'customer' || decision.actor === 'delegated' && migration.attempt === 1)
+    && value.decisions.filter(row => row.id === expected).length === 1
+    && Date.parse(previous.at) <= Date.parse(decision.at) && Date.parse(decision.at) <= Date.parse(failures.at(-1)!.at);
+}
+
 export class DirectDeliveryService {
+  /** The original retry option only. The caller must also recheck the frozen objects and authorization. */
+  static verifierReadRetry(value: DirectDelivery, job: DirectJob): boolean {
+    const card = value.approval;
+    const state = archivedProgress(job);
+    const failure = job.failures?.at(-1) as (NonNullable<DirectJob['failures']>[number] & {
+      recoveryBlocked?: boolean; timeout?: unknown; jointInterrupted?: boolean;
+    }) | undefined;
+    if (!readRetryCandidate(job) || !state || state.version !== 2 || !failure || usedReadRetry(value, job)
+      || job.status !== 'attention' || job.verificationDraft || job.verificationRecovery || job.changeId
+      || job.revisionId !== value.revisionId || job.corrections !== 3 || job.sent || job.response !== undefined
+      || !card || card.kind !== 'issue' || card.jobId !== job.id || !Array.isArray(card.options)
+      || card.id !== receiptDigest([value.id, job.id, 'recovery', job.attempt, job.failures?.length])
+      || card.options.filter(choice => choice.id === 'retry').length !== 1
+      || !card.options.some(choice => choice.id === 'retry' && !choice.requiresDetail)
+      || value.decisions.some(row => row.id === card.id) || value.closed || value.receipt || value.verification
+      || value.publication || value.acceptedMissing || directChangeFenced(value) || !value.base || !value.contract
+      || value.jobs.filter(row => row.id === job.id).length !== 1 || !value.jobs.includes(job)
+      || value.jobs.some(row => row.lease || row !== job && row.status !== 'done')
+      || !digestField(job.baseId) || job.baseId !== value.integrated?.snapshot.id
+      || job.contractDigest !== value.contract.digest || deriveExecutionContract(value.contract.value).contractSha256 !== job.contractDigest
+      || failure.recoveryBlocked || failure.timeout || failure.jointInterrupted || failure.detail !== job.detail
+      || failure.detail.split('\n').slice(1).join('\n') !== state.feedback || !priorMigrationMatches(value, job)) return false;
+    const binding: VerifierSessionBinding = { version: 2, projectId: value.identity, taskId: value.id, revisionId: value.revisionId ?? null,
+      candidateId: job.baseId, jobId: job.id, attempt: job.attempt };
+    return state.attempt === job.attempt && Number.isSafeInteger(state.deadline) && state.deadline >= Date.parse(failure.at)
+      && digestField(state.fingerprint) && !!state.binding && receiptDigest(binding) === receiptDigest(state.binding)
+      && digestField(state.seal) && state.seal === receiptDigest({ ...state, seal: undefined })
+      && archivedReadTrace(state, value.contract.value.acceptance.map(row => row.id));
+  }
+  /** Static part only. The desktop must additionally recompute the legacy fingerprint from the original file port. */
+  static verifierMigration(value: DirectDelivery, job: DirectJob): boolean {
+    const card = value.approval;
+    const state = privateExploration(job);
+    const failure = job.failures?.at(-1) as (NonNullable<DirectJob['failures']>[number] & {
+      recoveryBlocked?: boolean; timeout?: unknown; jointInterrupted?: boolean;
+    }) | undefined;
+    return !!state && exhaustedLegacy(state) && !!card && card.kind === 'issue' && card.jobId === job.id
+      && card.id === receiptDigest([value.id, job.id, 'recovery', job.attempt, job.failures?.length])
+      && card.options.filter(choice => choice.id === 'retry').length === 1
+      && card.options.some(choice => choice.id === 'retry' && !choice.requiresDetail)
+      && !value.closed && !value.receipt && !value.verification && !value.publication && !value.acceptedMissing
+      && !directChangeFenced(value) && !value.decisions.some(row => row.id === card.id)
+      && value.jobs.filter(row => row.id === job.id).length === 1 && value.jobs.includes(job)
+      && !value.jobs.some(row => row.lease || row.status === 'active' || row.status === 'queued'
+        || row.id !== job.id && row.status === 'attention' && row.revisionId === value.revisionId)
+      && job.kind === 'verification' && job.status === 'attention' && job.revisionId === value.revisionId
+      && !job.verificationVersion && !job.verifierMigration && !usedReadRetry(value, job) && !job.sent && !job.turnId && job.response === undefined
+      && !!value.contract && job.contractDigest === value.contract.digest && !!job.baseId && job.baseId === value.integrated?.snapshot.id
+      && deriveExecutionContract(value.contract.value).contractSha256 === job.contractDigest
+      && !!job.verificationDraft && !job.verificationDraft.rows.length && /^[a-f0-9]{64}$/.test(job.verificationDraft.basis)
+      && state.attempt === job.attempt && Number.isSafeInteger(job.attempt) && job.attempt >= 1
+      && job.corrections === Math.min(state.corrections, 3)
+      && !!failure && failure.attempt === job.attempt && !failure.recoveryBlocked && !failure.timeout && !failure.jointInterrupted
+      && failure.detail === job.detail && legacyStalled(failure.detail)
+      && legacyTraceMatches(state);
+  }
+  // A visible choice still needs a matching model failure and a verified workspace at commit.
+  static mcpWorkerRetry(value: DirectDelivery, job: DirectJob): boolean {
+    const card = value.approval;
+    return card?.kind === 'issue' && card.jobId === job.id && job.kind === 'worker'
+      && job.status === 'attention' && job.attempt === 1 && job.failures?.length === 1 && job.failures[0]?.attempt === 1
+      && job.sent === true && !job.evidenceOnly && !job.corrections && !job.changeId
+      && !value.repairPlan?.active?.workerIds.includes(job.id)
+      && job.response === undefined && !job.workerReceipt && !job.lease
+      && card.options.some(choice => choice.id === 'retry' && !choice.requiresDetail);
+  }
+
   static mcpChoices(value: DirectDelivery): DirectApproval['options'] {
     const card = value.approval;
     if (!card || value.closed || !Object.hasOwn(mcpOptions, card.kind) || value.decisions.some(row => row.id === card.id)
@@ -420,8 +678,12 @@ export class DirectDeliveryService {
     if (!job) return [];
     return card.options.filter(({ id }) => {
       if (!mcpOptions[card.kind].includes(id)) return false;
+      if (id === 'retry' && protectedReadRetry(value, job)) return DirectDeliveryService.verifierReadRetry(value, job);
+      if (id === 'retry' && needsMigration(job))
+        return DirectDeliveryService.verifierMigration(value, job);
       if (id === 'retry-change') return !value.change?.retried && job.status === 'attention' && card.recommendedOption === id;
-      if (id === 'retry' && (job.status !== 'attention' || job.kind !== 'delivery' && card.recommendedOption !== id)) return false;
+      if (id === 'retry' && (job.status !== 'attention' || job.kind !== 'delivery' && card.recommendedOption !== id
+        && !DirectDeliveryService.mcpWorkerRetry(value, job))) return false;
       if (id === 'approve' && card.kind === 'delivery' || id === 'retry' && job.kind === 'delivery') {
         const verified = verifiedCandidate(value);
         return !value.acceptedMissing && !!verified?.rows.length && verified.rows.every(row => row.status === 'pass')
@@ -634,8 +896,10 @@ export class DirectDeliveryService {
     }, value.requestId);
   }
 
-  close(value: DirectDelivery, reason: NonNullable<DirectDelivery['closed']>, apply?: (current: DirectDelivery) => void): DirectDelivery {
+  close(value: DirectDelivery, reason: NonNullable<DirectDelivery['closed']>, apply?: (current: DirectDelivery) => void,
+    jointPublication?: string): DirectDelivery {
     return this.#ledger.finish<DirectDelivery>(value.projectRoot, value.requestId, current => {
+      if (reason === 'delivered') this.#requireJointReview(current, jointPublication);
       current.activity ??= knownLegacyActivity(current);
       apply?.(current);
       current.closed = reason;
@@ -645,11 +909,27 @@ export class DirectDeliveryService {
     });
   }
 
+  #requireJointReview(value: DirectDelivery, reviewed?: string) {
+    if (value.verification || value.publication) {
+      const format = verificationFormat(value);
+      if (format === 'invalid' || format === 'v2' && (!reviewed || reviewed !== value.publication?.digest))
+        throw new Error('Missing current verification replay');
+    }
+    if (!value.contract?.value.objectives.some(text => text.startsWith('joint/'))) return;
+    if (!reviewed || reviewed !== value.publication?.digest || !value.verificationEvidence
+      || value.verificationEvidence.contractDigest !== value.contract.digest
+      || value.verification?.candidate !== value.integrated?.snapshot.id
+      || receiptDigest(value.verificationEvidence.rows) !== receiptDigest(value.verification?.rows))
+      throw new Error('Missing current joint verification');
+  }
+
   retry(value: DirectDelivery, jobId: string): DirectDelivery {
     return this.modify(value, current => {
       const job = current.jobs.find(row => row.id === jobId && row.status === 'attention');
       if (!job || current.approval?.jobId !== jobId || !current.approval.options.some(option => option.id === 'retry'))
         throw new Error('这项工单当前不能重试。');
+      if (job.kind === 'delivery') this.#requireJointReview(current);
+      if (needsMigration(job) || protectedReadRetry(current, job)) throw new Error('Verification migration requires a decision');
       retryExisting(job, job.detail);
       delete current.approval;
     });
@@ -658,7 +938,7 @@ export class DirectDeliveryService {
   decide(value: DirectDelivery, approvalId: string, option: string, detail: string,
     actor: DirectDelivery['decisions'][number]['actor'],
     applyIssue: (current: DirectDelivery, approval: DirectApproval, option: string, detail: string) => void,
-    authorizeMcp?: (current: DirectDelivery) => boolean): DirectDelivery {
+    authorizeMcp?: (current: DirectDelivery) => boolean, jointPublication?: string): DirectDelivery {
     const prior = value.decisions.find(decision => decision.id === approvalId);
     if (prior) {
       if (actor === 'mcp' || prior.option !== option || (prior.detail ?? '') !== detail) throw new Error('该决定已签发，不能更改。');
@@ -666,6 +946,9 @@ export class DirectDeliveryService {
     }
     const record = (current: DirectDelivery): DirectApproval => {
       const approval = current.approval;
+      if (option === 'accept-missing' || option === 'approve' && approval?.kind === 'delivery'
+        || option === 'retry' && current.jobs.some(job => job.id === approval?.jobId && job.kind === 'delivery'))
+        this.#requireJointReview(current, jointPublication);
       if (actor === 'mcp' && (!authorizeMcp?.(current) || detail.length > 6000 || detail !== detail.trim()))
         throw new Error('该决定已失效。');
       const choices = actor === 'mcp' ? DirectDeliveryService.mcpChoices(current) : approval?.options;
@@ -674,7 +957,32 @@ export class DirectDeliveryService {
       if (!approval || approval.id !== approvalId || (!choice && !textReply) || (choice?.requiresDetail && !detail)
         || directChangeFenced(current) && approval.kind !== 'change')
         throw new Error('该决定已经变更，或未填写需要的说明。');
-      const decision = { id: approvalId, option, label: choice?.label ?? '补充说明', ...(detail ? { detail } : {}), at: new Date().toISOString(), actor };
+      const job = current.jobs.find(row => row.id === approval.jobId);
+      if (job?.status === 'attention' && option === 'reply' && protectedReadRetry(current, job))
+        throw new Error('A reply cannot authorize another verification attempt');
+      if (option === 'retry' && job?.kind === 'verification') {
+        const state = privateExploration(job);
+        if (protectedReadRetry(current, job)) {
+          const previous = archivedProgress(job);
+          if (actor !== 'mcp' || !previous || !DirectDeliveryService.verifierReadRetry(current, job)
+            || jointPublication !== previous.seal) throw new Error('Verification read retry is unavailable');
+          job.verifierReadRetry = { version: 1, taskId: current.id, revisionId: current.revisionId ?? null, jobId: job.id,
+            candidateId: job.baseId!, attempt: job.attempt, approvalId, seal: previous.seal,
+            previous: structuredClone(previous), turnId: job.turnId };
+        } else if (needsMigration(job)) {
+          if (!state || !DirectDeliveryService.verifierMigration(current, job) || jointPublication !== state.fingerprint
+            || actor === 'delegated' && approval.recommendedOption !== option)
+            throw new Error('Verification migration is unavailable');
+          job.verifierMigration = { version: 2, approvalId, attempt: job.attempt, fingerprint: state.fingerprint, legacy: state };
+          job.verificationVersion = 2;
+          Object.assign(job, { exploration: { version: 2, migrating: true } });
+          delete job.verificationDraft;
+        }
+      }
+      const decision: DirectDelivery['decisions'][number] = { id: approvalId, option, label: choice?.label ?? '补充说明',
+        ...(detail ? { detail } : {}), at: new Date().toISOString(), actor };
+      if (option === 'retry' && job?.verifierReadRetry?.approvalId === approvalId)
+        decision.verifierReadRetry = { jobId: job.id, seal: job.verifierReadRetry.seal };
       current.decisions.push(decision);
       decisionActivity(current.activity ??= [], decision);
       delete current.approval;

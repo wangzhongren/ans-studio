@@ -42,8 +42,9 @@ import {
   RUNTIME_OPTIONS,
   useUiStore,
 } from "@/stores/ui-store";
-import { openSettingsDrawer } from "@/stores/drawer-store";
-import { hasStartupPreferences } from "@/lib/platform";
+import { openDrawerTab, openSettings } from "@/stores/drawer-store";
+import { getDesktopBridge, hasStartupPreferences } from "@/lib/platform";
+import settingsCopy from "@/i18n/settings-window.json";
 import { runtimeLabel } from "@/chat/runtime-config";
 import { roleBadgeCount, badgeText } from "@/chat/work-view";
 import { pendingKindFor } from "@/chat/operator-view";
@@ -230,8 +231,9 @@ export function Sidebar({ activeWorkerCount, directDelivery, navigation }: {
   const selectRole = useChatStore((s) => s.selectRole);
   const projectRoot = useChatStore((s) => s.projectRoot);
   const { conversationRoles } = navigation;
-  const settingsAvailable = !!projectRoot || hasStartupPreferences();
-  const settingsLabel = projectRoot
+  const separateSettings = !!getDesktopBridge()?.openSettings;
+  const settingsAvailable = separateSettings || !!projectRoot || hasStartupPreferences();
+  const settingsLabel = projectRoot && !separateSettings
     ? t("ui.sidebar.runtimeSettings", { runtime: runtimeLabel(runtime, locale) })
     : t(settingsAvailable ? "ui.sidebar.settings" : "ui.sidebar.settingsDisabled");
   const primaryRoleId = useChatStore((s) => s.primaryRoleId);
@@ -441,6 +443,12 @@ export function Sidebar({ activeWorkerCount, directDelivery, navigation }: {
 
       <div className="sidebar-foot">
         <OpenProjectButton />
+        {projectRoot && separateSettings ? (
+          <Button id="tab-project-access" variant="ghost" className="w-full justify-start font-normal"
+            onClick={(event) => openDrawerTab("project-access", event.currentTarget)}>
+            {settingsCopy[locale].projectAccess}
+          </Button>
+        ) : null}
         <Button
           id="tab-pi"
           variant="ghost"
@@ -448,7 +456,7 @@ export function Sidebar({ activeWorkerCount, directDelivery, navigation }: {
           disabled={!settingsAvailable}
           title={settingsLabel}
           aria-label={settingsLabel}
-          onClick={(event) => openSettingsDrawer(runtime, event.currentTarget)}
+          onClick={(event) => void openSettings(undefined, event.currentTarget)}
         >
           {t("ui.sidebar.settings")}
         </Button>

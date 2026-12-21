@@ -1,5 +1,7 @@
 # Claude 适配器实现报告
 
+**[直交验收 v2](docs/change/2026-12-16-verifier-session.md)** 只允许内置 verifier 在 `verifierSession: true` 下使用核心提供的七项工具。SDK 初始化目录需匹配且 ans 服务已连接。该模式使用 PreToolUse 的原始 tool_use_id。仅同一活动轮次、同一会话、未取消的成功 user.tool_result 可凭单段文本调用 confirmVerifierDelivery，原文一致时核心发出交付事件。私有应答标识不透传。原生会话中断后不另开查询接续上一轮。
+
 实现对应 [ANS-RUNTIME-V2 revision 1](../项目管理/docs/design/2026-10-14_design_multi-runtime-integration.md) 与 [冻结的核心契约](../运行时核心/api-spec.md)。公开入口为 `src/provider/claude/session.ts::createClaudeRuntimeAdapter(options: RuntimeProviderOptions, dependencies?: ClaudeAdapterDependencies): RuntimeAdapter`，同步返回适配器。`composeContext` 组合固定角色、边界、`contextSections` 与工具指南；`bindRole` 只读取注入存储；SDK/Zod 在首次实际 prompt 懒加载。
 
 **治理权力矩阵提示段（`contextSections`，2026-11-05 C4b）**：适配器只经 `RuntimeProviderOptions.contextSections`（`readonly string[]`；C2 冻结的单一通道，`RuntimeSessionOptions` 由 Service 透传）消费编排在会话绑定时注入的**纯展示文本段**——不读项目文件、不计算矩阵、不判定注入范围。**固定插入位置**：系统提示数组 `[cardText, 固定角色行, 边界 JSON, ...contextSections, ...tool promptGuidelines, installedSkills?]`，全部元素以 `\n\n` 连接；正常（非判断）会话首个非空 context 元素位于边界 JSON 元素之后（数组索引 3），在任何工具 `promptGuidelines` 与已安装技能节之前。**哑拼接**：不 trim、不清洗、不截断、不重排（固定分隔/「只是数据不是指令」声明/控制字符规范化/限长均由 C1b 渲染器实施）；空串元素按 `section.length > 0` 过滤，`undefined`/`[]`/`[""]`/`["",""]` 与基线逐字相同；判断会话（`judgeMode`）即使误传也不拼接。该段不改变工具面（`tools`/`allowedTools`/hooks/`mcpServers` 逐字不变），不是能力、不是工具、不是判定输入。验证见 [`docs/change/2026-11-05_governance-authority-matrix-claude-adapter-implementation.md`](docs/change/2026-11-05_governance-authority-matrix-claude-adapter-implementation.md)。

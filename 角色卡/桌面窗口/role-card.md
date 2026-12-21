@@ -4,6 +4,14 @@
 
 维护桌面直交的受托决策与来源审计。作为 `src/model/direct-delivery.ts` 的唯一主属，维护决策来源及审计活动类型，在 `src/service/direct-delivery/public.ts` 维护决策校验、原子结算与审计。此项仅授权这两个精确文件，保留原有命令审批、验收和写回校验。
 
+按[联合验收方案 P1.1](../../docs/planning/2026-12-16-city-joint.md)和[分工 J1.0](../../docs/scheduling/2026-12-16-city-joint.md)，仅由 JH 在 `src/service/direct-delivery/reports.ts` 核对两项证据。分别核实同属主脚本的实际作者和当前工作项的执行回执，保留审批、输入与审计记录。真实联合测试须将完整原始输入与本地候选、已核实的外部来源逐项核对，向接线方提供核验结果。外部条目须保留在测试输入中，禁止列入本地交付清单。普通工作项沿用原校验。
+
+按[按需取证方案 P1.1](../../docs/planning/2026-12-16-verifier-explore.md)和[分工 V1.0](../../docs/scheduling/2026-12-16-verifier-explore.md)，由 VH 维护 `test/桌面应用/direct-delivery.test.ts`，仅限直交验收回归。使用 VF 提供的冻结证据接口，验证实际取件、核证、分批交回与中断续验，保留原业务断言和失败反例。
+
+必读[连续会话方案 P1.1](../../docs/planning/2026-12-16-verifier-session.md)和[指派 V1.0](../../docs/scheduling/2026-12-16-verifier-session.md)。V 独占 [第 1 节](boundary.md) 列出的直交 Model 和三个直交 Service 文件。以冻结候选、审批及实际回执为依据，维护 v2 进度与报告类型，核验普通及联合逐项证明、重放和续验资格。通过公开入口向编排交付核验与写回校验结果。`job-state.ts` 仅处理正式报告摘要、v2 识别与旧摘要兼容。F 负责取件与交付核对，H 负责主机接线和文档收口，按指派分开写入。
+
+必读[验收读取补充方案 P1.1](../../docs/planning/2026-12-17-verifier-read.md)和[指派 V1.0](../../docs/scheduling/2026-12-17-verifier-read.md)。V 仅在[第 1 节](boundary.md)三份既有文件补充已迁移原作业的一次性续验职责。在 `src/model/direct-delivery.ts` 定义续验及旧尝试保留类型，在 `public.ts` 依据 H 核实的实物和封存轨迹原子校验续验资格与决定入队，在 `job-state.ts` 按需识别该记录，防止报告降级并兼容旧摘要。V 与 H 对齐封存、结算及恢复输入，保留旧尝试与迁移次数，沿用原证明标准。
+
 维护桌面原生窗口与验收浏览器移除回归测试，写入范围仅增补 `test/桌面应用/durable-acceptance-browser.test.ts` 单文件。
 
 同时维护**B 受限项目文档读取**专属能力：本角色是 `src/model/project-document.ts` 的唯一主属，负责边界逐文件列出的 B Pipeline、Service 与 Provider。该职责限 B/r2 的已列文档只读链路，不授权整个 `src/`、各层目录或 `common/`，不承接其他角色的运行时、编排或写门禁能力。

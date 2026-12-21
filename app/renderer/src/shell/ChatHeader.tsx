@@ -32,11 +32,12 @@ import {
 } from "@/chat/role-status-view";
 import { networkStatusView } from "@/chat/status";
 import {
-  openSettingsDrawer,
+  openSettings,
   setDrawerInvoker,
   useDrawerStore,
 } from "@/stores/drawer-store";
 import { useSettingsStore } from "@/stores/settings-store";
+import settingsCopy from "@/i18n/settings-window.json";
 import { useBackgroundTasksStore } from "@/stores/background-tasks-store";
 import { useUiStore } from "@/stores/ui-store";
 import { useConfirmStore } from "@/stores/confirm-store";
@@ -119,6 +120,7 @@ export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPh
     || (!decisionView.available ? decisionView.title : typeof decisionNotice === "string" ? decisionNotice : "");
   const network = useChatStore((s) => s.network);
   const notice = useSettingsStore((s) => s.notice);
+  const openError = useSettingsStore((s) => s.openError);
   const backgroundRunning = useBackgroundTasksStore((s) => s.runningCount);
   const anyRoleBusy = Object.values(roleBusy).some((busy) => busy === true);
   // 入口徽标的一次性读取（不是轮询）：面板未打开时也能显示最近运行中任务数。
@@ -337,6 +339,14 @@ export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPh
         </div>
       </header>
 
+      {openError ? (
+        <div className="runtime-config-notice is-err" role="alert" id="settings-open-error">
+          <span>{settingsCopy[locale].openFailed}</span>
+          <button type="button" className="runtime-config-settings" onClick={() => void openSettings(openError.engine)}>
+            {settingsCopy[locale].retry}
+          </button>
+        </div>
+      ) : null}
       <div
         id="runtime-config-notice"
         className={
@@ -354,7 +364,7 @@ export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPh
           type="button"
           hidden={!noticeVisible || !notice.actionable}
           onClick={(event) => {
-            openSettingsDrawer(runtime, event.currentTarget);
+            void openSettings(runtime, event.currentTarget);
           }}
         >
           {openEngineSettingsLabel(runtimeLabel(runtime, locale), locale)}
