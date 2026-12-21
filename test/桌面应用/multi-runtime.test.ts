@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDesktopInterface } from "../../app/desktop/interface.ts";
 import { SessionManager, type SessionManagerDeps, type SessionEventEnvelope } from "../../app/desktop/session.ts";
-import { getRuntimeConfig, saveRuntimeConfig } from "../../app/desktop/runtime-config.ts";
+import { createRuntimeProfiles, getRuntimeConfig, saveRuntimeConfig } from "../../app/desktop/runtime-config.ts";
 import { RUNTIME_SETTINGS, type RuntimeSettingField } from "../../src/common/shared/runtime-settings.ts";
 import { RUNTIME_LABELS } from "../../src/common/shared/runtime-shared.ts";
 import { createMainI18n } from "../../app/desktop/i18n.ts";
@@ -20,6 +20,251 @@ import { listProject, type ProjectListing } from "../../src/service/role/resolve
 import { createRuntimeAdapterFactory, openRoleSession, type RoleSessionHandle } from "../../src/pipeline/orchestration/run-role.ts";
 import type { RuntimeKind, RuntimeProviderFactory, RuntimeProviderOptions, SessionEvent, RuntimeContextSource, CustomerInputRequest, PromptOptions } from "../../src/model/runtime.ts";
 import type { OrchestrationEvent, TaskHandback } from "../../src/common/编排/handback.ts";
+
+// Isolate host transport from file proof validation. Persist through JSON and
+// run the real Pipeline review guard on every refresh, including partial rows.
+import { beginReview, reviewFailure, reviewOf, reviewSession, storeReview, verifyReview } from '../../app/desktop/direct-delivery-session-review.ts';
+import { DirectRoleRunError } from '../../app/desktop/direct-delivery-roles.ts';
+import { fileDigest } from '../../app/desktop/direct-delivery-file-store.ts';
+import { receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import type { SessionEvidence } from '../../app/desktop/direct-delivery-session-evidence.ts';
+import type { DirectDelivery, DirectJob, DirectSessionSubmission } from '../../src/model/direct-delivery.ts';
+import type { VerifierReviewEvent, VerifierToolArgs } from '../../src/model/runtime.ts';
+
+function reviewFixture(size = 8, count = 2) {
+  const items = Array.from({ length: count }, (_, index) => ({ id: 'check-' + index }));
+  const job: DirectJob = { id: 'job', kind: 'verification', role: 'verifier', title: 'review', status: 'active',
+    attempt: 1, verificationVersion: 3, reviewDeadline: Date.now() + 600000, baseId: 'candidate', contractDigest: 'contract' };
+  const value = { identity: 'project', id: 'task', jobs: [job], decisions: [], verificationVersion: 3,
+    selfTestProfile: 'worker-test/v1', integrated: { snapshot: { id: 'candidate' } },
+    contract: { digest: 'contract', value: { acceptance: items } } } as unknown as DirectDelivery;
+  const fingerprint = fileDigest('proofs');
+  const evidence = {
+    items,
+    packageFor(id: string, _binding: unknown, saved: number) {
+      return { packet: { id, saved, data: 'a'.repeat(size) }, pages: [{ ref: id, request: { items: [id] } }] };
+    },
+    submit(args: VerifierToolArgs['verify_submit']) {
+      return { ...args, basisDigest: fingerprint };
+    },
+    prepare(event: Extract<VerifierReviewEvent, { tool: 'verify_read' }>) {
+      return { message: JSON.stringify({ text: 'section' + event.args.line }),
+        page: { ref: event.callId, digest: fileDigest(String(event.args.line)), request: { ...event.args, op: 'read' } } };
+    },
+    report(submissions: DirectSessionSubmission[]) {
+      return { session: { version: 3, submissions }, rows: submissions.map(({ id, status, detail }) => ({ id, status, detail })),
+        summary: 'pass ' + submissions.length + ' · defect 0 · missing 0' };
+    },
+    blocked() {}, replay() {},
+  } as unknown as SessionEvidence;
+  const state = beginReview(value, job, evidence, fingerprint, false);
+  const save = () => storeReview(job, state);
+  const verify = () => verifyReview(value, JSON.parse(JSON.stringify(job)), evidence, fingerprint);
+  const session = () => reviewSession(state, evidence, async () => { verify(); return evidence; }, save);
+  save();
+  const { binding } = state;
+  const submit = (index: number): VerifierReviewEvent => ({
+    binding, phase: 'request', requestId: 'request-' + index, callId: 'submit-' + index, tool: 'verify_submit',
+    args: { id: items[index]!.id, detail: 'verified', status: 'pass', refs: [{ id: items[index]!.id, use: 'evidence' }] },
+  });
+  const start = async (turn: string) => {
+    const host = session();
+    host.started(turn);
+    save();
+    const exchange = (event: VerifierReviewEvent) => host.verifierReview.exchange(event, turn);
+    await exchange({ binding, phase: 'prompt', promptDigest: fileDigest(host.prompt) });
+    return { ...host, exchange };
+  };
+  return { state, job, value, evidence, fingerprint, save, verify, session, submit, start, binding };
+}
+
+test('review binds first prompt and persists acceptance before replying with the next unsigned packet', async () => {
+  const { state, job, value, evidence, fingerprint, save, verify, session, submit, binding } = reviewFixture();
+  const host = session();
+  assert.equal(JSON.parse(host.prompt.split('\n').at(-1)!).packet.id, 'check-0');
+  host.started('turn');
+  save();
+  assert.equal(state.delivered.length, 0);
+  const exchange = (event: VerifierReviewEvent) => host.verifierReview.exchange(event, 'turn');
+  await exchange({ binding, phase: 'prompt', promptDigest: fileDigest(host.prompt) });
+  const event = submit(0);
+  const reply = await exchange(event);
+  assert.equal(reviewOf(job)!.rows.length, 1);
+  assert.equal(JSON.parse(reply!.message).packet.id, 'check-1');
+  assert.deepEqual(await exchange(event), reply);
+  assert.equal(state.budgets['check-0']!.calls, 1);
+  assert.equal(state.delivered.length, 1);
+  assert.equal(beginReview(value, job, evidence, fingerprint, false).stop, 'delivery');
+  await exchange({ ...event, phase: 'delivered' } as VerifierReviewEvent);
+  const replay = { ...event, requestId: 'new-transport-id' } as VerifierReviewEvent;
+  assert.equal((await exchange(replay))!.message, reply!.message);
+  await exchange({ ...replay, phase: 'delivered' } as VerifierReviewEvent);
+  assert.equal(state.delivered.length, 2);
+  assert.equal(state.budgets['check-1']!.bytes, Buffer.byteLength(reply!.message));
+  await exchange(submit(1));
+  assert.equal(await host.verifierReview.settled(), undefined);
+  assert.equal(verify()!.summary, 'pass 2 · defect 0 · missing 0');
+  await assert.rejects(exchange(event));
+  state.packages[1]!.digest = '0'.repeat(64);
+  save();
+  assert.throws(verify);
+});
+
+test('review refuses changed prompts, premature and conflicting calls and unknown transport', async () => {
+  const f = reviewFixture();
+  const host = f.session();
+  await assert.rejects(host.verifierReview.exchange({ binding: f.binding, phase: 'prompt', promptDigest: fileDigest('echo') }, 't'));
+  assert.equal(f.state.stop, 'delivery');
+  assert.equal(f.state.delivered.length, 0);
+  const second = reviewFixture();
+  const { exchange } = await second.start('t');
+  await exchange(second.submit(0));
+  await assert.rejects(exchange(second.submit(1)));
+  assert.equal(second.state.rows.length, 1);
+  assert.equal(second.state.stop, 'delivery');
+  const third = reviewFixture();
+  const pending = await third.start('t');
+  await pending.exchange(third.submit(0));
+  await assert.rejects(pending.exchange({ ...third.submit(1), callId: 'submit-0' } as VerifierReviewEvent));
+  assert.equal(third.state.stop, 'delivery');
+});
+
+test('review counts each local rejection once, empty turns once and only new delivered text resets stalls', async () => {
+  const f = reviewFixture();
+  const host = await f.start('turn');
+  const rejection: VerifierReviewEvent = { binding: f.binding, phase: 'rejected', category: 'lookup',
+    code: 'invalid-arguments', callId: 'invalid' };
+  await host.exchange(rejection);
+  await host.exchange(rejection);
+  const b = f.state.budgets['check-0']!;
+  assert.equal(b.calls, 1);
+  for (let index = 0; index < 2; index++) {
+    const event: VerifierReviewEvent = { phase: 'request', callId: 'read' + index, requestId: 'r' + index,
+      binding: f.binding, tool: 'verify_read', args: { id: 'document', items: ['check-0'], line: 3 } };
+    await host.exchange(event);
+    assert.equal(b.stalled, index ? 0 : 1);
+    await host.exchange({ ...event, phase: 'delivered' });
+    assert.equal(b.stalled, index);
+  }
+  assert.equal(b.lookups, 3);
+  let prompt = await host.verifierReview.settled();
+  assert.equal(b.calls, 3);
+  for (let i = 0; i < 3; ++i) {
+    await host.verifierReview.exchange({ phase: 'prompt', binding: f.binding, promptDigest: fileDigest(prompt!) }, 'empty' + i);
+    if (i === 2) await assert.rejects(host.verifierReview.settled());
+    else prompt = await host.verifierReview.settled();
+  }
+  assert.equal(b.calls, 6);
+  assert.equal(f.state.stop, 'budget');
+  f.verify();
+});
+
+test('review rotates at item boundaries and keeps the same deadline and exact byte counts', async () => {
+  const f = reviewFixture(34000, 4);
+  const host = await f.start('one');
+  for (const index of [0, 1, 2]) {
+    const call = f.submit(index);
+    const answer = await host.exchange(call);
+    assert.equal(JSON.parse(answer!.message).rotate, index === 2 ? true : undefined);
+    await host.exchange({ ...call, phase: 'delivered' } as VerifierReviewEvent);
+  }
+  assert.equal(await host.verifierReview.settled(), undefined);
+  assert.ok(host.rotate());
+  const next = await f.start('two');
+  assert.equal(f.state.deadline, f.job.reviewDeadline);
+  assert.equal(f.state.budgets['check-3']!.bytes, Buffer.byteLength(next.prompt));
+  await next.exchange(f.submit(3));
+  assert.equal(f.verify()!.rows.length, 4);
+});
+
+test('review preserves blocked decisions outside the report and limits safe retry to proven runtime faults', async () => {
+  const f = reviewFixture();
+  const host = await f.start('a');
+  const conflict = { id: 'check-0', detail: 'inconsistent inputs require a decision', refs: [], status: 'blocked' as const };
+  await assert.rejects(host.exchange({ ...f.submit(0), args: conflict } as VerifierReviewEvent));
+  assert.equal(f.state.stop, 'blocked');
+  assert.equal(f.verify(), undefined);
+  assert.equal(f.state.rows.length, 0);
+  const safe = new DirectRoleRunError('MODEL_REQUEST_FAILED', false, 'failed',
+    { outcome: 'failed', errorCode: 'MODEL_REQUEST_FAILED', replaySafe: true });
+  const startup = reviewFixture();
+  startup.session();
+  reviewFailure(startup.state, safe);
+  assert.equal(startup.state.safeToRetry, true);
+  const flight = reviewFixture();
+  flight.session().started('pending');
+  reviewFailure(flight.state, safe);
+  assert.equal(flight.state.stop, 'delivery');
+  assert.equal(flight.state.safeToRetry, undefined);
+  const expired = reviewFixture();
+  expired.state.deadline = Date.now();
+  assert.throws(expired.session);
+  assert.equal(expired.state.stop, 'timeout');
+  assert.throws(reviewFixture(48 * 1024).session);
+});
+
+test('review replays the archived attempt and carries counters but discards unjudged grants on explicit retry', async () => {
+  const f = reviewFixture();
+  const host = await f.start('first');
+  const call = f.submit(0);
+  await host.exchange(call);
+  await host.exchange({ ...call, phase: 'delivered' } as VerifierReviewEvent);
+  await host.exchange({ phase: 'rejected', callId: 'x', category: 'lookup', code: 'invalid-call', binding: f.binding });
+  const error = new DirectRoleRunError('MODEL_REQUEST_FAILED', true, 'failed',
+    { outcome: 'failed', errorCode: 'MODEL_REQUEST_FAILED', replaySafe: true });
+  reviewFailure(f.state, error);
+  f.save();
+  assert.equal(f.state.safeToRetry, true);
+  const { job, value, evidence, fingerprint } = f;
+  const approvalId = receiptDigest([value.id, job.id, 'recovery', 1, 1]);
+  const at = new Date().toISOString();
+  job.failures = [{ at, attempt: 1, detail: 'failed' }];
+  job.verifierReviewRetry = { approvalId, previous: structuredClone(f.state) };
+  Object.assign(value, { decisions: [{ id: approvalId, option: 'retry', at,
+    verifierReviewRetry: { jobId: job.id, seal: f.state.seal } }] });
+  job.attempt = 2;
+  job.reviewDeadline = Date.now() + 600000;
+  const second = beginReview(value, job, evidence, fingerprint, false);
+  assert.deepEqual(second.budgets, f.state.budgets);
+  assert.equal(second.budgets['check-1']!.stalled, 1);
+  assert.deepEqual(second.delivered.map(page => page.ref), ['check-0']);
+  assert.equal(second.stop, undefined);
+  const persist = () => storeReview(job, second);
+  persist();
+  const retry = reviewSession(second, evidence, async () => { f.verify(); return evidence; }, persist);
+  const binding = retry.verifierReview.binding;
+  assert.equal(binding.attempt, 2);
+  await retry.verifierReview.exchange({ phase: 'prompt', promptDigest: fileDigest(retry.prompt), binding }, 'retry');
+  await retry.verifierReview.exchange({ ...f.submit(1), binding }, 'retry');
+  assert.equal(f.verify()!.rows.length, 2);
+  assert.equal(second.budgets['check-1']!.calls, 2);
+  second.budgets['check-1']!.bytes++;
+  persist();
+  assert.throws(f.verify);
+});
+
+test('review caps lookups including local rejects and stops on the twelfth call across delivered pages', async () => {
+  const f = reviewFixture();
+  const host = await f.start('calls');
+  for (let i = 0; i < 4; ++i) {
+    const read: VerifierReviewEvent = { phase: 'request', callId: 'call' + i, requestId: 'lookup' + i,
+      binding: f.binding, tool: 'verify_read', args: { id: 'document', items: ['check-0'], line: 1 + i } };
+    await host.exchange(read);
+    await host.exchange({ ...read, phase: 'delivered' });
+    if (i === 3) break;
+    for (const n of [1, 2]) await host.exchange({ phase: 'rejected', callId: i + '-' + n, binding: f.binding,
+      category: 'submit', code: 'invalid-call' });
+  }
+  const lookup: VerifierReviewEvent = { phase: 'request', callId: 'over', requestId: 'over',
+    binding: f.binding, tool: 'verify_read', args: { id: 'document', items: ['check-0'], line: 5 } };
+  assert.equal((await host.exchange(lookup))!.ok, false);
+  await assert.rejects(host.exchange({ phase: 'rejected', callId: 'last', category: 'lookup',
+    code: 'invalid-call', binding: f.binding }));
+  assert.equal(f.state.stop, 'budget');
+  assert.equal(f.state.budgets['check-0']!.calls, 12);
+  assert.equal(f.state.budgets['check-0']!.lookups, 4);
+  f.verify();
+});
 
 function queue<T>() {
   const pending: T[] = [];
@@ -451,6 +696,60 @@ for (const runtime of ["demo", "pi", "codex", "claude"] as const) {
     } finally { await desktop.stopSession(); temp.cleanup(); }
   });
 }
+
+test("SW1 W2 two project windows use the committed model, preserving a busy turn through adapter replacement", async () => {
+  const a = fixture({ trio: true }), b = fixture({ trio: true });
+  const env = { ANS_CLAUDE_MODEL: "previous" };
+  const changes: string[] = [];
+  const profiles = createRuntimeProfiles(a.envPath, env, runtime => changes.push(runtime));
+  fs.writeFileSync(a.envPath, "ANS_CLAUDE_MODEL=previous\nANTHROPIC_API_KEY=placeholder\nANS_CODEX_MODEL=other\n");
+  const release = Promise.withResolvers<void>();
+  const prompts: string[] = [];
+  const windows: ReturnType<typeof createDesktopInterface>[] = [];
+  const open = async (projectRoot: string) => {
+    const desktop = createDesktopInterface({ pickDirectory: async () => null, emitEvent: () => {}, envFilePath: a.envPath,
+      runtimeProfiles: profiles, piConfigEnv: env, runtimeOptions: { providerFactories: { claude: options => {
+        options.registerToolDisplayProfile?.({ credentials: [] });
+        const snapshot = options.modelId ?? env.ANS_CLAUDE_MODEL;
+        return { async composeContext() { return { systemPrompt: "" }; }, async bindRole() {
+          const stream = queue<SessionEvent>();
+          return { runtime: options.runtime, async prompt(text) {
+            prompts.push(text + ":" + snapshot);
+            if (text === "first") await release.promise;
+            stream.push({ kind: "settled", summary: "done", detail: { outcome: "completed" } });
+          }, events: () => stream.events(), async dispose() { stream.close(); } };
+        } };
+      } } } });
+    windows.push(desktop);
+    await desktop.listProject({ projectRoot });
+    const target = { projectRoot, roleId: "chief", runtime: "claude" as const };
+    assert.equal((await desktop.openSession(target)).ok, true);
+    return (text: string) => desktop.sendSession({ text, target });
+  };
+  try {
+    const sendA = await open(a.root);
+    const first = sendA("first");
+    await until(() => prompts.length === 1);
+    const result = await profiles.save({ runtime: "claude", updates: { ANS_CLAUDE_MODEL: "updated" } });
+    assert.equal(result.application, "after-active-turn");
+    assert.deepEqual(changes, ["claude"]);
+    assert.equal((await sendA("queued")).queued, true);
+    const sendB = await open(b.root);
+    await sendB("second");
+    assert.deepEqual(prompts, ["first:previous", "second:updated"]);
+    assert.deepEqual(await Promise.all(windows.map(async win => (await win.listLiveSessionViews())[0].profileRevision)), [0, 1]);
+    release.resolve();
+    await first;
+    await until(() => prompts.length === 3);
+    assert.equal(prompts[2], "queued:updated");
+    assert.equal((await windows[0].listLiveSessionViews())[0].profileRevision, 1);
+    assert.equal(fs.readFileSync(a.envPath, "utf8"), "ANS_CLAUDE_MODEL=updated\nANTHROPIC_API_KEY=placeholder\nANS_CODEX_MODEL=other\n");
+  } finally {
+    release.resolve();
+    for (const win of windows) { await win.stopSession(); win.disposeProjectDocuments(); }
+    a.cleanup(); b.cleanup();
+  }
+});
 
 test("D1 profile success rebuilds same engine after busy old Pi finishes; ambient token remains old until safe; failure is unchanged", async () => {
   const temp = fixture();

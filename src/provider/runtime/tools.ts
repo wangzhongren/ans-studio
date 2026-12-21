@@ -1,6 +1,7 @@
 // Shared ANS tool execution. Owner: 运行时核心. SDK adapters receive handlers by injection.
 import { coreToolTarget, utf8Prefix } from "../../common/runtime-core/tool-display.ts";
 import { createEventQueue } from "../../common/runtime-core/event-queue.ts";
+import { isVerifierSessionBinding, verifierReviewCategory } from "../../common/runtime-core/verifier-session.ts";
 import { resolveProjectList } from "../../common/runtime-core/list-dir.ts";
 import { sensitiveClass, SHELL_JUDGE_MAX_LIST_ENTRIES } from "../../common/runtime-core/shell-judge/policy.ts";
 import { isolatePackageManifest, readPackageManifest, verifyPackageLock } from "../../common/runtime-core/governed-package-lock.ts";
@@ -58,7 +59,8 @@ import type {
   ShellVerdictPayload,
   InteractionGate,
   PromptInputEventDetail, RuntimeAdapter, RuntimeProviderOptions, SessionEvent, ToolCall,
-  ToolDefinition, ToolResult, GovernedToolsOptions,
+  ToolDefinition, ToolResult, GovernedToolsOptions, VerifierSessionBinding, VerifierSessionEvent, VerifierSessionReply,
+  VerifierReviewEvent, VerifierReviewTransport, VerifierReviewRejectionCode,
   GovernanceCardKind, GovernanceCardMetadata, GovernanceChoiceCardKind, GovernanceConfirmCardKind, GovernanceFlowMetadata,
   BackgroundTaskCapability, BackgroundTaskSnapshot,
   ViewImageFn, ViewImageInput, PromptImage, ViewImageReceipt, ViewImageDeliveryMode, RuntimeViewImagePolicy,
@@ -118,6 +120,7 @@ import type { DurableRequestWorkflowStartFn } from "../../model/durable-workflow
 import type { GovernanceMatrixFn } from "../../model/governance-matrix.ts";
 import {
   CONTRACT_SCHEMA_TOPICS,
+  VERIFIER_TOOL_NAMES, VERIFIER_REVIEW_TOOL_NAMES, VERIFIER_REVIEW_REJECTION_MESSAGE,
   GOVERNANCE_SLUG_PATTERN,
   REFACTOR_SCOPE_ITEMS_MAX,
   STABLE_WRITE_CONTENT_MAX_CHARS,
@@ -154,7 +157,7 @@ import type { DiagnosticLog } from "../../model/runtime.ts";
 import { DEFAULT_LOCALE, translate } from "../../common/shared/i18n/index.ts";
 import type { MessageKey } from "../../common/shared/i18n/keys.ts";
 import {
-  describeDurableChiefDecisionTool, describeTool, PROJECT_DEPENDENCY_EXPORT_LIMIT, PROJECT_DEPENDENCY_MANAGER_PATTERN,
+  describeDurableChiefDecisionTool, describeTool, verifierToolDescriptions, PROJECT_DEPENDENCY_EXPORT_LIMIT, PROJECT_DEPENDENCY_MANAGER_PATTERN,
   PROJECT_DEPENDENCY_PACKAGE_MAX_CHARS, PROJECT_DEPENDENCY_PATH_MAX_CHARS,
   WORKFLOW_DEFINITION_DIGEST_PATTERN, WORKFLOW_DEFINITION_ID_PATTERN,
 } from "./schema.ts";
@@ -6679,6 +6682,136 @@ const RETIRED_EXECUTION_CONTRACT_TOOLS = new Set([
   REQUEST_REQUIREMENT_CHANGE_TOOL_NAME, REQUEST_DOCUMENT_REVISION_TOOL_NAME, SUBMIT_DOCUMENT_REVISION_TOOL_NAME,
   DECIDE_PENDING_REQUEST_TOOL_NAME,
 ]);
+
+/** Private live mailbox shared by this session's provider tools and the session event reader.
+ * No callbacks into Service or desktop. Actual result delivery is a separate, single-use fact.
+ */
+export async function createVerifierTransport(input: VerifierSessionBinding, runtime: RuntimeProviderOptions["runtime"],
+  lifecycle: RuntimeToolLifecycle = createRuntimeToolLifecycle()) {
+  const binding = structuredClone(input);
+  if (!isVerifierSessionBinding(binding)) throw new Error("Invalid verifier session binding");
+  const queue = createEventQueue<SessionEvent>();
+  const schemas = verifierToolDescriptions(binding.version);
+  let names: readonly VerifierSessionEvent["tool"][] = VERIFIER_TOOL_NAMES;
+  if (binding.version === 3) names = VERIFIER_REVIEW_TOOL_NAMES;
+  const { fromJSONSchema } = await import("zod");
+  let turn: { id: string; signal: AbortSignal; expected?: string; confirmed?: boolean; failed?: boolean } | undefined;
+  type ToolEvent = VerifierSessionEvent | Extract<VerifierReviewEvent, { tool: string }>;
+  type Exchange = {
+    event: ToolEvent; signal: AbortSignal; cancel(): void; resolve(result: ToolResult): void;
+    answered?: { message: string };
+  };
+  const pending = new Map<string, Exchange>();
+  function remove(exchange: Exchange) {
+    exchange.signal.removeEventListener("abort", exchange.cancel);
+    pending.delete(exchange.event.requestId);
+  }
+  function emitReview(turnId: string, event: VerifierReviewEvent) {
+    queue.push({ runtime, roleId: "verifier", turnId, kind: "message", summary: event.phase,
+      verifierReview: structuredClone(event) });
+  }
+  function emit(turnId: string, event: ToolEvent) {
+    if (binding.version === 3) return emitReview(turnId, event as VerifierReviewEvent);
+    queue.push({ runtime, roleId: "verifier", turnId, kind: "message", summary: event.tool,
+      verifier: structuredClone(event as VerifierSessionEvent) });
+  }
+  let review: VerifierReviewTransport | undefined;
+  if (binding.version === 3) review = {
+    confirmPrompt(turnId, actualText) {
+      if (!turn || turn.id !== turnId || turn.signal.aborted || turn.failed || turn.confirmed) return false;
+      if (!turn.expected || turn.expected !== actualText) {
+        turn.failed = true;
+        return false;
+      }
+      turn.confirmed = true;
+      turn.expected = undefined;
+      emitReview(turnId, { binding, phase: "prompt", promptDigest: createHash("sha256").update(actualText).digest("hex") });
+      return true;
+    },
+    reject(turnId, callId, toolName, code) {
+      if (!turn || turn.id !== turnId || turn.signal.aborted) return false;
+      if (typeof callId !== "string" || !callId.trim()) callId = randomUUID();
+      if (!["invalid-arguments", "invalid-call", "unavailable-tool", "unconfirmed-delivery"].includes(code))
+        code = "invalid-call";
+      emitReview(turnId, { binding, phase: "rejected", callId, category: verifierReviewCategory(toolName), code });
+      return true;
+    },
+  };
+  const tools = names.map((name): ToolDefinition => {
+    const { parameters, description, promptGuidelines } = schemas[name];
+    const validator = fromJSONSchema(parameters);
+    return {
+      name, description, promptGuidelines, inputSchema: parameters, displayInputRule: "none", executionMode: "sequential",
+      async handler(call) {
+        const callId = call.toolCallId;
+        const inactive = { ok: false, message: "Inactive verifier turn or missing tool call ID" };
+        if (!turn || turn.signal.aborted || call.signal?.aborted) return inactive;
+        const turnId = turn.id;
+        const reject = (code: VerifierReviewRejectionCode) => {
+          review?.reject(turnId, callId ?? "", name, code);
+          return { ok: false, message: VERIFIER_REVIEW_REJECTION_MESSAGE };
+        };
+        if (call.name !== name || typeof callId !== "string" || !callId.trim()) {
+          if (review) return reject("invalid-call");
+          return inactive;
+        }
+        if (review && (!turn.confirmed || turn.failed || pending.size > 0)) return reject("unconfirmed-delivery");
+        const parsed = validator.safeParse(call.args);
+        if (!parsed.success) {
+          if (review) return reject("invalid-arguments");
+          const issue = parsed.error.issues[0];
+          return { ok: false, message: name + ": invalid " + (issue?.path.join(".") || "arguments") +
+            " (" + issue?.code + "). Check the declared fields and retry." };
+        }
+        const requestId = randomUUID();
+        const signal = call.signal ? AbortSignal.any([turn.signal, call.signal]) : turn.signal;
+        const event = { binding, phase: "request", requestId, callId, tool: name, args: parsed.data } as ToolEvent;
+        const end = lifecycle.beginTool(name, turnId);
+        return new Promise<ToolResult>(resolve => {
+          const exchange: Exchange = { event, signal, resolve, cancel() {
+            remove(exchange);
+            if (review && turn?.id === turnId) turn.failed = true;
+            if (!exchange.answered) resolve({ ok: false, message: "Verifier exchange cancelled" });
+          } };
+          pending.set(requestId, exchange);
+          signal.addEventListener("abort", exchange.cancel, { once: true });
+          emit(turnId, event);
+        }).finally(end);
+      },
+      confirmVerifierDelivery(replyId, toolCallId, message) {
+        const exchange = pending.get(replyId);
+        if (!exchange?.answered || exchange.event.tool !== name || exchange.event.callId !== toolCallId) return false;
+        remove(exchange);
+        if (!turn || exchange.signal.aborted || turn.failed) return false;
+        if (exchange.answered.message !== message) {
+          if (review) turn.failed = true;
+          return false;
+        }
+        emit(turn.id, { ...exchange.event, phase: "delivered" });
+        return true;
+      },
+    };
+  });
+  return {
+    queue, tools, review, currentTurnId: () => turn?.id,
+    expectPrompt(id: string, text: string) {
+      if (review && turn && turn.id === id && !turn.failed && !turn.confirmed && turn.expected === undefined) turn.expected = text;
+    },
+    setTurn(id?: string, signal?: AbortSignal) {
+      for (const exchange of pending.values()) exchange.cancel();
+      turn = id && signal ? { id, signal } : undefined;
+    },
+    respond(reply: VerifierSessionReply) {
+      const exchange = pending.get(reply?.requestId);
+      if (!turn || !exchange || exchange.signal.aborted || exchange.answered ||
+        typeof reply.ok !== "boolean" || typeof reply.message !== "string" || !reply.message.trim()) return false;
+      if (reply.ok) exchange.answered = { message: reply.message };
+      else remove(exchange);
+      exchange.resolve({ ok: reply.ok, message: reply.message, ...(reply.ok ? { verifierReplyId: reply.requestId } : {}) });
+      return true;
+    },
+  };
+}
 
 export function buildGovernedTools(gate: WriteGate, options?: GovernedToolsOptions, lifecycle?: RuntimeToolLifecycle): ToolDefinition[] {
   if (lifecycle && options) {

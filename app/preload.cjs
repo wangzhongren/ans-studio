@@ -8,6 +8,48 @@
 // 用 CJS 最稳。
 
 const { contextBridge, ipcRenderer } = require("electron");
+const settingsWindow = typeof process !== "undefined" && process.argv?.includes("--ans-settings-window");
+const engines = ["pi", "codex", "claude"];
+const settingsBridge = {
+  getPreferences: () => ipcRenderer.invoke("preferences:get"),
+  getStartupMode: () => ipcRenderer.invoke("preferences:get-startup-mode"),
+  setStartupMode: (mode, ...extra) => !extra.length && ["ask", "standalone", "background"].includes(mode)
+    ? ipcRenderer.invoke("preferences:set-startup-mode", mode) : Promise.resolve(false),
+  setLocale: (locale) =>
+    ipcRenderer.invoke("preferences:set-locale", { locale: typeof locale === "string" ? locale : "" }),
+  onLocaleChanged: (cb) => {
+    const listener = (_event, payload) => cb(payload);
+    ipcRenderer.on("preferences:locale-changed", listener);
+    return () => ipcRenderer.removeListener("preferences:locale-changed", listener);
+  },
+  getRuntimeConfig: (runtime) => ipcRenderer.invoke("runtime-config:get", { runtime }),
+  saveRuntimeConfig: (input) => ipcRenderer.invoke("runtime-config:save", input),
+};
+
+if (settingsWindow) {
+  let pending;
+  let listener;
+  ipcRenderer.on("settings:runtime", (_event, runtime) => {
+    if (!engines.includes(runtime)) return;
+    if (listener) listener(runtime);
+    else pending = runtime;
+  });
+  contextBridge.exposeInMainWorld("desktop", {
+    ...settingsBridge,
+    isSettingsWindow: true,
+    onSettingsRuntime(callback) {
+      if (typeof callback !== "function") return () => {};
+      listener = callback;
+      ipcRenderer.send?.("settings:ready");
+      if (pending) {
+        const runtime = pending;
+        pending = undefined;
+        callback(runtime);
+      }
+      return () => { if (listener === callback) listener = undefined; };
+    },
+  });
+} else {
 
 // 客户授权平面（C1，2026-11-03）：`directive:state` 由**主进程先行**推送（did-finish-load/list-project/
 // recovery-ready）。preload 加载即缓存**最后一条**，`onDirectiveState` 注册时同步回放——渲染侧首帧即可拿到
@@ -30,6 +72,14 @@ if (typeof ipcRenderer.on === "function") {
 }
 
 contextBridge.exposeInMainWorld("desktop", {
+  ...settingsBridge,
+  openSettings: (runtime, ...extra) => !extra.length && (runtime === undefined || engines.includes(runtime))
+    ? ipcRenderer.invoke("settings:open", runtime) : Promise.resolve(false),
+  onRuntimeConfigChanged: (callback) => {
+    const listener = (_event, runtime) => { if (engines.includes(runtime)) callback(runtime); };
+    ipcRenderer.on("runtime-config:changed", listener);
+    return () => ipcRenderer.removeListener("runtime-config:changed", listener);
+  },
   reportDiagnostic: (input) => ipcRenderer.invoke("app:renderer-diagnostic", input),
   getRecoveryState: () => ipcRenderer.invoke("app:recovery-state"),
   recoveryReady: () => ipcRenderer.invoke("app:recovery-ready"),
@@ -39,32 +89,11 @@ contextBridge.exposeInMainWorld("desktop", {
   pickProjectInNewWindow: (runtime, ...extra) => extra.length === 0
     ? ipcRenderer.invoke("app:pick-project-in-new-window", runtime) : Promise.resolve(false),
 
-  // —— i18n B0（2026-10-23）：应用级语言偏好（只读白名单；不暴露 Node/宽泛 ipcRenderer）——
-  /**
-   * 读取应用级语言偏好（主进程权威）：`{version:1, locale, supported:string[]}`。
-   * 偏好文件缺失/损坏/非法 ⇒ 主进程回退 `zh-CN` + 启动诊断，不阻塞界面。
-   */
-  getPreferences: () => ipcRenderer.invoke("preferences:get"),
-  getStartupMode: () => ipcRenderer.invoke("preferences:get-startup-mode"),
-  setStartupMode: (mode, ...extra) => !extra.length && ["ask", "standalone", "background"].includes(mode)
-    ? ipcRenderer.invoke("preferences:set-startup-mode", mode) : Promise.resolve(false),
   onTrayAction: (callback) => {
     if (typeof callback !== "function") return () => {};
     trayListener = callback;
     deliverTrayActions();
     return () => { if (trayListener === callback) trayListener = undefined; };
-  },
-  /**
-   * 切换界面语言：只接受 `"zh-CN"`/`"en-US"`；成功持久化到 userData 后返回 `{ok:true, locale}`，
-   * 非法值/写失败返回 `{ok:false, locale:当前, error}`（不改内存/文件、不广播）。
-   */
-  setLocale: (locale) =>
-    ipcRenderer.invoke("preferences:set-locale", { locale: typeof locale === "string" ? locale : "" }),
-  /** 订阅语言切换推送 `{locale}`（成功切换且持久化后才推）；返回取消订阅函数。 */
-  onLocaleChanged: (cb) => {
-    const listener = (_event, payload) => cb(payload);
-    ipcRenderer.on("preferences:locale-changed", listener);
-    return () => ipcRenderer.removeListener("preferences:locale-changed", listener);
   },
 
   /** 枚举项目下的角色（含角色卡正文、边界条目、文档与变更记录索引）。 */
@@ -261,8 +290,6 @@ contextBridge.exposeInMainWorld("desktop", {
     });
   },
 
-  getRuntimeConfig: (runtime) => ipcRenderer.invoke("runtime-config:get", { runtime }),
-  saveRuntimeConfig: (input) => ipcRenderer.invoke("runtime-config:save", input),
   onOperatorExpired: (cb) => {
     const listener = (_event, payload) => cb(payload);
     ipcRenderer.on("session:operator-expired", listener);
@@ -524,3 +551,4 @@ contextBridge.exposeInMainWorld("desktop", {
     return () => ipcRenderer.removeListener("window:maximized-changed", listener);
   },
 });
+}

@@ -1,0 +1,104 @@
+.settings-window {
+  height: 100%;
+  background: var(--background);
+  color: var(--foreground);
+  --inset: max(clamp(16px, 4vw, 32px), (100% - 760px) / 2);
+}
+
+.settings-window #pi-panel.workbench-settings:not([hidden]) {
+  height: 100%;
+  overflow-y: auto;
+  display: block;
+  scroll-padding-bottom: 88px;
+  padding-inline: var(--inset);
+}
+
+.settings-window .settings-preferences {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  gap: 16px 22px;
+  padding-block: 22px;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-window :is(#startup-mode-section, #pi-language-section .pi-panel-note) {
+  padding: 0;
+  border: 0;
+}
+
+.settings-window .settings-heading {
+  padding-block: 18px 12px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+
+.settings-heading h1 {
+  margin-bottom: 4px;
+  color: var(--foreground);
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.settings-window .pi-engine-tabs {
+  padding: 4px;
+  background: var(--sidebar);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+}
+
+.settings-window .pi-engine-tab {
+  justify-content: center;
+  flex: 1;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.settings-window .pi-engine-tab.active {
+  color: var(--primary);
+  background: var(--selected);
+}
+
+.settings-window .pi-scroll { padding: 16px 0 20px; }
+.settings-window .pi-fields { gap: 16px; }
+.settings-window .pi-field-label { font-weight: 500; }
+.settings-window .pi-input { height: 36px; font-size: 13px; }
+.settings-window :is(.runtime-field-help, .pi-advanced-hint, .pi-secret-toggle, .pi-alert) { font-size: 12px; }
+.settings-engine-fields { display: grid; gap: 14px; min-width: 0; }
+.settings-window .pi-panel-path {
+  order: 1;
+  padding: 0;
+  border: none;
+  color: var(--text-3);
+  background: transparent;
+  user-select: text;
+}
+
+.settings-window #pi-panel .pi-save-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  padding: 12px 0;
+  min-height: 64px;
+  height: auto;
+  background: var(--background);
+}
+
+.settings-window .pi-status {
+  display: block;
+  max-height: 22vh;
+  overflow-y: auto;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.settings-window #pi-save { order: 1; min-height: 34px; padding-inline: 18px; }
+.workbench-drawer[data-drawer-view="project-access"] .pi-external-ai {
+  padding: 12px 0 18px;
+  font-size: 13px;
+}
+.workbench-drawer[data-drawer-view="project-access"] .pi-external-ai + .pi-external-ai {
+  border-top: 1px solid var(--border);
+  padding-top: 18px;
+}
+.workbench-drawer[data-drawer-view="project-access"] .runtime-field-help { font-size: 12px; }

@@ -1,6 +1,6 @@
 import { mainT } from "./i18n.ts";
 import path from "node:path";
-import type { DirectCandidateEvidence, DirectFileBinding, DirectFileChange, DirectFileDeliverySnapshot, DirectFileSnapshot, DirectFileWorkerReceipt } from "../../src/model/direct-delivery.ts";
+import type { DirectCandidateEvidence, DirectDelivery, DirectFileBinding, DirectFileChange, DirectFileDeliverySnapshot, DirectFileSnapshot, DirectFileWorkerReceipt } from "../../src/model/direct-delivery.ts";
 import type { DurableResult } from "../../src/model/durable-workflow.ts";
 import type { ExecutionContractPathUse } from "../../src/service/durable-workflow/execution-contract.ts";
 import {
@@ -11,6 +11,7 @@ import {
 import { publishDirectFiles } from "./direct-delivery-file-publish.ts";
 import type { revisionSource } from "./direct-delivery-change.ts";
 import { prepareWorkerWorkspace, readWorkerWorkspace, verifyWorkerWorkspace } from "./direct-delivery-worker-workspace.ts";
+import { checkJointInputs, recoverJointInputs, requireCleanJoint, stageJointInputs, type JointBundle } from "./direct-delivery-joint-source-workspace.ts";
 import { createDirectCommandArtifactOutput, preflightDirectCommandArtifacts, publishDirectCommandArtifacts, readDirectCommandArtifacts,
   type ArtifactEvidence } from "./direct-delivery-artifacts.ts";
 
@@ -198,34 +199,82 @@ async function makePreview(ctx: Context, input: Preview): Promise<DirectFileDeli
   return { ...view, digest: fileDigest(stable(view)) };
 }
 
+/** Overlapping scopes are legal only for one role's dependency-ordered items. */
+function revisionOwners(contract: Revision["previous"], file: string) {
+  const items = contract.workItems.filter(item => coversFile(file, item.paths));
+  const role = contract.roles.find(role => role.id === items[0]?.roleId);
+  const ancestors = items.map(item => {
+    const seen = new Set<string>();
+    const pending = [...item.dependsOn];
+    while (pending.length) {
+      const id = pending.pop()!;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      pending.push(...(contract.workItems.find(parent => parent.id === id)?.dependsOn ?? []));
+    }
+    return seen;
+  });
+  requireFileCondition(!items.length || role && coversFile(file, role.writePaths) && items.every((item, i) =>
+    item.roleId === role.id && !ancestors[i]!.has(item.id) && items.slice(0, i).every((other, j) =>
+      ancestors[i]!.has(other.id) || ancestors[j]!.has(item.id))),
+  "delivery-rebase-owner-conflict", mainT("main.directDelivery.workerIntegrationConflict", { path: file }));
+  return items.map((item, i) => ({ ...item, ancestors: ancestors[i]! }));
+}
+
 /** Restore only the approved delta. A frozen deletion has no payload and must stay a deletion. */
 async function revisionFiles(ctx: Context, base: DirectFileSnapshot, revision: Revision, current: Current) {
   const files = new Map(base.files.map(file => [file.path, file]));
   const excludedPaths: string[] = [];
   const frozen = revision.snapshot ? await loadSnapshot(ctx, revision.snapshot) : base;
   const tip = new Map(frozen.files.map(file => [file.path, file]));
-  const authors = new Map<string, typeof revision.sources[number]>();
-  for (const source of revision.sources) for (const change of source.receipt.changes) authors.set(change.path, source);
-  const checked = new Set<string>();
-  const owners = (contract: Revision["previous"], file: string) => contract.workItems.filter(item =>
-    coversFile(file, item.paths) && contract.roles.some(role => role.id === item.roleId && coversFile(file, role.writePaths)));
+  const history = new Map<string, { source: Revision["sources"][number]; change: DirectFileChange }[]>();
+  for (const source of revision.sources) for (const change of source.receipt.changes) {
+    const chain = history.get(change.path) ?? [];
+    chain.push({ source, change });
+    history.set(change.path, chain);
+  }
+  const checked = new Map<string, WorkerSettlement>();
   for (const delta of fileChanges(base.files, frozen.files)) {
     active(current);
     const file = delta.path;
-    const previous = owners(revision.previous, file);
-    const next = owners(revision.next, file);
-    const author = authors.get(file);
-    const changed = author?.receipt.changes.find(row => row.path === file);
-    requireFileCondition(previous.length === 1 && author && previous[0]!.roleId === author.role && changed?.after === delta.after
-      && next.length <= 1 && (!next.length || next[0]!.roleId === author.role),
-    "delivery-rebase-owner-conflict", mainT("main.directDelivery.workerIntegrationConflict", { path: file }));
-    const { binding } = author.receipt;
-    if (!checked.has(binding.taskId)) {
-      const dir = await workerDir(ctx, binding.operationId);
-      await readRecordedBinding(dir, binding);
-      await readSettlement(dir, author.receipt);
-      checked.add(binding.taskId);
+    const scopes = [...revision.archived, revision.previous].map(contract => revisionOwners(contract, file));
+    const previous = scopes.at(-1)!;
+    const next = revisionOwners(revision.next, file);
+    const chain = history.get(file) ?? [];
+    const conflict = mainT("main.directDelivery.workerIntegrationConflict", { path: file });
+    let prior: Revision["sources"][number] | undefined;
+    let digest = delta.before;
+    for (const { source, change } of chain) {
+      const { receipt } = source;
+      const { binding } = receipt;
+      const item = scopes[source.version]?.find(item => item.id === source.itemId);
+      const follows = !prior || source.version > prior.version || source.version === prior.version
+        && (item?.id === prior.itemId || item?.ancestors.has(prior.itemId));
+      // An interrupted, superseded generation still has to prove every
+      // handback above. It cannot supply the baseline for its replacement.
+      const restart = prior && prior.version + 1 === source.version && prior.integrationId && source.integrationId
+        && source.restart && binding.baseId === base.id && change.before === delta.before;
+      requireFileCondition(item && item.roleId === source.role && follows
+        && scopes.slice(source.version).every(scope => scope[0]?.roleId === source.role)
+        && (change.before === digest || restart) && coversFile(file, binding.paths) && same(binding.projectRoot, ctx.projectRoot)
+        && binding.deliveryId === ctx.deliveryId && binding.taskId === binding.operationId,
+      "delivery-rebase-owner-conflict", conflict);
+      let saved = checked.get(binding.taskId);
+      if (!saved) {
+        const dir = await workerDir(ctx, binding.operationId);
+        await readRecordedBinding(dir, binding);
+        saved = await readSettlement(dir, receipt);
+        checked.set(binding.taskId, saved);
+      }
+      const written = saved.files.find(row => row.path === file);
+      requireFileCondition(saved.receipt.id === receipt.id && (written?.sha256 ?? null) === change.after,
+        "delivery-rebase-owner-conflict", conflict);
+      if (written && (chain.length > 1 || !next.length)) await readBlob(ctx, written);
+      prior = source;
+      digest = change.after;
     }
+    requireFileCondition(prior && digest === delta.after && (!next.length || next[0]!.roleId === previous[0]!.roleId),
+      "delivery-rebase-owner-conflict", conflict);
     const entry = tip.get(file);
     if (!next.length) {
       requireFileCondition(entry, "delivery-rebase-revoked-deletion", mainT("main.directDelivery.archivedHandbackDrift", { path: file }));
@@ -251,6 +300,7 @@ export function directFileDeliveryDigest(deliveryId: string, contractSha256: str
 /** The local filesystem port consumes trusted approvals and job bindings from the application ledger. */
 export function createDirectFilePort(workRoot: string, options: { windowsLocalAppData?: string } = {}) {
   const inUse = new Set<string>();
+  const staged = new Set<string>();
   const exclusive = async <T>(key: string, run: () => Promise<T>): Promise<T> => {
     requireFileCondition(!inUse.has(key), "delivery-file-busy", mainT("main.directDelivery.fileOperationBusy"));
     inUse.add(key);
@@ -265,7 +315,65 @@ export function createDirectFilePort(workRoot: string, options: { windowsLocalAp
     return { projectRoot, deliveryId: input.deliveryId, profileRoot: privateRoot, blobs: blobs!, snapshots: snapshots!, workers: workers!, publications: publications! };
   };
 
+  const jointWorkspace = (binding: DirectFileBinding, action: "stage" | "check" | "clear" | "recover",
+    bundle?: JointBundle, current?: Current): Promise<DurableResult<true>> => attempt(async () => {
+    const ctx = await context(binding);
+    const dir = await workerDir(ctx, binding.operationId);
+    return exclusive(dir, async () => {
+      await readRecordedBinding(dir, binding);
+      await verifyWorkerWorkspace({ ...binding, profileRoot: ctx.profileRoot }, dir, binding.workspaceRoot);
+      if (action === "stage") {
+        requireFileCondition(!await readJson(path.join(dir, "settled.json")), "joint-worker-settled", mainT("main.directDelivery.workerSettlementMismatch"));
+        await stageJointInputs(dir, binding, bundle!, current!);
+        staged.add(dir);
+      } else if (action === "recover") {
+        requireFileCondition(!staged.has(dir), "joint-worker-busy", mainT("main.directDelivery.fileOperationBusy"));
+        await recoverJointInputs(dir, binding);
+      } else {
+        try { await checkJointInputs(dir, binding, bundle!, current!); }
+        finally {
+          if (action === "clear") {
+            staged.delete(dir);
+            await recoverJointInputs(dir, binding);
+          }
+        }
+        active(() => current!() && bundle!.current());
+      }
+      return true as const;
+    });
+  });
+
   return {
+    stageJoint: (binding: DirectFileBinding, bundle: JointBundle, current: Current) => jointWorkspace(binding, "stage", bundle, current),
+    checkJoint: (binding: DirectFileBinding, bundle: JointBundle, current: Current) => jointWorkspace(binding, "check", bundle, current),
+    clearJoint: (binding: DirectFileBinding, bundle: JointBundle, current: Current) => jointWorkspace(binding, "clear", bundle, current),
+    recoverJoint: (binding: DirectFileBinding) => jointWorkspace(binding, "recover"),
+
+    readJointModule: (task: DirectDelivery, file: FileEntry, author: DirectFileWorkerReceipt, current: Current) =>
+      attempt<DirectCandidateEvidence>(async () => {
+        active(current);
+        const ctx = await context({ projectRoot: task.projectRoot, deliveryId: task.id });
+        const snapshot = await loadSnapshot(ctx, task.integrated!.snapshot);
+        const dir = await workerDir(ctx, author.binding.operationId);
+        await readRecordedBinding(dir, author.binding);
+        const settled = await readSettlement(dir, author);
+        requireFileCondition([snapshot.files, settled.files].every(files => files.some(row => stable(row) === stable(file))),
+          "joint-source-unavailable", mainT("main.directDelivery.candidateEvidencePathInvalid"));
+        if (task.closed === "delivered") {
+          const publication = task.publication!;
+          const id = fileDigest(stable([ctx.publications, publication.decisionId, publication.digest]));
+          const receipt = await readJson(path.join(ctx.publications, id + ".receipt.json"));
+          const files = publication.snapshot.changes.map(row => row.path);
+          requireFileCondition(task.receipt?.digest === id && stable(receipt) === stable({ id, files })
+            && stable(task.receipt.files.slice(0, files.length)) === stable(files),
+            "joint-source-receipt", mainT("main.directDelivery.publishReceiptMismatch"));
+        }
+        active(current);
+        const bytes = await readBlob(ctx, file);
+        active(current);
+        requireFileCondition(!bytes.includes(0), "joint-source-content", mainT("main.directDelivery.fileVerificationFailed"));
+        return { ...file, text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) };
+      }),
     commandOutputs: (binding: DirectFileBinding & { roleId: string }, current: Current, expectedOutputs?: readonly string[]) =>
       createDirectCommandArtifactOutput(workRoot, binding, current, expectedOutputs),
     readCommandArtifacts: (input: ArtifactEvidence, current: Current) => attempt(() => readDirectCommandArtifacts(workRoot, input, current)),
@@ -303,6 +411,8 @@ export function createDirectFilePort(workRoot: string, options: { windowsLocalAp
           const binding = bindingFor(previous.workspaceRoot);
           await readWorkerBinding(ctx, dir, binding);
           await verifyWorkerWorkspace(address, dir, binding.workspaceRoot);
+          requireFileCondition(!staged.has(dir), "joint-worker-busy", mainT("main.directDelivery.fileOperationBusy"));
+          await recoverJointInputs(dir, binding);
           active(current);
           return binding;
         }
@@ -333,6 +443,7 @@ export function createDirectFilePort(workRoot: string, options: { windowsLocalAp
       await readWorkerBinding(ctx, dir, binding);
       requireFileCondition(base.id === binding.baseId, "delivery-worker-baseline-drift", mainT("main.directDelivery.workerBaselineMismatch"));
       return exclusive(dir, async () => {
+        await requireCleanJoint(dir);
         const saved = await readJson<WorkerSettlement>(path.join(dir, "settled.json"));
         if (saved) {
           checkInventory(saved.files);
@@ -448,7 +559,7 @@ export function createDirectFilePort(workRoot: string, options: { windowsLocalAp
     }),
 
     readCandidate: (input: Project & { snapshot: DirectFileSnapshot; paths: readonly string[];
-      evidence?: 'verification'; prioritizePaths?: readonly string[] }): Promise<DurableResult<DirectCandidateEvidence[]>> => attempt(async () => {
+      evidence?: 'verification' | 'complete-verification'; prioritizePaths?: readonly string[] }): Promise<DurableResult<DirectCandidateEvidence[]>> => attempt(async () => {
       const ctx = await context(input);
       const snapshot = await loadSnapshot(ctx, input.snapshot);
       requireFileCondition(input.paths.length <= maxFiles && input.paths.every(file => portableFilePath(file) && !file.endsWith("/")),
@@ -460,9 +571,12 @@ export function createDirectFilePort(workRoot: string, options: { windowsLocalAp
       const files = snapshot.files.filter(file => selected.has(file.path));
       const prioritized = new Set(priorities);
       const ordered = [...files.filter(file => prioritized.has(file.path)), ...files.filter(file => !prioritized.has(file.path))];
-      const verifyText = input.evidence === 'verification';
-      const perFileBudget = (verifyText ? 64 : 24) * 1024;
-      let budget = (verifyText ? 256 : 96) * 1024;
+      // Only the private proof rebuild may opt out of prompt limits. loadSnapshot
+      // still enforces the frozen project's file and aggregate size limits.
+      const complete = input.evidence === 'complete-verification';
+      const verifyText = complete || input.evidence === 'verification';
+      const perFileBudget = complete ? Infinity : (verifyText ? 64 : 24) * 1024;
+      let budget = complete ? Infinity : (verifyText ? 256 : 96) * 1024;
       const result = new Map<string, DirectCandidateEvidence>();
       for (const file of ordered) {
         const bytes = await readBlob(ctx, file);

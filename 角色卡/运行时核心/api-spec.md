@@ -1,5 +1,21 @@
 # 运行时核心公开接口（ANS-RUNTIME-V2 revision 1 / C1）
 
+## 新直交验收会话 v3
+
+仅绑定版本为 3 的内置 verifier 无持久化 snapshot 使用此约定。原有六个身份字段及 respondVerifier 保持一致。只安装 [VERIFIER_REVIEW_TOOL_NAMES](../../src/model/runtime.ts) 中的四个补查和 verify_submit。提交允许 blocked，此时 detail 说明冲突、依据及待决事项，仍需 refs 数组。
+
+- 适配器使用 `RuntimeProviderOptions.verifierReview`。每次 prompt 在核实本轮用户消息确已送入会话且收到对应的模型响应后，处理其调用前，用完整实发消息调用一次 `confirmPrompt(turnId, actualText)`。成功产生 `SessionEvent.verifierReview` 的 prompt 事件，含绑定和完整用户消息的 UTF-8 SHA-256 小写十六进制摘要。轮次取顶层 turnId，宿主关联本轮原项及包。开启轮次、提示回显和未经核实的助手文本均不能触发确认。
+- request 和 delivered 沿用原回执流程，在 verifierReview 字段传递。适配器须以实际结果调用 confirmVerifierDelivery。只要前一调用尚未应答或成功内容尚未确认，下一调用在核心本地拒绝。签收失败或缺失时停止本轮，不接受迟到结果。
+- 适配器能识别且未进入处理器的拒绝，逐次调用 `reject(turnId, callId, toolName, code)`。已进入处理器的由核心负责。rejected 事件仅含绑定、调用号、lookup／submit／other 分类和错误码。用 `VERIFIER_REVIEW_REJECTION_MESSAGE` 作本地反馈供宿主计字节。由宿主按调用号去重、核预算和执行中止。无原生编号的本地拒绝在核心生成独立编号，不作为有效请求。
+
+## 直交验收会话 v2
+
+治理入口以 `RuntimeSessionOptions.verifierSession` 传入 [VerifierSessionBinding](../../src/model/runtime.ts)，限定内置 verifier 与无持久化 snapshot。版本固定为 2，无修订传 null，attempt 从 1 开始。每个适配器实例只绑定一次，后续补问复用同一个 RoleSession。
+
+1. 优先检查 `SessionEvent.verifier`。它是只在内存传递的结构化事件，kind 为 message。按 tool 缩窄 args，见 [七项参数](docs/change/2026-12-16-verifier-session.md)。requestId 是单次交换编号，callId 才是原生调用号。
+2. phase 为 request 时，先重核、保存，再调用 `session.respondVerifier({requestId, ok, message})`。返回 false 表示该答复未交给等待者。拒绝的结果不产生交付确认。
+3. 适配器从 `RuntimeProviderOptions.verifierSession === true` 识别专用模式。只在实际结果可核实时调用原工具的 `confirmVerifierDelivery(result.verifierReplyId, toolCallId, message)`，原文须完整一致。私有编号不传给模型。phase 为 delivered 时宿主重核后才可激活对应范围，不需二次应答。display 和一般 accepted 事件无此语义。
+
 **D3 写入行为补充（2026-10-21）：** `WriteGate`、`ShellReviewRequest`、工具 JSON 参数和 handler 返回结构不变。配置 `writeRoot` 时，`write_file` / `edit_file` 在首次门禁、目标守卫及必要 mkdir 后，提交前再次调用同一个 `WriteGate`；调用方不得假设一次工具调用只判门禁一次。核心比较真实父目录快照，角色/任务/真实目标授权仍完全由注入门禁判定。重判拒绝/异常、中止或父目录变化不提交目标文件，可能保留已创建的父目录；首次拒绝仍零文件系统副作用。POSIX 覆盖已有普通文件保留 `mode & 0777`，通过共享 `atomicWrite.finalMode` 在提交前恢复，不复制特殊位/owner/ACL/xattr；新文件继续 0600 经 umask 创建。Windows 保持原替换策略，不保证 POSIX 权限等价。未配置 writeRoot 的只判定兼容路径保持不变。实现和本机证据见 [D3 修复](docs/fix/2026-10-21_fix_d3-file-write.md)。
 
 唯一中立类型入口为 `src/model/runtime.ts`。现有 Pi 的 `RuntimeAdapter`、`RoleSession`、`SessionEvent`、`PromptOptions` 与 gate/交互/报告/派发/审读全部公共形状已移入这里；Pi 属主保留旧路径类型转出。新增字段均不要求旧会话替身实现。

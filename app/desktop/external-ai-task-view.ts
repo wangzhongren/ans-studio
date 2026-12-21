@@ -1,5 +1,21 @@
 import type { DirectApproval, DirectDelivery, DirectDeliveryView, DirectJob } from '../../src/model/direct-delivery.ts';
 import { isAddress, isDigest, portableFilePath } from './direct-delivery-file-store.ts';
+import { jointDeclarations, jointProofSources } from './direct-delivery-joint-proof.ts';
+import { hasJoint, sourceView } from './direct-delivery-joint-flow.ts';
+import { reviewOf } from './direct-delivery-session-review.ts';
+import { supersededByRepair } from './direct-delivery-repair.ts';
+
+function jointStatus(value: DirectDelivery, view: DirectDeliveryView) {
+  if (!hasJoint(value)) return {};
+  try {
+    const sources = sourceView(jointProofSources(value));
+    const rows = jointDeclarations(value.contract!.value).map(rule => ({
+      ...rule, status: view.verification?.rows.find(row => row.id === rule.criterionId)?.status ?? 'pending',
+    }));
+    return { joint: { rows, sources, candidateId: value.integrated?.snapshot.id,
+      ...(view.summary ? { summary: publicText(view.summary) } : {}) } };
+  } catch { return { joint: { status: 'blocked' } }; }
+}
 
 const done = (job: DirectJob) => job.status === 'done';
 const inProgress = (job: DirectJob) => job.status === 'queued' || job.status === 'active';
@@ -46,6 +62,7 @@ function decisionBasis(value: DirectDelivery, approval: DirectApproval) {
     ...(contract ? { executionContract: {
       digest: draft?.digest ?? value.contract?.digest,
       objectives: contract.objectives.slice(0, 10).map(text => publicText(text)),
+      ...contract.objectives.some(text => text.startsWith('joint/')) ? { joint: jointDeclarations(contract) } : {},
       outOfScope: contract.outOfScope.slice(0, 10).map(text => publicText(text)),
       roles: contract.roles.slice(0, 20).map(row => ({ id: publicText(row.id),
         writePaths: row.writePaths.filter(portableFilePath).slice(0, 16).map(file => publicText(file, 160)) })),
@@ -70,6 +87,9 @@ function decisionBasis(value: DirectDelivery, approval: DirectApproval) {
 
 export function externalAiTaskStatus(value: DirectDelivery, requestId: string, view: DirectDeliveryView, decision?: ExternalDecision) {
   const info = externalAiTaskReceipt(value, requestId);
+  if (view.approval?.kind === 'issue' && !view.approval.options.length)
+    return { ...info, status: 'attention' as const, blocker: { code: 'work-order-attention', summary: publicText(view.approval.summary) },
+      review: { stop: 'stale' }, decision: { source: 'desktop' as const, kind: 'issue' as const, options: [] } };
   const jobs = currentJobs(value);
   const counts = { queued: 0, active: 0, done: 0, attention: 0 };
   for (const job of jobs) counts[job.status]++;
@@ -78,8 +98,10 @@ export function externalAiTaskStatus(value: DirectDelivery, requestId: string, v
   const needsClarification = value.change?.status === 'clarifying';
   return {
     ...info,
+    ...jointStatus(value, view),
     originalRequestId: value.requestId,
     workOrder: { runtime: value.runtime, phase: value.closed ?? externalAiPhase(value), jobs: counts },
+    ...reviewStatus(value),
     ...(info.status === 'attention' ? { blocker: {
       code: needsClarification ? 'clarification-required' : reason ?? 'work-order-attention',
       summary: needsClarification ? 'The planner requested clarification in ANS Studio.'
@@ -94,6 +116,16 @@ export function externalAiTaskStatus(value: DirectDelivery, requestId: string, v
         : { options: view.approval.options.map(({ label, requiresDetail }) => ({ label: publicText(label), requiresDetail: !!requiresDetail })) }),
     } } : {}),
   };
+}
+
+function reviewStatus(value: DirectDelivery) {
+  const audit = currentJobs(value).findLast(job => job.kind === 'verification' && job.verificationVersion === 3);
+  if (!audit || supersededByRepair(value, audit)) return {};
+  const state = reviewOf(audit);
+  const pending = state?.pending ?? value.contract?.value.acceptance.map(row => row.id) ?? [];
+  return { review: { saved: state?.rows.length ?? 0, remaining: pending.length,
+    ...(pending[0] && { current: publicText(pending[0], 160) }),
+    ...(audit.status === 'attention' && { stop: state?.stop ?? 'stale' }) } };
 }
 
 function projectFile(file: string): boolean {
@@ -115,10 +147,14 @@ function testReceipts(value: DirectDelivery, candidate: NonNullable<DirectDelive
         || !Number.isInteger(test.outcome.exitCode) || test.outcome.timedOut || test.outcome.error) continue;
       const inputs = test.commandEvidence?.entries ?? [{ path: test.inputPath, sha256: test.inputSha256 }];
       const matches = ({ path, sha256 }: { path: string; sha256: string }) => projectFile(path) && isDigest(sha256) && hashes.get(path) === sha256;
-      if (!inputs.length || !inputs.every(matches) || test.inputs && !test.inputs.every(matches)) continue;
+      const external = test.joint?.sources ?? [];
+      if (!inputs.length || !inputs.every(matches) || test.inputs && !test.inputs.every(file => matches(file)
+        || external.some(source => source.path === file.path && source.sha256 === file.sha256))) continue;
       const auditDigest = test.strictAudit?.status === 'passed' && isDigest(test.strictAudit.digest) ? test.strictAudit.digest : undefined;
       receipts.push({ scope, candidateId: candidate.id, jobId: job.id, toolCallId: test.toolCallId, exitCode: test.outcome.exitCode,
-        writeAuditPassed: test.writeAuditPassed, ...(auditDigest ? { auditDigest } : {}), inputs: inputs.map(({ path, sha256 }) => ({ path, sha256 })) });
+        writeAuditPassed: test.writeAuditPassed, ...(auditDigest ? { auditDigest } : {}),
+        ...(test.joint ? { jointDigest: test.joint.digest, external: sourceView(external) } : {}),
+        inputs: (test.joint && test.inputs ? test.inputs : inputs).map(({ path, sha256 }) => ({ path, sha256 })) });
     }
   }
   return receipts;
@@ -135,6 +171,7 @@ export function externalAiTaskResult(value: DirectDelivery, requestId: string, v
     ...('acceptedMissing' in row && row.acceptedMissing ? { acceptedMissing: true } : {}) }));
   return {
     ...task,
+    ...jointStatus(value, view),
     originalRequestId: value.requestId,
     ...(snapshot ? { candidate: { id: snapshot.id, ...(publication?.candidateId === snapshot.id
       ? { files: publication.changes.map(change => change.path).filter(projectFile) } : {}) } } : {}),

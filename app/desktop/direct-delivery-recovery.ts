@@ -3,6 +3,7 @@ import type { DirectDelivery, DirectJob } from '../../src/model/direct-delivery.
 import { receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import type { DirectRoleFailureFacts } from './direct-delivery-failure.ts';
 import text from './direct-delivery-recovery-text.json' with { type: 'json' };
+import { progressOf } from './direct-delivery-session-recovery.ts';
 import { mainLocale } from './i18n.ts';
 
 export function recoveryText() { return text[mainLocale()]; }
@@ -28,15 +29,16 @@ function legacyTimeout(detail: string) {
 
 export function timeoutRecord(value: DirectDelivery, job: DirectJob, facts?: DirectRoleFailureFacts): Timeout | undefined {
   const last: Failure | undefined = job.failures?.at(-1);
+  const basis = job.verificationVersion === 2 ? progressOf(job)?.fingerprint : job.verificationDraft?.basis;
   if (job.kind !== 'verification' || job.status !== 'attention' || !last || last.attempt !== job.attempt
     || last.detail !== job.detail || !Number.isFinite(Date.parse(last.at)) || !job.turnId || job.sent !== true
-    || job.response !== undefined || job.lease || !job.verificationDraft?.basis) return;
+    || job.response !== undefined || job.lease || !basis) return;
   if (facts) {
     if (!facts.replaySafe || facts.outcome !== 'failed' || facts.timeoutKind !== 'first-byte'
       || !['MODEL_REQUEST_RETRY_EXHAUSTED', 'request-timeout-first-byte'].includes(facts.errorCode ?? '')) return;
   } else if (last.timeout === null || !last.timeout && !legacyTimeout(last.detail)) return;
   const key = contentKey(value);
-  const attemptId = receiptDigest([key, job.id, job.baseId, job.attempt, job.turnId, job.verificationDraft.basis]);
+  const attemptId = receiptDigest([key, job.id, job.baseId, job.attempt, job.turnId, basis]);
   const previous: Failure | undefined = job.failures?.at(-2);
   const count = previous?.timeout?.key === key ? previous.timeout.count + 1 : previous && previous.timeout === undefined && legacyTimeout(previous.detail) ? 2 : 1;
   return { reason: 'first-byte', key, count, requests: facts?.attempts ?? last.timeout?.requests ?? 3, attemptId,

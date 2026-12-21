@@ -1,0 +1,137 @@
+{
+  "scope": "2026-12-17 B2 supplementary independent pre-switch checks only",
+  "inputs": {
+    "docs/scheduling/2026-12-17-verifier-read-candidate.md": "D32F5829B2C7F970D9ABC1624CD4B450D53FC4A0C097CAFB3CCB1AF1C9F33B11",
+    "docs/scheduling/2026-12-17-verifier-read-nodes.md": "97733633B2B014A554E129883B3AE4BE3D239F86ED0EB1CB14D7799A47EBBD82",
+    "docs/acceptance/2026-12-17-verifier-read-b1.md": "92C22AD383D86D7E7FA44C123ED9183D7F40127CF9ED1B94B98A6B65A7A2239D",
+    "docs/planning/2026-12-17-verifier-read.md": "5C3702C4A2D89AA45865B433050A547D97CE2F2B1EB134BCA3D3EBD5A422A836",
+    "release-output/verifier-read-1217-check/W/candidate.json": "1955AA4BD80DF04C08F9E7F71326CB8C0F9D3DFF2C15E242D50FCA25442DBF8B",
+    "release-output/verifier-read-1217-check/W/evidence-sha256.csv": "44D8D0EF072C81B899B750325B71A1E4FCFDB2E68EE74F4C2F1DC6F01775A336",
+    "release-output/verifier-read-1217-check/W/report.md": "1D735010FD3504C5E65C0AAA56F514A511E29DC476A1789552969C736873FD3D",
+    "release-output/verifier-read-1217-check/Q/q2-package1.txt": "16B7F3798FE18B50DC9293258CDEF81D0172200A9C17789E2ABC7BC3F674D52C",
+    "release-output/verifier-read-1217-check/Q/q0-readonly.json": "C3F1C46658B3D0C14EE5B4FCE80E4550EC8A90FE2C12A3568531E2F8644B1B4D",
+    "release-output/verifier-read-1217-check/Q/comparison.json": "8B49301F8A7000148DB27469E4E3F7076324F6BEDF8160F5FF5B0FB74EC19020",
+    "release-output/verifier-read-1217-check/H/11-all.txt": "4B3D2762DAA140EDB3D44CA751714FD8E0D5A8E23651143BFF0C6C5E59E90799",
+    "release-output/verifier-read-1217-check/V/all1.log": "56C4F8D02357A9559AB62E29BFAD4F4030750374D568CA169688D46529F5536D",
+    "release-output/verifier-read-1217-check/V/sample3.log": "58481D5EED25ABE6688C67D638C6DB2D7036A454C27B361FAC10E3060D8426CF",
+    "release-output/verifier-read-1217-check/F/05-dispatch.txt": "11A58D3ECEC723F9101905F2770C5C18828200F0EA3AAF7C79CF295C75BCC98F",
+    "release-output/verifier-read-1217-check/F/07-port.txt": "9BD4E41D1C6689D26A82CDB0727EDE0A0BAD174FA525AF352C1DA35C1C5DAFEC",
+    "release-output/verifier-read-1217-check/F/01-old.json": "C68F43A1585AB00C0977D784ACB02858E2954BA24F459E576C8BF5BEDC3C049E",
+    "release-output/verifier-read-1217-check/F/02-new.json": "C68F43A1585AB00C0977D784ACB02858E2954BA24F459E576C8BF5BEDC3C049E",
+    "release-output/verifier-read-1217-check/V/sha256.log": "848E7BB0F1255399796C4454AFD82C0455CAE418B0BC6B8DE16C4B65005B702B",
+    "release-output/verifier-read-1217-check/F/sha256.txt": "DF111D9A4B522DAEC94FEB4FDCF461E9FA8AC1D4F12912C68F25B73D6484057C",
+    "release-output/verifier-read-1217-check/H/sha256.txt": "E6F5F601E51F14A9553EB5BEB8EE02184E22386270BA2CB06B43B788EAA0455F",
+    "release-output/verifier-read-1217-check/Q/sha256.txt": "DAD74F707CB9EC174A14F16ABADEF7C549008396BF1CEFADF47F2BC3B6C12D7A"
+  },
+  "verifiedManifestEntries": {
+    "V/sha256.log": 4,
+    "F/sha256.txt": 4,
+    "H/sha256.txt": 45,
+    "Q/sha256.txt": 47,
+    "W/evidence-sha256.csv": 68
+  },
+  "increment": {
+    "16": "6719DB1D00E7C7B150535362CE8F2F25C1AB844A4D2F8ED5D3151B10D1305F2D",
+    "10": "507606188E547592A7DAC0416BA351D9CC6F6EB212709E57ECF1047AA2D45FD6",
+    "6": "8C6BCAA8EC48790662FB34A08F0805C31D1DF3B56846774BC92BC94D8235C5E5",
+    "23": "8690FC7507772785B02C76FC942FDB2CA82B58DD1391035BB0351A7AC7F581B4"
+  },
+  "isolated": {
+    "A": {
+      "attempt": 5,
+      "accepted": 19,
+      "callsSaved": 28,
+      "deliveredPages": 6,
+      "duplicateDenied": true,
+      "rejectedDrift": true,
+      "concurrentAccepted": null,
+      "report": "e75cf16e63aff5726887b28728f9fa74a5e12c835d0a944a1c4f871d0992960e",
+      "receipt": "56545f1a218671aaf217d3dedfd1e6ee430e3bc5cf029e8479293228c6c3779b",
+      "files": 2,
+      "previousPages": 11,
+      "previousRefused": [
+        9,
+        10,
+        13,
+        15
+      ],
+      "card": "c9db02ad35da",
+      "candidate": "c3e7bb32dbe8fb9ea0a1dfa531f442fa19ed4ddde93ca5d18e2264b4a82aac75",
+      "restart": "queued"
+    },
+    "B": {
+      "attempt": 5,
+      "accepted": 5,
+      "callsSaved": 15,
+      "deliveredPages": 7,
+      "duplicateDenied": true,
+      "rejectedDrift": true,
+      "concurrentAccepted": null,
+      "report": "a5c11750bd14b89fb3417e1a1202214b46fb2d68fde3858a39d3d793b9e8abb6",
+      "receipt": "c5144711bab3728f6c94e4eb310e3b18a90dd809d7dcd5cdb4d7940dc8e09de9",
+      "files": 2,
+      "previousPages": 8,
+      "previousRefused": [
+        2,
+        3,
+        10,
+        12
+      ],
+      "card": "5e8d0710f497",
+      "candidate": "64f87fd7d3434bf5bdb3a9c9ddc85b0a8110f6abdb24026ba9dcb6acf78ff73c",
+      "restart": "active"
+    },
+    "C": {
+      "attempt": 4,
+      "accepted": 14,
+      "callsSaved": 23,
+      "deliveredPages": 6,
+      "duplicateDenied": true,
+      "rejectedDrift": true,
+      "concurrentAccepted": null,
+      "report": "c8e869d4d40ab673a593b72a09e5d91ca12224a602fcebd186e815e685bdea62",
+      "receipt": "0d03aed5a5e411b59b2a9e70353fea9c63301929627fedd78772e898fa5c315d",
+      "files": 2,
+      "previousPages": 3,
+      "previousRefused": [
+        2,
+        3,
+        4,
+        7
+      ],
+      "card": "c0d0be6f8a8b",
+      "candidate": "a7f0634a2c5a8c2ab7ecf0145432c53e2c54c3cb5c3dbace1bd4f143e7f3ae8b",
+      "restart": null
+    },
+    "D": {
+      "attempt": 4,
+      "accepted": 19,
+      "callsSaved": 28,
+      "deliveredPages": 6,
+      "duplicateDenied": true,
+      "rejectedDrift": true,
+      "concurrentAccepted": 1,
+      "report": "1b4fc557fd3180ae90c7145d047b0e9dc2800e0feb6738b4b485811a9b3f53a5",
+      "receipt": "e3f71e5e40d978dfb9adb38f9bb55b8733567211e64fadc4795e17ab99b3bef6",
+      "files": 2,
+      "previousPages": 6,
+      "previousRefused": [
+        5,
+        7,
+        8,
+        10
+      ],
+      "card": "e42e96c95013",
+      "candidate": "fe99b2732eb9724b524902e5bd7b50ff6d74e8f14a24351dbd8fa303898c9967",
+      "restart": null
+    }
+  },
+  "package": {
+    "files": 17407,
+    "directories": 2585,
+    "bytes": 1258697948,
+    "missingOrExtraPaths": 0,
+    "hashOrSizeDifferences": 0,
+    "requiredQ2FilesChecked": 9
+  }
+}

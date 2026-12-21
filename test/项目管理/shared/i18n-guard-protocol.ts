@@ -13,8 +13,8 @@ export const PROTOCOL_LITERALS: Readonly<Record<string, { count: number; sha256:
     reason: "Existing on-disk role-card directory excluded from project file delivery.",
   },
   "app/desktop/direct-delivery.ts": {
-    count: 78,
-    sha256: "b1b6384fd70ffcd4dc902b82eb29ebc506c055f5f05c1cc3431444b082195cf5",
+    count: 63,
+    sha256: "0c1627591924839a51eb5ca26b256adc32e95fcaa320c2b478c8ea6b040910e1",
     reason: "Persisted dispatch role identifiers, current and historical deadlines, verification recovery markers, plus model prompts and reply formats for planning, shared contract corrections, dispatch, self-tests, rework, and verification.",
   },
   "app/desktop/durable-acceptance-workspace.ts": {

@@ -1750,3 +1750,7 @@ demo 只走严格路径；其它 runtime 拒绝。严格路径保持 Codex 原�
 保留为附加防御，仅在 lifecycle native 证据在场时核对（包装层保证 verified 时三者同值，不拒绝合法 verified 事实）。
 claude/pi 不读该字段。证据追加于 P1-C 证据文档「Amendment-1」节（编排套件 1,036/1,010/24/2 → 1,037/1,011/24/2；
 差分 182 场景/364 比较/56 预期差异/0 非预期；定向 26/26；typecheck exit 0）。
+
+## 2026-12-21 直交验收 v3
+
+[Pipeline](../../src/pipeline/orchestration/direct-delivery.ts) 经 Service public 提供 `workerReport(text)` 取摘要、`workerEvidence(text, value, job)` 取定位数组、`reviewProgressValid(value, job)` 核进度并返回布尔值。前两项传原始回交，格式错误向主机抛出。进度检查不代替授权和冻结原文重放。治理会话沿用 verifierSession 入参，版本 3 使用 verifierReview 事件。见[变更及验证](docs/change/2026-12-21-evidence-review.md)。

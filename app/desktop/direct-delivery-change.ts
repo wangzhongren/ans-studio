@@ -1,4 +1,5 @@
 import { mainT } from "./i18n.ts";
+import { jointText } from './direct-delivery-joint-flow.ts';
 import decisionText from "./direct-delivery-decision-text.json" with { type: "json" };
 import type { DirectApproval, DirectDelivery, DirectJob } from '../../src/model/direct-delivery.ts';
 import { deriveExecutionContract, displayContract } from '../../src/pipeline/orchestration/direct-delivery.ts';
@@ -143,6 +144,7 @@ export function directSelfTestPlanPrompt(value: DirectDelivery, shellAvailable: 
     return 'Worker 可对自己写的 JavaScript 运行受授权的 node --check。需要它的条目用 scope=self-test、capability=module-shell、source=task-command、evidence=["command-receipt"]、workItemId，不填 paths。独立验收也会复核实际回执。';
   }
   return [
+    jointText().plan,
     '每个需要行为自测的实施工单由原模块属主编写测试脚本并运行。把具体测试文件同时列入这个工单的 paths 和原属主的 writePaths；优先沿用已批准的测试目录，新目录可建议 test/<roleId>/。所有文件须有唯一属主。',
     '由属主选择适合项目的实际测试命令，经 Shell 审批执行。脚本用真实断言验证模块行为。语法检查、构建和进程单纯成功退出不足以证明行为。',
     '如需证明多个模块共同运行、成品打包或交付入口可用，设最终集成工单，dependsOn 包含所有被测模块的工单，列出集成测试入口并交给具备写权限的属主。执行会在相关模块合入候选后派发这项工作，由它用实际启动及行为断言取证。',
@@ -222,9 +224,46 @@ export function revisionSource(value: DirectDelivery) {
   if (deriveExecutionContract(previous).contractSha256 !== value.contract?.digest
     || deriveExecutionContract(next).contractSha256 !== value.change?.proposal?.digest)
     throw new Error(mainT('main.directDelivery.contractDigestChanged'));
-  return { previous, next, snapshot: value.integrated?.snapshot, sources: frozenAuthors(value).map(job => ({
-    itemId: job.itemId!, role: job.role, receipt: job.workerReceipt!,
-  })) };
+  // Keep the approved scope in which each author worked, including items
+  // removed by an earlier merge. An archived author never supplies completion.
+  const archived = (value.superseded ?? []).map(row => row.contract);
+  if (archived.some(contract => deriveExecutionContract(contract.value).contractSha256 !== contract.digest))
+    throw new Error(mainT('main.directDelivery.contractDigestChanged'));
+  const applied = (value.changeHistory ?? []).filter(change => change.outcome === 'applied');
+  const contracts = [...archived, value.contract!];
+  const generations = [undefined, ...applied.map(change => change.id)];
+  const linked = applied.length === archived.length && generations.at(-1) === value.revisionId
+    && new Set(generations).size === generations.length && applied.every((change, i) =>
+      change.parentDigest === contracts[i]!.digest && change.proposal?.digest === contracts[i + 1]!.digest
+      && deriveExecutionContract(change.proposal.contract).contractSha256 === change.proposal.digest);
+  // Applying a change closes even interrupted integrations as done. Only a
+  // customer-approved return to the original baseline can start a fresh chain.
+  const restarts = applied.map((change, i) => linked && change.status === 'applying'
+    && value.base && value.superseded?.[i]?.candidateId === value.base.id
+    && change.retainedItemIds?.length === 0 && change.decisionId && contracts[i + 1]!.decisionId === change.decisionId
+    && value.decisions.some(row => row.id === change.decisionId && row.option === 'approve-change')
+    ? change.proposal!.affectedItemIds : undefined);
+  const authors = frozenAuthors(value);
+  const integrations = value.jobs.filter(row => row.kind === 'integration' && row.status === 'done');
+  if (restarts.some(Boolean)) {
+    const workers = new Set([...authors, ...value.jobs.filter(job => job.kind === 'worker' && job.evidenceOnly
+      && !job.workerReceipt?.changes.length)].map(job => job.id));
+    if (integrations.some(row => row.workerIds?.some(id => !workers.has(id))))
+      throw new Error(mainT('main.directDelivery.workerHandbackInvalid'));
+  }
+  const sources = authors.map(job => {
+    const version = linked ? generations.indexOf(job.revisionId) : job.contractDigest === value.contract?.digest
+      ? archived.length : archived.findIndex(contract => contract.digest === job.contractDigest);
+    if (contracts[version]?.digest !== job.contractDigest)
+      throw new Error(mainT('main.directDelivery.contractDigestChanged'));
+    const integrationsForJob = integrations.filter(row => row.workerIds?.includes(job.id));
+    const integration = integrationsForJob.length === 1 ? integrationsForJob[0] : undefined;
+    const integrationId = integration && integration.baseId === job.baseId && integration.revisionId === job.revisionId
+      && integration.contractDigest === job.contractDigest ? integration.id : undefined;
+    const restart = restarts[version - 1]?.includes(job.itemId!) && job.baseId === value.base?.id;
+    return { itemId: job.itemId!, role: job.role, receipt: job.workerReceipt!, version, integrationId, restart };
+  });
+  return { previous, next, snapshot: value.integrated?.snapshot, sources, archived: archived.map(contract => contract.value) };
 }
 
 export function canRetestInherited(value: DirectDelivery, job: DirectJob, base: NonNullable<DirectDelivery['base']>): boolean {

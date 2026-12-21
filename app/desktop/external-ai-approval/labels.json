@@ -9,13 +9,11 @@
       "deny": "拒绝",
       "close": "关闭授权窗口"
     },
-    "decision": {
-      "title": "MCP 决策授权",
-      "heading": "允许外部 AI 代为处理这个项目的工单吗？",
-      "scope": "此授权适用于当前 MCP 配置。外部 AI 可决定执行契约、修订和工单异常的处理，也可在独立验收通过后批准写回项目。不包括命令审批。",
-      "duration": "仅本次后台服务有效。撤销项目授权、从托盘停止 MCP 服务或退出 ANS Studio 即可收回决策权。",
-      "allow": "允许代为决策",
-      "close": "关闭决策授权窗口"
+    "client": {
+      "heading": "允许外部 AI 访问这个项目并代为决策吗？",
+      "scope": "允许后，此 MCP 配置可决定执行契约、修订和工单异常的处理，也可在独立验收通过后批准写回项目。命令仍需单独审批。",
+      "duration": "项目许可在重启后仍有效。可在 ANS Studio 撤销项目授权，或从托盘暂停 MCP 服务。",
+      "allow": "允许访问并决策"
     }
   },
   "en-US": {
@@ -28,13 +26,11 @@
       "deny": "Decline",
       "close": "Close project access dialog"
     },
-    "decision": {
-      "title": "MCP decision access",
-      "heading": "Let external AI decide work orders for this project?",
-      "scope": "This MCP configuration can decide contracts, revisions and issues, and approve writing changes to this project after independent acceptance. Command approval is excluded.",
-      "duration": "Valid for this service session only. Revoke project access, stop MCP from the tray or quit ANS Studio to withdraw permission.",
-      "allow": "Allow decisions",
-      "close": "Close decision access dialog"
+    "client": {
+      "heading": "Allow external AI to access this project and make decisions?",
+      "scope": "This MCP configuration can decide contracts, revisions and issues, and approve writing changes to the project after independent acceptance. Commands require separate approval.",
+      "duration": "Access persists across restarts. Revoke project access in ANS Studio or pause MCP from the system tray.",
+      "allow": "Allow access and decisions"
     }
   }
 }

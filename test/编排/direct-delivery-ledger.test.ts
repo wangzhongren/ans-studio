@@ -209,16 +209,16 @@ test('the selected project view exposes only active Worker jobs and clears activ
   const otherProject = `${project}-other`;
   const other = service.start(otherProject, 'project-two', 'claude', { id: 'request', text: 'Second project' });
   service.modify(other, current => {
-    current.jobs.push({ id: 'worker-other', kind: 'worker', role: 'unrelated', title: 'Other project', status: 'active', attempt: 1 });
+    current.jobs.push({ id: 'worker-other', kind: 'worker', verificationVersion: 3, role: 'unrelated', title: 'Other project', status: 'active', attempt: 1 });
   });
   service.modify(first, current => {
     Object.assign(current.jobs[0]!, { role: 'worker-looks-active', status: 'active' });
     current.jobs.push(
-      { id: 'active-a', kind: 'worker', role: 'arithmetic', title: 'First active', status: 'active', attempt: 1 },
-      { id: 'active-b', kind: 'worker', role: 'formatting', title: 'Second active', status: 'active', attempt: 1 },
-      { id: 'queued', kind: 'worker', role: 'worker-queued', title: 'Queued', status: 'queued', attempt: 0 },
-      { id: 'attention', kind: 'worker', role: 'worker-attention', title: 'Attention needed', status: 'attention', attempt: 1 },
-      { id: 'done', kind: 'worker', role: 'worker-done', title: 'Completed', status: 'done', attempt: 1 },
+      { id: 'active-a', kind: 'worker', verificationVersion: 3, role: 'arithmetic', title: 'First active', status: 'active', attempt: 1 },
+      { id: 'active-b', kind: 'worker', verificationVersion: 3, role: 'formatting', title: 'Second active', status: 'active', attempt: 1 },
+      { id: 'queued', kind: 'worker', verificationVersion: 3, role: 'worker-queued', title: 'Queued', status: 'queued', attempt: 0 },
+      { id: 'attention', kind: 'worker', verificationVersion: 3, role: 'worker-attention', title: 'Attention needed', status: 'attention', attempt: 1 },
+      { id: 'done', kind: 'worker', verificationVersion: 3, role: 'worker-done', title: 'Completed', status: 'done', attempt: 1 },
     );
     recordDeliveryActivity(current, 'worker-assigned', 'active-a', 'arithmetic');
     recordDeliveryActivity(current, 'worker-assigned', 'active-a', 'arithmetic');
@@ -279,7 +279,8 @@ test('adding, expanding, and transferring project roles require a new approval, 
   assert.equal(first.approvedRoleRoster, undefined);
   const approved = service.decide(first, first.approval!.id, 'approve', '', 'customer', () => assert.fail());
   assert.deepEqual(approved.approvedRoleRoster?.roles, firstRoles);
-  service.close(approved, 'delivered');
+  assert.throws(() => service.close(approved, 'delivered'), /Missing current verification report/);
+  service.close(approved, 'canceled');
 
   const expansion = submit('expansion', [{ ...firstRoles[0]!, writePaths: ['new.js'] }]);
   assert.equal(expansion.approval?.kind, 'contract');
@@ -294,7 +295,8 @@ test('adding, expanding, and transferring project roles require a new approval, 
   const transferred = service.decide(transfer, transfer.approval!.id, 'approve', '', 'delegated', () => assert.fail());
   assert.deepEqual(transferred.approvedRoleRoster?.roles.map(role => [role.id, role.writePaths]),
     [['worker-alpha', ['a.js']], ['worker-beta', ['b.js']], ['worker-gamma', ['helper.js']]]);
-  service.close(transferred, 'delivered');
+  assert.throws(() => service.close(transferred, 'delivered'), /Missing current verification report/);
+  service.close(transferred, 'canceled');
 
   const other = submit('replacement', [firstRoles[0]!], 'replacement-identity');
   assert.equal(other.approvedRoleRoster, undefined);

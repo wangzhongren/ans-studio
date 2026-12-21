@@ -1,5 +1,6 @@
 // Core-owned display projection. Adapters consume only the injected Model capability.
 import { RUNTIME_CREDENTIAL_ENV_VARS } from '../shared/runtime-shared.ts';
+import { VERIFIER_TOOL_NAMES } from '../../model/runtime.ts';
 import type {
   DisplayTextV1, ToolDisplayV1, ToolDisplayInputRuleV1, RuntimeToolEventSource,
   RuntimeToolEventProjector, ProjectedRuntimeToolEventV1, ToolEventDetailV1,
@@ -164,6 +165,13 @@ export function createToolDisplayContext(options: { credentialEnvNames?: readonl
   };
   function finish(event:ProjectedRuntimeToolEventV1):ProjectedRuntimeToolEventV1{
     const d=event.detail as ToolEventDetailV1, display=d.display;
+    // Tool replies can contain frozen source or untrusted output. Only show call identity and status.
+    if (VERIFIER_TOOL_NAMES.some(name => name === d.toolName)) {
+      event.summary = d.toolName;
+      d.display = { version: 1, omissions: [] };
+      delete d.errorCode;
+      return jsonBytes(event) <= DISPLAY_LIMITS.event ? event : diagnostic('IDENTITY_TOO_LARGE');
+    }
     const candidates=display?[display.process?.stdout,display.process?.stderr,display.resultText,display.error,display.target?.value].filter((x):x is DisplayTextV1=>!!x):[];
     const budgetChanged=!!display&&(jsonBytes(display)>DISPLAY_LIMITS.display||jsonBytes(event)>DISPLAY_LIMITS.event||texts(display).some(x=>budgetCuts.has(x)));
     if(display&&!fit(display,DISPLAY_LIMITS.display,candidates))return diagnostic('IDENTITY_TOO_LARGE');

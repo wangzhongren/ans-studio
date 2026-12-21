@@ -1,0 +1,16 @@
+{
+  "zh-CN": {
+    "projectAccess": "项目授权",
+    "openFailed": "无法打开设置，请重试。",
+    "retry": "重新打开",
+    "shared": "各项目共用模型配置。切换标签只选择要编辑的引擎，不影响正在执行的任务。",
+    "path": "配置文件"
+  },
+  "en-US": {
+    "projectAccess": "Project permissions",
+    "openFailed": "Could not open settings. Please try again.",
+    "retry": "Try again",
+    "shared": "All projects share these settings. Tabs select the engine to edit. Running tasks continue unchanged.",
+    "path": "Configuration file"
+  }
+}

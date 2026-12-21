@@ -1,6 +1,7 @@
 import { lstat, open } from "node:fs/promises";
 import path from "node:path";
 import { flushDiagnostics, getDiagnosticsStatus } from "../../src/common/shared/diagnostics.ts";
+import { translate } from "../../src/common/shared/i18n/index.ts";
 import type { DirectJob } from "../../src/model/direct-delivery.ts";
 import { mainT } from "./i18n.ts";
 
@@ -52,7 +53,24 @@ export type ClaudeWorkerFailure = DirectRoleFailureFacts & {
   sdkRetries: number;
   httpStatus?: number;
   terminalFollowsRetry: boolean;
+  matchedTerminal: boolean;
 };
+
+export function verifiedRequestFailure(job: DirectJob, facts?: ClaudeWorkerFailure) {
+  const failure = job.failures?.[0];
+  if (!facts?.matchedTerminal || !facts.attempts || !job.turnId || !job.detail || !failure
+    || failure.detail !== job.detail && !failure.detail.startsWith(job.detail + "\n")
+    || !["MODEL_REQUEST_FAILED", "MODEL_REQUEST_RETRY_EXHAUSTED"].includes(facts.errorCode)
+    || job.tests?.length || job.dependencyInstalls?.length || job.dependencyFailures?.length) return false;
+  // A restart may have interrupted settlement after a provider logged a failure.
+  // The restart marker still disqualifies the turn, even in another UI locale.
+  for (const locale of ["zh-CN", "en-US"] as const) {
+    if ([translate(locale, "main.directDelivery.handbackInterrupted"), translate(locale, "main.customerInput.reason.aborted"),
+      translate(locale, "main.directDelivery.roleTimedOut"), translate(locale, "main.directDelivery.roleRequestFirstByteTimeout"),
+      translate(locale, "main.directDelivery.roleRequestIdleTimeout")].includes(job.detail.split("\n")[0]!)) return false;
+  }
+  return facts.replaySafe === true || facts.replaySafe === false && !!job.writes?.length;
+}
 
 export function isTransientClaudeWorkerFailure(failure: ClaudeWorkerFailure): boolean {
   return failure.terminalFollowsRetry && failure.httpStatus !== undefined && transientHttpStatus.has(failure.httpStatus)
@@ -95,6 +113,8 @@ export async function readClaudeWorkerFailure(job: DirectJob): Promise<ClaudeWor
   await flushDiagnostics();
   const lines = (await Promise.all([...days].map(day => diagnosticTail(path.join(directory, `ans-diagnostics-${day}.jsonl`))))).flat();
   const retries: { at: number; httpStatus?: number; backoffMs: number }[] = [];
+  let failures = 0;
+  let timedOut = false;
   let terminal: { at: number; facts: DirectRoleFailureFacts & { errorCode: string } } | undefined;
   for (const line of lines) {
     let row: Record<string, unknown>;
@@ -109,7 +129,10 @@ export async function readClaudeWorkerFailure(job: DirectJob): Promise<ClaudeWor
         ? Math.max(0, Math.min(maxExpectedSdkBackoffMs, row.durationMs)) : 0;
       if (httpStatus !== undefined || row.errorCode === "no-response") retries.push({ at: eventAt, httpStatus, backoffMs });
     }
-    if (row.event !== "request.failed" || terminal && terminal.at >= eventAt) continue;
+    if (row.event === "request.timeout") timedOut = true;
+    if (row.event !== "request.failed") continue;
+    failures++;
+    if (terminal && terminal.at >= eventAt) continue;
     const facts = roleFailureFacts({ errorCode: row.errorCode, attempts: row.attempt, outcome: "failed",
       replaySafe: row.replayPlan === "safe" ? true : row.replayPlan === "unsafe" ? false : undefined });
     if (facts.errorCode) terminal = { at: eventAt, facts: { ...facts, errorCode: facts.errorCode } };
@@ -118,5 +141,6 @@ export async function readClaudeWorkerFailure(job: DirectJob): Promise<ClaudeWor
   const prior = retries.filter(row => row.at <= terminal.at).sort((left, right) => left.at - right.at);
   const lastRetry = prior.at(-1);
   return { ...terminal.facts, sdkRetries: prior.length, httpStatus: lastRetry?.httpStatus,
+    matchedTerminal: failures === 1 && !timedOut && terminal.at <= at,
     terminalFollowsRetry: !!lastRetry && terminal.at - lastRetry.at <= lastRetry.backoffMs + postRetryFailureGraceMs };
 }

@@ -1,0 +1,747 @@
+{
+  "utc": "2026-12-21T03:32:49.342602+00:00",
+  "source": "SQLite mode=ro + PRAGMA query_only=ON. Key lookup by request and task, then project_key + request_id + task. Q3, Q4, candidate blobs and exact targets only.",
+  "sha256": {
+    "q0-readonly.json": "c3f1c46658b3d0c14ee5b4fce80e4550ec8a90fe2c12a3568531e2f8644b1b4d",
+    "Q3/precheck.json": "50cc113bb7f123c948ae511d849154fbf278fa731e03176b639e84d11adda57b",
+    "Q4/sha256.txt": "931865ac3629a21357360e4cfb218d805b64a0df4add4396e0597d024fda9a45",
+    "Q4/final.json": "477efb82547ff36c415a039bf405a6f7b55c17247f5fee6bce9b53856e331934",
+    "Q4/mcp.json": "2b64cb77a8a011804e594a34cf0fb5e206628b7f15e26f2dff995ff44329585d",
+    "Q4/notes.txt": "96746c4c9f544206ad2096c23c75ecfcb4f1b04a6cbe54839599a22fa2713fae",
+    "../W/W2/installed.json": "1955aa4bd80df04c08f9e7f71326cb8c0f9d3dff2c15e242d50fca25442dbf8b",
+    "../W/W2/report.md": "4da3ad2dba14354dd9a6ebb6f103d90598fd7658f2091a503eb4a7416a5b109f"
+  },
+  "groups": {
+    "A": {
+      "task": "direct-2f141c57-f790-4b39-855c-bc992b6e1dd9",
+      "job": "fa2c4863-f6e4-45f1-bd73-518aa65cdddb",
+      "candidate": "c3e7bb32dbe8fb9ea0a1dfa531f442fa19ed4ddde93ca5d18e2264b4a82aac75",
+      "revision": 469,
+      "rowSha": "31c03125475117d697f0df0e6e9aaffe7cda48dbdb5f37e3e3cbcb1fd2809935",
+      "previousSeal": "72e71712ceb5a656f9bc0313a54f222aafcbe1bd1f3cb73b34486ac383a859d3",
+      "seal": "400158c869849ae18baa89c02b589cf1425cfc893a78fa55d76d032be87c6b70",
+      "attempt": 5,
+      "retryUtc": "2026-12-21T03:21:35.708Z",
+      "callCount": 146,
+      "toolCounts": {
+        "verify_list": 1,
+        "verify_read": 8,
+        "verify_receipt": 5,
+        "verify_search": 105,
+        "verify_submit": 26,
+        "verify_finish": 1
+      },
+      "pages": 117,
+      "reads_call_requestedEnd_actualEnd_candidateLastLine": [
+        [
+          2,
+          400,
+          400,
+          639
+        ],
+        [
+          3,
+          100,
+          1,
+          null
+        ],
+        [
+          4,
+          800,
+          639,
+          639
+        ],
+        [
+          7,
+          200,
+          24,
+          null
+        ],
+        [
+          9,
+          250,
+          250,
+          1378
+        ],
+        [
+          11,
+          650,
+          650,
+          1378
+        ],
+        [
+          12,
+          1050,
+          1050,
+          1378
+        ],
+        [
+          15,
+          1500,
+          1378,
+          1378
+        ]
+      ],
+      "rejected_call_tool_field": [
+        [
+          5,
+          "verify_receipt",
+          "end"
+        ],
+        [
+          8,
+          "verify_receipt",
+          "end"
+        ],
+        [
+          40,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          41,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          126,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          127,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          130,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          134,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          140,
+          "verify_submit",
+          "verify_submit"
+        ]
+      ],
+      "cleared_call_previousStalled": [
+        [
+          7,
+          2
+        ],
+        [
+          9,
+          1
+        ],
+        [
+          42,
+          2
+        ],
+        [
+          73,
+          1
+        ],
+        [
+          128,
+          2
+        ],
+        [
+          131,
+          1
+        ],
+        [
+          135,
+          1
+        ],
+        [
+          141,
+          1
+        ]
+      ],
+      "finalStalled": 0,
+      "finalCorrections": 0,
+      "saved": {
+        "AC-1": "pass",
+        "AC-2": "pass",
+        "AC-3": "pass",
+        "AC-4": "pass",
+        "AC-5": "pass",
+        "AC-6": "pass",
+        "AC-7": "pass",
+        "AC-8": "pass",
+        "AC-9": "pass",
+        "AC-10": "pass",
+        "AC-11": "pass",
+        "AC-12": "pass",
+        "AC-13": "pass",
+        "AC-14": "pass",
+        "AC-15": "pass",
+        "AC-16": "pass",
+        "AC-17": "pass",
+        "AC-18": "pass",
+        "AC-19": "pass"
+      },
+      "pending": 0,
+      "targets": {
+        "duel.py": "979656619c4b95304e4f73b0ca5c81447f9476e30aec2aee66f739970d755b7c",
+        "test/duel/test_duel.py": "43aef2c278c5d4ac4aa85ad22a2953c565c6797178378a1c25c85e2a5be9ba20"
+      },
+      "reportDigest": "44b407ec60f168aaa3c1609e3bc595a9a809b3847d3db8db0799b92a4afe0521",
+      "approvalActor": "delegated",
+      "approvalUtc": "2026-12-21T03:29:05.350Z",
+      "publication": "328ab5e975bcdb4ce0520b9321517c78ce130d83d9cdc6efef957d4093a05110",
+      "receipt": "5e5120cf96359b0c2929c678bba6c9d7cb7553dc87cfef97c517b9e955f7c2bb"
+    },
+    "B": {
+      "task": "direct-f031c7ef-4e25-4cc2-970c-5bd45ee6c3f0",
+      "job": "97187242-36c4-42a1-a32b-e07492f0e1f0",
+      "candidate": "64f87fd7d3434bf5bdb3a9c9ddc85b0a8110f6abdb24026ba9dcb6acf78ff73c",
+      "revision": 548,
+      "rowSha": "446b0a38ac6a0bdf46acd4e42a9ace18c8fd843533e2d768c219abba6b8859d4",
+      "previousSeal": "7fde5be60c0e16b5b136c8f4c71c24bb072a1d44e68b786854838db2136d4ede",
+      "seal": "b2d841cbd78721d7b8212171b127522f3ac699463ccee159385d45e47bc8cb32",
+      "attempt": 5,
+      "retryUtc": "2026-12-21T03:21:55.969Z",
+      "callCount": 135,
+      "toolCounts": {
+        "verify_list": 1,
+        "verify_read": 14,
+        "verify_search": 106,
+        "verify_receipt": 2,
+        "verify_progress": 2,
+        "verify_submit": 9,
+        "verify_finish": 1
+      },
+      "pages": 123,
+      "reads_call_requestedEnd_actualEnd_candidateLastLine": [
+        [
+          2,
+          150,
+          150,
+          1112
+        ],
+        [
+          3,
+          400,
+          400,
+          1112
+        ],
+        [
+          4,
+          700,
+          700,
+          1112
+        ],
+        [
+          5,
+          1000,
+          1000,
+          1112
+        ],
+        [
+          6,
+          1300,
+          1112,
+          1112
+        ],
+        [
+          10,
+          160,
+          160,
+          1010
+        ],
+        [
+          11,
+          420,
+          420,
+          1010
+        ],
+        [
+          12,
+          700,
+          700,
+          1010
+        ],
+        [
+          13,
+          1000,
+          1000,
+          1010
+        ],
+        [
+          14,
+          1100,
+          1010,
+          1010
+        ],
+        [
+          15,
+          200,
+          24,
+          null
+        ],
+        [
+          16,
+          100,
+          1,
+          null
+        ],
+        [
+          23,
+          15,
+          15,
+          1112
+        ],
+        [
+          24,
+          1092,
+          1092,
+          1112
+        ]
+      ],
+      "rejected_call_tool_field": [
+        [
+          111,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          129,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          130,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          131,
+          "verify_submit",
+          "verify_submit"
+        ]
+      ],
+      "cleared_call_previousStalled": [
+        [
+          19,
+          1
+        ],
+        [
+          23,
+          3
+        ],
+        [
+          87,
+          1
+        ],
+        [
+          102,
+          1
+        ],
+        [
+          105,
+          2
+        ],
+        [
+          112,
+          1
+        ],
+        [
+          132,
+          3
+        ],
+        [
+          135,
+          1
+        ]
+      ],
+      "finalStalled": 0,
+      "finalCorrections": 0,
+      "saved": {
+        "AC-1": "pass",
+        "AC-2": "pass",
+        "AC-3": "pass",
+        "AC-4": "pass",
+        "AC-5": "pass"
+      },
+      "pending": 0,
+      "targets": {
+        "actors.py": "de18a39b95eef90e34ea263876675083ebb6e56432dd2e786c8e1e9a5048c23e",
+        "test/actors/test_actors.py": "a59fc3b5fe75ace42d94cbd830475e298eeac279b2d012110a43891e5df66f42"
+      },
+      "reportDigest": "f21ba5232cd327c9fd775497182515f67f47f86e229371768ab8bd8a990780e5",
+      "approvalActor": "delegated",
+      "approvalUtc": "2026-12-21T03:29:21.402Z",
+      "publication": "bdebc38a453755dcc499a01b12d0da2753f87c04c34f468d968c64a64b1e434b",
+      "receipt": "7e70466904187aa7233d41eda2533ddde94900267f5adc1ce2fd594130b4593a"
+    },
+    "C": {
+      "task": "direct-67507210-6cba-4651-8b10-333471b5fff7",
+      "job": "7a27cc88-a9e4-40b3-b528-da6bdc753670",
+      "candidate": "a7f0634a2c5a8c2ab7ecf0145432c53e2c54c3cb5c3dbace1bd4f143e7f3ae8b",
+      "revision": 611,
+      "rowSha": "d9376261e5155baa3771c033bfac5ef9dab98358f5f6bafb2eafc074a1b5b9fe",
+      "previousSeal": "696a659f96a8665270af697a67f2a60a9d8e16660222cc7b5a5f851f96ccec03",
+      "seal": "bd0e417771c6710d5f7a95b2a3c99bc6870a88fff15e8a238324cc5aa9eeb833",
+      "attempt": 4,
+      "retryUtc": "2026-12-21T03:22:14.685Z",
+      "callCount": 89,
+      "toolCounts": {
+        "verify_list": 1,
+        "verify_read": 14,
+        "verify_receipt": 6,
+        "verify_search": 45,
+        "verify_submit": 21,
+        "verify_progress": 1,
+        "verify_finish": 1
+      },
+      "pages": 64,
+      "reads_call_requestedEnd_actualEnd_candidateLastLine": [
+        [
+          2,
+          220,
+          220,
+          827
+        ],
+        [
+          3,
+          100,
+          1,
+          null
+        ],
+        [
+          4,
+          300,
+          24,
+          null
+        ],
+        [
+          8,
+          440,
+          440,
+          827
+        ],
+        [
+          9,
+          660,
+          660,
+          827
+        ],
+        [
+          10,
+          880,
+          827,
+          827
+        ],
+        [
+          11,
+          160,
+          160,
+          1588
+        ],
+        [
+          12,
+          380,
+          380,
+          1588
+        ],
+        [
+          13,
+          600,
+          600,
+          1588
+        ],
+        [
+          14,
+          820,
+          820,
+          1588
+        ],
+        [
+          15,
+          1040,
+          1040,
+          1588
+        ],
+        [
+          16,
+          1260,
+          1260,
+          1588
+        ],
+        [
+          17,
+          1480,
+          1480,
+          1588
+        ],
+        [
+          18,
+          1700,
+          1588,
+          1588
+        ]
+      ],
+      "rejected_call_tool_field": [
+        [
+          5,
+          "verify_receipt",
+          "end"
+        ],
+        [
+          7,
+          "verify_receipt",
+          "end"
+        ],
+        [
+          65,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          66,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          68,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          73,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          76,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          77,
+          "verify_submit",
+          "verify_submit"
+        ],
+        [
+          86,
+          "verify_submit",
+          "verify_submit"
+        ]
+      ],
+      "cleared_call_previousStalled": [
+        [
+          6,
+          1
+        ],
+        [
+          8,
+          1
+        ],
+        [
+          48,
+          1
+        ],
+        [
+          67,
+          2
+        ],
+        [
+          69,
+          1
+        ],
+        [
+          74,
+          1
+        ],
+        [
+          78,
+          2
+        ],
+        [
+          80,
+          1
+        ],
+        [
+          87,
+          1
+        ]
+      ],
+      "finalStalled": 0,
+      "finalCorrections": 0,
+      "saved": {
+        "AC-1": "pass",
+        "AC-2": "pass",
+        "AC-3": "pass",
+        "AC-4": "pass",
+        "AC-5": "pass",
+        "AC-6": "pass",
+        "AC-7": "pass",
+        "AC-8": "pass",
+        "AC-9": "pass",
+        "AC-10": "pass",
+        "AC-11": "pass",
+        "AC-12": "pass",
+        "AC-13": "pass",
+        "AC-14": "pass"
+      },
+      "pending": 0,
+      "targets": {
+        "court.py": "23e4cd1b6692eaf0ef695de68c8911307a285525e22d153afc3845ef70b355a8",
+        "test/court/test_court.py": "7186beea31c7e81d0a59cb68bb4eed07ef3d56550cc2b5410f6ee902e37bf551"
+      },
+      "reportDigest": "01c092b24355d740dbfead0dfcfbbac1762efd62e9d30b5aa5be8fc8fb24a0e6",
+      "approvalActor": "delegated",
+      "approvalUtc": "2026-12-21T03:27:36.267Z",
+      "publication": "71d5cbd66717e9ac1fc965871d5b4168a3ced1124c0ba90d77c2957402c89485",
+      "receipt": "f67360ef983f8ba4b74650feb3b90208d1b2d1f88c09947991be235e5afcf02d"
+    },
+    "D": {
+      "task": "direct-bc7a974c-d756-4aef-9ef4-d703d22f42fe",
+      "job": "7abce71b-e624-4835-80b4-a6dbfeb8b22e",
+      "candidate": "fe99b2732eb9724b524902e5bd7b50ff6d74e8f14a24351dbd8fa303898c9967",
+      "revision": 378,
+      "rowSha": "9fe49287240489eecd0f290f4674b80ec1df0dc7d9f16e8cc575a1072618c8b0",
+      "previousSeal": "3d96b7ea230b3871fa34fd12a68072ae40248f4fc99dc3472d578aca56b881dc",
+      "seal": "ae60e858f6b9a41de2ed49bdb65004ef79835cf8eba16799c95a9be09d3c49e8",
+      "attempt": 4,
+      "retryUtc": "2026-12-21T03:22:33.878Z",
+      "callCount": 55,
+      "toolCounts": {
+        "verify_list": 1,
+        "verify_read": 9,
+        "verify_receipt": 3,
+        "verify_search": 42
+      },
+      "pages": 50,
+      "reads_call_requestedEnd_actualEnd_candidateLastLine": [
+        [
+          2,
+          400,
+          400,
+          916
+        ],
+        [
+          3,
+          400,
+          24,
+          null
+        ],
+        [
+          4,
+          100,
+          1,
+          null
+        ],
+        [
+          7,
+          760,
+          760,
+          916
+        ],
+        [
+          8,
+          1100,
+          916,
+          916
+        ],
+        [
+          9,
+          400,
+          400,
+          1473
+        ],
+        [
+          10,
+          800,
+          800,
+          1473
+        ],
+        [
+          11,
+          1200,
+          1200,
+          1473
+        ],
+        [
+          13,
+          1600,
+          1473,
+          1473
+        ]
+      ],
+      "rejected_call_tool_field": [
+        [
+          5,
+          "verify_receipt",
+          "end"
+        ],
+        [
+          52,
+          "verify_search",
+          "id"
+        ],
+        [
+          53,
+          "verify_search",
+          "id"
+        ],
+        [
+          54,
+          "verify_search",
+          "id"
+        ],
+        [
+          55,
+          "verify_search",
+          "id"
+        ]
+      ],
+      "cleared_call_previousStalled": [
+        [
+          6,
+          1
+        ]
+      ],
+      "finalStalled": 4,
+      "finalCorrections": 4,
+      "saved": {},
+      "pending": 19,
+      "targets": {},
+      "failureUtc": "2026-12-21T03:25:06.386Z",
+      "feedback": "id 须为本次目录已发给你的可读编号。\n用 verify_list 获取编号，正文用 verify_read 或 verify_search，回执用 verify_receipt。",
+      "tail_call_bindingDigest_resultDigest_stalled": [
+        [
+          52,
+          "b348158fd660e2e8f41af6ce4cdd9206ddf4dca13e03f9e2d75271608fc54304",
+          "390b7f935c23b48a3bda5fa33f7843996c3f68ec0c9d8a1ac05c2ad4efa4b5c6",
+          1
+        ],
+        [
+          53,
+          "4dce7f778f311e925ed99b1c82514783410d0525829a7bc24d1963518e6da5e9",
+          "390b7f935c23b48a3bda5fa33f7843996c3f68ec0c9d8a1ac05c2ad4efa4b5c6",
+          2
+        ],
+        [
+          54,
+          "093de7ac7e28f623646a98f26a13333488c11471f870bb6e5d08199814532035",
+          "390b7f935c23b48a3bda5fa33f7843996c3f68ec0c9d8a1ac05c2ad4efa4b5c6",
+          3
+        ],
+        [
+          55,
+          "4c3950c40678352c1a2598a44cb3f641c380f813d1fa0ab3edb3b90c21b58916",
+          "390b7f935c23b48a3bda5fa33f7843996c3f68ec0c9d8a1ac05c2ad4efa4b5c6",
+          4
+        ]
+      ],
+      "cardPrefix": "6c1e8d7e92a0"
+    }
+  }
+}

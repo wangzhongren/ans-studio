@@ -1,5 +1,45 @@
 # 桌面窗口 API 规格
 
+## 新普通与联合直交单 v3
+
+[实施记录](docs/change/2026-12-21-evidence-review.md) · [主机](../../app/desktop/direct-delivery.ts) · [会话和重放](../../app/desktop/direct-delivery-session-review.ts)
+
+- 沿用工单和作业，版本均为 3。Worker 回交保留 summary，按验收编号给出 evidence。每项含 id、detail、files、runs。文件给 use、path、line、end，联合调用另标 module。运行给 entry、channel、text。线索缺失或无效时按原件取证，定位本身没有读取权限。
+- 仅绑定当前项的验收会话能使用 verify_submit、verify_list、verify_read、verify_search 和 verify_receipt。首问交第一包，通过传输签收激活引用。先存已判项，再随工具结果交下一包。通过、缺陷、缺证齐项后由服务汇总，blocked 只在原卡待决。验收员无需再交总结。
+- 单次最多 48 KiB，每项总计 96 KiB，至多 4 次补查。连续 4 次无进展或累计 12 次调用及空轮仍未完成时停止。会话累计至少 96 KiB 后才在项间换会话。绝对期限从认领起 600 秒，重启不延长。只为明确安全的运行时故障开放一次显式 retry，原子记入决定并入队。新尝试重核已存项并保留计数。
+- 桌面原卡展示进度和停因。MCP 状态增加 review，列 saved、remaining、current 和 stop，隐藏材料正文及路径。已授权的决定查询可在异步复核后刷新查看可用重试项。提交时重核权限、开关、推荐、卡和实物。混版进度仅提示问题，不改历史账本。原版工单仍按下文执行。
+
+## 直交连续验收 v2
+
+[主机](../../app/desktop/direct-delivery.ts)按项目、工单、修订、候选、作业、尝试绑定内存治理会话。只有 verifier 的已绑定 snapshot 获得七个工具。[会话处理](../../app/desktop/direct-delivery-session.ts)首包在末行给出候选、待办、已存状态、各项缺口与索引。提示和单次响应各限 UTF-8 48 KiB。自然语言回复只能触发同会话补问。工具不可用、撤权和不明在途均停原单。
+
+- 先用 `verify_list` 取得可读编号，再按需 `verify_search`、`verify_read`、`verify_receipt`。回执按 stdout、stderr 分取。实际交付后激活引用号。行号从 1 计且含末行，行内偏移从 0 按 UTF-16 计，续页沿用返回的 next。仅 `verify_read` 对合法起点和不小于起点的安全整数 end 容许超尾，截至实际末行。空页不能作证。
+- `verify_progress` 返回已存项和待办，`verify_submit` 逐项提交编号、状态、理由、引用和适用的修复范围。齐项后由 `verify_finish` 提交非空总结。主机先保存再应答，相同绑定、工具、调用号及参数的重复调用在复核后返原答。
+- [私有进度](../../app/desktop/direct-delivery-session-recovery.ts)使用 `exploration.version=2`，同尝试恢复沿用十分钟绝对期限和已存计数。交付和重放前重查权限及冻结实物。审批、联合来源、写回重放报告和逐项证明，缺损即拒。客户端不接收私有取证正文和调用历史。
+- 连续第 4 次未推进停卡。确认交付有内容且本次未见过的页、采纳新项或总结即清连续数、纠错数和过期反馈。取页准备不计，确认或收尾未交付各请求只计一次。原请求重放和重复、迟到确认不重计。新请求重复取旧页、空页、仅查进度、拒绝均不推进。运行时拦截的非法格式不进入桌面，整轮无请求计一次空转。
+- 旧版耗尽的原卡可在核实轨迹、原实物与授权后续验一次。项目 MCP 仍使用同步状态查询。首次查询异步复核，未核实或过期时不列迁移选项，刷新后查看。提交使用最新决定摘要并独立重查。无推荐时规划不代选。详见[变更记录](docs/change/2026-12-16-verifier-session.md)。
+- 已完成旧迁移、首次 v2 因累计 4 次读取拒绝停卡且连续数未超限的未决原卡，按[补充记录](docs/change/2026-12-17-verifier-read.md)复核资格与实物。仅经授权 MCP 显式 retry 原子保存一次性记录、决定和入队。首次领取增加一次尝试并确定新期限。旧失败仅核元数据，原进度与迁移保留，仅重放通过的结论可带入，待验项重新取证。
+- [编号纠正](docs/change/2026-12-21-verifier-id.md)在搜索、读取或取回执的编号拒绝消息中提供本次已签收可读目录的编号建议，超出预算时提示重新取目录。若上述读取续验紧接着因连续四次旧版搜索编号错误停止，全部待验且符合历史、授权和实物核验条件的原卡可再经授权 MCP 显式 retry 一次。保留旧记录，另存 verifierIdRetry，按原作业重新取号。再次失败停止。
+
+## 直交验收按需取证 v1 历史协议
+
+以下协议仅用于重核旧记录。新增验收已启用 v2。
+
+[桌面主机](../../app/desktop/direct-delivery.ts) 在普通和联合验收中使用[私有回合协议](../../app/desktop/direct-delivery-explore-host.ts)。不新增 IPC、公开模型字段、工具或审批。每次调用 `runDirectRole` 都重新打开 verifier 的 snapshot 会话。UTF-8 序列化提示上限 48 KiB，每批至多 24 个取件请求，同一尝试的所有回合和重启共用十分钟截止时间。
+
+- 应用在末行 JSON 发送 `candidate`、`pending`、`saved`、`criteria`、`data` 等。目录只为可读内容分配编号。后续带相关编号、证据片段、已核引文、查找线索及纠错反馈。只缺总结时提供 `findings` 和可追溯编号。
+- 验收回复 JSON 对象。必填当前 `candidate`。可同时给 `requests`、按验收项分组的 `quotes` 与 `notes`、本批 `rows` 和最终 `summary`。请求用 `op`、`id`、关联项 `items`。目录 `list` 用 `index` 和从零开始的 `offset`，`search` 用字面 `query`，`read` 和 `receipt` 支持从一起算的行号及从零起算的行内偏移。续取用返回的 `next`。
+- 普通项引文为对象编号和原文摘录。普通行为项须引用业务实现、入口断言和同次执行的输出，确实无输出时须引用完整回执。仅引用命令头不能替代已存在的输出。联合项沿用下节的 `detail`。应用绑定实际证明，逐项调用原报告校验。独立验收须核对行为证据，模型笔记仅用于查找。
+- 私有 `exploration.version=1` 保存证据指纹、截止时间、已发范围、引文定位、部分行、待处理答复和下一轮请求。未完成时 `job.response` 不设置，`verificationDraft.rows` 为空，`basis` 沿用原超时资格口径。正式报告与写回预检均重读冻结证据。回退、恢复和限制见[变更记录](docs/change/2026-12-16-verifier-explore.md)。
+
+## 直交联合项
+
+沿用原提交、修订、状态、结果及批准入口，见[实施说明](docs/change/2026-12-16-city-joint.md)。执行契约 v1 的 objectives 每个联合项单列一个字符串。例如 `joint/v1 {"criterionId":"AC-1","workItemId":"exercise","entry":"exercise.py","modules":[{"path":"rate.py"}]}`。外部模块另列获批的 `projectId` 和原 `taskId`，无路径映射。客户输入中独占一行的声明只约束规划，实际读取以获批契约和当前授权为准。联合项不能仅凭复用角色跳过初始审批。
+
+临时输入经原 Shell 审批，凭据的 `cwd` 绑定工作区，实际进程使用该工作区经逐文件核对的临时执行副本。测试原始 `inputs` 保留外部模块，`joint` 记录本工作项的完整来源、命中的条目和绑定摘要。独立验收对联合项给出 pass 时，在 `detail` 中提供 JSON 数组字符串。每个模块各有一项，包含 path、implementation、call、assertion、output，对应路径、实现、调用、下游断言、含原路径和实测值的输出摘录。应用核对引文，语义和是否真实调用仍须独立验收判断。
+
+状态与结果中的 `joint` 展示联合项和来源版本，来源状态为 candidate 或 delivered。当前授权或版本失效时，未关闭任务的过期联合通过不再可用于批准或写回。外部依赖不会加入交付文件，整批缺证豁免只在所有联合项有效通过后才可用于其余普通缺项。
+
 实现契约 **ANS-RUNTIME-V2 revision 1 / D1 + D1R + D1R2**。主进程 `app/main.ts`、受限桥 `app/preload.cjs`、纯逻辑 `app/desktop/`。当前行为见[功能说明](docs/feature/multi-runtime-desktop.md)，证据见[实施记录](docs/change/2026-10-14_change_multi-runtime-window.md)。窗口不调用 SDK；生产创建与历史经编排公开入口，工具与存储归核心。Model 类型入口为 `src/model/runtime.ts`。
 
 ## 桌面工单恢复与候选核验
@@ -23,7 +63,7 @@
 
 文件端口的 `rebase` 分别返回兼容工作项的完成快照和实际修订起点。沿用仍在获批范围内的文件不授予完成状态。应用修订时清理旧验收依据，在变更消息中列出已撤权路径。符合原属主、继承来源和模块验收要求的工作项可只重测，必须取得当前命令证据。
 
-独立验收收到冻结候选的完整路径、字节数和 SHA-256 清单。正文仍按原有预算读取。候选清单与命令导出分开核对，已过期的命令记录不替代有效回执。客户接受缺证和写回预检均检查必需交付包。实物预检校验同一候选、回执来源和实际文件，不能仅凭客户接受缺证放行必需包。
+独立验收可以逐页核对冻结候选的完整路径、字节数和 SHA-256 清单。获准正文按编号分段读取。原请求限额导致的省略须在应用内完整核对字节并重算证明。候选清单与命令导出分开核对，已过期的命令记录不替代有效回执。客户接受缺证和写回预检均检查必需交付包。实物预检校验同一候选、回执来源和实际文件，不能仅凭客户接受缺证放行必需包。
 
 旧版曾把明确排除打包产物的文件检查标为缺少 `outputs`。当未通过的条目均符合旧诊断与旧指纹、当前核验完整且其余通过项可沿用时，原处置卡可增加一次 `reverify-baseline`。已形成诊断的卡还要核对原验收工单、报告摘要及已落账的调查决定。复验工单在 `verificationRecovery.correctedOutputBasis` 记录本次纠正依据，仅独立复核受影响的条目。已用过该依据、候选变化、证据不符或权限失效时不得重复执行。
 
@@ -57,7 +97,7 @@
 | --- | --- |
 | `getStartupMode(): Promise<'ask' \| 'standalone' \| 'background'>` | 读取普通启动偏好。 |
 | `setStartupMode(mode): Promise<boolean>` | 验证取值并串行原子写入，仅影响下次普通启动。失败返回 `false`，内存维持原值。 |
-| `onTrayAction(callback): () => void` | 接收 `settings` 或 `import`。主进程等工作台加载，预加载脚本等监听器挂载，逐次投递且不重放已处理的动作。 |
+| `onTrayAction(callback): () => void` | 工作台接收 `import`，保留对旧版 `settings` 动作的兼容。新版托盘设置直接打开独立窗口。 |
 
 ## 直交代决策恢复
 
@@ -84,17 +124,18 @@
 
 ## MCP 项目决策
 
-沿用[受托决策方案 v1.1](../../docs/planning/2026-12-15-mcp-decisions.md)。仅 Windows 和 macOS 后台服务的统一客户端提供两项新工具。原单项目配置、邀请和窗口连接都不能申请或执行决策。项目许可本身不含决策权。
+按[项目内直接决策方案 v1.1](../../docs/planning/2026-12-16-mcp-direct-decisions.md)，仅 Windows 和 macOS 后台服务的正式统一客户端可在自己已获准的项目内决策。升级前的有效项目许可同样适用。单体模式、旧单项目配置、邀请和窗口临时连接都不能读取决策摘要或代为决定。
 
 | 工具 | 参数与结果 |
 | --- | --- |
-| `ans_request_decision_access` | 仅收 `projectId`。桌面独立弹窗显示真实目录、引擎、契约与修订、异常处置和验收后写回范围、有效期及撤销办法。明确允许后返回 `{ok:true,value:{approved:true,projectId}}`。 |
+| `ans_request_project_access` | 首次请求 `directory` 可指定 `runtime`。统一客户端只弹一次项目许可，显示真实目录、引擎、契约、修订、异常处置与独立验收通过后的送达写回、命令另批及撤销办法。允许后返回 `{ok:true,value:{approved:true,projectId}}`。旧邀请只询问原有访问。已有项目通过 `ans_list_projects` 获取项目号。 |
+| `ans_request_decision_access` | 可省略的兼容查询，仅收 `projectId`。当前许可有效时返回 `{ok:true,value:{approved:true,projectId}}`。不弹窗、不授予许可、不选择选项。 |
 | `ans_get_task_status` | 保留 `id` 和 `idType`。持权客户端显式传入 `projectId` 才能读取 `decision.approvalId`、`decision.decisionDigest`、`decision.basis` 和 `options[].optionId`。各项的 `requiresDetail` 标明是否需要说明。核对证据仍用 `ans_get_task_result`。 |
 | `ans_decide_task` | 必传 `projectId`、`taskId`、`approvalId`、`decisionDigest`、`optionId`。摘要为 64 位小写十六进制。可选 `detail` 需非空，最多 6000 个 UTF-16 码元。成功返回工单编号、请求编号和状态。实际交付以 `delivered` 为准。 |
 
-申请和决定拒绝额外参数。弹窗最长 45 秒，同一时间只开一个，冲突返回 `busy`。拒绝、关闭、超时、断连或撤销均不授权。同一服务中同一客户端和同一项目授权可在多次连接间复用许可。撤销项目、停止后台服务或退出即清除。再次授权必须重读卡片。决策权不含命令审批、接受缺证、取消或授予权限。
+申请、查询和决定拒绝额外参数。项目弹窗最长 45 秒，同一时间只开一个，冲突返回 `busy`。拒绝、关闭、超时或断连均不授权。断连终止在途请求。暂停、切出后台或退出使原连接和摘要失效。外部请求不能唤醒暂停的服务。恢复或正常冷启动后，有效许可可直接重新读卡决定。撤销项目后须本人重新允许并重读卡片。撤销或替换来源许可也会使依赖它的共享契约或联合工单的旧摘要失效。命令仍须单独审批，外部 AI 不能代批命令、接受缺证、取消或授予权限。
 
-桌面沿用 `POST /v1/task`。主进程在 `launchWindowConnections` 中绑定已核验的客户端和项目。同步任务仍走 `externalAiTask`。异步 `externalAiDecide` 接收剔除项目编号的 `ExternalAiDecisionCall`、当前选择和引擎。仅主进程传递 `decisionAccess`，随机编号供摘要绑定，`active()` 复核当前请求连接、服务代次、所选目录与授权。决策由原工单服务结算并记录 MCP 来源。
+桌面沿用 `POST /v1/task`。主进程在 `launchWindowConnections` 中绑定已核验的客户端和项目。同步任务仍走 `externalAiTask`。异步 `externalAiDecide` 接收剔除项目编号的 `ExternalAiDecisionCall`、当前选择和引擎。仅主进程传递 `decisionAccess`，临时编号绑定服务代次、客户端和签名项目许可。`active()` 复核当前请求连接、服务代次、所选目录与授权，`currentScope()` 按该许可重新读取同客户端的项目范围及许可摘要，供提交前复核实际依赖。决策由原工单服务结算并记录 MCP 来源。
 
 参数无效返回 `invalid-arguments`。缺少决策权返回 `decision-access-required`，连接或许可失效返回 `access-revoked`。卡片过期、选项不可用或工单校验失败分别返回 `decision-stale`、`decision-not-allowed`、`delivery-decision-rejected`。刷新项目和卡片后再决定。
 
@@ -135,7 +176,7 @@ MCP 桥 `external-ai-mcp.mjs` 通过既有受限回环端点 `POST /v1/task` 调
 
 `shared-contract-store.ts` 将版本、绑定、申请和工单关联保存在应用配置目录内的 `ans/direct-delivery/shared-contracts.sqlite`。项目文件夹和其父目录不存放共享副本。桌面先按目标身份和原请求编号持久预留，再调用既有直交服务创建工单、写入独立版本标识并关联工单编号。未受理时释放预留。若中途退出，恢复按原请求匹配工单，完成已有预留，只有确认没有原工单才可重新取当前绑定。
 
-`direct-delivery.ts` 在各工单运行及角色调用前校验关联和正文摘要。规划、修订、派工、实施、补测、重试和验收收到只读原文及结构数据。代决策只向调用副本附加数据。含兼容用例的计划须保留 `module-shell` 自测。测试由属主编写，命令仍经原 Shell 审批。验收依据实际候选、断言及回执，缺证或冲突按原工单处置。上传内容不直接执行。
+`direct-delivery.ts` 在各工单运行及角色调用前校验关联和正文摘要。规划、修订、派工、实施、补测及这些阶段的重试收到只读原文及结构数据。独立验收及其重试通过锁定版本的编号按需读取。代决策只向调用副本附加数据。含兼容用例的计划须保留 `module-shell` 自测。测试由属主编写，命令仍经原 Shell 审批。验收依据实际候选、断言及回执，缺证或冲突按原工单处置。上传内容不直接执行。
 
 | 错误码 | 处理 |
 | --- | --- |
@@ -177,6 +218,16 @@ type State = {
 
 ## 运行时与设置
 
+[独立设置窗口变更](docs/change/2026-12-16-settings-window.md)沿用同一渲染入口。主进程给独立窗口启用沙箱并传入 `--ans-settings-window`，不创建项目接口。权限由每个窗口自己的 IPC 注册表、当前主帧、入口地址和文档代次决定。参数标记只用于选择预加载桥。
+
+| 窗口 | 桥方法 | 行为 |
+| --- | --- | --- |
+| 工作台 | `openSettings(runtime?)` | `settings:open` 仅接收可选的 pi、codex 或 claude。打开或恢复唯一设置窗，失败返回 false。 |
+| 工作台 | `onRuntimeConfigChanged(callback)` | `runtime-config:changed` 只带引擎名。工作台重读菜单与缺配状态。 |
+| 设置窗 | `isSettingsWindow === true` 和 `onSettingsRuntime(callback)` | 订阅时通知主进程 `settings:ready`，接收 `settings:runtime` 引擎提示。未订阅时缓存最近的提示。 |
+
+两个订阅均返回退订函数。设置窗另外仅有 `getPreferences`、`setLocale`、`onLocaleChanged`、`getStartupMode`、`setStartupMode` 和下表前两项。语言保存成功后同步窗口和托盘悬停提示，菜单在下次打开时使用新语言。设置窗必须先成功读取目标引擎才能保存，不接受配置路径。项目授权、会话和 MCP 通道仅在工作台注册。
+
 `RuntimeKind=demo|pi|codex|claude`。设置字段/必填/秘密/help/fallbackKeys 单一来源为共享 `RUNTIME_SETTINGS`，窗口不维护第二份。
 
 | preload 方法 | IPC / 参数 | 返回 |
@@ -192,7 +243,7 @@ type State = {
 
 **封闭值域与整数约束（共享元数据，2026-10-17）**：`saveRuntimeConfig` 的 `choices` 分支——校验仍以 raw `choices` 值为准；非法值的可接受值改用 `choiceLabels`（**仅当与 `choices` 等长**；Pi 档位显示「32k / 64k / 128k / 256k / 500k / 1M」「1 分钟 / 2 分钟 / 5 分钟 / …」），无标签或长度不匹配时回退 raw `choices`（行为不变）；文案仍 `` `${field.label}取值无效：仅接受 ${labels.join(" / ")}（或留空维持平台默认）。` ``，**不回显提交值**、不落盘。`integer` 分支保留给**无 choices** 的整数自由输入字段：trim 后空＝清除；否则 `/^\d+$/`＋`Number.isSafeInteger`＋`[min,max]`；非法 ⇒ `ok:false`、错误 `` `${label}必须是${min !== undefined ? ` ≥ ${min} 的` : ""}正整数。` ``、不落盘。现行 Pi：`ANS_PI_CONTEXT_WINDOW` 与 `ANS_PI_PROMPT_TIMEOUT_MS` 均已带 `choices`＋`choiceLabels`＋`control:"range"`＋`integer`（走 choices 分支；空串＝系统默认档）。URL/其他字段行为不变；`getRuntimeConfig` 原样透传 `choices/choiceLabels/control/integer` 元数据（控件属桌面UI）。旧面板白名单 `PI_PANEL_KEYS`（`app/desktop/pi-config.ts`，兼容路径）与 `RUNTIME_SETTINGS.pi` **逐键对齐**：2026-10-17 起为 6 键（新增 `ANS_PI_PROMPT_TIMEOUT_MS`），漂移守卫在 `test/桌面应用/pi-config.test.ts` 强制显式评审。
 
-Pi 保存不重载忙轮次凭据；下一输入或重开在所有旧 Pi 轮次空闲后应用所选字段并重建。各项目等待此安全点的 Pi 队列会被最后一个旧轮次结束唤醒。旧单独 `pi-config.ts` 函数仍兼容既有调用；生产 IPC 使用上述新逻辑。
+同一进程的窗口共用 `createRuntimeProfiles` 的写队列和各引擎版本。写入成功后同步更新新适配器读取的进程环境。若 Pi 会话仍忙，令牌延后至空闲时更新。已有会话在下一次适用时按版本重建。旧单独 `pi-config.ts` 函数仍兼容既有调用。
 
 ## 会话、历史与状态
 
@@ -519,7 +570,7 @@ A4 legacy provenance窄修：protected工具t.statusSource/target.source分别�
 
 - **入口唯一事实源** `app/desktop/renderer-entry.ts`（5B）：唯一 `RENDERER_RELATIVE=["renderer","dist","index.html"]` 与 `resolveRendererEntry(appDir)`；旧 `renderer/index.html`/`dist/src` 常量已删除；`app/main.ts`、`test/桌面应用/e2e/main.mjs` 与 packaged smoke 共用。无 preload/IPC 变更。
 - **加载策略**：生产 `loadFile`；dev 默认文件入口，仅 `!app.isPackaged` + `ANS_DEV_SERVER_URL`（http/https、localhost/127.0.0.1/[::1]、无凭据）时 `loadURL`，8s 限时，`did-fail-load`/rejection 同一守卫一次性回退已构建入口；回退后本窗口重载直接文件入口；未构建 ⇒ 恢复页。诊断 `window.renderer.target`（`mode:"file"|"dev-url"` + `path`/`url`）、`window.dev-server.fallback`（`reasonCode`/`errorCode`）、`window.dev-server.rejected`（非法 dev URL，仅一次）。生产 CSP/webPreferences 未改。
-- **packaged smoke**：`--ans-packaged-smoke <abs.json> --user-data-dir=<abs> [--ans-renderer-entry=<abs .html>]`；入口覆盖仅随冒烟生效、必须位于包内 `app/renderer/dist/`；检查项 `entry/rootMounted/driver/csp/cspViolations/dom/preload/ipc/importDisabled/missingConfiguration/settingsEntryDisabled/envPathMatches/console/load`（无项目时 `#tab-pi` 禁用替代旧「打开设置」）。
+- **packaged smoke** 使用 `--ans-packaged-smoke <abs.json> --user-data-dir=<abs> [--ans-renderer-entry=<abs .html>]`。入口覆盖仅随冒烟生效，必须位于包内 `app/renderer/dist/`。保留 `entry/rootMounted/driver/csp/cspViolations/dom/preload/ipc/importDisabled/missingConfiguration/settingsEntryDisabled/envPathMatches/console/load`。无项目时检查项目授权不可用，点击 `#tab-pi` 后核对新窗的 `settingsBridge`、`settingsPage`、`startupMode` 和 `projectAccessHidden`，不保存。
 - **导航兜底（PM §17.12）**：`installNavigationGuard`（`app/desktop/navigation-guard.ts` + `navigation-policy.ts`）在每窗口安装 `will-navigate`/`setWindowOpenHandler`：同 URL/允许入口放行；http(s) 经 `shell.openExternal` 外开；file/data/javascript 等阻止且不执行；`window.open` 恒 deny；与渲染侧 `app:open-external` 共用 1.5s 去重闸（防双重外开）。行为与真实 Electron 探针见 [Phase 5A 变更记录 §五之二](docs/change/2026-10-21_change_ui-platform-phase5a-entry.md)。
 
 ## Phase 5A main.mjs G4/G3 重锚与新检查（2026-10-21，PM §19）

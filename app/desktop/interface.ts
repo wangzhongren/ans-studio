@@ -97,7 +97,7 @@ import { decodeImageBase64, sniffImageMime, sanitizeImageName, validateImage, AL
 // Pi 配置面板逻辑（纯逻辑）：读写仓库根 `.env`（**经共享模块，只读导入、不复制**，设计 §11/T28）。
 import { getPiConfig as realGetPiConfig, savePiConfig as realSavePiConfig, resolveRepoEnvPath, type PiConfigView, type PiConfigSaveResult, type PiConfigEnv } from "./pi-config.ts";
 
-import { isRuntimeKind, getRuntimeConfig, saveRuntimeConfig, applyRuntimeConfig, type RuntimeConfigView, type RuntimeConfigSaveResult, type ProfileApplication } from "./runtime-config.ts";
+import { isRuntimeKind, createRuntimeProfiles, type RuntimeProfiles, type RuntimeConfigView, type RuntimeConfigSaveResult } from "./runtime-config.ts";
 import { persistProjectRuntime, readPersistedProjectRuntime, type RuntimeResolution, type RuntimeResolutionRequest } from "./runtime-resolution.ts";
 import { getSessionHistory, type SessionHistoryView } from "./runtime-history.ts";
 import type { RuntimeKind } from "../../src/model/runtime.ts";
@@ -434,6 +434,46 @@ export type DesktopIpcRegisterHandler = (
   listener: (event: unknown, ...args: unknown[]) => unknown,
 ) => void;
 
+export function createLocaleSettings(preferencesService: PreferencesService, mainI18n: MainI18n): Pick<DesktopInterface, "getPreferences" | "setLocale"> {
+  return {
+    async getPreferences(): Promise<PreferencesView> {
+      return preferencesService.getView();
+    },
+    async setLocale(input: unknown): Promise<SetLocaleReply> {
+      const record =
+        input !== null && typeof input === "object" && !Array.isArray(input)
+          ? (input as Record<string, unknown>)
+          : undefined;
+      const value = record?.locale;
+      if (!isLocale(value)) {
+        // 非法值：不改内存/文件、不广播；错误文案按**当前** locale 生成。
+        return {
+          ok: false,
+          locale: preferencesService.getLocale(),
+          error: mainI18n.t("preferences.error.invalidLocale"),
+        };
+      }
+      const result = await preferencesService.setLocale(value);
+      if (!result.ok) {
+        // 非法（防御性重复校验）/持久化不可用/写失败：服务不改内存；这里如实回错误，不假装成功。
+        const errorKey =
+          result.error === "invalid-locale"
+            ? "preferences.error.invalidLocale"
+            : "preferences.error.saveFailed";
+        return {
+          ok: false,
+          locale: result.locale,
+          error: mainI18n.t(errorKey),
+        };
+      }
+      // 先持久化成功，再更新 translator——切换后新生成文本用新语言；历史文本不追溯。
+      mainI18n.setLocale(result.locale);
+      refreshRecoveryPage();
+      return { ok: true, locale: result.locale };
+    },
+  };
+}
+
 export interface PreferencesIpcHooks {
   /**
    * 语言切换**成功**后调用：main.ts 用它更新窗口标题并广播 `preferences:locale-changed`
@@ -486,6 +526,7 @@ import { DirectRoleRunError, runDirectRole } from "./direct-delivery-roles.ts";
 import type { DirectDeliveryResult } from "../../src/model/direct-delivery.ts";
 
 export interface DesktopDeps {
+  runtimeProfiles?: RuntimeProfiles;
   durableWorkflow?: DesktopDurableWorkflow;
   directDelivery?: DesktopDirectDelivery;
   reserveNativeProject?: (canonicalRoot: string) => boolean;
@@ -1116,14 +1157,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     },
   });
 
-  const pendingProfiles = new Set<RuntimeKind>();
-  const application = (runtime: RuntimeKind): ProfileApplication => {
-    if (pendingProfiles.has(runtime) || manager.hasStaleProfile(runtime)) {
-      if (manager.hasBusyRuntime(runtime)) return "after-active-turn";
-      return "next-session";
-    }
-    return "current";
-  };
+  const profiles = deps.runtimeProfiles ?? createRuntimeProfiles(envFilePath, deps.piConfigEnv);
   const listingCache = new Map<string, ProjectListing>();
   let documentReader = createProjectDocumentReader();
   let importedProjectRoot: string | undefined;
@@ -1261,6 +1295,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
       if (!isAppNote) runtimeHintsByProject.set(envelope.projectRoot, envelope.runtime);
     }
     if (envelope.event.kind === "settled") {
+      if (envelope.runtime === "pi") queueMicrotask(profiles.applyIdleCredentials);
       const settledRole = listingCache
         .get(envelope.projectRoot)
         ?.roles.find((role) => role.roleId === envelope.roleId);
@@ -2251,12 +2286,8 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
       deps.directiveInput?.downloadDirectiveConsumer(projectRoot)?.takeDownloadDirective,
     // 客户授权平面（2026-11-04 客户直修）：自然语言解释器工厂（按请求项目/引擎即时构造；失败 fail-closed）。
     createDirectiveInterpreter: createDirectiveInterpreterFn,
-    prepareRuntimeProfile: async (runtime) => {
-      if (!pendingProfiles.has(runtime)) return;
-      if (runtime === "pi" && manager.hasBusyRuntime("pi")) throw new Error(mainT("main.interface.piBusy"));
-      await applyRuntimeConfig(runtime, envFilePath, deps.piConfigEnv ?? process.env);
-      pendingProfiles.delete(runtime);
-    },
+    profileRevisions: profiles.revisions,
+    prepareRuntimeProfile: profiles.prepare,
     createDemoAdapter: createDemoAdapterFn,
     buildProjectConfig: buildProjectConfigFn,
     // I1：界面 `governanceRecord` 与会话授权链共用同一载入器注入（缺省＝共享载入器真实实现）。
@@ -2299,6 +2330,8 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
       listingCache.set(fresh.projectRoot, fresh);
     },
   });
+
+  const disconnectProfiles = profiles.track(manager);
 
   // —————— 2026-11-04 trunk-amendment-model D1：每项目栈 + `trunk:state` 推送（单一状态源） ——————
   //
@@ -3156,6 +3189,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
         ? { ok: true } : { ok: false, error: "A different decision was already recorded for this release." };
     },
     disposeProjectDocuments() {
+      disconnectProfiles();
       changeProjectSource([], () => {
         openedDeliveryViews.clear();
         workflowChiefStart?.select();
@@ -3530,41 +3564,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     },
 
     // —— i18n B0（2026-10-23）：应用级语言偏好（preferences:get / preferences:set-locale 背后的纯逻辑）——
-    async getPreferences(): Promise<PreferencesView> {
-      return preferencesService.getView();
-    },
-    async setLocale(input: unknown): Promise<SetLocaleReply> {
-      const record =
-        input !== null && typeof input === "object" && !Array.isArray(input)
-          ? (input as Record<string, unknown>)
-          : undefined;
-      const value = record?.locale;
-      if (!isLocale(value)) {
-        // 非法值：不改内存/文件、不广播；错误文案按**当前** locale 生成。
-        return {
-          ok: false,
-          locale: preferencesService.getLocale(),
-          error: mainI18n.t("preferences.error.invalidLocale"),
-        };
-      }
-      const result = await preferencesService.setLocale(value);
-      if (!result.ok) {
-        // 非法（防御性重复校验）/持久化不可用/写失败：服务不改内存；这里如实回错误，不假装成功。
-        const errorKey =
-          result.error === "invalid-locale"
-            ? "preferences.error.invalidLocale"
-            : "preferences.error.saveFailed";
-        return {
-          ok: false,
-          locale: result.locale,
-          error: mainI18n.t(errorKey),
-        };
-      }
-      // 先持久化成功，再更新 translator——切换后新生成文本用新语言；历史文本不追溯。
-      mainI18n.setLocale(result.locale);
-      refreshRecoveryPage();
-      return { ok: true, locale: result.locale };
-    },
+    ...createLocaleSettings(preferencesService, mainI18n),
 
     /**
      * 代批结果行落主入口进度行（§8.3，best-effort）：只经既有事件流落系统 `message` 行
@@ -3913,19 +3913,8 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
       });
     },
     async getSessionHistory(input) { const history = await getSessionHistory(input, { credentialEnvNames: [...(deps.runtimeOptions?.extraCredentialEnvVars ?? []), ...(deps.runtimeOptions?.apiKeyEnvVar ? [deps.runtimeOptions.apiKeyEnvVar] : [])] }); manager.registerPersistenceHistory(history); return history; },
-    async getRuntimeConfig(runtime) {
-      return getRuntimeConfig(runtime, { envPath: envFilePath, env: deps.piConfigEnv, revision: manager.profileRevision(runtime), application: application(runtime) });
-    },
-    async saveRuntimeConfig(input) {
-      if (!input || !isRuntimeKind(input.runtime)) return { ok: false, runtime: "demo", appliedKeys: [], revision: 0, application: "current", error: mainT("main.common.unknownRuntime") };
-      const result = await saveRuntimeConfig(input, { envPath: envFilePath, revision: manager.profileRevision(input.runtime) });
-      if (result.ok && result.appliedKeys.length > 0) {
-        result.revision = manager.profileChanged(input.runtime);
-        pendingProfiles.add(input.runtime);
-      }
-      result.application = application(input.runtime);
-      return result;
-    },
+    getRuntimeConfig: profiles.get,
+    saveRuntimeConfig: profiles.save,
 
     async listLiveSessions(): Promise<string[]> {
       return manager.liveRoleIds();
@@ -4002,24 +3991,14 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     // 机密键的值**绝不外发**（`getPiConfig` 对其恒返回空串）；保存回报**只含键名**。
     async getPiConfig(): Promise<PiConfigView> {
       if (deps.getPiConfigFn) return getPiConfigFn(envFilePath);
-      return getRuntimeConfig("pi", { envPath: envFilePath, env: deps.piConfigEnv });
+      return profiles.get("pi");
     },
 
     async savePiConfig(input: { updates: Record<string, string> }): Promise<PiConfigSaveResult> {
       const updates = input && typeof input.updates === "object" && input.updates !== null ? input.updates : {};
       // 保存成功后由 `savePiConfig` 内部重载 env（下一会话用新值）；`piConfigEnv` 可注入以隔离单测。
       if (deps.savePiConfigFn) return savePiConfigFn({ envPath: envFilePath, updates, env: deps.piConfigEnv });
-      const result = await saveRuntimeConfig({ runtime: "pi", updates }, { envPath: envFilePath });
-      if (result.ok && result.appliedKeys.length > 0) {
-        result.revision = manager.profileChanged("pi");
-        pendingProfiles.add("pi");
-        if (!manager.hasBusyRuntime("pi")) {
-          await applyRuntimeConfig("pi", envFilePath, deps.piConfigEnv ?? process.env);
-          pendingProfiles.delete("pi");
-        }
-      }
-      result.application = application("pi");
-      return result;
+      return profiles.save({ runtime: "pi", updates });
     },
   };
 }

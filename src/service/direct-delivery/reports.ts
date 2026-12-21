@@ -1,12 +1,13 @@
-import { isAbsolute } from 'node:path';
+import { createHash } from 'node:crypto';
+import { basename, isAbsolute } from 'node:path';
 import { normalizeAcId } from '../../common/编排/evidence-check.ts';
 import type { DirectCandidateEvidence, DirectChangeReview, DirectDelivery, DirectFileSnapshot, DirectJob, DirectPlanDiagnostic, DirectPlanDraftFailure,
-  DirectSelfTest, DirectSelfTestProfile, DirectVerification } from '../../model/direct-delivery.ts';
+  DirectExecutionEvidence, DirectJointDeclaration, DirectSelfTest, DirectSelfTestProfile, DirectSessionSubmission, DirectVerification, DirectWorkerEvidence } from '../../model/direct-delivery.ts';
 import type { ProjectDependencyReceipt } from '../../model/runtime.ts';
 import { DEFAULT_EVIDENCE_COLLECTOR, type DurableExecutionContract, type DurableExecutionContractAcceptance } from '../../model/durable-workflow.ts';
 import { executionContractPathIssue, isExecutionContractId, isReservedExecutionContractWorkerId, parseExecutionContract,
   type ExecutionContractPathUse, type ExecutionContractValidationContext } from '../durable-workflow/execution-contract.ts';
-import { receiptDigest, sourceWorkerJob } from './job-state.ts';
+import { receiptDigest, reviewSummary, sourceWorkerJob } from './job-state.ts';
 
 export class DirectReportError extends Error {}
 
@@ -252,15 +253,74 @@ export function assignmentReport(text: string, expected: readonly string[]): { p
   return { priority: [...instructions.keys()], instructions };
 }
 
-export function workerReport(text: string): string {
-  const row = reportObject(text);
+function summaryOf(row: Record<string, unknown>): string {
   if (typeof row.summary !== 'string' || !row.summary.trim() || row.summary.length > 4000)
     throw new DirectReportError('工单回交需要不超过 4000 字的 summary。');
   return row.summary.trim();
 }
 
-type Evidence = { id: string; detail: string; output?: { stdout: string; stdoutTruncated: boolean } };
+export function workerReport(text: string): string {
+  return summaryOf(reportObject(text));
+}
+
+const locatorPath = (path: unknown): path is string => typeof path === 'string'
+  && !/[\\:\u0000-\u001f]/.test(path) && path.split('/').every(part => !!part && part !== '.' && part !== '..');
+
+/** Parse only hints for criteria assigned to this worker, including a narrowed repair wave.
+ * A bad locator must never cause a second worker execution. */
+export function workerEvidence(text: string, value: DirectDelivery, job: DirectJob): DirectWorkerEvidence[] {
+  const report = reportObject(text);
+  summaryOf(report);
+  if (value.verificationVersion !== 3 || job.verificationVersion !== 3 || job.kind !== 'worker'
+    || job.revisionId !== value.revisionId || job.contractDigest !== value.contract?.digest) return [];
+  const contract = value.contract?.value;
+  const item = contract?.workItems.find(row => row.id === job.itemId && row.roleId === job.role);
+  if (!contract || !item) return [];
+  const repair = value.repairPlan;
+  const target = repair?.active?.workerIds.includes(job.id)
+    ? repair.waves[repair.waveIndex]?.find(row => row.itemId === item.id) : undefined;
+  const raw = report.evidence;
+  const entries = Array.isArray(raw) ? raw.filter(isObject) : [];
+  return contract.acceptance.flatMap(rule => {
+    if (target && !target.criteria.some(row => row.id === rule.id)) return [];
+    const paths = rule.paths?.length ? rule.paths : item.paths;
+    if (rule.workItemId ? rule.workItemId !== item.id
+      : !paths.some(path => item.paths.some(scope => covers(scope, path) || covers(path, scope)))) return [];
+    const scope = [...paths, ...criterionDependencyPaths(value, rule, paths)];
+    const found = entries.filter(row => row.id === rule.id);
+    const row = found.length === 1 ? found[0] : undefined;
+    const result: DirectWorkerEvidence = { id: rule.id, detail: typeof row?.detail === 'string' ? row.detail.trim() : '', files: [], runs: [] };
+    const gaps = new Set<string>();
+    if (!row || !result.detail) gaps.add(found.length > 1 ? 'duplicate' : 'incomplete');
+    for (const file of Array.isArray(row?.files) ? row.files : []) {
+      if (isObject(file) && locatorPath(file.path) && scope.some(root => covers(root, file.path as string))
+        && (file.use === 'implementation' || file.use === 'call' || file.use === 'assertion' || file.use === 'evidence')
+        && typeof file.line === 'number' && Number.isSafeInteger(file.line) && file.line > 0
+        && typeof file.end === 'number' && Number.isSafeInteger(file.end) && file.end >= file.line
+        && (file.module === undefined || locatorPath(file.module))) {
+        result.files.push({ path: file.path, use: file.use, line: file.line, end: file.end, ...(file.module ? { module: file.module } : {}) });
+      } else gaps.add('file');
+    }
+    for (const run of Array.isArray(row?.runs) ? row.runs : []) {
+      if (isObject(run) && locatorPath(run.entry) && item.paths.some(root => covers(root, run.entry as string))
+        && (run.channel === 'stdout' || run.channel === 'stderr')
+        && typeof run.text === 'string' && /[\p{L}_]/u.test(run.text) && !/[\r\n]/.test(run.text)
+        && !/^(?:ok|pass(?:ed)?|success|exit\s*0)$/i.test(run.text.trim()))
+        result.runs.push({ entry: run.entry, channel: run.channel, text: run.text });
+      else gaps.add('run');
+    }
+    if (!job.evidenceOnly && !result.files.length) gaps.add('file');
+    if (rule.capability === 'module-shell' && !result.runs.length) gaps.add('run');
+    if (gaps.size) result.gaps = [...gaps];
+    return [result];
+  });
+}
+
+type Evidence = { id: string; detail: string; output?: { stdout: string; stdoutTruncated: boolean }; execution?: DirectExecutionEvidence };
 export type DirectCriterionProof = {
+  version?: 2 | 3;
+  hints?: DirectWorkerEvidence[];
+  joint?: boolean;
   criterionId: string;
   proofs: Evidence[];
   missing: string[];
@@ -311,12 +371,28 @@ function workerTestInvocation(test: DirectSelfTest): string | undefined {
   if (argv.length === 2 && argv[0] === 'python' && argv[1] === inputPath && /\.py$/i.test(inputPath)) return 'Python 行为测试';
 }
 
-function workerTestInputsMatch(test: DirectSelfTest, original: ReadonlyMap<string, string>, requiredFiles: readonly string[]): boolean {
+type JointChecks = { declarations: readonly DirectJointDeclaration[]; verified: ReadonlySet<DirectSelfTest> };
+
+function workerTestInputsMatch(test: DirectSelfTest, original: ReadonlyMap<string, string>, requiredFiles: readonly string[],
+  joint?: DirectJointDeclaration, derivedEntry?: string): boolean {
   if (!test.inputs?.length || test.inputs.length > 6000) return false;
   const observed = new Map(test.inputs.map(({ path, sha256 }) => [path, sha256]));
-  return observed.size === test.inputs.length && observed.get(test.inputPath) === test.inputSha256
-    && test.inputs.every(({ path, sha256 }) => /^[a-f0-9]{64}$/.test(sha256) && original.get(path) === sha256)
-    && (!test.commandEvidence || test.commandEvidence.entries.length > 0
+  const external = new Map<string, string>();
+  if (joint) {
+    if (!test.joint?.criterionIds.includes(joint.criterionId)) return false;
+    const local = new Set([...original.keys()].map(file => file.toLowerCase()));
+    for (const source of test.joint.sources) {
+      if (local.has(source.path.toLowerCase()) || external.has(source.path)) return false;
+      external.set(source.path, source.sha256);
+    }
+    // The sealed test tree includes every staged dependency. Never trim it
+    // to the local candidate or treat a dependency as a deliverable.
+    if (observed.size !== original.size + external.size || joint.modules.some(mod =>
+      !(mod.projectId ? external : original).has(mod.path))) return false;
+  }
+  return observed.size === test.inputs.length && observed.get(derivedEntry ?? test.inputPath) === (derivedEntry && original.get(derivedEntry) || test.inputSha256)
+    && test.inputs.every(({ path, sha256 }) => /^[a-f0-9]{64}$/.test(sha256) && (original.get(path) ?? external.get(path)) === sha256)
+    && (!!derivedEntry || !test.commandEvidence || test.commandEvidence.entries.length > 0
       && test.commandEvidence.entries.every(({ path, sha256 }) => observed.get(path) === sha256))
     && requiredFiles.every(file => observed.has(file));
 }
@@ -341,9 +417,242 @@ function workerTestFailure(test: DirectSelfTest): string | undefined {
   return `${reason.trim()}${output ? ` ${output}` : ''}`.replace(/\s+/g, ' ').slice(0, 420);
 }
 
+const textDigest = (text: string) => createHash('sha256').update(text).digest('hex');
+const testProgram = (path: string) => basename(path.replaceAll('\\', '/')).toLowerCase().replace(/\.(?:cmd|exe)$/, '');
+const testPath = (path: string) => path.replaceAll('\\', '/').replace(/^\.\//, '');
+
+function exactLaunch(test: DirectSelfTest) {
+  const launch = test.process?.transport;
+  const [program, ...args] = test.argv;
+  if (!launch || !program || !isAbsolute(launch.executable) || !actualWorkerTestPassed(test) || test.failure
+    || !test.output || test.output.stdoutTruncated !== false || test.output.stderrTruncated !== false
+    || typeof test.output.stdout !== 'string' || typeof test.output.stderr !== 'string'
+    || !test.output.stdout.trim() && !test.output.stderr.trim()) return false;
+  if (!test.commandEvidence && program === 'python') args.unshift('-B', '-S');
+  if (launch.kind === 'bundled-npm') {
+    const cli = launch.argv[0];
+    return program === 'npm' && launch.executable === process.execPath && !!cli && isAbsolute(cli)
+      && /[/\\]npm[/\\]bin[/\\]npm-cli\.js$/i.test(cli) && receiptDigest(launch.argv.slice(1)) === receiptDigest(args);
+  }
+  if (receiptDigest(launch.argv) !== receiptDigest(args)) return false;
+  if (launch.kind === 'bundled-node') return program === 'node' && launch.executable === process.execPath;
+  if (launch.kind === 'direct' && /^(?:python3?|python3?\.exe)$/i.test(program))
+    return /^python(?:3(?:\.\d+)?)?$/.test(testProgram(launch.executable));
+  return launch.kind === 'direct' && (program === launch.executable
+    || !/[/\\]/.test(program) && testProgram(program) === testProgram(launch.executable));
+}
+
+function boundExecution(value: DirectDelivery, job: DirectJob, test: DirectSelfTest) {
+  const binding = job.binding;
+  const itemId = (test as DirectSelfTest & { workItemId?: string }).workItemId;
+  if (!binding || !isAbsolute(binding.workspaceRoot) || receiptDigest(binding) !== receiptDigest(job.workerReceipt!.binding)
+    || test.roleId !== job.role || test.cwd !== binding.workspaceRoot || !test.turnId || !test.toolCallId
+    || !job.itemId || itemId !== undefined && itemId !== job.itemId || job.turnId !== test.turnId
+    || !value.integrated?.itemIds.includes(job.itemId)
+    || job.tests?.filter(other => other.turnId === test.turnId && other.toolCallId === test.toolCallId).length !== 1
+    || !exactLaunch(test)) return false;
+  const assignment = value.jobs.slice(0, value.jobs.indexOf(job)).findLast(row => row.kind === 'assignment'
+    && row.revisionId === job.revisionId && row.contractDigest === job.contractDigest && row.itemIds?.includes(job.itemId!));
+  if (assignment?.status !== 'done' || assignment.baseId !== job.baseId || !!assignment.evidenceOnly !== !!job.evidenceOnly) return false;
+  if (job.evidenceOnly) return !job.workerReceipt!.changes.length && !job.writes?.length
+    && job.baseId === value.integrated.snapshot.id;
+  return value.jobs.some(row => row.kind === 'integration' && row.status === 'done'
+    && row.contractDigest === job.contractDigest && row.revisionId === job.revisionId
+    && row.baseId === job.baseId && row.workerIds?.includes(job.id));
+}
+
+// Recognize only a deterministic default discovery. Do not infer authorization for a script
+// from its hash, or materialize an entry on an old command observation.
+function discoveryTarget(test: DirectSelfTest) {
+  const [program, flag, module, action, ...args] = test.argv;
+  if (!program || !/^python3?$/.test(testProgram(program)) || flag !== '-m' || module !== 'unittest' || action !== 'discover') return;
+  const options = args.filter(arg => arg !== '-v');
+  if (args.length > 3 || options.length !== 2 || options[0] !== '-s' || !options[1] || options[1].startsWith('-')) return;
+  const directory = testPath(options[1]).replace(/\/$/, '');
+  if (!directory.split('/').every(part => /^[\w-]+$/.test(part))) return;
+  const under = test.inputs?.filter(row => row.path.startsWith(directory + '/')) ?? [];
+  const matches = under.filter(row => /(?:^|\/)test[^/]*\.py$/i.test(row.path));
+  const entry = matches[0];
+  if (!entry || matches.length !== 1 || !/^test\w*\.py$/.test(entry.path.slice(directory.length + 1))
+    || under.some(row => /(?:^|\/)__init__\.py$|\.py[co]$/i.test(row.path))) return;
+  return { entry, verbose: args.includes('-v') };
+}
+
+function standardUnittest(test: DirectSelfTest) {
+  return !test.inputs?.some(input => /(?:^|\/)(?:unittest(?:\/|\.py[co]?$)|(?:sitecustomize|usercustomize)\.py[co]?$)/i.test(input.path));
+}
+
+function namedResults(test: DirectSelfTest, script: DirectCandidateEvidence): DirectExecutionEvidence['derived'] {
+  const source = script.text;
+  if (!source) return;
+  const names = new Set<string>();
+  let suite = '';
+  const module = basename(script.path, '.py');
+  for (const line of source.split(/\r?\n/)) {
+    if (/^\S/.test(line) && !line.startsWith('#')) suite = /^class\s+(\w+)\s*\(\s*(?:unittest\.)?TestCase\s*\)\s*:/.exec(line)?.[1] ?? '';
+    const name = /^\s+def\s+(test\w*)\(\s*self\s*\)\s*(?:->\s*None\s*)?:/.exec(line)?.[1];
+    if (!name) continue;
+    const qualified = [module, suite, name].join('.');
+    if (!suite || names.has(qualified)) return;
+    names.add(qualified);
+  }
+  if (!names.size || !test.output) return;
+  const lines = test.output.stderr.trimEnd().split(/\r?\n/);
+  if (lines.length !== names.size + 5 || lines.at(-5) !== '' || !/^-{5,}$/.test(lines.at(-4)!)
+    || !/^Ran \d+ tests? in \d+(?:\.\d+)?s$/.test(lines.at(-3)!) || Number(lines.at(-3)!.split(' ')[1]) !== names.size
+    || lines.at(-2) !== '' || lines.at(-1) !== 'OK') return;
+  for (const line of lines.slice(0, -5)) {
+    const match = /^(test\w*) \((\w+\.\w+\.\w+)\) \.\.\. ok$/.exec(line);
+    if (!match || !match[2]!.endsWith('.' + match[1]) || !names.delete(match[2]!)) return;
+  }
+  return { channel: 'stderr', line: 1, end: lines.length, sha256: script.sha256 };
+}
+
+function directEntry(test: DirectSelfTest, file: string) {
+  const [program, ...args] = test.argv;
+  if (!program || !args.length) return false;
+  const executable = testProgram(program);
+  if (/^python[23]?$/.test(executable)) {
+    while (args[0] && /^-(?:I|B|S|u|E|s)$/.test(args[0])) args.shift();
+    if (args[0] === '-m' && args[1] === 'unittest') {
+      const targets = args.slice(2).filter(arg => arg !== '-v');
+      return args.length <= 4 && targets.length === 1 && !targets[0]!.startsWith('-')
+        && testPath(targets[0]!) === file && file.endsWith('.py') && standardUnittest(test);
+    }
+  }
+  if (executable === 'node' && args[0] === '--test') return args.slice(1).some(arg => testPath(arg) === file);
+  if (['npm', 'pnpm', 'yarn'].includes(executable)) return ['run', 'test', 'run-script'].includes(args[0] ?? '');
+  return !!args[0] && !args[0].startsWith('-') && testPath(args[0]) === file;
+}
+
+function collectSessionProofs(value: DirectDelivery, check: DirectCriterionProof, candidate: DirectFileSnapshot, jobs: readonly DirectJob[],
+  observed: ReadonlyMap<string, DirectCandidateEvidence>, original: ReadonlyMap<string, string>,
+  ownerPaths: readonly string[], requiredFiles: readonly string[], authors: ReadonlySet<string>, joint?: DirectJointDeclaration,
+  verified?: ReadonlySet<DirectSelfTest>) {
+  const targets = new Set<string>();
+  const confirmed = new Set<string>();
+  const failures = new Set<string>();
+  // A later worker's genuine retest supersedes the earlier entry. Within a
+  // worker keep conflicting observations visible, independent of its hints.
+  const attempts = new Map<string, { job: DirectJob; failed: boolean; receipts: Evidence[] }>();
+  for (const job of jobs) for (const test of job.tests ?? []) {
+    const binding = job.workerReceipt!.binding;
+    if (test.profile !== 'worker-test/v1') continue;
+    const discovery = discoveryTarget(test);
+    const listed = test.commandEvidence?.entries ?? [{ path: test.inputPath, sha256: test.inputSha256 }];
+    const legacy = !joint && !listed.length && test.inputPath === '' && test.inputSha256 === '' && !!discovery;
+    let entries = listed;
+    if (legacy) entries = [discovery!.entry];
+    if (!entries.length || new Set(entries.map(entry => entry.path)).size !== entries.length) continue;
+    const authorized = (file: string) => ownerPaths.some(scope => covers(scope, file)) && authors.has(file)
+      && (binding.paths.some(scope => covers(scope, file)) || !!job.testPaths?.includes(file));
+    if (!entries.every(entry => authorized(entry.path))) continue;
+    const aligned = legacy || listed[0]?.path === test.inputPath && listed[0]?.sha256 === test.inputSha256;
+    const launch = boundExecution(value, job, test);
+    const failure = workerTestFailure(test);
+    if (failure && test.roleId === job.role && test.cwd === binding.workspaceRoot && test.turnId === job.turnId) failures.add(failure);
+    for (const { path: file, sha256 } of entries) {
+      if (joint && file !== joint.entry) continue;
+      targets.add(file);
+      const script = observed.get(file);
+      if (check.version === 3 && script?.sha256 === sha256 && test.roleId === job.role
+        && test.cwd === binding.workspaceRoot && test.turnId === job.turnId && test.process?.started
+        && workerTestInputsMatch(test, original, requiredFiles, joint, legacy ? file : undefined)) {
+        if (attempts.get(file)?.job !== job) attempts.set(file, { job, failed: false, receipts: [] });
+        if (!launch) attempts.get(file)!.failed = true;
+      }
+      if (!script || !script.text?.trim() || textDigest(script.text) !== sha256 || script.size !== Buffer.byteLength(script.text)
+        || original.get(file) !== sha256 || !aligned || !launch || joint && !verified?.has(test)) continue;
+      let derived: DirectExecutionEvidence['derived'];
+      if (discovery) {
+        if (entries.length !== 1 || discovery.entry.path !== file || discovery.entry.sha256 !== sha256
+          || !standardUnittest(test) || /\b(?:load_tests|TestLoader|TestSuite|defaultTestLoader|setattr|exec|eval|discover)\b/.test(script.text)) continue;
+        if (legacy) {
+          if (!discovery.verbose || test.inputs?.length !== original.size) continue;
+          derived = namedResults(test, script);
+          if (!derived) continue;
+        }
+      } else if (!directEntry(test, file)) continue;
+      if (!workerTestInputsMatch(test, original, requiredFiles, joint, derived && file)) continue;
+      const execution: DirectExecutionEvidence = { jobId: job.id, turnId: test.turnId, toolCallId: test.toolCallId, entry: file,
+        receiptDigest: receiptDigest(test), stdoutDigest: textDigest(test.output!.stdout), stderrDigest: textDigest(test.output!.stderr) };
+      if (derived) execution.derived = derived;
+      const id = receiptDigest([candidate.id, check.criterionId, job.id, test.turnId, test.toolCallId,
+        ...(test.commandEvidence ? [file] : []), ...(joint ? [test.joint!.digest] : [])]);
+      const proof: Evidence = { id, execution, detail: file + ' · SHA-256 ' + sha256 };
+      if (joint) {
+        proof.detail += ' · joint/v1 ' + test.joint!.digest;
+        proof.output = { stdout: test.output!.stdout, stdoutTruncated: false };
+      }
+      if (derived) proof.detail += ' · unittest discover · stderr 1–' + derived.end;
+      if (check.version === 3) {
+        attempts.get(file)?.receipts.push(proof);
+        continue;
+      }
+      confirmed.add(file);
+      check.proofs.push(proof);
+    }
+  }
+  for (const [path, attempt] of attempts) {
+    if (attempt.failed || !attempt.receipts.length) {
+      check.missing.push('Current execution failed or could not be verified: ' + path);
+      continue;
+    }
+    confirmed.add(path);
+    check.proofs.push(...attempt.receipts);
+  }
+  check.retestPaths = [...targets].filter(path => !confirmed.has(path));
+  if (!check.proofs.length) {
+    check.missing.push('缺少可核实的测试入口、同次完整输出或当前候选执行凭据。');
+    check.missing.push(...[...failures].slice(-3).map(reason => '工单命令失败：' + reason));
+  }
+}
+
+function verifiedHints(value: DirectDelivery, check: DirectCriterionProof, jobs: readonly DirectJob[],
+  observed: ReadonlyMap<string, DirectCandidateEvidence>, joint?: DirectJointDeclaration): DirectWorkerEvidence[] {
+  const hints: DirectWorkerEvidence[] = [];
+  for (const job of jobs) {
+    const hint = job.evidence?.find(entry => entry.id === check.criterionId);
+    if (!hint || !job.binding || receiptDigest(job.binding) !== receiptDigest(job.workerReceipt!.binding)
+      || !value.integrated?.itemIds.includes(job.itemId!)
+      || (!job.evidenceOnly && !value.retainedWorkerJobIds?.includes(job.id)
+        && !value.jobs.some(batch => batch.kind === 'integration' && batch.status === 'done'
+          && batch.revisionId === job.revisionId && batch.contractDigest === job.contractDigest
+          && batch.baseId === job.baseId && batch.workerIds?.includes(job.id)))) continue;
+    const gaps = new Set(hint.gaps);
+    const files = hint.files.filter(file => {
+      if (file.module && !joint?.modules.some(mod => mod.path === file.module)) return false;
+      if (file.module && file.use === 'call' && file.path !== joint?.entry) return false;
+      const source = observed.get(file.path);
+      return check.paths?.includes(file.path) && source?.text !== undefined && textDigest(source.text) === source.sha256
+        && source.size === Buffer.byteLength(source.text) && file.line > 0 && file.line <= file.end
+        && file.end <= source.text.split(/\r?\n/).length;
+    });
+    if (files.length !== hint.files.length) gaps.add('file');
+    const runs = hint.runs.flatMap(run => {
+      const matches = check.proofs.filter(({ execution }) => {
+        if (!execution || execution.jobId !== job.id || execution.entry !== run.entry) return false;
+        const test = job.tests?.find(test => test.turnId === execution.turnId && test.toolCallId === execution.toolCallId);
+        const output = test?.output?.[run.channel];
+        return !!output && output.includes(run.text);
+      });
+      if (matches.length === 1) {
+        const { turnId, toolCallId } = matches[0]!.execution!;
+        const output = job.tests!.find(test => test.turnId === turnId && test.toolCallId === toolCallId)!.output![run.channel];
+        if (output.indexOf(run.text) === output.lastIndexOf(run.text)) return [{ ...run, proofId: matches[0]!.id }];
+      }
+      gaps.add(matches.length ? 'ambiguous' : 'run');
+      return [];
+    });
+    hints.push({ id: hint.id, detail: hint.detail, files, runs, ...(gaps.size ? { gaps: [...gaps] } : {}) });
+  }
+  return hints;
+}
+
 function collectWorkerTestProof(check: DirectCriterionProof, candidate: DirectFileSnapshot, jobs: readonly DirectJob[],
   observed: ReadonlyMap<string, DirectCandidateEvidence>, original: ReadonlyMap<string, string>,
-  ownerPaths: readonly string[], requiredFiles: readonly string[]): void {
+  ownerPaths: readonly string[], requiredFiles: readonly string[], authors: ReadonlySet<string>, joint?: DirectJointDeclaration,
+  verified?: ReadonlySet<DirectSelfTest>): void {
   const failures = new Set<string>();
   for (const job of jobs) {
     const binding = job.workerReceipt!.binding;
@@ -351,25 +660,33 @@ function collectWorkerTestProof(check: DirectCriterionProof, candidate: DirectFi
       if (test.roleId !== job.role || test.cwd !== binding.workspaceRoot || !test.turnId || !test.toolCallId) continue;
       const failure = workerTestFailure(test);
       if (failure) failures.add(failure);
+      if (joint && test.commandEvidence?.entries.some(entry => entry.path === joint.entry)) {
+        if (!test.output?.stdout.trim()) failures.add('缺少可供核验的联合调用输出。');
+        else if (test.output.stdoutTruncated || test.output.stderrTruncated) failures.add('联合测试输出已截断，无法核验完整调用。');
+        else if (!verified?.has(test)) failures.add('联合来源、工作区或命令绑定不匹配。');
+      }
       const runner = workerTestInvocation(test);
       if (!runner) continue;
       const entries = test.commandEvidence?.entries ?? [{ path: test.inputPath, sha256: test.inputSha256 }];
-      const inputsMatch = workerTestInputsMatch(test, original, requiredFiles) && actualWorkerTestPassed(test);
+      const inputsMatch = (!joint || verified?.has(test)) && workerTestInputsMatch(test, original, requiredFiles, joint)
+        && actualWorkerTestPassed(test);
       for (const { path: file, sha256 } of entries) {
+        if (joint && file !== joint.entry) continue;
         if (!original.has(file) || !ownerPaths.some(scope => covers(scope, file))
           || !binding.paths.some(scope => covers(scope, file)) && !job.testPaths?.includes(file)) continue;
         const script = observed.get(file);
-        const authored = jobs.some(owner => owner.workerReceipt!.changes.some(change => change.path === file && change.after === sha256));
+        const authored = authors.has(file) && original.get(file) === sha256;
         if (!script || script.text === undefined && script.textOmission || !authored || !inputsMatch) {
           if (!check.retestPaths.includes(file)) check.retestPaths.push(file);
           continue;
         }
         const id = receiptDigest([candidate.id, check.criterionId, job.id, test.turnId, test.toolCallId,
-          ...(test.commandEvidence ? [file] : [])]);
+          ...(test.commandEvidence ? [file] : []), ...(joint ? [test.joint!.digest] : [])]);
         const stdout = test.commandEvidence && test.output?.stdout.trim();
         if (!check.proofs.some(row => row.id === id)) check.proofs.push({ id,
-          detail: `${runner} · ${file} · 实际退出 0 · SHA-256 ${sha256}`,
-          ...(stdout ? { output: { stdout: stdout.slice(-1200), stdoutTruncated: test.output!.stdoutTruncated || stdout.length > 1200 } } : {}),
+          detail: `${runner} · ${file} · 实际退出 0 · SHA-256 ${sha256}` + (joint ? ' · joint/v1 ' + test.joint!.digest : ''),
+          ...(stdout ? { output: joint ? { stdout: test.output!.stdout, stdoutTruncated: false }
+            : { stdout: stdout.slice(-1200), stdoutTruncated: test.output!.stdoutTruncated || stdout.length > 1200 } } : {}),
         });
       }
     }
@@ -409,10 +726,46 @@ export function candidateDependencyInstalls(value: DirectDelivery, candidate: Di
 }
 
 export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnapshot, checked: readonly DirectCandidateEvidence[],
-  mode?: 'verified-file-port-readback'): DirectCriterionProof[] {
+  mode?: 'verified-file-port-readback', jointChecks?: JointChecks, version?: 2 | 3): DirectCriterionProof[] {
+  if (version !== undefined && (version === 3) !== (value.verificationVersion === 3))
+    throw new DirectReportError('Verification version mismatch');
   const original = new Map(candidate.files.map(file => [file.path, file.sha256]));
   const observed = new Map(checked.filter(file => original.get(file.path) === file.sha256).map(file => [file.path, file]));
   const jobs = value.jobs.filter(job => sourceWorkerJob(value, job));
+  // A script may survive a merge or be changed by a dependent item. Only
+  // its bytes and provenance are shared. Execution stays on the named job.
+  const authors = new Map<string, Set<string>>();
+  if (value.selfTestProfile === 'worker-test/v1' && value.contract) {
+    const current = value.contract.value;
+    const integrated = new Set(value.jobs.flatMap(job => job.kind === 'integration' && job.status === 'done' ? job.workerIds ?? [] : []));
+    for (const job of value.jobs) {
+      const receipt = job.workerReceipt;
+      if (!receipt || job.kind !== 'worker' || job.status !== 'done' || job.evidenceOnly || !job.itemId) continue;
+      const { binding } = receipt;
+      const active = job.contractDigest === value.contract.digest && job.revisionId === value.revisionId;
+      const origin = active ? current : value.superseded?.find(row => row.contract.digest === job.contractDigest)?.contract.value;
+      const source = origin?.workItems.find(item => item.id === job.itemId && item.roleId === job.role);
+      const role = origin?.roles.find(role => role.id === job.role);
+      if (!source || !role || binding.projectRoot !== value.projectRoot || binding.deliveryId !== value.id
+        || binding.baseId !== job.baseId || binding.taskId !== job.id || binding.operationId !== job.id) continue;
+      const inherited = value.retainedWorkerJobIds?.includes(job.id);
+      const frozen = value.integrated?.snapshot.id === candidate.id && (integrated.has(job.id) || inherited);
+      for (const { path, after } of receipt.changes) {
+        if (after !== original.get(path) || ![source.paths, role.writePaths, binding.paths].every(paths => paths.some(scope => covers(scope, path)))) continue;
+        if (version && (!job.binding || receiptDigest(binding) !== receiptDigest(job.binding) || !frozen
+          || job.writes?.findLast(write => write.path === path && write.outcome === 'succeeded')?.digest !== after)) continue;
+        const owners = current.roles.filter(owner => owner.writePaths.some(scope => covers(scope, path)));
+        if (owners.length !== 1 || owners[0]!.id !== job.role) continue;
+        for (const target of current.workItems) {
+          if (target.roleId !== job.role || !target.paths.some(scope => covers(scope, path))) continue;
+          if ((!active || target.id !== job.itemId) && !frozen) continue;
+          const scripts = authors.get(target.id) ?? new Set<string>();
+          scripts.add(path);
+          authors.set(target.id, scripts);
+        }
+      }
+    }
+  }
   const dependencyExports = new Map<string, Evidence>();
   for (const receipt of mode ? candidateDependencyInstalls(value, candidate) : []) {
     if (!observed.has(receipt.manifestPath) || receipt.files.some(file => !observed.has(file.path))) continue;
@@ -436,22 +789,51 @@ export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnap
       return matches.length ? matches : [scope];
     }))];
     const check: DirectCriterionProof = { criterionId: row.id, proofs: [], missing: [], retestPaths: [], paths };
+    if (version) check.version = version;
     const scope = [...declaredPaths, ...criterionDependencyPaths(value, row, declaredPaths)];
     const relevantFiles = candidate.files.filter(file => !scope.length || scope.some(path => covers(path, file.path)))
       .map(file => [file.path, file.sha256]).sort(([a], [b]) => a!.localeCompare(b!));
     const finish = () => {
+      if (version === 3) {
+        const owners = jobs.filter(job => !row.workItemId || job.itemId === row.workItemId && item?.roleId === job.role);
+        check.hints = verifiedHints(value, check, owners, observed, jointChecks?.declarations.find(rule => rule.criterionId === row.id));
+      }
       // Proof IDs change with the candidate and command execution. Equivalent evidence should not count as progress.
       check.fingerprint = receiptDigest([value.contract?.digest, row.id, relevantFiles,
         check.proofs.map(proof => proof.output ? JSON.stringify([proof.detail, proof.output]) : proof.detail).sort(),
         [...check.missing].sort(), [...check.retestPaths].sort(),
-        ...(workerTest ? [value.selfTestProfile] : [])]);
+        ...(workerTest ? [value.selfTestProfile] : []),
+        ...(version ? [version, check.proofs.map(proof => proof.execution)] : [])]);
       return check;
     };
     if (workerTest) {
-      const requiredFiles = relevantFiles.map(([file]) => file!);
+      if (version && (candidate.id !== value.integrated?.snapshot.id
+        || receiptDigest(value.integrated.snapshot) !== receiptDigest(candidate))) {
+        check.missing.push('验收候选和当前冻结快照不一致。');
+        return finish();
+      }
+      const joint = jointChecks?.declarations.find(declaration => declaration.criterionId === row.id);
+      if (version && joint) check.joint = true;
+      if (!jointChecks && value.contract?.value.objectives.some(text => text.startsWith('joint/'))) {
+        check.missing.push('联合声明尚未核对。');
+        return finish();
+      }
+      const local = joint ? [joint.entry, ...joint.modules.filter(mod => !mod.projectId).map(mod => mod.path)] : [];
+      const requiredFiles = [...new Set([...relevantFiles.map(([file]) => file!), ...local])];
       check.paths = requiredFiles;
-      collectWorkerTestProof(check, candidate, jobs.filter(job => job.itemId === item?.id && job.role === item?.roleId),
-        observed, original, declaredPaths, requiredFiles);
+      if (joint && (candidate.id !== value.integrated?.snapshot.id || local.some(path => !observed.has(path)
+        || mode && !observed.get(path)?.text?.trim()))) {
+        check.missing.push('缺少可核验的联合测试入口或本地模块源码。');
+        for (const path of local) {
+          const omission = observed.get(path)?.textOmission;
+          if (omission) check.missing.push(`${path} ${textOmissionDetails[omission]}。`);
+        }
+        return finish();
+      }
+      if (version) collectSessionProofs(value, check, candidate, jobs.filter(job => job.itemId === item?.id && job.role === item?.roleId),
+        observed, original, declaredPaths, requiredFiles, authors.get(item?.id ?? '') ?? new Set(), joint, jointChecks?.verified);
+      else collectWorkerTestProof(check, candidate, jobs.filter(job => job.itemId === item?.id && job.role === item?.roleId),
+        observed, original, declaredPaths, requiredFiles, authors.get(item?.id ?? '') ?? new Set(), joint, jointChecks?.verified);
       return finish();
     }
     if (row.capability === 'module-shell') {
@@ -508,6 +890,10 @@ export function reusableVerificationRows(value: DirectDelivery, checks: readonly
   const byId = new Map(saved.rows.map(row => [row.id, row]));
   return checks.flatMap(check => {
     const row = byId.get(check.criterionId);
+    if (value.verificationVersion === 3 && check.version !== 3) return [];
+    if (check.version && (check.joint || saved.session?.version !== check.version
+      || !saved.session.submissions.some(entry => entry.status === 'pass' && entry.id === check.criterionId
+        && entry.detail === row?.detail && /^[a-f0-9]{64}$/.test(entry.basisDigest)))) return [];
     if (!row || row.status !== 'pass' || !check.fingerprint || saved.fingerprints[check.criterionId] !== check.fingerprint
       || check.missing.length || !check.proofs.length) return [];
     return [{ id: row.id, status: row.status, detail: row.detail, evidence: check.proofs.map(proof => proof.id) }];
@@ -605,4 +991,45 @@ export function verificationReport(text: string, candidate: string, checks: read
   const rows = inContractOrder();
   if (issues.length) throw new DirectVerificationReportError(issues, rows);
   return { candidate, summary, rows };
+}
+
+/** This accepts application-resolved references only. The file port reopens the cited
+ * fragments and checks their semantics independently at submit and at each replay. */
+export function sessionVerificationReport(value: DirectDelivery, checks: readonly DirectCriterionProof[],
+  submissions: readonly DirectSessionSubmission[], summary: string, partial = false): DirectVerification {
+  const version = value.verificationVersion ?? 2;
+  if (version === 3) summary = reviewSummary(submissions);
+  const candidate = value.integrated?.snapshot.id;
+  const rules = value.contract?.value.acceptance;
+  const selected = new Map(submissions.map(row => [row.id, row]));
+  const proofs = new Map(checks.map(check => [check.criterionId, check]));
+  if (!candidate || !rules || !selected.size || selected.size !== submissions.length || proofs.size !== checks.length
+    || !summary?.trim() || summary.length > 6000) throw new DirectReportError('Invalid verification scope, duplicate item or empty summary');
+  const rows: DirectVerification['rows'] = [];
+  const ordered: DirectSessionSubmission[] = [];
+  for (const rule of rules) {
+    const item = selected.get(rule.id);
+    if (!item && partial) continue;
+    const check = proofs.get(rule.id);
+    if (!item || check?.version !== version || !/^[a-f0-9]{64}$/.test(check.fingerprint ?? '')
+      || !/^[a-f0-9]{64}$/.test(item.basisDigest) || !Array.isArray(item.refs)
+      || item.refs.some(ref => !ref?.id?.trim() || !['implementation', 'assertion', 'result', 'call', 'evidence'].includes(ref.use)))
+      throw new DirectReportError(rule.id + ' · Missing submission or invalid references. Read current evidence and retry.');
+    const uses = new Set(item.refs.map(ref => ref.use));
+    if (version === 3 && item.status === 'pass' && !uses.size)
+      throw new DirectReportError(rule.id + ' · Cite verified evidence for this item.');
+    if (item.status === 'pass' && (check.missing.length || !check.proofs.length))
+      throw new DirectReportError(rule.id + ' · Proof unavailable. Check the missing evidence or submit missing.');
+    if (item.status === 'defect' && !uses.size)
+      throw new DirectReportError(rule.id + ' · Cite the defect and retry.');
+    if (item.status === 'pass' && rule.capability === 'module-shell' && value.selfTestProfile === 'worker-test/v1'
+      && (!check.proofs.some(proof => proof.execution) || !uses.has('implementation') || !uses.has('assertion')
+        || !uses.has('result') || check.joint && !uses.has('call')))
+      throw new DirectReportError(rule.id + ' · Read and cite implementation, assertion and result, and each joint call.');
+    const report = verificationReport(JSON.stringify({ candidate, rows: [item], summary }), candidate, [check]);
+    rows.push(report.rows[0]!);
+    ordered.push(item);
+  }
+  if (ordered.length !== submissions.length) throw new DirectReportError('Unexpected verification item');
+  return { candidate, summary: summary.trim(), rows, session: { version, submissions: structuredClone(ordered) } };
 }

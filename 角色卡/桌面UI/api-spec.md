@@ -2,7 +2,17 @@
 
 > 实现报告。源码在 `app/renderer/src/`，归「桌面UI」角色。主进程侧 IPC 通道表与完整导出清单以桌面窗口 api-spec 为准；本页在 Phase 5B 收尾按新渲染器现状重建（顶部「最终口径」为现行契约，后半为历史实现记录）。
 
-## 启动方式与托盘入口（2026-12-14）
+## 独立设置与工作台授权（2026-12-16）
+
+工作台的 `#tab-pi` 调用 `desktop.openSettings()`，重复点击保留当前页。`#runtime-config-settings` 传入当前引擎提示。返回 false 或拒绝时显示 `#settings-open-error` 与重试。收到 `onRuntimeConfigChanged(runtime)` 后按引擎重新读取菜单，当前引擎的提示同步更新。读取失败时 `#runtime-option-<runtime> [data-menu-status]` 为 `unknown`。
+
+同一入口仅在 `desktop.isSettingsWindow === true` 时挂载 SettingsWindow，保留原生标题栏，不安装工作台运行时和测试驱动。`onSettingsRuntime` 提示与 `#pi-engine-tab-<runtime>` 均只切换编辑页。`#pi-inp-<key>` 来自 `getRuntimeConfig(runtime)` 的脱敏视图，`#pi-save` 向 `saveRuntimeConfig({ runtime, updates })` 传本页已改字段，重读后显示 `#pi-status`。读取失败禁保存，`#pi-retry-read` 重试。启动方式和语言通过 `#startup-mode-select`、`#pi-language-select` 单独保存。
+
+当前项目的 `#tab-project-access` 打开工作台抽屉，保留 `#external-ai-access` 和 `#external-ai-launch-access` 两套操作。切换项目重置视图，未开项目隐藏入口。设置窗口不挂载授权组件。详见[变更与验证](docs/change/2026-12-16-settings-window.md)。
+
+## 旧桥兼容的启动方式与托盘入口（2026-12-14）
+
+以下抽屉流程仅用于没有 `openSettings` 的旧桥。
 
 当 `window.desktop` 同时提供 `getStartupMode()` 和 `setStartupMode(mode)` 时，工作台左栏的设置按钮 `#tab-pi` 无需先打开项目。抽屉首项 `#startup-mode-select` 在所有引擎间共用，设为每次询问（`ask`）、单体（`standalone`）或 MCP 后台（`background`）。打开设置时从主进程重新读取，选择后立即保存，影响下次普通启动。保存失败时保留上次的值并在 `#startup-mode-status` 提示，读取失败可重新读取。切换不触发引擎配置、语言、授权或审批的写操作。无项目时仅显示启动方式和语言，旧桥保留原有入口限制。
 

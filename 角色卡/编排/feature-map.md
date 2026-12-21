@@ -47,7 +47,7 @@
 - 跨角色事项（Pi 适配器、门禁引擎、桌面应用）不在本导航重复，按各自角色文档链接。
 - 每份 `docs/feature/<feature-id>.md` 补齐时，在本表对应行更新链接。
 
-- [角色直接能力](docs/feature/direct-role-capabilities.md)：S1完整快照/CAS/恢复；O1规划发布、真实D3草稿/激活、同run物证、creator收口与首建workflow子链；完整跨层闭环见当前限制。
+- [角色直接能力](docs/feature/direct-role-capabilities.md)包括快照、恢复、规划发布、D3 草稿与激活、同次执行取证、首次建流程，以及[直交验收与普通自测](docs/feature/direct-role-capabilities.md#直交验收与普通自测)。
 - [Git权限整合基础](docs/change/2026-11-05_change_git-role-permissions-integration.md)：安全真实查询、完整只读生产adapter/selector、候选与ref CAS/原媒体恢复、真实chief source与task目录范围已接；生产init/修改保护闭包及四闭环仍未完成，详当前限制。
 
 O6 Git首doc/初始化收口：原Trunk Service准备/当前task authority/实例绑定提交；Provider完整raw-object计划与单op受限store；Pipeline正式submit组合G+全Core+host/R9。证据55=69/69，56外属Q类型2条，57当前hash；Q6公共init-close和Q7公共t1六文档另属QA物证。其余Git写能力及完整四链未完成。

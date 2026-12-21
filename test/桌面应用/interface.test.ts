@@ -18,16 +18,18 @@ import { createServer, request as httpRequest } from "node:http";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { configureDiagnostics, disposeDiagnostics, flushDiagnostics } from "../../src/common/shared/diagnostics.ts";
+import { createDiagnosticLogger, configureDiagnostics, disposeDiagnostics, flushDiagnostics } from "../../src/common/shared/diagnostics.ts";
 import { createRequire, registerHooks, syncBuiltinESMExports } from "node:module";
 import { runInNewContext } from "node:vm";
 import { createTrayActions, startupPreferences, startupService, writeServiceMode } from "../../app/desktop/startup-mode.ts";
-import { packagedSmokeScript } from "../../app/desktop/packaged-smoke.ts";
+import { packagedSmokeScript, packagedSettingsScript } from "../../app/desktop/packaged-smoke.ts";
+import { trustedSettingsFrame, validSettingsRequest } from "../../app/desktop/settings-window.ts";
+import { createRuntimeProfiles } from "../../app/desktop/runtime-config.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 import { DesktopDirectDelivery, type DirectDeliveryProjectPorts } from "../../app/desktop/direct-delivery.ts";
-import { DirectRoleRunError } from "../../app/desktop/direct-delivery-roles.ts";
+import { DirectRoleRunError, runDirectRole } from "../../app/desktop/direct-delivery-roles.ts";
 import { createMainI18n, mainLocale } from "../../app/desktop/i18n.ts";
 import { recordRepairAttempts, recordVerificationFailures, repairChoices } from "../../app/desktop/direct-delivery-repair.ts";
 import { createExternalAiAccess, createExternalAiLaunchEndpoint } from "../../app/desktop/external-ai-access.ts";
@@ -55,8 +57,12 @@ import {
   readPreferences,
 } from "../../app/desktop/preferences.ts";
 import type { RoleSessionHandle } from "../../src/pipeline/orchestration/run-role.ts";
-import { inspectRoleSessionOpenFailure, recheckRoleSessionOpenFailure } from "../../src/pipeline/orchestration/run-role.ts";
-import { candidateProofs, criterionFingerprints, readPlan, receiptDigest } from "../../src/pipeline/orchestration/direct-delivery.ts";
+import { createDesktopOperatorChannel } from "../../app/desktop/operator-channel.ts";
+import { createDemoRuntimeAdapter } from "../../src/provider/runtime/tools.ts";
+import { openDirectDeliveryWorkerSession, inspectRoleSessionOpenFailure, recheckRoleSessionOpenFailure } from "../../src/pipeline/orchestration/run-role.ts";
+import { candidateProofs, criterionFingerprints, enqueue, readPlan, receiptDigest } from "../../src/pipeline/orchestration/direct-delivery.ts";
+import { SharedContracts } from "../../app/desktop/shared-contract.ts";
+import { randomUUID } from "node:crypto";
 import { createDirectDeliveryLedger } from "../../src/provider/direct-delivery/public.ts";
 import { beginGitHostAction, endGitHostAction, inspectGitHostCoordinator } from "../../src/pipeline/orchestration/trunk-runtime.ts";
 import { listProject as listFixtureProject, type ProjectListing } from "../../src/service/role/resolve-role.ts";
@@ -832,7 +838,7 @@ test("startup modes: native tray commands and live project stages on Windows and
     return specifier === "electron" ? { shortCircuit: true, url: mock } : next(specifier, context);
   } });
   try {
-    const { createExternalAiTray } = await import("../../app/desktop/external-ai-tray.ts");
+    const { createExternalAiTray, updateTrayTooltip } = await import("../../app/desktop/external-ai-tray.ts");
     for (const platform of ["darwin", "win32"] as const) {
       const actions: string[] = [];
       let stage: "executing" | "awaiting_approval" = "executing";
@@ -842,7 +848,8 @@ test("startup modes: native tray commands and live project stages on Windows and
         setMode: async next => { actions.push(next); mode = next; },
         projects: () => [{ id: "one", ownerProof: "", identity: "original", runtime: "claude", projectRoot: path.join(ROOT, "R&D") }],
         status: () => stage, openProject: grant => actions.push(grant.id),
-        openWorkbench: action => actions.push(action ?? "open"),
+        openSettings: () => actions.push("settings"),
+        openWorkbench: action => { assert.notEqual(action, "settings"); actions.push(action ?? "open"); },
         copyConfiguration: async () => { actions.push("copy"); return true; },
         quit: () => actions.push("quit"), onSaveError: () => assert.fail("unexpected save failure"),
       }, platform) as unknown as { items: { label: string; enabled?: boolean; click(): void; submenu: { label: string; click(): void }[] }[];
@@ -854,6 +861,10 @@ test("startup modes: native tray commands and live project stages on Windows and
         assert.deepEqual(actions, []);
       } else assert.equal(actions.pop(), "open");
       tray.emit("right-click");
+      assert.match(tray.tip, /Standalone/);
+      updateTrayTooltip(tray as unknown as ReturnType<typeof createExternalAiTray>, "zh-CN", "background");
+      assert.equal(tray.tip, "ANS Studio · MCP 后台服务已开启");
+      updateTrayTooltip(tray as unknown as ReturnType<typeof createExternalAiTray>, "en-US", "windowed");
       assert.match(tray.tip, /Standalone/);
       assert.equal(item("Copy MCP configuration").enabled, false);
       assert.equal(item("Open project").submenu[0].label, (platform === "win32" ? "R&&D" : "R&D") + " · Executing");
@@ -877,6 +888,94 @@ test("startup modes: native tray commands and live project stages on Windows and
       assert.deepEqual(actions, ["one", "settings", "import", "background", "copy", "paused", "quit"]);
     }
   } finally { hooks.deregister(); }
+});
+
+test("SW1 W5 settings reject wrong sources, child frames, stale pages, extra arguments and project authority", () => {
+  const url = "file:///fixture/index.html";
+  const frame = { url };
+  const contents = { mainFrame: frame, getURL: () => url, isDestroyed: () => false };
+  const win = { webContents: contents, isDestroyed: () => false };
+  const allowed = (senderFrame: unknown, sender: unknown = contents) => trustedSettingsFrame(
+    win as unknown as Parameters<typeof trustedSettingsFrame>[0],
+    { sender, senderFrame } as Parameters<typeof trustedSettingsFrame>[1], [url]);
+  assert.ok(allowed(frame));
+  assert.ok(!allowed(frame, { ...contents }) && !allowed(null) && !allowed({ ...frame }));
+  frame.url += "?other";
+  assert.ok(!allowed(frame));
+  frame.url = url;
+  win.isDestroyed = () => true;
+  assert.ok(!allowed(frame));
+  const input = { runtime: "pi", updates: { ANS_PI_MODEL: "test" } };
+  assert.ok(validSettingsRequest("runtime-config:save", [input], true));
+  assert.ok(validSettingsRequest("settings:open", ["claude"], false));
+  for (const args of [["demo"], ["pi", "extra"], [{}], [null]]) assert.ok(!validSettingsRequest("settings:open", args, false));
+  for (const channel of ["settings:open", "pi-config:get", "app:pick-project", "app:list-project", "session:open",
+    "session:operator-response", "external-ai:enable", "mcp:workbench"]) assert.ok(!validSettingsRequest(channel, [], true));
+  for (const args of [[input, "extra"], [{ ...input, path: "/other" }], [{ ...input, runtime: "codex" }],
+    [{ ...input, updates: { OTHER: "wrong" } }], [{ ...input, updates: [] }], [null]])
+    assert.ok(!validSettingsRequest("runtime-config:save", args, true));
+});
+
+test("SW1 W5 settings preload buffers navigation once, excludes project APIs and real-window smoke rejects leaks", async () => {
+  const events = new Map<string, (event: unknown, value: unknown) => void>();
+  let bridge: any;
+  runInNewContext(read("app/preload.cjs"), { process: { argv: ["--ans-settings-window"] },
+    require: () => ({ contextBridge: { exposeInMainWorld: (_key: string, api: unknown) => { bridge = api; } },
+      ipcRenderer: { on: events.set.bind(events), invoke: async (channel: string) => {
+        assert.equal(channel, "preferences:get-startup-mode"); return "ask";
+      } } }) });
+  assert.deepEqual([...events.keys()], ["settings:runtime"]);
+  assert.equal(bridge.isSettingsWindow, true);
+  const send = (runtime: string) => events.get("settings:runtime")!(null, runtime);
+  send("codex"); send("demo");
+  const seen: string[] = [];
+  const off = bridge.onSettingsRuntime((id: string) => seen.push(id));
+  send("claude"); off(); send("pi");
+  assert.deepEqual(seen, ["codex", "claude"]);
+  bridge.onSettingsRuntime((id: string) => seen.push(id));
+  assert.deepEqual(seen, ["codex", "claude", "pi"]);
+  const href = "file:///test/index.html";
+  for (const leak of [false, true]) {
+    let selected = false;
+    const result = await runInNewContext(packagedSettingsScript(href), {
+      location: { href }, window: { desktop: leak ? { ...bridge, pickProject() {} } : bridge },
+      document: { getElementById: (id: string) => {
+        if (id === "pi-engine-tab-pi") return { click() { selected = true; } };
+        if (id === "startup-mode-select") return { value: "ask", options: ["ask","standalone","background"].map(value => ({ value })) };
+        return {};
+      }, querySelector: (selector: string) => selector === ".pi-engine-tabs" || leak ? {} : null },
+    });
+    assert.ok(selected && result.startupMode && result.settingsPage);
+    assert.equal(result.settingsBridge, !leak);
+    assert.equal(result.projectAccessHidden, !leak);
+  }
+});
+
+test("SW1 W5 writes are serialized, stale and failed changes do not advance the profile or leak values", async () => {
+  const fixture = tempDir("ans-settings-");
+  const file = path.join(fixture.dir, ".env");
+  const changes: string[] = [];
+  const env: Record<string, string> = {};
+  const profiles = createRuntimeProfiles(file, env, id => changes.push(id));
+  try {
+    const input = { runtime: "pi" as const, updates: { ANS_PI_MODEL: "edited" } };
+    fs.mkdirSync(file);
+    await assert.rejects(profiles.get("pi"));
+    assert.equal((await profiles.save(input)).ok, false);
+    fs.rmdirSync(file);
+    const first = profiles.save(input);
+    const second = profiles.save({ runtime: "codex", updates: { ANS_CODEX_MODEL: "other" } });
+    const expired = profiles.save({ runtime: "pi", updates: { ANS_PI_MODEL: "stale" } }, () => false);
+    assert.ok((await first).ok && (await second).ok);
+    assert.equal((await expired).ok, false);
+    const invalid = await profiles.save({ runtime: "pi", updates: { ANS_PI_BASE_URL: "https://a:sentinel@example.test" } });
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.revision, 1);
+    assert.ok(!JSON.stringify(invalid).includes("sentinel"));
+    assert.deepEqual(changes, ["pi", "codex"]);
+    assert.deepEqual(env, { ANS_PI_MODEL: "edited", ANS_CODEX_MODEL: "other" });
+    assert.equal(fs.readFileSync(file, "utf8").trim(), "ANS_PI_MODEL=edited\nANS_CODEX_MODEL=other");
+  } finally { fixture.cleanup(); }
 });
 
 test("startup modes: packaged smoke checks live global settings and refuses exposed project settings", async () => {
@@ -1144,7 +1243,7 @@ test("external AI popup invitations only bind after acknowledgement and stay wit
     const nonce = write(signed);
     assert.equal(access.take(nonce), undefined);
     const request = await access.takeProjectApproval(nonce);
-    assert.deepEqual(request, signed);
+    assert.deepEqual(request, { ...signed, source: "invitation" });
     assert.equal(await access.takeProjectApproval(nonce), undefined, "approval requests cannot be replayed");
     assert.ok(request);
     assert.equal(await access.approveProject(request, project(first), "claude", isCurrent, async () => false), "unavailable");
@@ -1166,6 +1265,7 @@ test("external AI popup invitations only bind after acknowledgement and stay wit
     }), "approved");
     assert.deepEqual(cold(a)?.grant.projectRoot, firstIdentity.root);
     assert.equal(cold(a)?.grant.popup, true);
+    assert.equal(access.decisionScope(cold(a)!.grant), undefined, "a consumed invitation never carries decisions");
     assert.equal(await access.takeProjectApproval(write(ask(a, second))), undefined);
     assert.equal(await access.approveProject((await access.takeProjectApproval(write(ask(b, first))))!, firstIdentity, "pi", isCurrent,
       async () => assert.fail("an existing authorization must not be replaced from an invitation")), "already-authorized");
@@ -1318,8 +1418,17 @@ test("external AI MCP client can authorize multiple directories with independent
     const wrongAccount = createExternalAiLaunchAccess({ ...options, unseal: () => "another-account" });
     assert.equal(await wrongAccount.takeClient(write(launch(client, null))), undefined);
     const requested = await ask(client, first);
+    assert.equal(requested?.source, "client");
     assert.ok(requested);
     assert.equal(await access.approveProject(requested, project(first), "pi", isCurrent, async () => false), "unavailable");
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    try {
+      assert.equal(await access.approveProject(requested, project(first), "pi", isCurrent, async () => {
+        t.mock.timers.tick(46_000);
+        return true;
+      }), "unavailable", "a late acknowledgement cannot save permission");
+      assert.equal(access.projects().some(row => row.projectRoot === first), false);
+    } finally { t.mock.timers.reset(); }
     const interrupted = await ask(client, first);
     assert.ok(interrupted);
     assert.equal(await access.approveProject(interrupted, project(first), "pi", isCurrent, async () => {
@@ -1431,6 +1540,7 @@ test("MCP decision tools require explicit IDs, use closed schemas and are absent
       assert.deepEqual(tools.map(tool => tool.name), mode === "CLIENT" ? ["ans_request_decision_access", "ans_decide_task"] : []);
       for (const tool of tools) {
         assert.equal(tool.inputSchema.additionalProperties, false);
+        assert.equal(tool.annotations?.readOnlyHint, tool.name === "ans_request_decision_access");
         assert.deepEqual(tool.inputSchema.required, tool.name === "ans_decide_task"
           ? ["projectId", "taskId", "approvalId", "decisionDigest", "optionId"] : ["projectId"]);
         for (const args of [{}, { projectId: "A", extra: true }]) {
@@ -1442,7 +1552,7 @@ test("MCP decision tools require explicit IDs, use closed schemas and are absent
   }
 });
 
-test("MCP decision dialog displays scope, accepts only its own ready frame and rejects close or abort", async () => {
+test("MCP project dialog distinguishes verified clients and invitations, accepts only its own ready frame and rejects close or abort", async () => {
   const mock = "data:text/javascript," + encodeURIComponent(`
     import {EventEmitter} from 'node:events';
     export const app = { focus() {} };
@@ -1467,16 +1577,24 @@ test("MCP decision dialog displays scope, accepts only its own ready frame and r
   try {
     const { BrowserWindow } = await import(mock);
     const { showProjectApproval } = await import("../../app/desktop/external-ai-approval-window.ts");
+    for (const source of ["client", "invitation"] as const) for (const locale of ["zh-CN", "en-US"] as const)
     for (const action of ["allow", "deny", "close", "abort"]) {
       const controller = new AbortController();
-      const answer = showProjectApproval("zh-CN", ROOT, "pi", controller.signal, "decision");
+      const answer = showProjectApproval(locale, ROOT, "pi", controller.signal, source);
       const win = BrowserWindow.current;
       const sender = win.webContents;
       const event = { sender, senderFrame: sender.mainFrame };
       const details = sender.ipc.details(event);
       assert.equal(details.directory, ROOT);
-      assert.match(details.scope, /契约.*修订.*异常.*验收通过.*写回.*不包括命令/);
-      assert.match(details.duration, /本次.*撤销项目授权.*停止 MCP/);
+      assert.equal(details.runtime, "Pi");
+      if (source === "client") {
+        assert.match(details.scope, locale === "zh-CN" ? /契约.*修订.*异常.*验收通过.*写回.*命令仍需单独审批/
+          : /contracts.*revisions.*issues.*writing.*independent acceptance.*Commands require separate approval/);
+        assert.match(details.duration, locale === "zh-CN" ? /重启.*撤销项目授权.*暂停 MCP/ : /restarts.*Revoke project access.*pause MCP/);
+      } else {
+        assert.equal(details.scope, undefined);
+        assert.doesNotMatch(JSON.stringify(details), /决策|decision/i);
+      }
       sender.ipc.emit("project-approval:decision", event, true);
       sender.ipc.emit("project-approval:ready", event);
       sender.ipc.emit("project-approval:decision", { sender, senderFrame: { ...sender.mainFrame } }, true);
@@ -1484,6 +1602,7 @@ test("MCP decision dialog displays scope, accepts only its own ready frame and r
       if (action === "close") win.destroy();
       else if (action === "abort") controller.abort();
       else sender.ipc.emit("project-approval:decision", event, action === "allow");
+      sender.ipc.emit("project-approval:decision", event, true);
       assert.equal(await answer, action === "allow");
       assert.ok(win.isDestroyed());
     }
@@ -1497,16 +1616,9 @@ test("MCP decision access follows the exact client grant and service across inde
   const profile = fs.realpathSync(fixture.dir);
   const installation = launchInstallation(process.execPath, profile);
   let copied = "";
-  let dialogs = 0;
-  let prompt = async (_controller: AbortController) => false;
   const options = {
     profile, executable: process.execPath, seal: (value: string) => Buffer.from(value), unseal: (value: Buffer) => value.toString(),
     copyText: (value: string) => { copied = value; },
-    async askDecisionAccess(grant: { projectRoot: string }, controller: AbortController) {
-      assert.equal(grant.projectRoot, path.join(profile, "A"));
-      dialogs++;
-      return prompt(controller);
-    },
   };
   const access = createExternalAiLaunchAccess(options);
   assert.ok(await access.copyClientConfiguration(() => true));
@@ -1516,7 +1628,7 @@ test("MCP decision access follows the exact client grant and service across inde
     fs.mkdirSync(directory, { recursive: true });
     const request = signProjectApprovalRequest({ directory, id: env.ANS_MCP_LAUNCH_ID, port: 12345,
       nonce: randomLaunchCredential(), callbackToken: randomLaunchCredential(), expires: Date.now() + 30_000 }, installation, env.ANS_MCP_LAUNCH_SECRET);
-    assert.equal(await access.approveProject(request, externalAiWorkspaceIdentity(directory)!, "pi", () => true, async () => true), "approved");
+    assert.equal(await access.approveProject({ ...request, source: "client" }, externalAiWorkspaceIdentity(directory)!, "pi", () => true, async () => true), "approved");
     return access.projects().find(grant => grant.projectRoot === directory)!;
   };
   const a = await approve("A");
@@ -1530,7 +1642,7 @@ test("MCP decision access follows the exact client grant and service across inde
   const lookup = { projectId, id: task.taskId, idType: "taskId" };
   let granted: string | undefined;
   let decisions = 0;
-  let checkpoint = async () => {};
+  let checkpoint = async (_active: () => boolean) => {};
   const open = async (legacy = false) => {
     const scope = legacy ? undefined : access.decisionScope(a);
     const listener = createExternalAiLaunchEndpoint({ currentRoot: () => a.projectRoot, projectVersion: () => 1, selection: () => selected,
@@ -1541,12 +1653,13 @@ test("MCP decision access follows the exact client grant and service across inde
         granted = selection.decisionAccess?.id;
         return { ok: true, value: { visible: selection.decisionAccess?.active() ?? false } };
       },
-      decisions: scope && { ...scope, async decide(call, selection, runtime) {
+      decisions: scope && { ...scope, currentScope: () => access.contractScope(a.identity, a), async decide(call, selection, runtime) {
         decisions++;
         assert.equal(runtime, "pi");
         assert.deepEqual(call, { name: decide, arguments: task });
         assert.ok(selection.decisionAccess && selection.decisionAccess.active());
-        await checkpoint();
+        assert.equal(selection.decisionAccess.currentScope?.()?.target, a.identity);
+        await checkpoint(selection.decisionAccess.active);
         return selection.decisionAccess.active() ? { ok: true, value: { accepted: true } }
           : { ok: false, code: "access-revoked", message: "revoked" };
       } },
@@ -1563,8 +1676,12 @@ test("MCP decision access follows the exact client grant and service across inde
   const send = await open();
   const reconnect = await open();
   const legacy = await open(true);
-  assert.equal((await send(status, lookup)).value?.visible, false);
-  assert.equal((await send(decide, { ...task, projectId })).code, "decision-access-required");
+  const scope = access.decisionScope(a)!;
+  assert.equal((await send(status, lookup)).value?.visible, true);
+  const first = granted;
+  assert.ok(first);
+  assert.equal((await send(decide, { ...task, projectId })).ok, true);
+  assert.equal((await send(decide, { ...task, projectId: launchProjectId(b.id) })).code, "access-revoked");
   assert.equal((await send(request, { projectId: launchProjectId(b.id) })).code, "access-revoked");
   assert.equal((await send(request, {})).code, "invalid-arguments");
   assert.equal((await send(request, { projectId, approved: true })).code, "invalid-arguments");
@@ -1572,72 +1689,65 @@ test("MCP decision access follows the exact client grant and service across inde
     { ...task, projectId, actor: "customer" }, { ...task, projectId, decisionDigest: "stale" }]) {
     assert.equal((await send(decide, args)).code, "invalid-arguments");
   }
-  assert.equal(decisions, 0);
-  assert.equal(dialogs, 0);
-  assert.equal((await send(request, { projectId })).code, "denied");
-  assert.equal((await send(status, lookup)).value?.visible, false);
-
-  const shown = Promise.withResolvers<void>();
-  const closed = Promise.withResolvers<void>();
-  prompt = controller => new Promise(resolve => {
-    controller.signal.addEventListener("abort", () => { resolve(true); closed.resolve(); }, { once: true });
-    shown.resolve();
-  });
-  const cancel = new AbortController();
-  const pending = send(request, { projectId }, cancel.signal);
-  await shown.promise;
-  assert.equal((await reconnect(request, { projectId })).code, "busy");
-  cancel.abort();
-  await assert.rejects(pending, { name: "AbortError" });
-  await closed.promise;
-  assert.equal((await reconnect(status, lookup)).value?.visible, false, "a late allow after disconnect cannot grant access");
-
-  const scope = access.decisionScope(a)!;
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
-  const timeout = scope.request(new AbortController(), () => true);
-  t.mock.timers.tick(46_000);
-  assert.equal((await timeout).ok, false);
-  assert.equal(scope.id(), undefined);
-  t.mock.timers.reset();
-  prompt = async () => true;
+  assert.equal(decisions, 1);
+  const file = launchRegistryPath(privateLaunchDirectory(profile), installation);
+  const before = fs.readFileSync(file);
   assert.deepEqual(await send(request, { projectId }), { ok: true, value: { approved: true, projectId } });
   assert.equal((await reconnect(status, lookup)).value?.visible, true);
-  const first = granted;
-  assert.ok(first);
+  assert.equal(granted, first);
   assert.equal((await reconnect(request, { projectId })).ok, true);
+  assert.deepEqual(fs.readFileSync(file), before);
   assert.equal((await send(status, { id: task.taskId, idType: "taskId" })).value?.visible, false);
-  assert.equal(dialogs, 4);
   assert.equal(scope.id(), first);
-  assert.equal(access.decisionScope(b)?.id(), undefined);
+  const bScope = access.decisionScope(b)!;
+  assert.ok(bScope.id());
+  assert.notEqual(bScope.id(), first);
   assert.equal(access.decisionScope({ ...a, clientId: randomLaunchCredential() }), undefined);
-  assert.equal(createExternalAiLaunchAccess(options).decisionScope(a)?.id(), undefined, "restart does not restore decision permission");
+  const restarted = createExternalAiLaunchAccess(options).decisionScope(a)?.id();
+  assert.ok(restarted);
+  assert.notEqual(restarted, first);
   assert.equal((await legacy(status, lookup)).value?.visible, false);
   assert.equal((await legacy(request, { projectId })).code, "access-revoked");
   assert.equal((await legacy(decide, { ...task, projectId })).code, "access-revoked");
   assert.equal((await reconnect(decide, { ...task, projectId })).ok, true);
-  assert.equal(decisions, 1);
-  checkpoint = async () => access.clearDecisions();
-  assert.equal((await send(decide, { ...task, projectId })).code, "access-revoked");
-  assert.equal((await send(status, lookup)).value?.visible, false);
-  assert.ok((await send(request, { projectId })).ok);
-  assert.notEqual(scope.id(), first);
+  assert.equal(decisions, 2);
+  const started = Promise.withResolvers<void>();
+  const done = Promise.withResolvers<boolean>();
+  checkpoint = async active => {
+    started.resolve();
+    for (let n = 0; n < 100 && active(); n++) await tick(10);
+    done.resolve(active());
+  };
+  const cancel = new AbortController();
+  const pending = send(decide, { ...task, projectId }, cancel.signal);
+  await started.promise;
+  cancel.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(await done.promise, false, "a disconnected request loses its commit right");
+  const originalB = bScope.id();
+  assert.ok(access.contractScope(b.identity, b)?.grants?.get(a.identity));
   checkpoint = async () => {
     assert.ok((await access.request({ action: "disable", projectRoot: a.projectRoot }, () => selected, () => true, "pi", () => true)).ok);
   };
   assert.equal((await send(decide, { ...task, projectId })).code, "access-revoked");
   assert.equal(scope.id(), undefined);
+  assert.equal(createExternalAiLaunchAccess(options).decisionScope(a), undefined);
+  assert.equal(bScope.id(), originalB);
+  assert.equal(access.contractScope(b.identity, b)?.grants?.has(a.identity), false);
   const fresh = await approve("A");
   assert.notEqual(fresh.id, a.id);
-  assert.equal(access.decisionScope(fresh)?.id(), undefined);
-  assert.equal((await send(request, { projectId })).code, "access-revoked");
   const freshScope = access.decisionScope(fresh)!;
-  prompt = async () => {
-    fs.renameSync(a.projectRoot, path.join(profile, "old"));
-    fs.mkdirSync(a.projectRoot);
-    return true;
-  };
-  assert.equal((await freshScope.request(new AbortController(), () => true)).ok, false);
+  assert.ok(freshScope.id());
+  assert.notEqual(freshScope.id(), first);
+  assert.equal((await send(request, { projectId })).code, "access-revoked");
+  access.clearDecisions();
   assert.equal(freshScope.id(), undefined);
+  assert.equal(bScope.id(), undefined);
+  const resumed = access.decisionScope(fresh)!;
+  assert.ok(resumed.id());
+  fs.renameSync(a.projectRoot, path.join(profile, "old"));
+  fs.mkdirSync(a.projectRoot);
+  assert.equal(resumed.id(), undefined);
 });
 
 const sharedData = { body: "  只读订单\norders→pending。尾行保留。\n", cases: [{ expected: "pending" }],
@@ -1645,6 +1755,40 @@ const sharedData = { body: "  只读订单\norders→pending。尾行保留。\n
 const sharedHash = (text: string) => createHash("sha256").update(text).digest("hex");
 const sharedDigest = sharedHash(JSON.stringify(sharedData));
 
+async function verificationTurn(input: import("../../app/desktop/direct-delivery-roles.ts").DirectRoleInput) {
+  const { pending, saved, criteria } = JSON.parse(input.prompt.split("\n").at(-1)!);
+  const { binding, exchange } = input.verifier!;
+  let serial = 0;
+  const use = async (tool: import("../../src/model/runtime.ts").VerifierToolName, args: object, ok = true) => {
+    const event = { tool, args, binding, phase: 'request', callId: 'call-' + ++serial, requestId: 'request-' + serial } as import("../../src/model/runtime.ts").VerifierSessionEvent;
+    const reply = await exchange(event);
+    assert.ok(reply);
+    assert.equal(reply.ok, ok, reply.ok ? tool : reply.message);
+    if (reply.ok) await exchange({ ...event, phase: 'delivered' });
+    return JSON.parse(reply.message);
+  };
+  const { entries } = await use('verify_list', { id: 'index', items: [] });
+  const parts: { text: string; ref: string; entry: { kind: string; source: string; items: string[]; path?: string; entry?: string } }[] = [];
+  for (const entry of entries) {
+    if (!entry.id) continue;
+    const args = { id: entry.id, items: entry.items ?? pending };
+    const page = entry.kind === 'receipt' ? await use('verify_receipt', { ...args, channel: 'stdout' })
+      : await use('verify_read', args);
+    parts.push({ ...page, entry });
+  }
+  const submit = (id: string, status: string, detail: string, extra = {}, ok = true) => {
+    const rule = criteria.find((row: { id: string }) => row.id === id);
+    const execution = parts.find(row => row.entry.source === 'execution' && row.entry.items.includes(id));
+    const refs = parts.filter(row => row.text && (row.entry.kind === 'file' && rule.paths?.includes(row.entry.path)
+      || row === execution)).map(row => ({ id: row.ref, use: !execution ? 'evidence' : row === execution ? 'result'
+        : row.entry.path === execution.entry.entry ? 'assertion' : 'implementation' }));
+    return use('verify_submit', { id, status, detail, refs: status === 'missing' ? [] : refs, ...extra }, ok);
+  };
+  return { saved, pending: pending as string[], parts, submit, async finish(summary: string) {
+    await use('verify_finish', { summary });
+    return '';
+  } };
+}
 function contractFixture(runRole: NonNullable<ConstructorParameters<typeof DesktopDirectDelivery>[0]["runRole"]>,
   extra: Partial<DirectDeliveryProjectPorts> = {}) {
   const fixture = tempDir("ans-contract-");
@@ -1688,10 +1832,264 @@ function contractFixture(runRole: NonNullable<ConstructorParameters<typeof Deskt
   };
   const db = new DatabaseSync(path.join(profile, "shared-contracts.sqlite"));
   const ledger = createDirectDeliveryLedger(profile);
-  return { a, b, profile, projects, ports, connect, db, ledger, get host() { return host; },
+  // These v2 verifier scenarios resume an admitted external request, including its pinned shared contract.
+  function historicalRequest(id: string, text: string) {
+    const store = new SharedContracts(profile);
+    try { store.reserve(b.identity, id, b.contractScope); } finally { store.close(); }
+    const order: DirectDelivery = { id: "direct-" + randomUUID(), requestId: id, identity: b.identity,
+      projectRoot: b.projectRoot, runtime: "claude", selfTestProfile: "worker-test/v1", inputs: [{ id, text }],
+      jobs: [], activity: [], decisions: [] };
+    enqueue(order, "planning", "规划", "起草执行契约");
+    ledger.create(b.projectRoot, id, { ...order, externalRequests: [{ id, mode: "submit", textDigest: receiptDigest(text) }] });
+  }
+  return { a, b, profile, projects, ports, connect, db, ledger, historicalRequest, get host() { return host; },
     async restart() { await host.close(); host = open(); },
     async close() { for (const listener of listeners) listener.close(); await host.close(); db.close(); ledger.close(); fixture.cleanup(); } };
 }
+
+test("unified MCP stdio to signed launch and HTTP: project approval, direct decisions and a separately denied retry command",
+  { skip: !isExternalAiLaunchPlatform(), timeout: 30_000 }, async t => {
+  const paths = ["orders.cjs", "check.cjs"];
+  const plan = { schemaVersion: 1, objectives: ["Initialize orders"], outOfScope: [],
+    roles: [{ id: "order-owner", duty: "Implement orders", writePaths: paths }],
+    workItems: [{ id: "item-orders", roleId: "order-owner", paths, dependsOn: [] }],
+    acceptance: [
+      { id: "AC-1", behavior: "Orders initialize pending.", scope: "self-test", capability: "module-shell",
+        source: "task-command", evidence: ["command-receipt"], workItemId: "item-orders" },
+      { id: "AC-2", behavior: "Expose orders", scope: "verification", capability: "module-inspection",
+        source: "candidate-file", evidence: ["file"], paths: ["orders.cjs"] },
+    ] };
+  const commands: string[] = [];
+  const operator = createDesktopOperatorChannel({ operatorId: "human", presenter: {
+    async present(request) { commands.push(request.command); return { allow: false, note: "Declined command" }; },
+  } });
+  let turns = 0;
+  let marker = "";
+  const fx = contractFixture(async input => {
+    const turnId = input.roleId + "-" + turns;
+    if (!input.worker || !turns) input.onStart?.({ roleId: input.roleId, runtime: input.runtime, turnId });
+    if (input.roleId === "chief") return JSON.stringify(plan);
+    if (input.roleId === "convener") return '{"assignments":[{"itemId":"item-orders","instructions":"Implement orders."}]}';
+    const worker = input.worker!;
+    if (++turns === 1) {
+      createDiagnosticLogger({ component: "provider.claude", projectRoot: worker.root, roleId: input.roleId })
+        .record("request.failed", { turnId, errorCode: "MODEL_REQUEST_FAILED", attempt: 1, replayPlan: "safe" });
+      await flushDiagnostics();
+      throw new DirectRoleRunError("MODEL_REQUEST_FAILED", true, "Model request failed.", {
+        errorCode: "MODEL_REQUEST_FAILED", outcome: "failed", attempts: 1, replaySafe: true });
+    }
+    marker = path.join(worker.root, "ran.txt");
+    const entry = "check.cjs";
+    const content = "require('node:fs').writeFileSync('ran.txt','ran')";
+    const targetPath = path.join(worker.root, entry);
+    const claim = await worker.claimFileWrite({ targetPath, operation: "write", operationId: "write-check",
+      contentSha256: sharedHash(content), signal: input.signal });
+    assert.ok(claim.ok);
+    await fs.promises.writeFile(targetPath, content);
+    await claim.value.finish("succeeded", "Wrote test");
+    const calls = [{ name: "run_shell", args: { command: "node check.cjs" }, toolCallId: "retry-test" }];
+    const session = await openDirectDeliveryWorkerSession({ roleId: input.roleId, project: input.project, runtime: "demo",
+      scope: worker, shellOperatorChannel: input.shellOperatorChannel, onSelfTest: input.onSelfTest },
+      { providerFactories: { demo: options => createDemoRuntimeAdapter(options, calls) } });
+    try { await session.prompt("Run the test", { onTurnStarted: input.onStart }); } finally { await session.dispose(); }
+    assert.deepEqual(commands, ["node check.cjs"]);
+    throw new DirectRoleRunError("denied", true, "Command declined.");
+  }, { decisionMode: () => ({ enabled: false }), shellOperatorChannel: operator });
+  const profile = fx.profile;
+  const projectRoot = fx.a.projectRoot;
+  configureDiagnostics({ directory: path.join(profile, "diagnostics") });
+  const directory = privateLaunchDirectory(profile);
+  const installation = launchInstallation(process.execPath, profile);
+  const registry = launchRegistryPath(directory, installation);
+  const mode = () => externalAiModePath(directory, installation);
+  let config = "";
+  const settings = { profile, executable: process.execPath, seal: (text: string) => Buffer.from(text),
+    unseal: (bytes: Buffer) => bytes.toString(), copyText: (text: string) => { config = text; } };
+  let access = createExternalAiLaunchAccess(settings);
+  let listener: ReturnType<typeof createExternalAiLaunchEndpoint> | undefined;
+  let dialogs = 0;
+  let launches = 0;
+  const launch = async (nonce: string) => {
+    launches++;
+    const approval = await access.takeProjectApproval(nonce);
+    if (approval) {
+      assert.equal(approval.source, "client");
+      assert.equal(approval.directory, projectRoot);
+      dialogs++;
+      const project = externalAiWorkspaceIdentity(projectRoot)!;
+      return access.approveProject(approval, project, "claude", () => true, reply => returnLaunchEndpoint(approval, reply));
+    }
+    const intent = await access.takeClient(nonce);
+    assert.ok(intent);
+    const grant = intent.projects.find(row => launchProjectId(row.id) === intent.request.projectId)!;
+    assert.ok(grant);
+    const currentScope = () => access.contractScope(grant.identity, grant);
+    const selection = { ...fx.a, contractScope: currentScope() };
+    const permissions = access.decisionScope(grant)!;
+    const ports = fx.ports(fx.a);
+    listener = createExternalAiLaunchEndpoint({
+      currentRoot: () => projectRoot, selection: () => selection, projectVersion: () => 1, identityMatches: () => access.authorized(grant),
+      executable: process.execPath, copyText: () => assert.fail(), switchProject: async () => assert.fail(),
+      dispatch: (call, selected, runtime) => fx.host.externalAiTask(call, { ...selected, contractScope: currentScope() }, runtime, ports),
+      decisions: { ...permissions, currentScope, decide: (call, selected, runtime) =>
+        fx.host.externalAiDecide(call, { ...selected, contractScope: currentScope() }, runtime, ports) },
+    }, selection, "claude", launchProjectId(grant.id), () => access.authorized(grant));
+    const endpoint = await listener.open();
+    assert.ok(endpoint);
+    assert.ok(await returnLaunchEndpoint(intent.request, endpoint));
+  };
+  // Substitute only Electron's packaged path and second-instance dispatch. The MCP bridge, signature,
+  // launch callback, project endpoint, task service, command gate and isolated ledger are real.
+  const bridge = path.join(ROOT, "app/desktop/external-ai-mcp.mjs");
+  const harness = `
+    import fs from 'node:fs';
+    import cp from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { pathToFileURL } from 'node:url';
+    Object.defineProperty(process.versions, 'electron', { value: 'fixture' });
+    const real = fs.realpathSync;
+    fs.realpathSync = Object.assign(p => p === process.argv[2] ? real(process.argv[1]) : real(p), { native: real.native });
+    cp.spawn = (_, [arg]) => {
+      fs.writeFileSync(process.argv[3], arg.split('=')[1]);
+      return { on() {}, unref() {} };
+    };
+    syncBuiltinESMExports();
+    await import(pathToFileURL(process.argv[1]).href);
+  `;
+  const dispatch = path.join(profile, "second-instance");
+  const client = new Client({ name: "isolated-decisions", version: "1" });
+  let failure: unknown;
+  const timer = setInterval(() => {
+    if (!fs.existsSync(dispatch)) return;
+    const nonce = fs.readFileSync(dispatch, "utf8");
+    if (nonce.length !== 43) return;
+    fs.unlinkSync(dispatch);
+    void launch(nonce).catch(error => { failure = error; void client.close(); });
+  }, 10);
+  t.after(async () => {
+    clearInterval(timer);
+    await client.close();
+    listener?.close();
+    await disposeDiagnostics();
+    await fx.close();
+    if (failure) throw failure;
+  });
+  assert.ok(await access.copyClientConfiguration(() => true));
+  await writeServiceMode(mode, "background");
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--input-type=module", "-e", harness,
+    bridge, packagedLaunchBridgePath(fs.realpathSync(process.execPath))!, dispatch], env: JSON.parse(config).mcpServers["ans-studio"].env }));
+  type Card = { decisionDigest: string; approvalId: string; options: { optionId: string }[] };
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const response = await client.callTool({ name, arguments: args });
+    const result = response.structuredContent as { ok: boolean; code?: string; value: {
+      taskId: string; status: string; projectId: string; decision: Card } };
+    t.diagnostic(JSON.stringify({ name, result }));
+    assert.ok(!JSON.stringify(result).includes(projectRoot));
+    return result;
+  };
+  const waitForCard = async (kind: string, previous?: string) => {
+    for (let n = 0; n < 400; n++) {
+      const order = fx.ledger.latest<DirectDelivery>(projectRoot);
+      if (order?.approval?.kind === kind && order.approval.id !== previous) return order;
+      await tick(10);
+    }
+    assert.fail(JSON.stringify(fx.ledger.latest<DirectDelivery>(projectRoot)?.approval));
+  };
+  const { projectId } = (await call("ans_request_project_access", { directory: projectRoot })).value;
+  assert.equal(dialogs, 1);
+  const saved = fs.readFileSync(registry);
+  const { taskId } = (await call("ans_submit_task", { projectId, requestId: "original-c", requirement: "Initialize orders." })).value;
+  const status = () => call("ans_get_task_status", { id: taskId, idType: "taskId", projectId });
+  const choose = ({ approvalId, decisionDigest }: Card, optionId: string) =>
+    call("ans_decide_task", { projectId, taskId, approvalId, decisionDigest, optionId });
+  await waitForCard("contract");
+  const implicit = await call("ans_get_task_status", { id: taskId, idType: "taskId" });
+  assert.doesNotMatch(JSON.stringify(implicit), /approvalId|decisionDigest/);
+  const contract = (await status()).value.decision;
+  assert.ok((await choose(contract, "approve")).ok);
+  const failed = await waitForCard("issue");
+  assert.equal(failed.id, taskId);
+  assert.equal(failed.approval?.recommendedOption, undefined, JSON.stringify(failed.approval));
+  const previous = (await status()).value.decision;
+  const beforeStop = launches;
+  access.clearDecisions();
+  listener?.close();
+  await writeServiceMode(mode, "paused");
+  assert.equal((await status()).code, "access-unavailable");
+  assert.equal((await call("ans_request_decision_access", { projectId })).code, "access-unavailable");
+  assert.equal(launches, beforeStop);
+  await writeServiceMode(mode, "background");
+  access = createExternalAiLaunchAccess(settings);
+  assert.equal((await choose(previous, "retry")).code, "decision-stale");
+  const retry = (await status()).value.decision;
+  assert.notEqual(retry.decisionDigest, previous.decisionDigest);
+  assert.ok(retry.options.some(row => row.optionId === "retry"));
+  assert.equal((await choose(retry, "command")).code, "decision-not-allowed");
+  assert.ok((await choose(retry, "retry")).ok);
+  const settled = await waitForCard("issue", retry.approvalId);
+  const after = (await status()).value;
+  assert.equal(after.taskId, taskId);
+  assert.equal(after.status, "attention");
+  assert.deepEqual(await call("ans_request_decision_access", { projectId }), { ok: true, value: { approved: true, projectId } });
+  assert.deepEqual(fs.readFileSync(registry), saved);
+  assert.equal(dialogs, 1);
+  assert.equal(turns, 2);
+  assert.deepEqual(commands, ["node check.cjs"]);
+  assert.ok(marker && !fs.existsSync(marker));
+  assert.deepEqual(fs.readdirSync(projectRoot), [".ans"], "only project role metadata exists, no project writeback");
+  assert.deepEqual(settled.decisions.map(row => [row.actor, row.option]), [["mcp", "approve"], ["mcp", "retry"]]);
+  t.diagnostic(JSON.stringify({ dialogs, turns, commands, executed: fs.existsSync(marker), decisions: settled.decisions }));
+  assert.ok((await access.request({ action: "disable", projectRoot }, () => fx.a, () => true, "claude", () => true)).ok);
+  listener?.close();
+  access = createExternalAiLaunchAccess(settings);
+  assert.equal((await call("ans_request_decision_access", { projectId })).code, "project-not-authorized");
+  assert.equal((await status()).code, "project-not-authorized");
+  assert.equal(dialogs, 1);
+  const renewed = (await call("ans_request_project_access", { directory: projectRoot })).value.projectId;
+  assert.equal(dialogs, 2);
+  assert.notEqual(renewed, projectId);
+  assert.equal((await call("ans_decide_task", { projectId: renewed, taskId, approvalId: after.decision.approvalId,
+    decisionDigest: after.decision.decisionDigest, optionId: "revise", detail: "Stale decision" })).code, "decision-stale");
+  assert.deepEqual(fx.ledger.latest<DirectDelivery>(projectRoot)?.decisions, settled.decisions);
+});
+
+test("SW1 W3 tray-only save feeds new desktop delivery and MCP adapters without a regular session", async () => {
+  const before = process.env.ANS_CLAUDE_MODEL;
+  const snapshots = new Map<string, string | undefined>();
+  const fx = contractFixture(runDirectRole, { runtimeOptions: { providerFactories: { claude: options => {
+    registerControlledDisplayProfile(options);
+    snapshots.set(options.projectRoot, options.modelId ?? process.env.ANS_CLAUDE_MODEL);
+    const events = createEventQueue<SessionEvent>();
+    return { composeContext: async () => ({ systemPrompt: "offline" }), async bindRole() {
+      return { async prompt() {
+        events.push({ kind: "message", summary: "{}" });
+        events.push({ kind: "settled", summary: "completed", detail: { outcome: "completed" } });
+      }, events: () => events.stream, async abort() { events.close(); }, async dispose() { events.close(); } };
+    } };
+  } } } });
+  try {
+    const file = path.join(fx.profile, ".env");
+    fs.writeFileSync(file, "ANS_CLAUDE_MODEL=old\nANTHROPIC_API_KEY=placeholder\n");
+    process.env.ANS_CLAUDE_MODEL = "old";
+    const profiles = createRuntimeProfiles(file);
+    const save = (model: string) => profiles.save({ runtime: "claude", updates: { ANS_CLAUDE_MODEL: model } });
+    assert.ok((await save("desktop-test")).ok);
+    assert.ok((await fx.host.start({ projectRoot: fx.a.projectRoot, requestId: "desktop", runtime: "claude",
+      requirement: "Build an offline sample" }, fx.ports(fx.a))).ok);
+    for (let i = 0; i < 300 && !snapshots.has(fx.a.projectRoot); i++) await tick(10);
+    assert.equal(snapshots.get(fx.a.projectRoot), "desktop-test");
+    assert.ok((await save("mcp-test")).ok);
+    const mcp = await fx.connect(fx.b);
+    assert.ok((await mcp("ans_submit_task", { requestId: "mcp", requirement: "Build a second offline sample" })).ok);
+    for (let i = 0; i < 300 && !snapshots.has(fx.b.projectRoot); i++) await tick(10);
+    assert.equal(snapshots.get(fx.b.projectRoot), "mcp-test");
+    assert.equal(fs.readFileSync(file, "utf8"), "ANS_CLAUDE_MODEL=mcp-test\nANTHROPIC_API_KEY=placeholder\n");
+  } finally {
+    if (before === undefined) delete process.env.ANS_CLAUDE_MODEL;
+    else process.env.ANS_CLAUDE_MODEL = before;
+    await fx.close();
+  }
+});
 
 test("desktop worker deadline is one hour, with ten-minute governance and legacy recovery", async t => {
   const locale = mainLocale();
@@ -1725,7 +2123,7 @@ test("desktop worker deadline is one hour, with ten-minute governance and legacy
   const read = () => fx.ledger.latest<DirectDelivery>(projectRoot)!;
   try {
     const started = await fx.host.start({ projectRoot, requestId: "deadline", runtime: "claude", requirement: "Implement orders" },
-      { ...ports, async decide({ recommendedOption }) {
+      { ...ports, decisionMode: () => ({ enabled: true }), async decide({ recommendedOption }) {
         if (recommendedOption !== "approve") return;
         turns.push(["decision", deadlines.at(-1)!.ms]);
         return { id: "approve", detail: "" };
@@ -1772,12 +2170,14 @@ test("work order recovery checks the original verification, evidence and permiss
         calls.push(Date.now());
         if (scenario === "revoked in verification" && calls.length === 2) {
           fx.projects.delete(fx.a.identity);
-          return JSON.stringify({ candidate: /^实际 candidate：(.+)$/m.exec(input.prompt)![1], summary: "Checked",
-            rows: [{ id: "AC-1", status: "pass", detail: "Late verification result." }] });
+          await assert.rejects(verificationTurn(input));
+          return '';
         }
-        if (scenario === "repeated defect") return JSON.stringify({ candidate: /^实际 candidate：(.+)$/m.exec(input.prompt)![1],
-          summary: "Invalid status.", rows: [{ id: "AC-1", status: "defect", detail: "Invalid status at " + calls.length,
-            repairPaths: ["orders.mjs"] }] });
+        if (scenario === "repeated defect") {
+          const turn = await verificationTurn(input);
+          await turn.submit("AC-1", "defect", "Invalid status at " + calls.length, { repairPaths: ["orders.mjs"] });
+          return turn.finish("Invalid status.");
+        }
         throw new DirectRoleRunError("MODEL_REQUEST_RETRY_EXHAUSTED", true, "本轮请求超时（首字节未返回）", {
           errorCode: "MODEL_REQUEST_RETRY_EXHAUSTED", attempts: 3, replaySafe: scenario !== "unsafe",
           outcome: "failed", timeoutKind: scenario === "idle" ? "idle" : "first-byte" });
@@ -1813,6 +2213,7 @@ test("work order recovery checks the original verification, evidence and permiss
       const publisher = await fx.connect(fx.a), consumer = await fx.connect(fx.b);
       const pin = (await publisher("ans_publish_contract", { version: "v1", body: sharedData.body })).value;
       assert.ok((await consumer("ans_bind_contract", pin)).ok);
+      fx.historicalRequest("test", "Implement orders");
       assert.ok((await consumer("ans_submit_task", { requestId: "test", requirement: "Implement orders" })).ok);
       const first = await wait(row => row.approval?.kind === "contract");
       assert.ok((await fx.host.decide(root, first.id, first.approval!.id, "approve", "", manual)).ok);
@@ -1838,7 +2239,7 @@ test("work order recovery checks the original verification, evidence and permiss
         t.diagnostic(JSON.stringify({ actions, decisions: final.decisions.map(d => d.option), options: final.approval!.options }));
         return;
       }
-      assert.ok(audit.sent && audit.turnId && audit.verificationDraft && !audit.response);
+      assert.ok(audit.sent && audit.turnId && audit.verificationVersion === 2 && !audit.verificationDraft && !audit.response);
       t.diagnostic(JSON.stringify({ scenario, detail: audit.detail, recommended: failed.approval?.recommendedOption ?? null }));
       if (scenario === "unsafe" || scenario === "idle") { assert.equal(failed.approval!.recommendedOption, undefined); return; }
       if (scenario === "timeout") {
@@ -1854,7 +2255,7 @@ test("work order recovery checks the original verification, evidence and permiss
       });
       await fx.restart();
       if (scenario === "damaged") fx.ledger.update<DirectDelivery>(root, task => {
-        task.jobs.at(-1)!.verificationDraft!.basis = "0".repeat(64);
+        (task.jobs.at(-1)! as unknown as { exploration: { fingerprint: string } }).exploration.fingerprint = "0".repeat(64);
         return task;
       });
       if (scenario === "revoked") fx.projects.delete(fx.a.identity);
@@ -2067,7 +2468,7 @@ test("shared contract reaches planning retries, revision review, delegation, ass
   const approved: string[] = [];
   let workerTurns = 0;
   const source = "export const orders = () => [{status:'pending'}];\n";
-  const testScript = "import assert from 'node:assert/strict';import {orders} from './orders.mjs';assert.equal(orders()[0].status,'pending');\n";
+  const testScript = "import assert from 'node:assert/strict';\nimport {orders} from './orders.mjs';assert.equal(orders()[0].status,'pending');console.log('checked orders',orders().length);\n";
   const fx = contractFixture(async input => {
     const turnId = "turn-" + prompts.length;
     input.onStart?.({ turnId, roleId: input.roleId, runtime: input.runtime });
@@ -2078,10 +2479,15 @@ test("shared contract reaches planning retries, revision review, delegation, ass
     }
     if (input.roleId === "convener") return JSON.stringify({ assignments: [{ itemId, instructions: "Implement orders." }] });
     if (input.roleId === "verifier") {
-      const candidate = /^实际 candidate：(.+)$/m.exec(input.prompt)![1];
-      const ids = JSON.parse(/^本轮待补交的验收项：(.+)$/m.exec(input.prompt)![1]!) as string[];
-      // The first unsubstantiated "pass" must be rejected by actual command-receipt checks.
-      return JSON.stringify({ candidate, summary: "Inspected orders.", rows: ids.map(id => ({ id, status: "pass", detail: "Verified on candidate." })) });
+      const turn = await verificationTurn(input);
+      assert.doesNotMatch(input.prompt, /orders→pending/);
+      prompts.push({ role: "shared-evidence", text: turn.parts.find(row => row.entry.kind === 'shared')!.text });
+      for (const id of turn.pending) {
+        const missing = workerTurns === 1 && id === plan.acceptance.find(row => row.capability === "module-shell")!.id;
+        if (missing) await turn.submit(id, "pass", "An unsupported claim", {}, false);
+        await turn.submit(id, missing ? "missing" : "pass", "Verified on candidate.");
+      }
+      return turn.finish("Inspected orders.");
     }
     const worker = input.worker!;
     const first = ++workerTurns === 1;
@@ -2097,11 +2503,12 @@ test("shared contract reaches planning retries, revision review, delegation, ass
       const argv = ["node", file], toolCallId = "compatibility-run";
       const approval = await input.shellOperatorChannel?.({ command: argv.join(" "), argv, cwd: worker.root, toolCallId });
       assert.equal(approval?.outcome, "allow");
-      execFileSync(process.execPath, [file], { cwd: worker.root, windowsHide: true });
+      const stdout = execFileSync(process.execPath, [file], { cwd: worker.root, windowsHide: true, encoding: "utf8" });
       const entry = { path: file, sha256: sharedHash(content) };
       await input.onSelfTest?.({ turnId, roleId, toolCallId, cwd: worker.root, argv, reviewedBy: "fixture", outcome: { exitCode: 0 },
         writeAuditPassed: true, process: { started: true, transport: { kind: "direct", executable: process.execPath, argv: [file] } },
         inputPath: file, inputSha256: entry.sha256, profile: "worker-test/v1", strictAudit: { status: "passed", digest: sharedHash(content) },
+        output: { stdout, stderr: "", stdoutTruncated: false, stderrTruncated: false },
         inputs: [{ path: paths[0]!, sha256: sharedHash(source) }, entry], commandEvidence: { entries: [entry] } });
     }
     return '{"summary":"Reported available evidence."}';
@@ -2125,6 +2532,7 @@ test("shared contract reaches planning retries, revision review, delegation, ass
     const pin = (await publish("ans_publish_contract", { version: "v1", ...sharedData })).value;
     assert.ok((await consume("ans_bind_contract", pin)).ok);
     const start = { requestId: "implement", requirement: "Only implement the order model." };
+    fx.historicalRequest(start.requestId, start.requirement);
     const task = (await consume("ans_submit_task", start)).value;
     assert.deepEqual(task.sharedContract, { ...pin, updateAvailable: false });
     const initial = await waitFor(row => row.approval?.kind === "contract");
@@ -2155,8 +2563,15 @@ test("shared contract reaches planning retries, revision review, delegation, ass
     assert.equal(fs.readFileSync(path.join(root, paths[0]!), "utf8"), source);
     assert.equal(prompts.filter(p => p.role === "chief").length, 3);
     assert.ok(prompts.some(p => p.role === "decision"));
-    for (const role of ["convener", "verifier", roleId]) assert.equal(prompts.filter(p => p.role === role).length, 2);
-    for (const { text } of prompts) {
+    for (const role of ["convener", roleId]) assert.equal(prompts.filter(p => p.role === role).length, 2);
+    assert.equal(prompts.filter(p => p.role === "verifier").length, 2);
+    assert.equal(prompts.filter(p => p.role === "shared-evidence").length, 2);
+    for (const prompt of prompts) {
+      let text = prompt.text;
+      if (prompt.role === "verifier") {
+        assert.doesNotMatch(text, /orders→pending/);
+        continue;
+      }
       assert.ok(text.includes("只读业务数据") && text.includes(sharedData.body) && text.includes(sharedDigest));
       assert.ok(text.includes('"expected":"pending"') && text.includes('"examples":[{"orders":[]}]') && text.includes('"orders":"array"'));
       assert.equal(text.includes("new format"), false);
@@ -2191,8 +2606,11 @@ test("delegation recovery retains the original verified card, retries only that 
       const fx = contractFixture(async input => {
         if (input.roleId === "chief") return JSON.stringify(plan);
         if (input.roleId === "convener") return '{"assignments":[{"itemId":"item-orders","instructions":"Implement orders."}]}';
-        if (input.roleId === "verifier") return JSON.stringify({ candidate: /^实际 candidate：(.+)$/m.exec(input.prompt)![1],
-          summary: "Order status verified.", rows: plan.acceptance.map(({ id, behavior }) => ({ id, status: "pass", detail: behavior })) });
+        if (input.roleId === "verifier") {
+          const turn = await verificationTurn(input);
+          for (const { id, behavior } of plan.acceptance) await turn.submit(id, "pass", behavior);
+          return turn.finish("Order status verified.");
+        }
         const content = "export const order = {status: 'pending', id: 1, quantity: 1, label: 'Orders', paid: false};\n";
         const targetPath = path.join(input.worker!.root, "orders.mjs");
         const claim = await input.worker!.claimFileWrite({ operationId: "write", operation: "write", targetPath,
@@ -2258,6 +2676,7 @@ test("delegation recovery retains the original verified card, retries only that 
         const publisher = await fx.connect(fx.a), target = await fx.connect(fx.b);
         const pin = (await publisher("ans_publish_contract", { version: "original", body: secretContract })).value;
         assert.ok((await target("ans_bind_contract", pin)).ok);
+        fx.historicalRequest("implement", "Implement orders.");
         assert.ok((await target("ans_submit_task", { requestId: "implement", requirement: "Implement orders." })).ok);
         const first = await until(row => row.approval?.kind === "contract");
         assert.ok((await fx.host.decide(root, first.id, first.approval!.id, "approve", "", fx.ports(fx.b))).ok);
@@ -3045,14 +3464,20 @@ test("old static evidence cards can reverify the same candidate once without rer
         decisions: [{ id: "contract-approval", option: "approve", label: "Approved contract", actor: "customer", at: new Date(0).toISOString() }],
         contract: { value: plan.contract, digest: plan.digest, decisionId: "contract-approval" }, base,
         integrated: { snapshot: candidate, itemIds: ["entry-change"] }, jobs: [
+          { id: "source-assignment", kind: "assignment", role: "convener", title: "Assign", status: "done", attempt: 1,
+            itemIds: ["entry-change"], baseId: base.id, contractDigest: plan.digest },
           { id: binding.taskId, kind: "worker", role: "entry-owner", title: "Implement entry", status: "done", attempt: 1,
+            turnId: "original-turn", writes: expectedWrites.map(write => ({ ...write, outcome: "succeeded", id: write.path })),
             itemId: "entry-change", baseId: base.id, contractDigest: plan.digest, binding, workerReceipt: worker, tests: [{
               profile: "worker-test/v1", turnId: "original-turn", roleId: "entry-owner", toolCallId: "original-test", cwd: binding.workspaceRoot,
               argv: ["node", ...command], reviewedBy: "test fixture", outcome: { exitCode: 0 }, writeAuditPassed: true,
               process: { started: true, transport: { kind: "direct", executable: process.execPath, argv: command } },
               strictAudit: { status: "passed", digest: receiptDigest(worker.changes) }, inputPath: "owner.test.mjs", inputSha256: expectedWrites[1]!.digest,
+              output: { stdout: testOutput, stderr: "", stdoutTruncated: false, stderrTruncated: false },
               inputs: candidate.files.map(({ path, sha256 }) => ({ path, sha256 })),
             }] },
+          { id: "source-integration", kind: "integration", role: "convener", title: "Integrate", status: "done", attempt: 1,
+            workerIds: [binding.taskId], baseId: base.id, contractDigest: plan.digest },
           { id: auditId, kind: "verification", role: "验收", title: "Original verification", status: "done", attempt: 1,
             baseId: candidate.id, contractDigest: plan.digest, detail: "Original report", response: "Original verifier submission" },
         ] };
@@ -3078,7 +3503,7 @@ test("old static evidence cards can reverify the same candidate once without rer
       if (correction) {
         const audit = value.jobs.at(-1)!;
         const original = { ...audit, id: "prior-audit" };
-        value.jobs.splice(1, 0, original);
+        value.jobs.splice(-1, 0, original);
         audit.verificationRecovery = { sourceJobId: original.id, report };
         audit.response = JSON.stringify({ candidate: candidate.id, summary: "Original report",
           rows: [{ id: "AC-3", status: "pass", detail: "Only declared files are present." }] });
@@ -3109,17 +3534,21 @@ test("old static evidence cards can reverify the same candidate once without rer
           runRole: async input => {
             sent++;
             assert.equal(input.roleId, "verifier");
-            assert.match(input.prompt, /已通过回交校验的验收项：\["AC-1","AC-2"\]/);
-            assert.match(input.prompt, /本轮待补交的验收项：\["AC-3"\]/);
-            const comparison = JSON.parse(/^应用核对的冻结基线与候选差异：(.+)$/m.exec(input.prompt)![1]!);
+            const { saved, pending, parts, submit, finish } = await verificationTurn(input);
+            // Old formal rows have no v2 delivery evidence. Recheck them against the same immutable candidate.
+            assert.deepEqual(saved, []);
+            assert.deepEqual(pending, ["AC-1", "AC-2", "AC-3"]);
+            const comparison = JSON.parse(parts.find(row => row.text?.includes('"changedPaths"'))!.text);
             assert.deepEqual(comparison.changedPaths, paths);
             assert.equal(comparison.omittedChangedPaths, 0);
             assert.equal(comparison.baselineId, base.id);
             assert.equal(comparison.candidateId, candidate.id);
             assert.deepEqual(comparison.relatedFiles, paths.map((file, index) => ({ path: file,
               baselineSha256: base.files.find(row => row.path === file)?.sha256 ?? null, candidateSha256: expectedWrites[index]!.digest })));
-            return JSON.stringify({ candidate: candidate.id, summary: "Reverified", rows: [{ id: "AC-3",
-              status: scenario === "repeat-missing" || scenario === "output correction still missing" ? "missing" : "pass", detail: "Checked baseline file scope" }] });
+            for (const id of ["AC-1", "AC-2"]) await submit(id, "pass", "Verified original evidence");
+            await submit("AC-3", scenario === "repeat-missing" || scenario === "output correction still missing"
+              ? "missing" : "pass", "Checked baseline file scope");
+            return finish("Reverified");
           } });
         hosts.push(host);
         return host;
@@ -3220,7 +3649,7 @@ test("old static evidence cards can reverify the same candidate once without rer
         assert.equal(after.approval?.kind, scenario === "output correction" ? "delivery" : "issue");
         assert.equal(after.approval?.options.some(row => row.id === "reverify-baseline"), false);
         assert.equal(after.jobs.filter(job => job.kind === "worker").length, 1);
-        assert.deepEqual(after.jobs[0]!.tests, value.jobs[0]!.tests);
+        assert.deepEqual(after.jobs[1]!.tests, value.jobs[1]!.tests);
         const recovery = after.jobs.at(-1)!.verificationRecovery as { correctedOutputBasis?: string };
         assert.match(recovery.correctedOutputBasis ?? "", /^[a-f0-9]{64}$/);
         if (scenario === "output correction late damage") {
@@ -3255,7 +3684,7 @@ test("old static evidence cards can reverify the same candidate once without rer
       const saved = ledger.get<DirectDelivery>(projectRoot)!;
       assert.equal(sent, 1);
       assert.deepEqual(saved.jobs.find(job => job.verificationRecovery)?.verificationRecovery, { sourceJobId: auditId, report });
-      assert.deepEqual(saved.jobs.find(job => job.id === binding.taskId)?.tests, value.jobs[0]!.tests);
+      assert.deepEqual(saved.jobs.find(job => job.id === binding.taskId)?.tests, value.jobs[1]!.tests);
       assert.equal(saved.decisions.filter(decision => decision.option === "reverify-baseline" && decision.actor === "delegated").length, 1);
       assert.equal(delegated.filter(option => option === "reverify-baseline").length, 1);
     } finally {

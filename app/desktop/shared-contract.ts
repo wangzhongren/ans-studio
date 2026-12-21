@@ -1,4 +1,7 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { jointBusy } from './direct-delivery-joint-source-lock.ts';
 import type { DirectDelivery } from '../../src/model/direct-delivery.ts';
 import { externalAiTaskReceipt } from './external-ai-task-view.ts';
 import { isAddress, isDigest } from './direct-delivery-file-store.ts';
@@ -13,7 +16,11 @@ export type ContractCall =
   | { name: 'ans_get_contract_status'; arguments: Key };
 
 // The launch registry supplies this projection afresh for each authorized operation.
-export type ContractScope = { client: string; target: string; projects: ReadonlyMap<string, string> };
+export type ContractScope = { client: string; target: string; projects: ReadonlyMap<string, string>;
+  /** Per-project signed grant fingerprints. Never include these in a tool response. */
+  grants?: ReadonlyMap<string, string>;
+  /** Main-process only. A project ID or a path supplied by a caller is never a read grant. */
+  roots?: ReadonlyMap<string, string> };
 type Task = DirectDelivery & { sharedContract?: ContractRef };
 type Lookup = (requestId: string) => Task | undefined;
 const identifier = (value: unknown): value is string => typeof value === 'string' && isAddress(value);
@@ -80,8 +87,29 @@ function checked(row: ContractVersion | undefined, expected?: ContractRef) {
 
 export class SharedContracts {
   readonly #store: SharedContractStore;
-  constructor(root: string) { this.#store = new SharedContractStore(root); }
+  readonly #profile: string;
+  constructor(root: string) {
+    this.#profile = realpathSync(root);
+    this.#store = new SharedContractStore(root);
+  }
   close() { this.#store.close(); }
+
+  // A → B → A is still a new authorization interval, including after restart.
+  // Rotate before switching so a crash can invalidate evidence but never revive it.
+  #bindingEpoch(target: string, rotate = false): string {
+    const file = join(this.#profile, 'joint-binding-' + sha256(target));
+    if (rotate) {
+      const next = randomUUID();
+      const temp = file + '.' + next;
+      writeFileSync(temp, next, { mode: 0o600, flag: 'wx', flush: true });
+      renameSync(temp, file);
+      return next;
+    }
+    const record = lstatSync(file, { throwIfNoEntry: false });
+    if (!record) return 'initial';
+    if (!record.isFile() || record.nlink !== 1 || record.size !== 36) return corrupt();
+    return readFileSync(file, 'utf8');
+  }
 
   #authorize(scope: ContractScope | undefined, binding: ContractBinding) {
     if (!scope || scope.client !== binding.client || scope.target !== binding.target || !scope.projects.has(binding.target)) return denied();
@@ -115,6 +143,9 @@ export class SharedContracts {
       const row = this.#store.version(client, contractId, version);
       if (!row || row.owner !== latest.owner) return denied();
       if (checked(row).row.digest !== digest) throw new ContractError('contract-digest-mismatch', 'Supply the exact published SHA-256.');
+      if (jointBusy(target)) throw new ContractError('contract-busy', 'Retry binding after the current joint publication finishes.');
+      const prior = this.#store.binding(target);
+      if (prior && (prior.client !== client || !same(prior, row))) this.#bindingEpoch(target, true);
       this.#store.bind({ target, client, contractId, version, digest });
       return ref(row);
     }
@@ -173,6 +204,17 @@ export class SharedContracts {
     if (pin.taskId && pin.taskId !== task.id || task.sharedContract && !same(pin, task.sharedContract)) return corrupt();
     if (pin.taskId && !task.sharedContract) return corrupt();
     return { ...checked(this.#store.version(pin.client, pin.contractId, pin.version), pin), pin };
+  }
+
+  jointBinding(task: Task, scope: ContractScope) {
+    if (scope.target !== task.identity || scope.roots?.get(task.identity) !== task.projectRoot) return denied();
+    const snapshot = this.snapshot(task);
+    const binding = this.#store.binding(task.identity);
+    if (!snapshot || snapshot.pin.taskId !== task.id || !task.sharedContract || !binding
+      || binding.client !== snapshot.pin.client || !same(binding, snapshot.pin)) return denied();
+    const { row } = this.#authorize(scope, binding);
+    if (!scope.roots.has(row.owner)) return denied();
+    return { sharedContract: ref(row), owner: row.owner, epoch: this.#bindingEpoch(task.identity) };
   }
 
   attach(task: Task, save: (marker: ContractRef) => void) {

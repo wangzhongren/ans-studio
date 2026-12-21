@@ -1,5 +1,7 @@
 # Codex适配器工作备忘录
 
+2026-12-21 A2 · [新单签收](docs/change/2026-12-21-evidence-review.md)。固定 CLI 在模型请求之前回显用户和工具消息。升级时复核用户原文、同轮动态调用、工具结果、用量分界和下一批输出。Chat 的成功结束允许显式 null 正文。两端只测受控应答。
+
 2026-10-14：客户确认运行时接入组并指示新建角色、开发。职责与边界已由 ANS Governance 建立；当前尚未实现或验证。
 
 2026-10-14 X0：已永久绑定本角色；读完治理技能、角色边界、项目规则与 ANS-RUNTIME-V2 revision 1。实际 SDK 0.162.1 可传 MCP config，但本机 alpha local config/read 探针发现根 map 覆盖合并而非替换。PM 已授权必要 app-server 运输；第二轮枚举逐个 disabled 后只有 ANS 启用，假外部 MCP 未启动。源码仍未写入。X1 依赖 `src/model/runtime.ts` 已冻结契约；说明与独立影响评估见 `docs/design/2026-10-14_design_codex-governed-transport.md`。装配应添加 CLI 0.162.1 与 MCP SDK 1.32.1，安装后刷新 alpha 来源的协议/隔离证据。
@@ -54,3 +56,5 @@
 2026-11-07 N6：仅chat-transport.ts/test，无tool break原先早于assistant append导致第二HTTP[system,user,user]；现在统一append再break、只非空tool_calls。23真实HTTP三例首红保留；24全Chat22/22/0skip自然exit0，25TS0；原工具/reasoning/abort/fail/timeout边界不变。source FROZEN3E4E4D…9BCA8、testB1558E…53348，已交S/Q接普通澄清新case，不重NEW。
 
 2026-11-07 P1-B：角色卡范围任务（Codex适配器侧）。仅 chat-transport.ts ＋新增 application-surface.test.ts；同闭包 inspectApplicationToolSurface 应用面事实（appTools＝实际 toolMap 键含受控 shell；foreign/nativeBuiltin 恒空；native 缺失/身份不符/自身 unknown 一律 status unknown fail-closed），inspectNativeToolSurface 原条件逐字未改。新增4例；codex套件123/122/0/1（写前119/118/0/1，新失败0、新skip0）自然exit0；typecheck0。证据见 docs/change/2026-11-07_P1-B_codex-application-surface-evidence.md；未提交/未暂存/未运行真实模型；P1-C 门接线未做。
+
+2026-12-16 A2 · [直交验收](docs/change/2026-12-16-verifier-session.md)。固定 CLI 的完成回显早于模型 POST，仍需核下一批输出或成功终态。进程和线程都要关原生工具，内嵌模型目录副本另关闭补丁与协作。真实 SDK + 本机假服务，七工具和 48 KiB 正文已核，18 个新例通过。后续升级 CLI 须复测三类出站清单和帧顺序。

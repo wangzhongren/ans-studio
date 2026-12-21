@@ -19,7 +19,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { app, BrowserWindow, clipboard, dialog, Menu, net, powerMonitor, safeStorage, shell } from "electron";
 import type { IpcMainInvokeEvent, Tray } from "electron";
 
-import { createDesktopInterface, createShellJudgeSwitch, createDecisionDelegationSwitch, createShellSessionPauseState, isShellJudgeIpcSender, registerPreferencesIpc,
+import { createRuntimeProfiles, type RuntimeProfiles } from "./desktop/runtime-config.ts";
+import { trustedSettingsFrame, validSettingsRequest } from "./desktop/settings-window.ts";
+import trayLabels from "./desktop/startup-mode/tray.json" with { type: "json" };
+import { createLocaleSettings, createDesktopInterface, createShellJudgeSwitch, createDecisionDelegationSwitch, createShellSessionPauseState, isShellJudgeIpcSender, registerPreferencesIpc,
   type DecisionDelegationSwitch, type DesktopInterface } from "./desktop/interface.ts";
 import { resolveNativeProjectDirectory } from "./desktop/project.ts";
 import { createProjectWindowRegistry } from "./desktop/project-windows.ts";
@@ -38,7 +41,7 @@ import { createPreferencesService, preferencesFilePath, readPreferences, type Pr
 // （pm 属主）——此处**只读导入，不复制**；路径由 `./desktop/pi-config.ts` 解析（可注入，测试/e2e 用临时路径）。
 import { loadEnvFileInto } from "../src/common/shared/env-file.ts";
 import { resolveDesktopEnvPath } from "./desktop/pi-config.ts";
-import { parsePackagedSmokeArguments, packagedSmokeScript, validateSmokeRendererEntry } from "./desktop/packaged-smoke.ts";
+import { parsePackagedSmokeArguments, packagedSmokeScript, packagedSettingsScript, validateSmokeRendererEntry } from "./desktop/packaged-smoke.ts";
 // 会话事件外推的类型（B-2）：`SessionEventEnvelope` = `{projectRoot,roleId,runtime,event}` 信封（按三元身份分发）；
 // `event` 为编排导出的 `OrchestrationEvent`（既有 `SessionEvent` + `settled` 时的 `handback`，设计 §10.8）。
 // **类型从本角色 session.ts 只读导入、不复制形状**——IPC 外推原样透传。
@@ -60,7 +63,7 @@ import { createExternalAiLaunchAccess, noLaunchAccess, returnLaunchEndpoint } fr
 import { externalAiModePath, externalAiWorkspaceIdentity, isExternalAiLaunchPlatform, isProjectApprovalDirectory, launchArgumentPrefix, launchCredential, launchInstallation, launchProjectId,
   launchRequestCurrent, launchRequestLifetime, privateLaunchDirectory, readExternalAiMode, type ExternalAiMode, type LaunchEndpoint,
   type LaunchGrant, type LaunchRequest, type ProjectApprovalRequest } from "./desktop/external-ai-launch-protocol.ts";
-import { createExternalAiTray } from "./desktop/external-ai-tray.ts";
+import { createExternalAiTray, updateTrayTooltip } from "./desktop/external-ai-tray.ts";
 import { createTrayActions, startupPreferences, startupService, writeServiceMode, type TrayAction } from "./desktop/startup-mode.ts";
 import { chooseStartupMode } from "./desktop/startup-mode-window.ts";
 import startupLabels from "./desktop/startup-mode/labels.json" with { type: "json" };
@@ -384,6 +387,156 @@ async function pushSessionHistories(win: BrowserWindow, projectRoot: string, rol
   }
 }
 
+const smokeConsoleErrors: string[] = [];
+const smokeLoadFailures: Array<{ errorCode: number; url: string }> = [];
+function observeSmokeWindow(win: BrowserWindow) {
+  win.webContents.on("console-message", (_event, detailsOrLevel: unknown, legacyMessage?: unknown) => {
+    let level: unknown = detailsOrLevel;
+    let message: unknown = legacyMessage;
+    if (detailsOrLevel && typeof detailsOrLevel === "object") {
+      const details = detailsOrLevel as { level?: unknown; message?: unknown };
+      level = details.level;
+      message = details.message;
+    }
+    const isError = level === "error" || level === 3;
+    if (isError) smokeConsoleErrors.push(typeof message === "string" ? message.slice(0, 1024) : String(message));
+  });
+  win.webContents.on("did-fail-load", (_event, errorCode, _description, url, isMainFrame) => {
+    if (isMainFrame && errorCode !== -3) smokeLoadFailures.push({ errorCode, url });
+  });
+}
+
+let settingsWindow: BrowserWindow | undefined;
+let settingsReady: Promise<void> | undefined;
+let runtimeProfiles: RuntimeProfiles | undefined;
+
+function navigationAllowedUrls(): string[] {
+  const urls = [pathToFileURL(activeProductionRendererEntry).href];
+  const devUrl = app.isPackaged ? undefined : resolveDevServerUrl(process.env.ANS_DEV_SERVER_URL);
+  if (devUrl !== undefined) urls.push(devUrl);
+  return urls;
+}
+
+function registerSettingsIpc(win: BrowserWindow, register: ReturnType<typeof createWindowIpcRegistrar>,
+  desktop: Pick<DesktopInterface, "getPreferences" | "setLocale">, standalone: boolean): void {
+  if (!runtimeProfiles || !startupSettings) throw new Error("Settings unavailable");
+  const profiles = runtimeProfiles;
+  const startup = startupSettings;
+  let epoch = 0;
+  const loaded = new Set<RuntimeKind>();
+  win.webContents.on("did-start-navigation", event => {
+    if (event.isMainFrame && !event.isSameDocument) { epoch++; loaded.clear(); }
+  });
+  const current = (event: IpcMainInvokeEvent, expected: number) => !closingApplication && epoch === expected
+    && (!standalone || settingsWindow === win) && trustedSettingsFrame(win, event, navigationAllowedUrls());
+  const registerHandler: typeof register = (channel, listener) => register(channel, async (event, ...args) => {
+    const requested = epoch;
+    if (!current(event, requested) || !validSettingsRequest(channel, args, standalone)) {
+      if (channel === "settings:open" || channel === "preferences:set-startup-mode") return false;
+      throw new Error("Invalid settings request");
+    }
+    const result = await listener(event, ...args);
+    if (!current(event, requested)) throw new Error("Expired settings request");
+    return result;
+  });
+  registerHandler("preferences:get-startup-mode", () => startup.get());
+  registerHandler("preferences:set-startup-mode", (event, mode) => {
+    const requested = epoch;
+    return startup.set(mode, () => current(event, requested));
+  });
+  registerPreferencesIpc(registerHandler, desktop, {
+    onLocaleChanged: (locale) => {
+      try {
+        if (externalAiTray) updateTrayTooltip(externalAiTray, locale, externalAiMode);
+      } catch { mainDiagnostic.record("preferences.tray-title.failed"); }
+      for (const target of BrowserWindow.getAllWindows()) {
+        if (target.isDestroyed() || isProjectApprovalWindow(target)) continue;
+        try {
+          if (target !== settingsWindow) target.setTitle(desktopTexts(mainI18n).windowTitle);
+        } catch (error) {
+          mainDiagnostic.error("preferences.window-title.failed", error, { reasonCode: "set-title-failed" });
+        }
+        try {
+          target.webContents.send("preferences:locale-changed", { locale });
+        } catch (error) {
+          mainDiagnostic.error("preferences.locale-changed.failed", error, { reasonCode: "send-failed" });
+        }
+      }
+    },
+  });
+  registerHandler("runtime-config:get", async (event, { runtime }) => {
+    const requested = epoch;
+    loaded.delete(runtime);
+    const view = await profiles.get(runtime);
+    if (current(event, requested)) loaded.add(runtime);
+    return view;
+  });
+  const save = (event: IpcMainInvokeEvent, input: Parameters<RuntimeProfiles["save"]>[0]) => {
+    const requested = epoch;
+    return profiles.save(input, () => current(event, requested) && (!standalone || loaded.has(input.runtime)));
+  };
+  registerHandler("runtime-config:save", save);
+  if (standalone) return;
+  registerHandler("pi-config:get", () => profiles.get("pi"));
+  registerHandler("pi-config:save", (event, input) => save(event, { runtime: "pi", updates: input.updates }));
+  registerHandler("settings:open", (_event, runtime) => openSettings(runtime));
+}
+
+async function loadSettings(win: BrowserWindow): Promise<void> {
+  if (!preferencesService) throw new Error("Settings unavailable");
+  const contents = win.webContents;
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  contents.on("will-navigate", event => event.preventDefault());
+  contents.on("will-redirect", event => event.preventDefault());
+  registerSettingsIpc(win, createWindowIpcRegistrar(win, contents.ipc, mainDiagnostic),
+    createLocaleSettings(preferencesService, mainI18n), true);
+  if (smokeRequest) observeSmokeWindow(win);
+  const mounted = Promise.withResolvers<void>();
+  const timer = setTimeout(() => mounted.reject(new Error("Settings unavailable")), 15000);
+  contents.ipc.once("settings:ready", event => {
+    if (trustedSettingsFrame(win, event, navigationAllowedUrls())) mounted.resolve();
+  });
+  win.once("closed", () => mounted.reject(new Error("Settings closed")));
+  contents.on("render-process-gone", () => { if (!win.isDestroyed()) win.destroy(); });
+  const dev = !app.isPackaged && resolveDevServerUrl(process.env.ANS_DEV_SERVER_URL);
+  const load = dev ? loadUrlWithTimeout(win, dev, DEV_SERVER_TIMEOUT_MS).catch(() => win.loadFile(activeProductionRendererEntry))
+    : win.loadFile(activeProductionRendererEntry);
+  try { await Promise.all([mounted.promise, load]); }
+  finally { clearTimeout(timer); }
+}
+
+async function openSettings(runtime?: RuntimeKind): Promise<boolean> {
+  if (closingApplication) return false;
+  let win = settingsWindow;
+  try {
+    if (!win || win.isDestroyed()) {
+      win = new BrowserWindow({
+        width: 780, height: 800, minWidth: 480, minHeight: 480, show: false, icon: APP_ICON_PATH,
+        autoHideMenuBar: true, backgroundColor: "#0f1115",
+        webPreferences: { preload: path.join(HERE, "preload.cjs"), additionalArguments: ["--ans-settings-window"],
+          sandbox: true, contextIsolation: true, nodeIntegration: false },
+      });
+      settingsWindow = win;
+      win.once("closed", () => {
+        if (settingsWindow === win) { settingsWindow = undefined; settingsReady = undefined; }
+        if (process.platform === "darwin" && keepWindowsInTray() && !BrowserWindow.getAllWindows().some(w => w.isVisible()))
+          app.dock?.hide();
+      });
+      settingsReady = loadSettings(win);
+    }
+    await settingsReady;
+    if (closingApplication || win !== settingsWindow || win.isDestroyed()) return false;
+    if (!navigationAllowedUrls().includes(win.webContents.getURL())) throw new Error("Invalid settings entry");
+    if (runtime) win.webContents.send("settings:runtime", runtime);
+    focusProjectWindow(win, true);
+    return true;
+  } catch {
+    if (win && !win.isDestroyed()) win.destroy();
+    mainDiagnostic.record("settings.open.failed");
+    return false;
+  }
+}
+
 function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchImport?: { active: () => boolean; expires: number }): Promise<boolean> {
   const registerHandler = createWindowIpcRegistrar(win, win.webContents.ipc, mainDiagnostic);
   const isCurrentMainFrame = (event: IpcMainInvokeEvent) => !win.isDestroyed() && event.sender === win.webContents
@@ -444,20 +597,6 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   // 渲染侧（桌面UI）应 preventDefault 并只对 http/https 调 openExternal 桥；本处兜住漏网导航：
   // 初始入口/同 URL reload 放行；http(s) 外开；file:/data:/javascript: 等一律阻止、不执行。
   // 不外开重复：渲染侧先经 IPC 外开时 mark，兜底在同一窗口内不再重复开。
-  const navigationAllowedUrls = (): string[] => {
-    const urls = [pathToFileURL(activeProductionRendererEntry).href];
-    const devUrl = app.isPackaged ? undefined : resolveDevServerUrl(process.env.ANS_DEV_SERVER_URL);
-    if (devUrl !== undefined) urls.push(devUrl);
-    return urls;
-  };
-  const trustedPreferencesFrame = (event: IpcMainInvokeEvent) => !closingApplication && isCurrentMainFrame(event)
-    && navigationAllowedUrls().includes(win.webContents.getURL());
-  registerHandler("preferences:get-startup-mode", event => trustedPreferencesFrame(event) ? startupSettings?.get() ?? "ask" : "ask");
-  registerHandler("preferences:set-startup-mode", (event, ...args) => {
-    if (args.length !== 1 || !trustedPreferencesFrame(event)) return false;
-    const epoch = mainDocumentEpoch;
-    return startupSettings?.set(args[0], () => trustedPreferencesFrame(event) && epoch === mainDocumentEpoch) ?? false;
-  });
   if (workbenchWindow === win) {
     trayActions.loading();
     win.webContents.on("did-start-navigation", event => {
@@ -966,6 +1105,7 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   if (!preferencesService) throw new Error("语言偏好尚未初始化。");
   const desktop = createDesktopInterface({
     envFilePath: desktopEnvPath,
+    runtimeProfiles,
     directDelivery,
     reserveNativeProject: canonicalRoot => {
       const owner = projectWindows.reserve(win, canonicalRoot);
@@ -1159,9 +1299,10 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
       launchConnection = { ...createExternalAiLaunchEndpoint({ ...externalAccessOptions, selection: desktop.externalAiSelection,
         decisions: permissions && {
           ...permissions,
+          currentScope: () => externalAiLaunchAccess?.contractScope(grant.identity, grant),
           async decide(call, selection, runtime) {
-            const contractScope = externalAiLaunchAccess?.contractScope(selection.identity, grant);
-            if (!contractScope || !selection.decisionAccess?.active()) return externalAiFailure("access-revoked", "Project authorization changed.");
+            const contractScope = selection.decisionAccess?.currentScope?.();
+            if (!contractScope || contractScope.target !== selection.identity) return externalAiFailure("access-revoked", "Project authorization changed.");
             return desktop.externalAiDecide(call, { ...selection, contractScope }, runtime);
           },
         },
@@ -1202,26 +1343,7 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   powerMonitor.on("lock-screen", onPowerLock);
   powerMonitor.on("unlock-screen", onPowerUnlock);
   networkMonitor.start();
-  // —————— i18n B0（2026-10-23）：preferences:get / preferences:set-locale ——————
-  // 成功切换后更新各窗口标题并广播 `preferences:locale-changed`。
-  // 推送/标题更新失败只记诊断，**不翻转已成功的持久化回执**（registerPreferencesIpc 只对 ok:true 调用）。
-  registerPreferencesIpc(registerHandler, desktop, {
-    onLocaleChanged: (locale) => {
-      for (const target of BrowserWindow.getAllWindows()) {
-        if (target.isDestroyed() || isProjectApprovalWindow(target)) continue;
-        try {
-          target.setTitle(desktopTexts(mainI18n).windowTitle);
-        } catch (error) {
-          mainDiagnostic.error("preferences.window-title.failed", error, { reasonCode: "set-title-failed" });
-        }
-        try {
-          target.webContents.send("preferences:locale-changed", { locale });
-        } catch (error) {
-          mainDiagnostic.error("preferences.locale-changed.failed", error, { reasonCode: "send-failed" });
-        }
-      }
-    },
-  });
+  registerSettingsIpc(win, registerHandler, desktop, false);
   desktop.startWatchdog(); // G-2/W1：看护周期 tick（默认 30s，仅 env 可调）——窗口注册后启动
   win.on("closed", () => {
     settleLaunchImport?.(false);
@@ -1461,13 +1583,6 @@ function registerIpc(win: BrowserWindow, startupProject?: PickedProject, launchI
   // （A-5：随「收口」删除——产物收尾现由编排在 su 会话 settle 后**自动**完成；桌面不再有
   //   「完成 bootstrap」的读状态/显式触发两个 IPC；客户确认已改由交互卡承担。）
 
-  // generic 运行时设置及旧 Pi aliases：Interface 消费共享 registry，并用共享 env-file 原子写。
-  // secret 值恒空，成功保存才变 revision；忙 Pi 凭据在安全点应用。主进程只透传。
-  registerHandler("runtime-config:get", (_event, input) => desktop.getRuntimeConfig(input?.runtime));
-  registerHandler("runtime-config:save", (_event, input) => desktop.saveRuntimeConfig(input));
-  registerHandler("pi-config:get", () => desktop.getPiConfig());
-  registerHandler("pi-config:save", (_e, input: { updates: Record<string, string> }) => desktop.savePiConfig(input));
-
   // —— 自绘标题栏的窗口控制（客户要求：去掉原生标题栏，自绘一条）——
   // 渲染侧右侧三个按钮经这些通道驱动窗口本体。**只做窗口操作、不含任何治理判定**（与本角色硬约束无关，
   // 不涉及边界/写权）。最大化/还原状态经 `window:maximized-changed` 反向外推，令按钮图标随之切换。
@@ -1543,7 +1658,7 @@ async function withGrantedProjectWindow(grant: LaunchGrant, active: () => boolea
   }
 }
 
-function requestProjectApproval(access: ReturnType<typeof createExternalAiLaunchAccess>, request: ProjectApprovalRequest): void {
+function requestProjectApproval(access: ReturnType<typeof createExternalAiLaunchAccess>, request: ProjectApprovalRequest & { source: "client" | "invitation" }): void {
   if (!mcpIsOnline() || activeProjectApproval) {
     void returnLaunchEndpoint(request, mcpIsOnline() ? "busy" : "unavailable");
     return;
@@ -1566,7 +1681,7 @@ function requestProjectApproval(access: ReturnType<typeof createExternalAiLaunch
       await returnLaunchEndpoint(request, "already-authorized");
       return;
     }
-    const approved = await showProjectApproval(mainI18n.getLocale(), project.root, runtime, controller.signal);
+    const approved = await showProjectApproval(mainI18n.getLocale(), project.root, runtime, controller.signal, request.source);
     if (!current() || !approved) {
       await returnLaunchEndpoint(request, current() ? "denied" : "unavailable");
       return;
@@ -1578,17 +1693,6 @@ function requestProjectApproval(access: ReturnType<typeof createExternalAiLaunch
     if (activeProjectApproval === controller) activeProjectApproval = undefined;
     if (!externalAiTray && !closingApplication && pendingSecondInstances === 0 && BrowserWindow.getAllWindows().length === 0) app.quit();
   });
-}
-
-async function askDecisionAccess(grant: LaunchGrant, controller: AbortController): Promise<boolean | "busy"> {
-  if (!mcpIsOnline() || !grant.clientId || !isProjectApprovalDirectory(grant.projectRoot)) return false;
-  if (activeProjectApproval) return "busy";
-  activeProjectApproval = controller;
-  try {
-    return await showProjectApproval(mainI18n.getLocale(), grant.projectRoot, grant.runtime, controller.signal, "decision");
-  } finally {
-    if (activeProjectApproval === controller) activeProjectApproval = undefined;
-  }
 }
 
 async function handleLaunch(nonce: string, cold = false, epoch = externalAiEpoch): Promise<boolean> {
@@ -1686,7 +1790,7 @@ async function startTray(source: Parameters<typeof startupService>[0]) {
         if (closingApplication || changingService || mode === externalAiMode) return;
         externalAiEpoch++;
         externalAiLaunchAccess?.clearDecisions();
-        if (mode === "paused") {
+        if (mode !== "background") {
           activeProjectApproval?.abort();
           for (const disconnect of disconnectExternalAiConnections) disconnect();
         }
@@ -1705,6 +1809,9 @@ async function startTray(source: Parameters<typeof startupService>[0]) {
         catch { return "unavailable"; }
       },
       openProject: openTrayProject, openWorkbench,
+      openSettings: () => { void openSettings().then(opened => {
+        if (!opened && !closingApplication) dialog.showErrorBox("ANS Studio", trayLabels[mainI18n.getLocale()].settingsFailed);
+      }); },
       copyConfiguration: () => {
         const epoch = externalAiEpoch;
         return externalAiLaunchAccess?.copyClientConfiguration(() => mcpIsOnline() && epoch === externalAiEpoch) ?? Promise.resolve(false);
@@ -1750,7 +1857,6 @@ const desktopReady = app.whenReady().then(async () => {
   if (supportsLaunchAccess) try {
     if (safeStorage.isEncryptionAvailable()) {
       externalAiLaunchAccess = createExternalAiLaunchAccess({ profile: fs.realpathSync(userDataPath), executable: process.execPath,
-        askDecisionAccess,
         seal: text => safeStorage.encryptString(text), unseal: bytes => safeStorage.decryptString(bytes), copyText: text => clipboard.writeText(text) });
     }
   } catch { mainDiagnostic.record("external-ai.launch.unavailable"); }
@@ -1778,6 +1884,14 @@ const desktopReady = app.whenReady().then(async () => {
   }
   desktopEnvPath = resolveDesktopEnvPath({ isPackaged: app.isPackaged, userDataPath });
   await loadDesktopEnv(desktopEnvPath);
+  runtimeProfiles = createRuntimeProfiles(desktopEnvPath, process.env, runtime => {
+    for (const target of workbenchBindings.keys()) {
+      try {
+        if (!target.isDestroyed() && navigationAllowedUrls().includes(target.webContents.getURL()))
+          target.webContents.send("runtime-config:changed", runtime);
+      } catch { mainDiagnostic.record("runtime-config.notify.failed"); }
+    }
+  });
   for (const key of Object.keys(process.env)) if (/^ANS_MCP_/i.test(key)) delete process.env[key];
   // Phase 5A（PM §17.3）：smoke-only 入口覆盖——必须位于包内 app/renderer/dist/ 且为 .html。
   if (smokeRequest?.rendererEntryPath !== undefined) {
@@ -1813,24 +1927,7 @@ const desktopReady = app.whenReady().then(async () => {
   }
   const firstWindow = workbenchWindow = createWindow();
   // 冒烟证据：在首屏加载前挂监听，记录 error 级控制台与主帧加载失败（只读，不改变窗口行为）。
-  const smokeConsoleErrors: string[] = [];
-  const smokeLoadFailures: Array<{ errorCode: number; url: string }> = [];
-  if (smokeRequest) {
-    firstWindow.webContents.on("console-message", (_event, detailsOrLevel: unknown, legacyMessage?: unknown) => {
-      let level: unknown = detailsOrLevel;
-      let message: unknown = legacyMessage;
-      if (detailsOrLevel && typeof detailsOrLevel === "object") {
-        const details = detailsOrLevel as { level?: unknown; message?: unknown };
-        level = details.level;
-        message = details.message;
-      }
-      const isError = level === "error" || level === 3;
-      if (isError) smokeConsoleErrors.push(typeof message === "string" ? message.slice(0, 1024) : String(message));
-    });
-    firstWindow.webContents.on("did-fail-load", (_event, errorCode, _description, url, isMainFrame) => {
-      if (isMainFrame && errorCode !== -3) smokeLoadFailures.push({ errorCode, url });
-    });
-  }
+  if (smokeRequest) observeSmokeWindow(firstWindow);
   void registerIpc(firstWindow);
   if (smokeRequest) {
     const smokeWindow = firstWindow;
@@ -1840,7 +1937,14 @@ const desktopReady = app.whenReady().then(async () => {
         let result: Record<string, unknown> = { ok: false, isPackaged: app.isPackaged, arch: process.arch, platform: process.platform, version: app.getVersion(), envPath: desktopEnvPath, expectedEntry: expectedEntryUrl };
         try {
           const observed = await smokeWindow.webContents.executeJavaScript(packagedSmokeScript(desktopEnvPath!, expectedEntryUrl)) as { checks: Record<string, boolean>; missingKeys: Record<string, string[]>; entryUrl?: string };
-          const checks = { ...observed.checks, console: smokeConsoleErrors.length === 0, load: smokeLoadFailures.length === 0 };
+          const deadline = Date.now() + 5000;
+          while (observed.checks.settingsButton && !settingsWindow && Date.now() < deadline)
+            await new Promise(resolve => setTimeout(resolve, 25));
+          await settingsReady;
+          const settings = settingsWindow && !settingsWindow.isDestroyed()
+            ? await settingsWindow.webContents.executeJavaScript(packagedSettingsScript(expectedEntryUrl))
+            : { settingsBridge: false, settingsPage: false, startupMode: false, projectAccessHidden: false };
+          const checks = { ...observed.checks, ...settings, settingsEntryDisabled: observed.checks.settingsEntryDisabled && settings.projectAccessHidden, console: smokeConsoleErrors.length === 0, load: smokeLoadFailures.length === 0 };
           result = { ...result, ...observed, checks, consoleErrors: smokeConsoleErrors, loadFailures: smokeLoadFailures, ok: app.isPackaged && Object.values(checks).every(value => value === true) };
         } catch { result = { ...result, error: "Packaged window/preload/IPC verification failed." }; }
         try { await fs.promises.writeFile(smokeRequest.resultPath, JSON.stringify(result, null, 2) + "\n", { mode: 0o600 }); }
@@ -1904,7 +2008,7 @@ app.on("before-quit", (event) => {
   for (const close of closeExternalAiConnections) close();
   mainDiagnostic.record("app.quit");
   void Promise.all([directDelivery?.close().catch(error => mainDiagnostic.error("delivery.shutdown.failed", error)),
-    changingService?.catch(() => mainDiagnostic.record("external-ai.tray.save.failed")), startupSettings?.settled()])
+    changingService?.catch(() => mainDiagnostic.record("external-ai.tray.save.failed")), startupSettings?.settled(), runtimeProfiles?.settled()])
     .then(() => flushDiagnostics()).then(() => disposeDiagnostics()).finally(() => {
     diagnosticsFlushed = true;
     app.quit();

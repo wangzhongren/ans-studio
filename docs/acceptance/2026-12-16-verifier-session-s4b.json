@@ -1,0 +1,417 @@
+{
+  "asOfUTC": "2026-12-17T01:30:49.915523+00:00",
+  "source": "SQLite mode=ro, PRAGMA query_only=ON, original project_key + request_id + taskId only. Compared with Q0, worker input, frozen archive, blob and target.",
+  "deliveredFields": [
+    "ordinal",
+    "tool",
+    "file/channel or other",
+    "firstLine",
+    "lastLine"
+  ],
+  "rejectedReadFields": [
+    "ordinal",
+    "bindingToolArgsDigestPrefix"
+  ],
+  "groups": {
+    "A": {
+      "rowSha256": "bd849cf6bd4b94670a22720b3e0d6531064a48d120258231f79c27bf804291f7",
+      "revision": 176,
+      "task": "direct-2f141c57-f790-4b39-855c-bc992b6e1dd9",
+      "job": "fa2c4863-f6e4-45f1-bd73-518aa65cdddb",
+      "candidate": "c3e7bb32dbe8fb9ea0a1dfa531f442fa19ed4ddde93ca5d18e2264b4a82aac75",
+      "oldCard": "92edd8bfd88f",
+      "issue": "c9db02ad35da",
+      "note": "重复取件或回交未推进验收，已停止本次尝试。\nInvalid evidence request or unseen citation",
+      "attempt": 4,
+      "previousTrace": 15,
+      "mcpRetryUTC": "2026-12-17T01:26:35.827Z",
+      "stoppedUTC": "2026-12-17T01:26:59.095Z",
+      "workerTestCount": 9,
+      "auditDigest": "6ba1cafa32cf82eb9b346c7540334c2f67fad214220b9cbcfae53869fae0c4c0",
+      "matchedFiles": [
+        "duel.py",
+        "test/duel/test_duel.py"
+      ],
+      "pending": 19,
+      "accepted": 0,
+      "corrections": 4,
+      "stalled": 1,
+      "delivered": [
+        [
+          1,
+          "verify_list",
+          "index/metadata",
+          null,
+          null
+        ],
+        [
+          2,
+          "verify_read",
+          "index/metadata",
+          1,
+          1
+        ],
+        [
+          3,
+          "verify_read",
+          "index/metadata",
+          1,
+          24
+        ],
+        [
+          4,
+          "verify_receipt",
+          "stdout",
+          1,
+          1
+        ],
+        [
+          5,
+          "verify_receipt",
+          "stderr",
+          1,
+          23
+        ],
+        [
+          6,
+          "verify_read",
+          "duel.py",
+          1,
+          120
+        ],
+        [
+          7,
+          "verify_read",
+          "duel.py",
+          121,
+          300
+        ],
+        [
+          8,
+          "verify_read",
+          "duel.py",
+          301,
+          480
+        ],
+        [
+          11,
+          "verify_read",
+          "duel.py",
+          481,
+          481
+        ],
+        [
+          12,
+          "verify_read",
+          "duel.py",
+          481,
+          620
+        ],
+        [
+          14,
+          "verify_read",
+          "duel.py",
+          621,
+          621
+        ]
+      ],
+      "rejectedReads": [
+        [
+          9,
+          "1da963cdad47"
+        ],
+        [
+          10,
+          "e8948ac9298e"
+        ],
+        [
+          13,
+          "c0dcb0373fff"
+        ],
+        [
+          15,
+          "a270baaaa03b"
+        ]
+      ],
+      "error": {
+        "field": "verify_read",
+        "reason": "Invalid evidence request or unseen citation",
+        "action": "引用或参数不合规，请重读对应片段并按用途提交。"
+      },
+      "finalReport": false,
+      "writeback": false
+    },
+    "B": {
+      "rowSha256": "d4f41da7925276c93dfc0b1df9304be639d23d558583dafcb6097dd4409e191e",
+      "revision": 272,
+      "task": "direct-f031c7ef-4e25-4cc2-970c-5bd45ee6c3f0",
+      "job": "97187242-36c4-42a1-a32b-e07492f0e1f0",
+      "candidate": "64f87fd7d3434bf5bdb3a9c9ddc85b0a8110f6abdb24026ba9dcb6acf78ff73c",
+      "oldCard": "24f698512589",
+      "issue": "5e8d0710f497",
+      "note": "重复取件或回交未推进验收，已停止本次尝试。\nInvalid evidence request or unseen citation",
+      "attempt": 4,
+      "previousTrace": 17,
+      "mcpRetryUTC": "2026-12-17T01:27:01.425Z",
+      "stoppedUTC": "2026-12-17T01:27:24.142Z",
+      "workerTestCount": 4,
+      "auditDigest": "bfd3bac83cf9e5fd476a1292220f00a6f0b851410a5dd702e6330abc0cc8b4c9",
+      "matchedFiles": [
+        "actors.py",
+        "test/actors/test_actors.py"
+      ],
+      "pending": 5,
+      "accepted": 0,
+      "corrections": 4,
+      "stalled": 1,
+      "delivered": [
+        [
+          1,
+          "verify_list",
+          "index/metadata",
+          null,
+          null
+        ],
+        [
+          4,
+          "verify_read",
+          "actors.py",
+          1,
+          120
+        ],
+        [
+          5,
+          "verify_read",
+          "actors.py",
+          121,
+          260
+        ],
+        [
+          6,
+          "verify_read",
+          "actors.py",
+          261,
+          400
+        ],
+        [
+          7,
+          "verify_read",
+          "actors.py",
+          401,
+          580
+        ],
+        [
+          8,
+          "verify_read",
+          "actors.py",
+          581,
+          760
+        ],
+        [
+          9,
+          "verify_read",
+          "actors.py",
+          761,
+          950
+        ],
+        [
+          11,
+          "verify_read",
+          "actors.py",
+          951,
+          1000
+        ]
+      ],
+      "rejectedReads": [
+        [
+          2,
+          "ac211dc0a759"
+        ],
+        [
+          3,
+          "a6529ec5e19b"
+        ],
+        [
+          10,
+          "8b270216d97d"
+        ],
+        [
+          12,
+          "0bea36ea4f7f"
+        ]
+      ],
+      "error": {
+        "field": "verify_read",
+        "reason": "Invalid evidence request or unseen citation",
+        "action": "引用或参数不合规，请重读对应片段并按用途提交。"
+      },
+      "finalReport": false,
+      "writeback": false
+    },
+    "C": {
+      "rowSha256": "db89858316b7aaf87809f6b91b30fb4b2f9cfcafd91b0dcc02a7f45478b4e007",
+      "revision": 432,
+      "task": "direct-67507210-6cba-4651-8b10-333471b5fff7",
+      "job": "7a27cc88-a9e4-40b3-b528-da6bdc753670",
+      "candidate": "a7f0634a2c5a8c2ab7ecf0145432c53e2c54c3cb5c3dbace1bd4f143e7f3ae8b",
+      "oldCard": "56339320dc0d",
+      "issue": "c0d0be6f8a8b",
+      "note": "重复取件或回交未推进验收，已停止本次尝试。\nInvalid evidence request or unseen citation",
+      "attempt": 3,
+      "previousTrace": 9,
+      "mcpRetryUTC": "2026-12-17T01:27:22.101Z",
+      "stoppedUTC": "2026-12-17T01:27:32.030Z",
+      "workerTestCount": 8,
+      "auditDigest": "c21195f741cfa14fe010d56c2be24ccd33ab09110d7a8aa43d448ca35cef6cae",
+      "matchedFiles": [
+        "court.py",
+        "test/court/test_court.py"
+      ],
+      "pending": 14,
+      "accepted": 0,
+      "corrections": 4,
+      "stalled": 1,
+      "delivered": [
+        [
+          1,
+          "verify_list",
+          "index/metadata",
+          null,
+          null
+        ],
+        [
+          5,
+          "verify_read",
+          "index/metadata",
+          1,
+          1
+        ],
+        [
+          6,
+          "verify_read",
+          "index/metadata",
+          1,
+          24
+        ]
+      ],
+      "rejectedReads": [
+        [
+          2,
+          "cd8ea61c1809"
+        ],
+        [
+          3,
+          "158f3ce0f25f"
+        ],
+        [
+          4,
+          "93cf58ed8317"
+        ],
+        [
+          7,
+          "3f5266afd921"
+        ]
+      ],
+      "error": {
+        "field": "verify_read",
+        "reason": "Invalid evidence request or unseen citation",
+        "action": "引用或参数不合规，请重读对应片段并按用途提交。"
+      },
+      "finalReport": false,
+      "writeback": false
+    },
+    "D": {
+      "rowSha256": "915c2c02c1aae44832836a40c1c9d854eedb81b3613046054bdbe50d34b44fc4",
+      "revision": 266,
+      "task": "direct-bc7a974c-d756-4aef-9ef4-d703d22f42fe",
+      "job": "7abce71b-e624-4835-80b4-a6dbfeb8b22e",
+      "candidate": "fe99b2732eb9724b524902e5bd7b50ff6d74e8f14a24351dbd8fa303898c9967",
+      "oldCard": "7f2a61b44f87",
+      "issue": "e42e96c95013",
+      "note": "重复取件或回交未推进验收，已停止本次尝试。\nInvalid evidence request or unseen citation",
+      "attempt": 3,
+      "previousTrace": 9,
+      "mcpRetryUTC": "2026-12-17T01:28:21.796Z",
+      "stoppedUTC": "2026-12-17T01:28:37.810Z",
+      "workerTestCount": 4,
+      "auditDigest": "f00804e71ddc73f1b2a67d99661c8c89afd5c05b38c6bb54d20cc3fb67e2b95c",
+      "matchedFiles": [
+        "main.py",
+        "test/main/test_main.py"
+      ],
+      "pending": 19,
+      "accepted": 0,
+      "corrections": 4,
+      "stalled": 1,
+      "delivered": [
+        [
+          1,
+          "verify_list",
+          "index/metadata",
+          null,
+          null
+        ],
+        [
+          2,
+          "verify_read",
+          "main.py",
+          1,
+          200
+        ],
+        [
+          3,
+          "verify_receipt",
+          "stdout",
+          1,
+          30
+        ],
+        [
+          4,
+          "verify_read",
+          "main.py",
+          201,
+          520
+        ],
+        [
+          6,
+          "verify_read",
+          "main.py",
+          521,
+          900
+        ],
+        [
+          9,
+          "verify_search",
+          "main.py",
+          672,
+          911
+        ]
+      ],
+      "rejectedReads": [
+        [
+          5,
+          "5d477586df82"
+        ],
+        [
+          7,
+          "79229ee8418d"
+        ],
+        [
+          8,
+          "b4669bfe6410"
+        ],
+        [
+          10,
+          "71760c776517"
+        ]
+      ],
+      "error": {
+        "field": "verify_read",
+        "reason": "Invalid evidence request or unseen citation",
+        "action": "引用或参数不合规，请重读对应片段并按用途提交。"
+      },
+      "finalReport": false,
+      "writeback": false
+    }
+  }
+}

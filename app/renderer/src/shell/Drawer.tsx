@@ -26,7 +26,8 @@ import { useSettingsStore } from "@/stores/settings-store";
 import { engineSettingsTitle, runtimeLabel } from "@/chat/runtime-config";
 import { profileTitle, queueTitle, workTitle } from "@/chat/work-view";
 import { documentSourceTitle } from "@/chat/document-view";
-import { SettingsPanel } from "@/shell/SettingsPanel";
+import { ProjectAccessPanel, SettingsPanel } from "@/shell/SettingsPanel";
+import settingsCopy from "@/i18n/settings-window.json";
 import { ProfilePanel } from "@/shell/ProfilePanel";
 import { WorkOverview } from "@/shell/WorkOverview";
 import { TaskCenterPanel } from "@/chat/TaskCenterPanel";
@@ -34,7 +35,7 @@ import { TrunkPanels } from "@/chat/TrunkPanels";
 import { DocumentView } from "@/shell/DocumentView";
 import { QueueSubview } from "@/shell/QueueSubview";
 import { useLocaleState, useT } from "@/i18n";
-import { hasStartupPreferences, type DirectDeliveryView } from "@/lib/platform";
+import { getDesktopBridge, hasStartupPreferences, type DirectDeliveryView } from "@/lib/platform";
 import "@/shell/phase4a.css";
 import "@/shell/workbench-panels.css";
 
@@ -81,6 +82,8 @@ export function Drawer({ workspaceDelivery, workspaceStale = false }: {
     ? t(workspaceRole === "execution" ? "ui.directDelivery.workspace.executionOrders" : "ui.directDelivery.workspace.report")
     : showingQueue
     ? queueTitle(roleName, locale)
+    : effective === "project-access"
+    ? settingsCopy[locale].projectAccess
     : effective === "pi"
       ? hasStartupPreferences() ? t("ui.sidebar.settings") : engineSettingsTitle(runtimeLabel(settingsEngine, locale), locale)
       : effective === "work"
@@ -272,7 +275,7 @@ export function Drawer({ workspaceDelivery, workspaceStale = false }: {
           </button>
         </div>
 
-        <SettingsPanel hidden={effective !== "pi"} />
+        {!getDesktopBridge()?.openSettings ? <SettingsPanel hidden={effective !== "pi"} /> : null}
 
         <div
           id="right-body"
@@ -287,6 +290,7 @@ export function Drawer({ workspaceDelivery, workspaceStale = false }: {
             }
           }}
         >
+          {open && effective === "project-access" && projectRoot ? <ProjectAccessPanel /> : null}
           {showingQueue ? (
             <QueueSubview
               roleId={selectedRoleId || null}

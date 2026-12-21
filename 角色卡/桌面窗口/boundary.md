@@ -12,8 +12,10 @@
 | 单文件 | `app/main.ts` | Electron 主进程入口：建窗与窗口生命周期、IPC 注册、诊断与恢复接线 |
 | 单文件 | `app/preload.cjs` | 受限 IPC 桥（contextBridge 白名单） |
 | 目录 | `app/desktop/` | 桌面 Interface（主进程侧纯逻辑）：会话、项目装配、历史、交互、引擎配置、图片、批推与诊断 |
-| 单文件 | `src/model/direct-delivery.ts` | 直交 Model 唯一主属，维护受托决策来源及审计活动类型 |
-| 单文件 | `src/service/direct-delivery/public.ts` | 直交 Service 公开入口，维护受托决策校验、原子结算与来源审计 |
+| 单文件 | `src/model/direct-delivery.ts` | 直交 Model 唯一主属，维护受托决策来源及审计活动类型。连续会话方案 P1.1 另限 v2 进度、依据、报告与续验类型。验收读取补充方案 P1.1 另限一次性续验及旧尝试保留类型。编号纠正方案 P1.0 另限编号错误单次续验与历史保留类型。证据包方案 P1.1 另限新普通及联合直交单 v3 的工单和作业版本、定位、包引用与签收、逐项判断、进度预算、停因、重试和报告类型 |
+| 单文件 | `src/service/direct-delivery/public.ts` | 直交 Service 公开入口，维护受托决策校验、原子结算与来源审计。连续会话方案 P1.1 另限验收进度、重放、续验及写回校验。验收读取补充方案 P1.1 另限续验资格、封存轨迹与决定入队的原子校验。编号纠正方案 P1.0 另限编号错误单次续验资格、封存轨迹和决定入队的原子校验。证据包方案 P1.1 另限新普通及联合直交单 v3 的新单定版、回交与核证公开操作、进度与重放、卡片和决定校验、受限重试原子入队、结算与写回校验 |
+| 单文件 | `src/service/direct-delivery/reports.ts` | 核对同属主脚本来源与本工作项实际执行，以及真实联合测试的完整输入。连续会话方案 P1.1 另限普通与联合逐项证明、回执派生、结果与复用校验。证据包方案 P1.1 另限新普通及联合直交单 v3 的Worker 定位解析与归属、普通和联合逐项证明与回执匹配、引用和结果校验、复用与汇总 |
+| 单文件 | `src/service/direct-delivery/job-state.ts` | 仅限连续会话方案 P1.1 的正式报告摘要、v2 识别及旧摘要兼容。验收读取补充方案 P1.1 另限按需识别一次性续验记录，防止报告降级并兼容旧摘要。编号纠正方案 P1.0 另限新旧续验链的兼容校验和报告防降级。证据包方案 P1.1 另限新普通及联合直交单 v3 的作业版本绑定、进度和报告互核、发布摘要、旧版兼容与拒绝降级 |
 | 单文件 | `src/model/project-document.ts` | B 专属 Model 唯一主属：版本、文档引用、可信导入类型、请求/结果与错误类型；不含 IO |
 | 单文件 | `src/pipeline/project-document/read-project-document.ts` | B Pipeline 公开入口：编排文档 reader 创建、scope 更新、读取与关闭 |
 | 单文件 | `src/service/project-document/abstract/document-reader.ts` | B Service 抽象：受限文档服务接口与 Provider 所需读取条件 |
@@ -26,6 +28,7 @@
 | 单文件 | `test/桌面应用/boundary-refresh.test.ts` | 主进程侧测试：边界陈旧重建 |
 | 单文件 | `test/桌面应用/composer-images.test.ts` | 主进程侧测试：图片校验与 Interface 接线 |
 | 单文件 | `test/桌面应用/diagnostics.test.ts` | 主进程侧测试：诊断与交互通道 |
+| 单文件 | `test/桌面应用/direct-delivery.test.ts` | 仅限直交验收回归 |
 | 单文件 | `test/桌面应用/dispatch-delivery.test.ts` | 主进程侧测试：派发投递机 |
 | 单文件 | `test/桌面应用/dispatch-fresh-enum.test.ts` | 主进程侧测试：派发前新鲜枚举 |
 | 单文件 | `test/桌面应用/genesis-bootstrap.test.ts` | 主进程侧测试：创世态配置 |

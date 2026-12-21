@@ -1,6 +1,10 @@
 # 桌面窗口 备忘录
 
+- 2026-12-21 [证据包 v3](docs/change/2026-12-21-evidence-review.md)。所有新单含旧项目新单启用。历史回归需在隔离账本预置对应原版工单和共享契约绑定。未结 v3 先隔离再回退。原卡重试先核冻结依据，MCP 首次查询可能仍在预核。
+
 记录本角色掌握的事实、待核实事项与续接线索。不写全局规则，不抄任务状态。
+
+- 2026-12-16 [直交连续验收](docs/change/2026-12-16-verifier-session.md)。迁移卡首次 MCP 状态查询可能未列 retry，等异步预核后刷新。旧版主机可能在审批阶段记录操作，仍须隔离所有未结、待批和未写回的 v2 记录后再回退。受控 provider 验证仅覆盖治理会话装配与工具回调。
 
 - 2026-11-01：**验收 judgeContext 的 proposalPath 根因修复（A1，implemented-unverified）**。可复用事实：① `enrichAcceptanceJudgeContext` 现按 `pinnedRun?.documents.proposal?.path?.trim()`（非空）→ 否则 `readIntentEntryFacts({projectRoot, flowId}).proposalPath`（既有共享导入，取最新 `docs/proposals/<flowId>-proposal-vN.md`，别名不选）→ 否则 `undefined`；`artifacts.proposalPath` **显式覆盖**继承旧值（`undefined` 也不保留）。pinned 无 proposal 不回退扫描；pinned 路径不可读保留原路径交证据包（「物证不可读」fail-closed）。② 测试写法：经 `SessionManager` 注入的真实 `customerInput` 闭包触发 enrichment 并捕获 `metadata.judgeContext`（`writeRunManifest` 写最小 pinned manifest；`docs/intents/<intentId>.md` 供证据包意图基准；无 pin 夹具同时放 v1/v2/v3 与 `<flowId>-v1.md` 别名）。③ 证据包 `buildDecisionEvidencePacket` 失败分支只有 `reasonCode/reason`（无独立 detail），T5 以 reason 含「物证不可读：<pinned path>」断言。④ 本批证据：新文件 7/7、同三文件 22/22、桌面目录 451/451、typecheck 0；A2 的 facts 文案 `-proposal-v1` 并发落树（T3 文案断言依赖它）。Doc: [A1 变更记录](docs/change/2026-11-01_change_acceptance-evidence-path-A1.md)。
 

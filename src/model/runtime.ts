@@ -65,7 +65,67 @@ export interface ToolCall {
   args: Record<string, unknown>;
 }
 
+/** Host-bound identity. Never part of model-supplied tool arguments. */
+export type VerifierSessionBinding = {
+  version: 2 | 3; projectId: string; taskId: string; revisionId: string | null;
+  candidateId: string; jobId: string; attempt: number;
+};
+export const VERIFIER_TOOL_NAMES = Object.freeze([
+  "verify_list", "verify_search", "verify_read", "verify_receipt", "verify_progress", "verify_submit", "verify_finish",
+] as const);
+export type VerifierToolName = typeof VERIFIER_TOOL_NAMES[number];
+type VerifierPage = { id: string; items: string[]; offset?: number };
+type VerifierRange = { line?: number; end?: number; offset?: number };
+export type VerifierReference = VerifierRange & {
+  id: string; use: "implementation" | "assertion" | "result" | "call" | "evidence"; length?: number;
+};
+export type VerifierToolArgs = {
+  verify_list: VerifierPage;
+  verify_search: VerifierPage & { query: string; line?: number };
+  verify_read: VerifierPage & VerifierRange;
+  verify_receipt: VerifierPage & VerifierRange & { channel: "stdout" | "stderr" };
+  verify_progress: Record<string, never>;
+  verify_submit: {
+    id: string; status: "pass" | "missing" | "defect"; detail: string;
+    refs: VerifierReference[]; repairPaths?: string[];
+  };
+  verify_finish: { summary: string };
+};
+/** requestId identifies one exchange. callId is the native call identity, stable on replay. */
+export type VerifierSessionEvent = {
+  binding: VerifierSessionBinding; phase: "request" | "delivered"; requestId: string; callId: string;
+} & { [K in VerifierToolName]: { tool: K; args: VerifierToolArgs[K] } }[VerifierToolName];
+export type VerifierSessionReply = { requestId: string; ok: boolean; message: string };
+
+/** Version 3 receives one criterion directly, without progress and finish calls. */
+export const VERIFIER_REVIEW_TOOL_NAMES = Object.freeze([
+  "verify_list", "verify_search", "verify_read", "verify_receipt", "verify_submit",
+] as const);
+export type VerifierReviewToolName = typeof VERIFIER_REVIEW_TOOL_NAMES[number];
+export type VerifierReviewToolArgs = Pick<VerifierToolArgs, Exclude<VerifierReviewToolName, "verify_submit">> & {
+  verify_submit: Omit<VerifierToolArgs["verify_submit"], "status"> & {
+    status: VerifierToolArgs["verify_submit"]["status"] | "blocked";
+  };
+};
+export const VERIFIER_REVIEW_REJECTION_MESSAGE = "Rejected. Use one declared tool for the current criterion.";
+export type VerifierReviewRejectionCode = "invalid-arguments" | "invalid-call" | "unavailable-tool" | "unconfirmed-delivery";
+export type VerifierReviewEvent = { binding: VerifierSessionBinding } & (
+  | { phase: "prompt"; promptDigest: string }
+  | { phase: "rejected"; callId: string; category: "lookup" | "submit" | "other"; code: VerifierReviewRejectionCode }
+  | ({ phase: "request" | "delivered"; requestId: string; callId: string } &
+    { [K in VerifierReviewToolName]: { tool: K; args: VerifierReviewToolArgs[K] } }[VerifierReviewToolName])
+);
+/** Trusted adapter only. Confirm the complete sent user message against a successful model response
+ * before dispatching any of its tools. A local echo or turn start is insufficient. */
+export interface VerifierReviewTransport {
+  confirmPrompt(turnId: string, actualText: string): boolean;
+  reject(turnId: string, callId: string, toolName: string, code: VerifierReviewRejectionCode): boolean;
+}
+
 export interface SessionEvent {
+  /** Live only. A tool's normal accepted/denied display event is never a delivery acknowledgement. */
+  verifier?: VerifierSessionEvent;
+  verifierReview?: VerifierReviewEvent;
   runtime?: RuntimeKind;
   roleId?: string;
   turnId?: string;
@@ -174,6 +234,7 @@ export interface PromptOptions {
 }
 
 export interface RoleSession {
+  respondVerifier?(reply: VerifierSessionReply): boolean;
   /** Fresh Service-instance identity; never reconstructed from native id, PID or current role. */
   readonly sessionId?: string;
   /** Adapter-owned optional lifecycle hook; Service exposes only copied facts to its callers. */
@@ -4366,6 +4427,8 @@ export interface ToolExecutionCall extends ToolCall {
   signal?: AbortSignal;
 }
 export interface ToolResult {
+  /** Adapter-private correlation token. Never include this in model content, events or logs. */
+  verifierReplyId?: string;
   ok: boolean;
   message: string;
   /**
@@ -4385,6 +4448,8 @@ export interface ToolResult {
 }
 
 export interface ToolDefinition {
+  /** Provider only. Report the exact, positively observed native result, never an intended send. */
+  confirmVerifierDelivery?(replyId: string, toolCallId: string, message: string): boolean;
   displayInputRule?: ToolDisplayInputRuleV1;
   name: string;
   description: string;
@@ -4921,6 +4986,9 @@ export interface RuntimeSessionStorage {
 }
 
 export interface RuntimeProviderOptions {
+  /** Isolated snapshot with versioned verifier tools. No native tools or external MCP. */
+  verifierSession?: true;
+  verifierReview?: VerifierReviewTransport;
   /** Isolated direct-delivery roles use the supplied contract and do not load project skill metadata. */
   projectSkills?: false;
   /** The host can suppress native search, regardless of the user's opt-in environment variable. */

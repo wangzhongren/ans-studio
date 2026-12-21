@@ -1,6 +1,7 @@
 import { mainT } from "./i18n.ts";
 import type { ProjectConfig } from "../../src/model/role.ts";
-import type { OperatorChannelFn, ProjectDependencyInstallFn, PromptImage, PromptTurnStartedMetadata, RoleSession, RuntimeKind } from "../../src/model/runtime.ts";
+import type { VerifierReviewEvent } from "../../src/model/runtime.ts";
+import type { OperatorChannelFn, ProjectDependencyInstallFn, PromptImage, PromptTurnStartedMetadata, RoleSession, RuntimeKind, VerifierSessionEvent, VerifierSessionBinding, VerifierSessionReply } from "../../src/model/runtime.ts";
 import { openDirectDeliveryGovernanceSession, openDirectDeliveryWorkerSession, type DirectDeliveryWorkerScope, type DirectSyntaxCheck,
   type RuntimeAdapterFactoryOptions } from "../../src/pipeline/orchestration/run-role.ts";
 import type { DesktopShellArming } from "./operator-channel.ts";
@@ -18,12 +19,24 @@ export interface DirectRoleInput {
   runtimeOptions?: RuntimeAdapterFactoryOptions;
   onStart?: (metadata: PromptTurnStartedMetadata) => void;
   signal?: AbortSignal;
+  verifier?: {
+    binding: VerifierSessionBinding;
+    exchange(event: VerifierSessionEvent): Promise<VerifierSessionReply | undefined>;
+    settled(): Promise<string | undefined>;
+  };
+  verifierReview?: {
+    binding: VerifierSessionBinding;
+    exchange(event: VerifierReviewEvent, turnId: string): Promise<VerifierSessionReply | undefined>;
+    settled(): Promise<string | undefined>;
+  };
   worker?: DirectDeliveryWorkerScope;
   installProjectDependencies?: ProjectDependencyInstallFn;
   onSelfTest?: (observation: DirectSyntaxCheck) => void | Promise<void>;
   shellOperatorChannel?: OperatorChannelFn;
   shellArming?: DesktopShellArming;
 }
+
+export class VerifierHostError extends Error {}
 
 export class DirectRoleRunError extends Error {
   readonly code: string;
@@ -53,7 +66,8 @@ function roleFailureSummary(facts: DirectRoleFailureFacts, started: boolean): st
 
 /** One role turn with an in-memory conversation and a delivery receipt owned by the caller. */
 export async function runDirectRole(input: DirectRoleInput): Promise<string> {
-  const { project, runtime, roleId, prompt, images, runtimeOptions, onStart, worker, onSelfTest, shellOperatorChannel, shellArming, signal } = input;
+  const review = input.verifierReview;
+  const { verifier, project, runtime, roleId, prompt, images, runtimeOptions, onStart, worker, onSelfTest, shellOperatorChannel, shellArming, signal } = input;
   if (!worker && !roleIds.some(id => id === roleId)) throw new DirectRoleRunError("role-not-available", false, mainT("main.directDelivery.roleUnavailable"));
 
   let turnId: string | undefined;
@@ -63,12 +77,53 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
     { outcome: "aborted" }, { cause: signal?.reason });
   try {
     if (signal?.aborted) throw aborted();
+    if ((verifier || review) && (worker || roleId !== 'verifier')
+      || verifier && (review || verifier.binding.version !== 2) || review && review.binding.version !== 3) throw aborted();
     handle = worker ? await openDirectDeliveryWorkerSession({ roleId, project, runtime, scope: worker, onSelfTest, shellOperatorChannel, shellArming }, {
       ...runtimeOptions, installProjectDependencies: input.installProjectDependencies,
     })
-      : await openDirectDeliveryGovernanceSession({ project, runtime, roleId }, runtimeOptions);
+      : await openDirectDeliveryGovernanceSession({ project, runtime, roleId, verifierSession: (review ?? verifier)?.binding }, runtimeOptions);
     if (signal?.aborted) throw aborted();
     signal?.addEventListener("abort", abort, { once: true });
+    if (verifier || review) {
+      const session = handle;
+      const events = session.events()[Symbol.asyncIterator]();
+      let next: string | undefined = prompt;
+      while (next !== undefined) {
+        if (signal?.aborted) throw aborted();
+        turnId = undefined;
+        const sent = session.prompt(next, { onTurnStarted(metadata) { turnId = metadata.turnId; onStart?.(metadata); } });
+        const consume = async () => {
+          while (true) {
+            const { value: event, done } = await events.next();
+            if (done || signal?.aborted) throw new DirectRoleRunError("role-turn-unsettled", !!turnId, mainT("main.directDelivery.roleTurnUnsettled"));
+            if (!turnId || event.turnId !== turnId || event.roleId !== roleId || event.runtime !== runtime) continue;
+            if (event.verifier || event.verifierReview) {
+              if (event.verifier && !verifier || event.verifierReview && !review) throw aborted();
+              const reply = event.verifierReview
+                ? await review!.exchange(event.verifierReview, turnId)
+                : await verifier!.exchange(event.verifier!);
+              if (signal?.aborted || reply && !session.respondVerifier?.(reply))
+                throw new DirectRoleRunError("verifier-response-unknown", true, mainT("main.directDelivery.handbackInterrupted"));
+            } else if (event.kind === "settled") {
+              const facts = roleFailureFacts(event.detail as DirectRoleFailureFacts);
+              if ((event.detail as {outcome?: string} | undefined)?.outcome !== "completed")
+                throw new DirectRoleRunError(facts.errorCode ?? "role-turn-failed", true, roleFailureSummary(facts, true), facts);
+              return;
+            }
+          }
+        };
+        const received = consume();
+        try { await Promise.all([received, sent]); }
+        catch (error) {
+          const failure = await Promise.race([received.catch(err => err), new Promise(resolve => setImmediate(resolve))]);
+          abort();
+          throw failure instanceof Error ? failure : error;
+        }
+        next = await (review ?? verifier)!.settled();
+      }
+      return "";
+    }
     const events = handle.events();
     const report = (async () => {
       let text = "";
@@ -106,7 +161,7 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
       throw error;
     }
   } catch (error) {
-    if (error instanceof DirectRoleRunError) throw error;
+    if (error instanceof DirectRoleRunError || error instanceof VerifierHostError) throw error;
     const failure = error instanceof Error ? error as Error & { code?: unknown; attempts?: unknown; replaySafe?: unknown; timeoutKind?: unknown } : undefined;
     const facts = roleFailureFacts({ errorCode: failure?.code, attempts: failure?.attempts, replaySafe: failure?.replaySafe,
       timeoutKind: failure?.timeoutKind, outcome: signal?.aborted ? "aborted" : failure?.code ? "failed" : undefined });

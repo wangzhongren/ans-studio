@@ -111,7 +111,12 @@ export function packagedSmokeScript(expectedEnvPath: string, expectedEntryUrl: s
     const tabPi = document.getElementById('tab-pi');
     const drawer = document.getElementById('right-drawer');
     const closed = !!drawer && drawer.getAttribute('aria-hidden') === 'true';
-    if ('getStartupMode' in bridge) {
+    if ('openSettings' in bridge) {
+      checks.settingsEntryDisabled = closed && recovery.projectRoot == null
+        && !document.querySelector('#tab-project-access, #external-ai-access, #external-ai-launch-access');
+      checks.settingsButton = !!tabPi && tabPi.disabled === false && typeof bridge.onTrayAction === 'function';
+      if (checks.settingsButton) tabPi.click();
+    } else if ('getStartupMode' in bridge) {
       const enabled = closed && !!tabPi && tabPi.disabled === false && recovery.projectRoot == null;
       if (enabled) tabPi.click();
       const opened = enabled && await waitFor(() => drawer.getAttribute('aria-hidden') === 'false'
@@ -127,5 +132,29 @@ export function packagedSmokeScript(expectedEnvPath: string, expectedEntryUrl: s
       checks.settingsEntryDisabled = !!tabPi && tabPi.disabled === true && closed;
     }
     return { checks, missingKeys: Object.fromEntries(configs.map(view => [view.runtime,view.missingKeys])), entryUrl: location.href };
+  })()`;
+}
+
+/** Called on the actual second WebContents after the workbench button has opened it. */
+export function packagedSettingsScript(expectedEntryUrl: string): string {
+  return `(async () => {
+    const bridge = window.desktop;
+    const expected = ['getPreferences','getRuntimeConfig','getStartupMode','isSettingsWindow','onLocaleChanged',
+      'onSettingsRuntime','saveRuntimeConfig','setLocale','setStartupMode'];
+    const restricted = bridge?.isSettingsWindow === true && !window.__ansRenderer
+      && Object.keys(bridge).sort().join() === expected.sort().join();
+    const get = id => document.getElementById(id);
+    const start = Date.now();
+    get('pi-engine-tab-pi')?.click();
+    while ((!get('pi-inp-ANS_PI_MODEL') || !get('startup-mode-select') || get('startup-mode-select').disabled)
+      && Date.now() - start < 5000) await new Promise(resolve => setTimeout(resolve, 50));
+    const select = get('startup-mode-select');
+    const startupMode = !!select && !select.disabled && select.value === await bridge.getStartupMode()
+      && Array.from(select.options, option => option.value).join(',') === 'ask,standalone,background';
+    return { settingsBridge: restricted, startupMode, settingsPage: location.href === ${JSON.stringify(expectedEntryUrl)}
+      && !window.__ansCspViolations?.length && !!get('pi-language-select') && !!get('pi-engine-panel')
+      && !!get('pi-save') && !!get('pi-inp-ANS_PI_MODEL') && !!document.querySelector('.pi-engine-tabs')
+      && ['pi','codex','claude'].every(id => !!get('pi-engine-tab-' + id)),
+      projectAccessHidden: !document.querySelector('#tab-project-access, #external-ai-access, #external-ai-launch-access') };
   })()`;
 }

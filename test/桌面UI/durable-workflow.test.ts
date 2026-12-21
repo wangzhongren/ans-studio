@@ -1041,8 +1041,9 @@ if (!process.versions.electron) {
     await waitFor(`${rail}.querySelector('#btn-import[aria-label="Import project"][title="Import project"]')
       && ${rail}.querySelector('#tab-pi[aria-label="Settings"]')`);
     assert.equal(await js(`${rail}.querySelector('#tab-pi').disabled`),
-      !await js("typeof window.desktop.getStartupMode === 'function' && typeof window.desktop.setStartupMode === 'function'"),
-      "Without a project, only the global preferences bridge enables Settings");
+      !await js("typeof window.desktop.openSettings === 'function'"),
+      "Without a project, global settings can still open");
+    assert.equal(await js("document.querySelector('#tab-project-access')"), null);
     await openProjectMenu();
     assert.equal(await js(`${menu}.querySelector('#btn-import, #tab-pi')`), null);
     await escapeMenu();
@@ -1228,16 +1229,17 @@ if (!process.versions.electron) {
           const origin = document.querySelector('#chat').getBoundingClientRect();
           const button = ${menuTrigger}.getBoundingClientRect();
           const folder = document.querySelector('#btn-import').getBoundingClientRect();
+          const permissions = document.querySelector('#tab-project-access').getBoundingClientRect();
           const gear = document.querySelector('#tab-pi').getBoundingClientRect();
           return { children: ${rail}.children.length, icon: !!${rail}.querySelector('img[alt="ANS"]'),
             adjacent: Math.abs(bounds.right - origin.left) <= 1,
-            buttonsVisible: [button, folder, gear].every((item) => item.width >= 32 && item.height >= 32
+            buttonsVisible: [button, folder, permissions, gear].every((item) => item.width >= 32 && item.height >= 32
               && item.left >= bounds.left && item.right <= bounds.right),
-            positions: button.bottom < folder.top && folder.bottom < gear.top && bounds.bottom - gear.bottom <= 14,
+            positions: button.bottom < folder.top && folder.bottom < permissions.top && permissions.bottom < gear.top && bounds.bottom - gear.bottom <= 14,
             inputVisible: document.querySelector('#inp-message').getBoundingClientRect().bottom <= innerHeight,
             legacyHandles: !!document.querySelector('#sidebar-resizer, #sidebar-collapse, #sidebar-expand') };
         })()`);
-        assert.deepEqual(layout, { children: 4, icon: true, adjacent: true, buttonsVisible: true, positions: true,
+        assert.deepEqual(layout, { children: 5, icon: true, adjacent: true, buttonsVisible: true, positions: true,
           inputVisible: true, legacyHandles: false }, `At ${width}px import sits below Workspace and settings stays at the bottom`);
         assert.equal(await js(`(() => {
           const directory = ${projectDirectory};
@@ -1256,8 +1258,9 @@ if (!process.versions.electron) {
         await js("document.getElementById('tab-pi').focus({ preventScroll: true })");
         await waitFor("document.activeElement.id === 'tab-pi'");
       };
-      const openSettingsFromKeyboard = async () => {
-        await focusSettings();
+      const openPermissionsFromKeyboard = async () => {
+        await js("document.getElementById('tab-project-access').focus({ preventScroll: true })");
+        await waitFor("document.activeElement.id === 'tab-project-access'");
         await pressBrowserKey("Enter");
       };
       await waitFor(`${menu}?.contains(document.activeElement)`);
@@ -1275,13 +1278,13 @@ if (!process.versions.electron) {
       assert.equal(await js("document.activeElement.id"), "tab-pi", "An exiting workspace menu does not reclaim Settings focus");
       assert.equal(await js(`!!${rail}.querySelector('#btn-import[title="切换项目"][aria-label="切换项目"]')
         && !!${rail}.querySelector('#tab-pi[title="设置"][aria-label="设置"]')`), true);
-      await openSettingsFromKeyboard();
-      await escapeDrawerAndCheckFocus("tab-pi");
+      await openPermissionsFromKeyboard();
+      await escapeDrawerAndCheckFocus("tab-project-access");
       for (const fault of ["blur-at-exit", "refuse-focus", "move-focus"] as const) {
-        await openSettingsFromKeyboard();
+        await openPermissionsFromKeyboard();
         await waitFor(drawerHasFocus);
         await js(`(() => {
-          const settings = document.getElementById('tab-pi');
+          const settings = document.getElementById('tab-project-access');
           const drawer = document.getElementById('right-drawer');
           const focus = settings.focus;
           const fault = ${JSON.stringify(fault)};
@@ -1322,7 +1325,7 @@ if (!process.versions.electron) {
           });
           observer.observe(drawer, { attributes: true, attributeFilter: ['data-open', 'style'] });
         })()`);
-        await escapeDrawerAndCheckFocus(fault === "move-focus" ? "workspace-menu-trigger" : "tab-pi");
+        await escapeDrawerAndCheckFocus(fault === "move-focus" ? "workspace-menu-trigger" : "tab-project-access");
         const trace = await js<{ injected: boolean; attempts: { open: string; inert: boolean; afterFault: boolean }[] }>(
           "window.settingsFocusTrace");
         assert.ok(trace.injected, `${fault}: the focus condition was established at drawer exit`);
@@ -1331,7 +1334,7 @@ if (!process.versions.electron) {
         if (fault !== "move-focus") {
           assert.ok(trace.attempts.some(attempt => attempt.afterFault), `${fault}: the app restores focus after the injected loss`);
         }
-        await js("delete document.getElementById('tab-pi').focus; delete window.settingsFocusTrace;");
+        await js("delete document.getElementById('tab-project-access').focus; delete window.settingsFocusTrace;");
       }
       assert.deepEqual(await js("[localStorage.getItem('ans.sidebar.width'), localStorage.getItem('ans.sidebar.collapsed')]"), ["311", "1"]);
       pickedRoot = root;
@@ -1964,7 +1967,7 @@ if (!process.versions.electron) {
     };
     await window.loadFile(join(repo, "app/renderer/dist/index.html"));
     await openProjectInCurrentWindow(click, js);
-    await click("#tab-pi");
+    await click("#tab-project-access");
     await waitFor(enabledButton(enable));
     assert.match(await js<string>(launchTitle), /Allow MCP to launch this project/);
     assert.equal(await js<boolean>(enabledButton("#external-ai-copy")), true);
@@ -1982,7 +1985,7 @@ if (!process.versions.electron) {
     await waitFor(`${enabledButton(copy)} && ${enabledButton(revoke)} && ${hasStatus(enUS["ui.settings.externalAiLaunch.copied"])}`);
     assert.match(await js<string>(launchStatus), /invalidates the previous one/);
 
-    await click("#pi-engine-tab-pi");
+    assert.equal(await js("document.querySelector('#pi-engine-tab-pi')"), null, "Permissions cannot edit models");
     failCopy = true;
     await click(copy);
     const alert = field(`${section} [role=alert]`);
@@ -2005,7 +2008,7 @@ if (!process.versions.electron) {
     await click("#runtime-select");
     await click("#runtime-option-pi");
     await waitFor(`${find("#runtime-option-pi")}?.getAttribute('aria-selected') === 'true'`);
-    await click("#tab-pi");
+    await click("#tab-project-access");
     await waitFor(enabledButton(copy));
     oldRuntimeReply.resolve(ok(true, true));
     await delay(100);
@@ -2017,7 +2020,7 @@ if (!process.versions.electron) {
 
     available = false;
     await click("#drawer-close");
-    await click("#tab-pi");
+    await click("#tab-project-access");
     await waitFor(enabledButton(revoke));
     assert.equal(await js<boolean>(enabledButton(copy)), false, "A restored project must be picked before regenerating");
     await click(revoke);
@@ -2028,7 +2031,7 @@ if (!process.versions.electron) {
     available = true;
     enabled = true;
     await click("#drawer-close");
-    await click("#tab-pi");
+    await click("#tab-project-access");
     await waitFor(enabledButton(copy));
     const oldReply = Promise.withResolvers<ReturnType<typeof ok>>();
     copyReply = oldReply.promise;
@@ -2038,7 +2041,7 @@ if (!process.versions.electron) {
     assert.equal(actions.filter(({ action }) => action === "copy").length, copyCount + 1);
     window.webContents.send("app:project-changed", { ...listing(otherRoot), viewGeneration: 1 });
     await waitFor(`!${find(section)}`);
-    await click("#tab-pi");
+    await click("#tab-project-access");
     await waitFor(enabledButton(enable));
     assert.deepEqual(actions.at(-1), { action: "status", projectRoot: otherRoot });
     oldReply.resolve(ok(true, true));

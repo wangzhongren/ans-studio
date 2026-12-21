@@ -32,7 +32,7 @@ function currentLocale(): Locale {
 }
 
 export type DrawerTab = "card" | "work" | "pi" | "document" | "tasks" | "trunk-version"
-  | "delivery-execution" | "delivery-verification" | null;
+  | "delivery-execution" | "delivery-verification" | "project-access" | null;
 
 export interface ReadingState {
   sections: Record<string, boolean>;
@@ -205,6 +205,7 @@ function prepareDrawerFocusRestore(fallbackId: string, nonce: number): () => voi
 export function fallbackTabId(tab: DrawerTab): string {
   if (tab === "tasks") return "tab-tasks";
   if (tab === "pi") return "tab-pi";
+  if (tab === "project-access") return "tab-project-access";
   if (tab === "work") return "tab-tasks";
   if (tab === "trunk-version") return "version-change";
   if (tab === "delivery-execution") return "planning-execution";
@@ -742,14 +743,25 @@ export const useDrawerStore = create<DrawerState>((set, get) => ({
   },
 }));
 
-/** 当前引擎设置面板打开（左栏/缺配条入口共用）。 */
-export function openSettingsDrawer(engine?: RuntimeId, invoker?: HTMLElement | null): void {
+/** The gear preserves the editor's selection. Only the missing-config notice supplies a hint. */
+let openRequest = 0;
+export async function openSettings(engine?: RuntimeId, invoker?: HTMLElement | null): Promise<void> {
+  const bridge = getDesktopBridge();
+  if (bridge?.openSettings) {
+    const request = ++openRequest;
+    useSettingsStore.setState({ openError: null });
+    try {
+      if (await bridge.openSettings(engine) === true) return;
+    } catch {
+      // IPC failures and a rejected open both leave the workbench usable.
+    }
+    if (request === openRequest) useSettingsStore.setState({ openError: { engine } });
+    return;
+  }
+  // Compatibility with older preloads that only support the embedded panel.
   const runtime = engine || useUiStore.getState().runtime;
-  if (invoker) setDrawerInvoker(invoker);
   useSettingsStore.setState({ engine: runtime });
-  // 顶层 tab 切换（设置）：清空队列子视图，显示设置基础视图。
-  useDrawerStore.setState((state) => ({ tab: "pi", queueView: null, nonce: state.nonce + 1 }));
-  useUiStore.getState().setDrawerOpen(true);
+  openDrawerTab("pi", invoker);
   if (useChatStore.getState().projectRoot) void useSettingsStore.getState().load(runtime);
 }
 

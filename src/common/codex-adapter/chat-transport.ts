@@ -22,10 +22,10 @@ import type { ResolvedRole } from "../../model/role.ts";
 import type {
   InteractionGate, PromptImage, PromptOptions, RoleSession, RuntimeToolErrorFactsV1,
   RuntimeToolEventFactsV1, RuntimeToolEventProjector, RuntimeToolResultFactsV1, RuntimeTurnOutcome,
-  SessionEvent, ToolDefinition, ToolResult,
+  SessionEvent, ToolDefinition, ToolResult, VerifierReviewTransport,
   RuntimeApplicationToolSurfaceFacts, RuntimeNativeLifecycleFacts, RuntimeActiveToolFact, RuntimeNativeToolSurfaceFacts,
 } from "../../model/runtime.ts";
-import { isRuntimeNativeToolSurfaceFacts } from "../../model/runtime.ts";
+import { isRuntimeNativeToolSurfaceFacts, VERIFIER_REVIEW_REJECTION_MESSAGE } from "../../model/runtime.ts";
 import { eventQueue, object, pausedDeadline, observeNativeStop } from "./protocol.ts";
 import { CODEX_IMAGE_UNAVAILABLE_NOTE, CODEX_TOOL_RESULT_IMAGE_MIMES, mapCodexToolResultImages } from "./tool-result-images.ts";
 
@@ -35,6 +35,8 @@ export interface CodexChatSessionOptions {
   role: ResolvedRole;
   systemPrompt: string;
   tools: readonly ToolDefinition[];
+  verifierSession?: boolean;
+  verifierReview?: VerifierReviewTransport;
   model: string;
   endpoint: string;
   apiKey: string;
@@ -85,10 +87,15 @@ function parseArguments(raw: unknown): Record<string, unknown> | undefined {
   } catch { return undefined; }
 }
 
-function normalizeToolCalls(raw: unknown): NormalizedToolCall[] {
+function normalizeToolCalls(raw: unknown, verifier = false): NormalizedToolCall[] {
+  if (verifier && raw != null && !Array.isArray(raw)) throw new Error("Codex chat malformed verifier tool calls");
   if (!Array.isArray(raw)) return [];
   const calls: NormalizedToolCall[] = [];
   for (const entry of raw) {
+    if (verifier && (entry?.type !== "function" || typeof entry.id !== "string" || !entry.id.trim() ||
+        typeof entry.function?.name !== "string" || typeof entry.function.arguments !== "string" ||
+        !entry.function.arguments.trim() || calls.some(call => call.id === entry.id)))
+      throw new Error("Codex chat invalid verifier tool call or missing native call ID");
     if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
     const record = entry as Record<string, unknown>;
     const fn = record.function;
@@ -116,6 +123,7 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
   const role = options.role;
   const redact = options.redact;
   const fetchImpl = options.fetchImpl ?? fetch;
+  const review = options.verifierReview;
   const toolMap = new Map(options.tools.map(tool => [tool.name, tool]));
   const boundRoleId = role.id;
   const toolBindings = [...toolMap].map(([name, tool]) => ({ name, tool, handler: tool.handler }));
@@ -177,18 +185,17 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
     return { role: "user", content: parts };
   };
 
-  const requestModelBody = async (signal: AbortSignal): Promise<Record<string, unknown>> => {
+  const requestModelBody = async (signal: AbortSignal) => {
+    const payload = JSON.stringify({
+      model: options.model, messages, stream: false,
+      ...(toolSpecs.length > 0 ? { tools: toolSpecs, tool_choice: "auto" } : {}),
+    });
     let response: Response;
     try {
       response = await fetchImpl(options.endpoint, {
         method: "POST",
         headers: { Authorization: `Bearer ${options.apiKey}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: options.model,
-          messages,
-          stream: false,
-          ...(toolSpecs.length > 0 ? { tools: toolSpecs, tool_choice: "auto" } : {}),
-        }),
+        body: payload,
         signal,
       });
     } catch (error) {
@@ -201,9 +208,19 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
     try { parsed = JSON.parse(body); } catch { throw new Error("Codex chat transport returned invalid JSON"); }
     const choices = object(parsed, "chat completion").choices;
     if (!Array.isArray(choices) || choices.length === 0) throw new Error("Codex chat transport returned no choices");
-    return object(object(choices[0], "chat choice").message, "chat message");
+    const choice = object(choices[0], "chat choice");
+    const message = object(choice.message, "chat message");
+    if (options.verifierSession && (message.role !== "assistant" ||
+        (choice.finish_reason !== "stop" && choice.finish_reason !== "tool_calls") ||
+        (choice.finish_reason === "tool_calls" && (!Array.isArray(message.tool_calls) || !message.tool_calls.length))))
+      throw new Error("Codex chat verifier request has no complete response");
+    if (review && choice.finish_reason === "stop" &&
+        ((message.content !== null && typeof message.content !== "string") ||
+         (message.tool_calls != null && (!Array.isArray(message.tool_calls) || message.tool_calls.length))))
+      throw new Error("Codex chat verifier response is incomplete");
+    return { message, sent: review ? JSON.parse(payload).messages as ChatMessage[] : undefined };
   };
-  const requestModel = async (signal: AbortSignal): Promise<Record<string, unknown>> => {
+  const requestModel = async (signal: AbortSignal) => {
     requestsInFlight++;
     try { return await requestModelBody(signal); }
     finally { requestsInFlight--; }
@@ -214,12 +231,18 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
    * text + `image_url` data-URL parts when the tool result carries valid images (same-turn附图).
    * Fail-closed: failed result / invalid payload ⇒ no image part + honest note.
    */
-  const runToolCall = async (turnId: string, call: NormalizedToolCall, signal: AbortSignal): Promise<string | ChatContentPart[]> => {
+  type PendingReply = { tool: ToolDefinition; replyId: string; callId: string; message: string; index: number };
+  const runToolCall = async (turnId: string, call: NormalizedToolCall, signal: AbortSignal, pending: PendingReply[]): Promise<string | ChatContentPart[]> => {
     const proxyName = call.function.name;
     const name = proxyName.startsWith(TOOL_PREFIX) ? proxyName.slice(TOOL_PREFIX.length) : "";
     const tool = toolMap.get(name);
-    const args = parseArguments(call.function.arguments);
+    const args = review && !call.function.arguments.trim() ? undefined : parseArguments(call.function.arguments);
     if (!tool || args === undefined) {
+      if (review) {
+        if (!review.reject(turnId, call.id, name || proxyName, !tool ? "unavailable-tool" : "invalid-arguments"))
+          throw new Error("Codex chat verifier rejection could not be recorded");
+        return VERIFIER_REVIEW_REJECTION_MESSAGE;
+      }
       const message = !tool ? "ANS refused an unregistered tool" : "ANS refused non-object tool arguments";
       emitTool(turnId, { toolName: name || proxyName, toolCallId: call.id, input: { rule: "none", args: {} }, phase: "result", origin: "handler-result" }, "denied", message, { toolName: name, name, toolCallId: call.id, ok: false });
       return message;
@@ -244,6 +267,11 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
     if (displayError !== undefined) source = { ...facts, phase: "result", origin: "handler-result", error: displayError };
     emitTool(turnId, source, deliveredOk ? "accepted" : "denied", modelMessage, { toolName: name, name, toolCallId: call.id, ok: deliveredOk });
     const text = redact(modelMessage);
+    if (options.verifierSession && result.ok) {
+      if (!result.verifierReplyId || !deliveredOk || mapping.images.length || text !== result.message)
+        throw new Error("Codex chat verifier result cannot be sent unchanged");
+      pending.push({ tool, replyId: result.verifierReplyId, callId: call.id, message: text, index: messages.length });
+    }
     if (mapping.images.length === 0) return text;
     // 工具消息附图：Pi 网关真机探针接受的形状（text + image_url data URL）；图片字节不过 redact。
     return [
@@ -333,12 +361,42 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
         messages.push(userMessage(text, promptOptions?.images));
         const maxRounds = options.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS;
         let rounds = 0;
+        const pending: PendingReply[] = [];
         while (!controller.signal.aborted) {
-          const message = await requestModel(controller.signal);
+          const { message, sent } = await requestModel(controller.signal);
           if (controller.signal.aborted) break;
+          let toolCalls: NormalizedToolCall[];
+          try { toolCalls = normalizeToolCalls(message.tool_calls, options.verifierSession); }
+          catch (error) {
+            // No sound tool-result mapping exists for a malformed or duplicate
+            // call ID. Reject every visible call in the unusable batch.
+            if (review && Array.isArray(message.tool_calls)) {
+              for (const call of message.tool_calls) {
+                const name = typeof call?.function?.name === "string" ? call.function.name : "";
+                review.reject(turnId, call?.id, name.replace(/^ans_/, ""), "invalid-call");
+              }
+            }
+            throw error;
+          }
+          if (review && rounds === 0) {
+            const actual = sent?.[historyMark];
+            if (actual?.role !== "user" || typeof actual.content !== "string" || !review.confirmPrompt(turnId, actual.content))
+              throw new Error("Codex chat verifier prompt delivery could not be confirmed");
+          }
+          // A handler returning only prepares a result. A valid reply to the POST containing the
+          // tool messages is our first transport acknowledgement. Confirm before any next tool.
+          for (const reply of pending) {
+            if (sent) {
+              const actual = sent[reply.index];
+              if (actual?.role !== "tool" || actual.tool_call_id !== reply.callId || actual.content !== reply.message)
+                throw new Error("Codex chat verifier result changed");
+            }
+            if (controller.signal.aborted || !reply.tool.confirmVerifierDelivery?.(reply.replyId, reply.callId, reply.message))
+              throw new Error("Codex chat verifier delivery could not be confirmed");
+          }
+          pending.length = 0;
           const contentText = typeof message.content === "string" ? message.content : "";
           if (contentText !== "") emit(turnId, "message", contentText, { text: contentText });
-          const toolCalls = normalizeToolCalls(message.tool_calls);
           if (toolCalls.length > 0 && ++rounds > maxRounds) throw new Error(`Codex chat tool loop exceeded ${maxRounds} rounds`);
           // DeepSeek 思考模式要求把 reasoning_content 原样回传；不携带会 400。
           messages.push({
@@ -350,7 +408,7 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
           if (toolCalls.length === 0) break;
           for (const call of toolCalls) {
             if (controller.signal.aborted) break;
-            const parts = await runToolCall(turnId, call, controller.signal);
+            const parts = await runToolCall(turnId, call, controller.signal, pending);
             messages.push({ role: "tool", tool_call_id: call.id, content: parts });
           }
         }

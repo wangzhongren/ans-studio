@@ -11,7 +11,8 @@
 import { promises as fs } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import type { ShellApprovalContext, ShellApprovalScript, ShellReviewRequest } from "../../model/runtime.ts";
+import type { DirectWorkerTestInput, ShellApprovalContext, ShellApprovalScript, ShellReviewRequest } from "../../model/runtime.ts";
+import { directUnittestEntry } from "./direct-test-discovery.ts";
 
 /** 单文件内容上限（字节）。 */
 export const SHELL_SCRIPT_MAX_BYTES = 64 * 1024;
@@ -106,6 +107,8 @@ export interface BuildShellApprovalContextInput {
   checkWrite?: (relPath: string) => { allowed: boolean; reason?: string };
   /** Include inspectable project entries of a direct Worker command. */
   captureCommandEntries?: boolean;
+  /** All files of the isolated Worker tree, including dependencies outside the test scope. */
+  directInputs?: readonly DirectWorkerTestInput[];
   readFileFn?: typeof fs.readFile;
   statFn?: typeof fs.stat;
 }
@@ -244,11 +247,23 @@ export async function buildShellApprovalContext(
     const pythonModule = args.indexOf("-m");
     if (input.captureCommandEntries && /^python[23]?$/.test(program) && pythonModule >= 0) {
       const module = args[pythonModule + 1];
-      const targets = module === "unittest"
-        ? args.slice(pythonModule + 2).filter(arg => /\.py$/i.test(arg) && !arg.startsWith("-"))
-        : typeof module === "string" && /^[\w.]+$/.test(module) ? [module.replaceAll(".", "/") + ".py"] : [];
+      if (module === "unittest") {
+        const entry = directUnittestEntry(args, input.directInputs ?? []);
+        if ("error" in entry) return fail(entry.error);
+        if (!input.checkWrite?.(entry.path).allowed) return fail("unittest 入口不在本工单的授权测试路径内。");
+        const rejected = await addFile(entry.path, "unittest 入口", true);
+        if (rejected) return rejected;
+        const script = scripts[0];
+        if (!script || script.path !== entry.path || !input.directInputs?.some(file =>
+          file.path === entry.path && file.sha256 === script.sha256)) return fail("unittest 入口与隔离输入快照不一致。");
+        if (entry.discover && /\b(?:load_tests|TestLoader|TestSuite|defaultTestLoader|setattr|exec|eval|discover)\b/.test(script.content))
+          return fail("发现脚本可能自定义测试加载，请改用显式入口。");
+        return { ok: true, context: { scripts, scriptPaths,
+          note: (entry.discover ? "unittest 默认发现的唯一测试入口" : "unittest 显式测试入口") + "：" + entry.path } };
+      }
+      const targets = typeof module === "string" && /^[\w.]+$/.test(module) ? [module.replaceAll(".", "/") + ".py"] : [];
       for (const target of targets) {
-        const rejected = await addFile(target, "Python 模块执行入口", module === "unittest");
+        const rejected = await addFile(target, "Python 模块执行入口", false);
         if (rejected !== undefined) return rejected;
       }
       return { ok: true, context: { scripts, scriptPaths, note: "Python 模块及可核对的显式项目入口。" } };
