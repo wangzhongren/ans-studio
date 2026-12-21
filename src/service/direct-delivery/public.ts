@@ -6,12 +6,13 @@ import type { DurableExecutionContractWorkItem } from '../../model/durable-workf
 import type { RuntimeKind } from '../../common/shared/runtime-shared.ts';
 import { createDirectDeliveryLedger, DirectDeliveryLedgerError, type DirectDeliveryLedger } from '../../provider/direct-delivery/public.ts';
 import { alignTaskRoles, applyRosterChanges, approvedRosterFrom, reusesApprovedRoles, rosterChangeDetails } from './role-roster.ts';
-import { deliveryVerificationDigest, enqueue, receiptDigest, verificationFormat } from './job-state.ts';
+import { consistentVersions, deliveryVerificationDigest, enqueue, idHistoryDigest, idHistoryMatches, receiptDigest, reviewProgressValid,
+  reviewState, safeReviewStop, verificationFormat } from './job-state.ts';
 import { deriveExecutionContract } from '../durable-workflow/execution-contract.ts';
 import { admitChangeInput, changeView, decideChange, directChangeFenced } from './midrun-change.ts';
 
-export { deliveryVerificationDigest, enqueue, receiptDigest, verificationFormat } from './job-state.ts';
-export { sessionVerificationReport, candidateProofs, type DirectCriterionProof } from './reports.ts';
+export { deliveryVerificationDigest, enqueue, receiptDigest, reviewProgressValid, verificationFormat } from './job-state.ts';
+export { sessionVerificationReport, candidateProofs, workerEvidence, workerReport, type DirectCriterionProof } from './reports.ts';
 
 export const roleRosterDigest = (roster: DirectRoleRoster): string => receiptDigest(roster.roles);
 
@@ -460,6 +461,7 @@ type ArchivedCall = {
   delivered?: boolean; page?: ArchivedPage;
 };
 type ArchivedProgress = {
+  exchanges?: { id: string; callId: string; digest: string; phase: string; content?: boolean; conflict?: string }[];
   version: 2; binding: VerifierSessionBinding; attempt: number; deadline: number; fingerprint: string;
   corrections: number; stalled: number; calls: ArchivedCall[]; delivered: ArchivedPage[];
   submissions: DirectSessionSubmission[]; rows: DirectVerification['rows']; pending: string[];
@@ -553,6 +555,100 @@ function archivedReadTrace(state: ArchivedProgress, criteria: string[]) {
     && delivered === state.delivered.length && receiptDigest(pending()) === receiptDigest(state.pending);
 }
 
+// Persisted diagnostics from the pre-suggestion session protocol. Match the
+// exact localized payload, independently of the currently selected locale.
+const idStops = [
+  {
+    next: '请用工具取证并提交剩余编号。',
+    reason: 'id 须为本次目录已发给你的可读编号。',
+    action: '用 verify_list 获取编号，正文用 verify_read 或 verify_search，回执用 verify_receipt。',
+    receiptEnd: 'end 须为起始行至末行之间的整数，含首尾。',
+    receiptAction: '在范围内选择结束行，或省略 end 并按 next 续读。',
+    stop: '连续 4 次未推进验收，超过上限 3 次，已停止本次验收。请核对待验项，补查新证据或提交已核实的条目，齐项后提交总结。\n最近反馈',
+  },
+  {
+    next: 'Check evidence and submit the remaining items using tools.',
+    reason: "id must be a readable ID issued in this session's index.",
+    action: 'Call verify_list. Use verify_read or verify_search for documents and verify_receipt for receipts.',
+    receiptEnd: 'end must be an integer between the starting and last lines, inclusive.',
+    receiptAction: 'Choose an end in range or omit end and follow next.',
+    stop: 'Verification stopped after 4 consecutive actions without progress, exceeding the limit of 3. Check pending items, read new evidence or submit verified items, then finish with a summary.\nLatest feedback',
+  },
+];
+
+function archivedIdTrace(state: ArchivedProgress, criteria: string[], detail: string) {
+  const { calls, exchanges, delivered, pending } = state;
+  const copy = idStops.find(row => state.feedback === row.reason + '\n' + row.action && detail === row.stop + '\n' + state.feedback);
+  if (!copy || state.stalled !== 4 || state.corrections !== 4 || state.summary !== undefined
+    || !Array.isArray(state.rows) || state.rows.length || !Array.isArray(state.submissions) || state.submissions.length
+    || !Array.isArray(pending) || !pending.length || receiptDigest(pending) !== receiptDigest(criteria)
+    || !Array.isArray(calls) || calls.length < 4 || !Array.isArray(exchanges) || exchanges.length !== calls.length
+    || !Array.isArray(delivered) || Object.keys(state).some(key => ![
+      'version', 'binding', 'attempt', 'deadline', 'fingerprint', 'corrections', 'stalled', 'calls', 'exchanges',
+      'delivered', 'submissions', 'rows', 'pending', 'feedback', 'seal',
+    ].includes(key))) return false;
+  const status = { saved: [], pending, next: copy.next };
+  const expected = JSON.stringify({ ...status, field: 'id', reason: copy.reason, action: copy.action });
+  const binding = receiptDigest(JSON.stringify(state.binding, Object.keys(state.binding).sort()));
+  const callIds = new Set<string>();
+  const exchangeIds = new Set<string>();
+  const pages = new Set<string>();
+  let index = 0;
+  let stalled = 0;
+  let corrections = 0;
+  for (const [position, call] of calls.entries()) {
+    const exchange = exchanges[position];
+    if (stalled >= 4 || !call || !textField(call.callId) || callIds.has(call.callId)
+      || !digestField(call.digest) || !digestField(call.result) || typeof call.ok !== 'boolean'
+      || !exchange || !digestField(exchange.id) || exchangeIds.has(exchange.id) || exchange.conflict !== undefined
+      || exchange.callId !== call.callId || exchange.digest !== call.digest
+      || Object.keys(call).some(key => !['callId', 'digest', 'result', 'tool', 'ok', 'message', 'page', 'delivered'].includes(key))
+      || Object.keys(exchange).some(key => !['id', 'digest', 'callId', 'phase', 'content'].includes(key))) return false;
+    callIds.add(call.callId);
+    exchangeIds.add(exchange.id);
+    if (position >= calls.length - 4 && (call.tool !== 'verify_search' || call.ok || call.message !== expected)) return false;
+    if (call.tool === 'verify_progress') {
+      const reply = savedReply(call);
+      if (!call.ok || call.page !== undefined || !reply || exchange.content !== undefined
+        || exchange.phase !== 'confirmed' || call.delivered !== true
+        || (reply.feedback !== undefined && !textField(reply.feedback))
+        || call.message !== JSON.stringify({ ...status, feedback: reply.feedback })) return false;
+      stalled++;
+      continue;
+    }
+    if (!['verify_list', 'verify_read', 'verify_receipt', 'verify_search'].includes(call.tool)) return false;
+    if (!call.ok) {
+      const reply = savedReply(call);
+      if (!reply || exchange.phase !== 'closed' || exchange.content !== undefined || call.delivered !== undefined
+        || call.page !== undefined || !textField(reply.reason) || !textField(reply.action) || !textField(reply.field)
+        || !['id', 'items', 'line', 'end', 'offset', 'query', 'channel', 'args', 'budget', call.tool].includes(reply.field)
+        || reply.field === 'id' && call.tool !== 'verify_list' && call.message !== expected
+        || call.message !== JSON.stringify({ ...status, field: reply.field, reason: reply.reason, action: reply.action, range: reply.range })) return false;
+      const range = reply.range as { min?: number; max?: number } | undefined;
+      if (['line', 'end', 'offset', 'query', 'budget'].includes(reply.field) !== (range !== undefined)
+        || range !== undefined && (!range || !Number.isSafeInteger(range.min) || !Number.isSafeInteger(range.max)
+          || range.min! < 0 || range.min! > range.max! || Object.keys(range).length !== 2
+          || !reply.reason.endsWith(' [' + range.min + ', ' + range.max + ']'))) return false;
+      if (reply.field === 'end' && (call.tool !== 'verify_read' && call.tool !== 'verify_receipt'
+        || call.tool === 'verify_receipt' && (reply.reason !== copy.receiptEnd + ' [' + range!.min + ', ' + range!.max + ']'
+          || reply.action !== copy.receiptAction))) return false;
+      stalled++;
+      corrections++;
+      continue;
+    }
+    const page = call.page;
+    const recorded = delivered[index++];
+    if (!page || !recorded || page.carried !== undefined || call.message !== undefined || call.delivered !== true
+      || exchange.phase !== 'confirmed' || typeof exchange.content !== 'boolean' || page.binding !== binding
+      || page.callId !== call.callId || page.request?.op !== call.tool.slice(7) || !digestField(page.digest)
+      || !textField(page.ref) || receiptDigest(page) !== receiptDigest(recorded)) return false;
+    if (exchange.content && !pages.has(page.digest)) stalled = corrections = 0;
+    else stalled++;
+    pages.add(page.digest);
+  }
+  return index === delivered.length && stalled === state.stalled && corrections === state.corrections;
+}
+
 function readRetryCandidate(job: DirectJob) {
   return job.kind === 'verification' && job.verifierMigration !== undefined && job.verificationVersion === 2
     && legacyStalled(job.failures?.at(-1)?.detail) && archivedProgress(job)?.corrections === 4;
@@ -561,7 +657,8 @@ function readRetryCandidate(job: DirectJob) {
 // A missing marker or a damaged counter cannot turn this into a normal recommended
 // retry. Old v1 attempts and unrelated v2 failures keep their existing routes.
 function usedReadRetry(value: DirectDelivery, job: DirectJob) {
-  return job.verifierReadRetry !== undefined || value.decisions.some(row => row.verifierReadRetry?.jobId === job.id);
+  return job.verifierReadRetry !== undefined || job.verifierIdRetry !== undefined
+    || value.decisions.some(row => row.verifierReadRetry?.jobId === job.id || row.verifierIdRetry?.jobId === job.id);
 }
 
 function protectedReadRetry(value: DirectDelivery, job: DirectJob) {
@@ -569,6 +666,9 @@ function protectedReadRetry(value: DirectDelivery, job: DirectJob) {
   if (usedReadRetry(value, job)) return true;
   const state = archivedProgress(job);
   if (job.verificationVersion !== 2 && state?.version !== 2) return false;
+  if (job.verifierMigration && job.attempt >= job.verifierMigration.attempt + 2
+    && Array.isArray(state?.calls) && state.calls.slice(-4).length === 4
+    && state.calls.slice(-4).every(call => call?.tool === 'verify_search' && call.ok === false)) return true;
   const previous = job.attempt - 1;
   const priorId = receiptDigest([value.id, job.id, 'recovery', previous, previous]);
   if (!job.verifierMigration && !value.decisions.some(row => row.id === priorId && row.option === 'retry')) return false;
@@ -599,7 +699,155 @@ function priorMigrationMatches(value: DirectDelivery, job: DirectJob) {
     && Date.parse(previous.at) <= Date.parse(decision.at) && Date.parse(decision.at) <= Date.parse(failures.at(-1)!.at);
 }
 
+function sealedAttempt(value: DirectDelivery, job: DirectJob, state: ArchivedProgress, attempt: number) {
+  const binding: VerifierSessionBinding = { version: 2, projectId: value.identity, taskId: value.id, revisionId: value.revisionId ?? null,
+    candidateId: job.baseId!, jobId: job.id, attempt };
+  const failure = job.failures?.[attempt - 1];
+  return !!failure && state.version === 2 && state.attempt === attempt && Number.isSafeInteger(state.deadline)
+    && state.deadline >= Date.parse(failure.at) && digestField(state.fingerprint) && !!state.binding
+    && receiptDigest(binding) === receiptDigest(state.binding)
+    && digestField(state.seal) && state.seal === receiptDigest({ ...state, seal: undefined });
+}
+
+// Check the previous two grants against the original prefixes of the failure
+// and decision logs. Never clear either grant to make a new attempt eligible.
+function readHistoryMatches(value: DirectDelivery, job: DirectJob, current: ArchivedProgress) {
+  const retry = job.verifierReadRetry;
+  const previous = retry?.previous as ArchivedProgress | undefined;
+  const failures = job.failures;
+  if (!retry || retry.version !== 1 || !previous || !value.contract || !Array.isArray(failures)
+    || !job.verifierMigration || job.verifierMigration.attempt + 1 !== retry.attempt
+    || retry.taskId !== value.id || retry.revisionId !== (value.revisionId ?? null)
+    || retry.jobId !== job.id || retry.candidateId !== job.baseId || retry.attempt + 1 !== current.attempt
+    || retry.deadline !== current.deadline || retry.seal !== previous.seal || previous.fingerprint !== current.fingerprint
+    || retry.approvalId !== receiptDigest([value.id, job.id, 'recovery', retry.attempt, retry.attempt])
+    || failures.length !== current.attempt || failures.some((failure, i) => !failure || failure.attempt !== i + 1
+      || !textField(failure.detail) || !Number.isFinite(Date.parse(failure.at)) || i > 0 && Date.parse(failure.at) < Date.parse(failures[i - 1]!.at)
+      || Object.keys(failure).some(key => !['attempt', 'detail', 'at', 'timeout'].includes(key))
+      || (failure as { timeout?: unknown }).timeout != null)) return false;
+  const index = value.decisions.findIndex(row => row.id === retry.approvalId);
+  const decision = value.decisions[index];
+  const stopped = failures[retry.attempt - 1]!;
+  const last = failures.at(-1)!;
+  if (index < 1 || !decision || decision.actor !== 'mcp' || decision.option !== 'retry'
+    || decision.verifierReadRetry?.jobId !== job.id || decision.verifierReadRetry.seal !== previous.seal
+    || value.decisions.filter(row => row.id === retry.approvalId || row.verifierReadRetry?.jobId === job.id).length !== 1
+    || !(previous.deadline - 600_000 <= Date.parse(stopped.at) && Date.parse(stopped.at) < previous.deadline)
+    || !legacyStalled(stopped.detail) || stopped.detail.split('\n').slice(1).join('\n') !== previous.feedback
+    || !(Date.parse(stopped.at) <= Date.parse(decision.at) && Date.parse(decision.at) <= current.deadline - 600_000
+      && current.deadline - 600_000 <= Date.parse(last.at) && Date.parse(last.at) < current.deadline)
+    || !priorMigrationMatches({ ...value, decisions: value.decisions.slice(0, index) },
+      { ...job, attempt: retry.attempt, failures: failures.slice(0, retry.attempt) })) return false;
+  const criteria = value.contract.value.acceptance.map(row => row.id);
+  return sealedAttempt(value, job, previous, retry.attempt) && archivedReadTrace(previous, criteria) && !previous.rows.length
+    && sealedAttempt(value, job, current, retry.attempt + 1) && archivedIdTrace(current, criteria, last.detail);
+}
+
+function assertVersions(value: DirectDelivery) {
+  if (!consistentVersions(value)) throw new Error('Incompatible delivery verification versions');
+}
+
+/** Grant the deadline inside the ledger claim, before any host I/O. Restoring the
+ * original claim keeps its deadline even if it crashed before the first prompt. */
+function guardReviewUpdates(value: DirectDelivery) {
+  assertVersions(value);
+  const version = value.verificationVersion;
+  const before = new Map(value.jobs.filter(job => version && job.kind === 'verification')
+    .map(job => [job.id, { attempt: job.attempt, status: job.status, deadline: job.reviewDeadline,
+      seal: reviewState(job)?.seal, retry: job.verifierReviewRetry?.approvalId,
+      counters: structuredClone(reviewState(job)?.budgets), accepted: reviewState(job)?.submissions.map(row => receiptDigest(row)) }]));
+  return () => {
+    assertVersions(value);
+    if (version !== value.verificationVersion) throw new Error('Cannot change delivery verification version');
+    if (!version) return;
+    for (const job of value.jobs) {
+      if (job.kind !== 'verification' || job.revisionId !== value.revisionId) continue;
+      const previous = before.get(job.id);
+      const state = reviewState(job);
+      const retry = job.verifierReviewRetry;
+      if (job.reviewDeadline !== previous?.deadline) throw new Error('Verification deadline changed');
+      if (job.status === 'active' && previous?.status === 'queued') {
+        const granted = retry ? 2 : 1;
+        if (job.attempt !== granted || !job.lease || job.baseId !== value.integrated?.snapshot.id
+          || value.jobs.some(other => other !== job && other.kind === 'verification' && other.revisionId === job.revisionId
+            && other.baseId === job.baseId && (reviewState(other)?.stop || other.status !== 'done')))
+          throw new Error('Unapproved verification attempt');
+        if (previous.attempt !== granted) {
+          if (previous.attempt !== granted - 1 || retry && (!previous.retry || previous.seal !== retry.previous.seal
+            || !value.decisions.some(row => row.id === retry.approvalId && row.verifierReviewRetry?.jobId === job.id
+              && row.verifierReviewRetry.seal === retry.previous.seal))) throw new Error('Missing verification decision');
+          job.reviewDeadline = Date.now() + 600_000;
+        }
+        if (!job.reviewDeadline || (state || retry) && !reviewProgressValid(value, job))
+          throw new Error('Missing verification deadline or progress');
+      } else if (job.attempt !== (previous?.attempt ?? 0) || (job.status === 'active' && previous?.status !== 'active')
+        || (job.status === 'queued' && previous?.status === 'attention' && (!retry || previous.retry || previous.attempt !== 1)))
+        throw new Error('Unapproved verification transition');
+      if (state?.seal !== previous?.seal || previous?.status === 'active' && job.status === 'done') {
+        if (!state || !reviewProgressValid(value, job)) throw new Error('Invalid review progress');
+        const retained = new Set(state.submissions.map(row => receiptDigest(row)));
+        if (previous?.accepted?.some(key => !retained.has(key)) || Object.entries(previous?.counters ?? {}).some(([id, old]) => {
+          const next = state.budgets[id];
+          return !next || next.calls < old.calls || next.bytes < old.bytes || next.lookups < old.lookups;
+        })) throw new Error('Review history changed');
+        if ((job.status === 'active' && !state?.stop || job.status === 'done') && Date.now() >= job.reviewDeadline!)
+          throw new Error('Verification deadline exceeded');
+        if (job.status === 'done' && verificationFormat(value) !== 'v3') throw new Error('Invalid verification settlement');
+      }
+    }
+  };
+}
+
 export class DirectDeliveryService {
+  /** The desktop additionally replays the original files and checks current authorization. */
+  static verifierReviewRetry(value: DirectDelivery, job: DirectJob): boolean {
+    const card = value.approval;
+    const state = reviewState(job);
+    const failure = job.failures?.[0] as (NonNullable<DirectJob['failures']>[number] & {
+      recoveryBlocked?: boolean; timeout?: unknown; jointInterrupted?: boolean;
+    }) | undefined;
+    return job.status === 'attention' && job.attempt === 1 && !job.sent && !job.lease && !job.changeId
+      && !!state && reviewProgressValid(value, job) && safeReviewStop(state)
+      && job.failures?.length === 1 && !!failure && failure.attempt === 1 && failure.detail === job.detail
+      && !failure.timeout && !failure.jointInterrupted && !failure.recoveryBlocked
+      && Date.parse(failure.at) >= state.deadline - 600_000 && Date.parse(failure.at) < state.deadline
+      && !!card && card.kind === 'issue' && card.jobId === job.id && card.id === receiptDigest([value.id, job.id, 'recovery', 1, 1])
+      && card.options.filter(item => item.id === 'retry').length === 1 && card.options.some(item => item.id === 'retry' && !item.requiresDetail)
+      && !value.decisions.some(row => row.id === card.id) && !value.closed && !value.receipt && !value.verification
+      && !value.publication && !value.acceptedMissing && !directChangeFenced(value) && !!value.base && !!value.contract
+      && deriveExecutionContract(value.contract.value).contractSha256 === job.contractDigest
+      && value.jobs.includes(job) && !value.jobs.some(other => other !== job && (other.lease || other.status !== 'done'
+        || other.id === job.id || other.kind === 'verification' && other.revisionId === job.revisionId
+          && other.baseId === job.baseId && !!reviewState(other)?.stop));
+  }
+  /** Metadata gate. The host must additionally reopen all three frozen attempts. */
+  static verifierIdRetry(value: DirectDelivery, job: DirectJob): boolean {
+    const state = archivedProgress(job);
+    const card = value.approval;
+    const read = job.verifierReadRetry;
+    if (!read || !state || job.kind !== 'verification' || job.status !== 'attention' || job.verificationVersion !== 2
+      || job.attempt !== state.attempt || job.corrections !== 3 || job.verificationDraft || job.verificationRecovery
+      || job.verifierIdRetry !== undefined || job.sent || job.response !== undefined || job.changeId || job.revisionId !== value.revisionId
+      || !Array.isArray(job.failures) || job.failures.at(-1)?.detail !== job.detail
+      || !card || card.kind !== 'issue' || card.jobId !== job.id || !Array.isArray(card.options) || card.details !== job.detail
+      || card.id !== receiptDigest([value.id, job.id, 'recovery', job.attempt, job.failures.length])
+      || card.options.filter(choice => choice.id === 'retry').length !== 1
+      || !card.options.some(choice => choice.id === 'retry' && !choice.requiresDetail)
+      || value.decisions.some(row => row.id === card.id || row.verifierIdRetry?.jobId === job.id)
+      || value.decisions.at(-1)?.id !== read.approvalId || value.closed || value.receipt || value.verification
+      || value.publication || value.acceptedMissing || value.change || value.queuedChangeInputs?.length || !value.base || !value.contract
+      || value.jobs.filter(row => row.id === job.id).length !== 1 || !value.jobs.includes(job)
+      || value.jobs.some(row => row.lease || row !== job && row.status !== 'done')
+      || !digestField(job.baseId) || job.baseId !== value.integrated?.snapshot.id
+      || job.contractDigest !== value.contract.digest || deriveExecutionContract(value.contract.value).contractSha256 !== job.contractDigest) return false;
+    return readHistoryMatches(value, job, state);
+  }
+
+  static verifierIdHistory(value: DirectDelivery, job: DirectJob): boolean {
+    const state = job.verifierIdRetry?.previous as ArchivedProgress | undefined;
+    return !!state && idHistoryMatches(value, job) && readHistoryMatches(value, job, state);
+  }
+
   /** The original retry option only. The caller must also recheck the frozen objects and authorization. */
   static verifierReadRetry(value: DirectDelivery, job: DirectJob): boolean {
     const card = value.approval;
@@ -622,11 +870,7 @@ export class DirectDeliveryService {
       || job.contractDigest !== value.contract.digest || deriveExecutionContract(value.contract.value).contractSha256 !== job.contractDigest
       || failure.recoveryBlocked || failure.timeout || failure.jointInterrupted || failure.detail !== job.detail
       || failure.detail.split('\n').slice(1).join('\n') !== state.feedback || !priorMigrationMatches(value, job)) return false;
-    const binding: VerifierSessionBinding = { version: 2, projectId: value.identity, taskId: value.id, revisionId: value.revisionId ?? null,
-      candidateId: job.baseId, jobId: job.id, attempt: job.attempt };
-    return state.attempt === job.attempt && Number.isSafeInteger(state.deadline) && state.deadline >= Date.parse(failure.at)
-      && digestField(state.fingerprint) && !!state.binding && receiptDigest(binding) === receiptDigest(state.binding)
-      && digestField(state.seal) && state.seal === receiptDigest({ ...state, seal: undefined })
+    return sealedAttempt(value, job, state, job.attempt)
       && archivedReadTrace(state, value.contract.value.acceptance.map(row => row.id));
   }
   /** Static part only. The desktop must additionally recompute the legacy fingerprint from the original file port. */
@@ -669,7 +913,7 @@ export class DirectDeliveryService {
 
   static mcpChoices(value: DirectDelivery): DirectApproval['options'] {
     const card = value.approval;
-    if (!card || value.closed || !Object.hasOwn(mcpOptions, card.kind) || value.decisions.some(row => row.id === card.id)
+    if (!card || !consistentVersions(value) || value.closed || !Object.hasOwn(mcpOptions, card.kind) || value.decisions.some(row => row.id === card.id)
       || directChangeFenced(value) && card.kind !== 'change') return [];
     // Contract cards bind the planning job in their digest and historically omit jobId.
     const job = card.kind === 'contract' ? value.jobs.find(row => row.kind === 'planning' && !row.changeId
@@ -678,7 +922,10 @@ export class DirectDeliveryService {
     if (!job) return [];
     return card.options.filter(({ id }) => {
       if (!mcpOptions[card.kind].includes(id)) return false;
-      if (id === 'retry' && protectedReadRetry(value, job)) return DirectDeliveryService.verifierReadRetry(value, job);
+      if (job.verificationVersion === 3 && job.kind === 'verification' && job.status === 'attention')
+        return id === 'revise' || id === 'retry' && card.recommendedOption === id && DirectDeliveryService.verifierReviewRetry(value, job);
+      if (id === 'retry' && protectedReadRetry(value, job))
+        return DirectDeliveryService.verifierReadRetry(value, job) || DirectDeliveryService.verifierIdRetry(value, job);
       if (id === 'retry' && needsMigration(job))
         return DirectDeliveryService.verifierMigration(value, job);
       if (id === 'retry-change') return !value.change?.retried && job.status === 'attention' && card.recommendedOption === id;
@@ -736,7 +983,11 @@ export class DirectDeliveryService {
 
   #newDelivery(projectRoot: string, identity: string, runtime: RuntimeKind, input: DirectInput): LedgerDelivery {
     const approvedRoleRoster = this.approvedRoles(projectRoot, identity);
-    const value: LedgerDelivery = { id: 'direct-' + randomUUID(), requestId: input.id, projectRoot, identity,
+    // Keep the public direct-UUID shape. UUIDv8 distinguishes a new task from a
+    // pre-existing UUIDv4 even after removal of every explicit version field.
+    const uuid = randomUUID();
+    const value: LedgerDelivery = { id: 'direct-' + uuid.slice(0, 14) + '8' + uuid.slice(15), verificationVersion: 3,
+      requestId: input.id, projectRoot, identity,
       runtime, selfTestProfile: 'worker-test/v1', inputs: [input], jobs: [], activity: [], decisions: [],
       ...(approvedRoleRoster ? { approvedRoleRoster } : {}) };
     enqueue(value, 'planning', '规划', '起草执行契约');
@@ -883,10 +1134,12 @@ export class DirectDeliveryService {
 
   modify(value: DirectDelivery, apply: (current: DirectDelivery) => void): DirectDelivery {
     return this.#ledger.update<DirectDelivery>(value.projectRoot, current => {
-      if (current.id !== value.id) throw new Error('当前交付已经变更。');
+      if (current.id !== value.id || current.verificationVersion !== value.verificationVersion) throw new Error('当前交付已经变更。');
+      const validate = guardReviewUpdates(current);
       const previousApproval = current.approval;
       current.activity ??= knownLegacyActivity(current);
       apply(current);
+      validate();
       if (directChangeFenced(current) && current.approval && current.approval.kind !== 'change') {
         current.change!.suspendedApproval = current.approval;
         current.approval = previousApproval?.kind === 'change' ? previousApproval : undefined;
@@ -899,6 +1152,8 @@ export class DirectDeliveryService {
   close(value: DirectDelivery, reason: NonNullable<DirectDelivery['closed']>, apply?: (current: DirectDelivery) => void,
     jointPublication?: string): DirectDelivery {
     return this.#ledger.finish<DirectDelivery>(value.projectRoot, value.requestId, current => {
+      assertVersions(current);
+      if (current.id !== value.id || current.verificationVersion !== value.verificationVersion) throw new Error('Invalid delivery identity');
       if (reason === 'delivered') this.#requireJointReview(current, jointPublication);
       current.activity ??= knownLegacyActivity(current);
       apply?.(current);
@@ -909,12 +1164,23 @@ export class DirectDeliveryService {
     });
   }
 
-  #requireJointReview(value: DirectDelivery, reviewed?: string) {
+  #requireJointReview(value: DirectDelivery, reviewed?: string, acceptingMissing = false) {
     if (value.verification || value.publication) {
       const format = verificationFormat(value);
-      if (format === 'invalid' || format === 'v2' && (!reviewed || reviewed !== value.publication?.digest))
+      if (format === 'invalid' || format !== 'legacy' && (!reviewed || reviewed !== value.publication?.digest))
         throw new Error('Missing current verification replay');
-    }
+      if (format === 'v3') {
+        const rows = value.verification!.rows;
+        const missing = rows.filter(row => row.status === 'missing').map(row => row.id);
+        const waiver = value.acceptedMissing;
+        if (rows.some(row => row.status === 'defect' || row.status === 'pass' && !row.evidence?.length)
+          || acceptingMissing && (!missing.length || !!waiver)
+          || !acceptingMissing && (missing.length || waiver) && (!waiver || waiver.candidate !== value.verification!.candidate
+            || receiptDigest(waiver.ids) !== receiptDigest(missing)
+            || !value.decisions.some(entry => entry.id === waiver.approvalId && entry.actor === 'customer' && entry.option === 'accept-missing')))
+          throw new Error('Unresolved review findings');
+      }
+    } else if (value.verificationVersion === 3) throw new Error('Missing current verification report');
     if (!value.contract?.value.objectives.some(text => text.startsWith('joint/'))) return;
     if (!reviewed || reviewed !== value.publication?.digest || !value.verificationEvidence
       || value.verificationEvidence.contractDigest !== value.contract.digest
@@ -929,7 +1195,8 @@ export class DirectDeliveryService {
       if (!job || current.approval?.jobId !== jobId || !current.approval.options.some(option => option.id === 'retry'))
         throw new Error('这项工单当前不能重试。');
       if (job.kind === 'delivery') this.#requireJointReview(current);
-      if (needsMigration(job) || protectedReadRetry(current, job)) throw new Error('Verification migration requires a decision');
+      if (job.kind === 'verification' && job.verificationVersion === 3 || needsMigration(job) || protectedReadRetry(current, job))
+        throw new Error('Verification migration requires a decision');
       retryExisting(job, job.detail);
       delete current.approval;
     });
@@ -948,7 +1215,7 @@ export class DirectDeliveryService {
       const approval = current.approval;
       if (option === 'accept-missing' || option === 'approve' && approval?.kind === 'delivery'
         || option === 'retry' && current.jobs.some(job => job.id === approval?.jobId && job.kind === 'delivery'))
-        this.#requireJointReview(current, jointPublication);
+        this.#requireJointReview(current, jointPublication, option === 'accept-missing');
       if (actor === 'mcp' && (!authorizeMcp?.(current) || detail.length > 6000 || detail !== detail.trim()))
         throw new Error('该决定已失效。');
       const choices = actor === 'mcp' ? DirectDeliveryService.mcpChoices(current) : approval?.options;
@@ -958,17 +1225,33 @@ export class DirectDeliveryService {
         || directChangeFenced(current) && approval.kind !== 'change')
         throw new Error('该决定已经变更，或未填写需要的说明。');
       const job = current.jobs.find(row => row.id === approval.jobId);
+      if (option === 'accept-missing' && actor !== 'customer') throw new Error('Customer decision required');
+      if (actor === 'delegated' && current.verificationVersion === 3 && approval.recommendedOption !== option)
+        throw new Error('Unrecommended decision');
+      const review = current.verificationVersion === 3 && job?.kind === 'verification';
+      if (review && job.status === 'attention' && !['retry', 'revise', 'cancel'].includes(option))
+        throw new Error('Cannot resume a stopped review without a retry decision');
       if (job?.status === 'attention' && option === 'reply' && protectedReadRetry(current, job))
         throw new Error('A reply cannot authorize another verification attempt');
       if (option === 'retry' && job?.kind === 'verification') {
         const state = privateExploration(job);
-        if (protectedReadRetry(current, job)) {
+        if (review) {
+          const previous = reviewState(job);
+          if (!previous || !DirectDeliveryService.verifierReviewRetry(current, job) || jointPublication !== previous.seal
+            || actor !== 'customer' && approval.recommendedOption !== option)
+            throw new Error('Verification retry is unavailable');
+          job.verifierReviewRetry = { approvalId, previous: structuredClone(previous) };
+        } else if (protectedReadRetry(current, job)) {
           const previous = archivedProgress(job);
-          if (actor !== 'mcp' || !previous || !DirectDeliveryService.verifierReadRetry(current, job)
-            || jointPublication !== previous.seal) throw new Error('Verification read retry is unavailable');
-          job.verifierReadRetry = { version: 1, taskId: current.id, revisionId: current.revisionId ?? null, jobId: job.id,
+          const idRetry = DirectDeliveryService.verifierIdRetry(current, job);
+          if (actor !== 'mcp' || !previous || jointPublication !== previous.seal
+            || (idRetry ? !!detail : !DirectDeliveryService.verifierReadRetry(current, job)))
+            throw new Error('Verification retry is unavailable');
+          const record = { version: 1 as const, taskId: current.id, revisionId: current.revisionId ?? null, jobId: job.id,
             candidateId: job.baseId!, attempt: job.attempt, approvalId, seal: previous.seal,
             previous: structuredClone(previous), turnId: job.turnId };
+          if (idRetry) job.verifierIdRetry = { ...record, historyDigest: '' };
+          else job.verifierReadRetry = record;
         } else if (needsMigration(job)) {
           if (!state || !DirectDeliveryService.verifierMigration(current, job) || jointPublication !== state.fingerprint
             || actor === 'delegated' && approval.recommendedOption !== option)
@@ -983,7 +1266,14 @@ export class DirectDeliveryService {
         ...(detail ? { detail } : {}), at: new Date().toISOString(), actor };
       if (option === 'retry' && job?.verifierReadRetry?.approvalId === approvalId)
         decision.verifierReadRetry = { jobId: job.id, seal: job.verifierReadRetry.seal };
+      if (option === 'retry' && job?.verifierReviewRetry?.approvalId === approvalId)
+        decision.verifierReviewRetry = { jobId: job.id, seal: job.verifierReviewRetry.previous.seal };
       current.decisions.push(decision);
+      if (option === 'retry' && job?.verifierIdRetry?.approvalId === approvalId) {
+        decision.verifierIdRetry = { jobId: job.id, seal: job.verifierIdRetry.seal };
+        job.verifierIdRetry.historyDigest = idHistoryDigest(current, job, current.decisions.length - 1);
+        if (!DirectDeliveryService.verifierIdHistory(current, job)) throw new Error('Verification retry history changed');
+      }
       decisionActivity(current.activity ??= [], decision);
       delete current.approval;
       return approval;

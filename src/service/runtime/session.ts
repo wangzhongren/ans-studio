@@ -645,6 +645,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
           runtime: options.runtime, projectRoot: workerRoot ?? options.projectRoot, skillRoot: options.skillRoot,
           tools, storage, interactionGate, currentTurnId: verifier?.currentTurnId ?? (() => turnId),
           ...(verifier ? { verifierSession: true as const } : {}),
+          ...(verifier?.review && { verifierReview: verifier.review }),
           protectedGitRoots,
           toolDisplayMode:"required-v1", projectToolEvent:display.projectToolEvent, registerToolDisplayProfile:display.registerToolDisplayProfile, toolDisplayCredentialEnvNames:display.credentialEnvNames,
           modelId: options.modelId, baseUrl: options.baseUrl, providerId: options.providerId, apiKeyEnvVar: options.apiKeyEnvVar,
@@ -1027,7 +1028,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
         try {
           for await (const event of inner.events()) {
             // Only the private provider mailbox can originate verifier traffic.
-            if (event.verifier !== undefined) continue;
+            if (event.verifier !== undefined || event.verifierReview !== undefined) continue;
             const turn = active ?? (event.kind === "settled" ? latestTurn : undefined);
             if (!turn || (event.turnId && event.turnId !== turn.id)) continue;
             if (event.kind === "settled") {
@@ -1254,6 +1255,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
               persistence.progress(plan,'provider-may-start',promptOptions);
             }
             const nativeOptions=plan?(promptOptions?.images ? {images:promptOptions.images} : undefined):promptOptions;
+            provider.verifier?.expectPrompt(turn.id, text);
             turn.providerStarted = true;
             underlying = Promise.resolve().then(() => inner.prompt(text, nativeOptions));
             // 隔离的唯一语义＝「底层 provider 轮次可能仍在运行」。只要底层已 settle（成功或失败），

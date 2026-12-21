@@ -1,5 +1,7 @@
 # 编排 变更记录
 
+- 2026-12-21　依据[客户确认](../../docs/communication/2026-12-21-evidence-review.md)、[证据包方案 P1.1](../../docs/planning/2026-12-21-evidence-review.md)和[指派 E1.0](../../docs/scheduling/2026-12-21-evidence-review.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅为新普通及联合直交单 v3 补充 `src/pipeline/orchestration/direct-delivery.ts` 的 Worker 回交、逐项核证、进度与结算公开操作及 Service 交接。原用途和旧单规则保留，未增删路径或改变归属。
+
 - 2026-12-16　依据[客户确认](../../docs/communication/2026-12-16-verifier-session.md)、[连续会话方案 P1.1](../../docs/planning/2026-12-16-verifier-session.md)和[指派 V1.0](../../docs/scheduling/2026-12-16-verifier-session.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。增列 `src/pipeline/orchestration/direct-delivery.ts`，仅限直交验收 Pipeline 公开操作和 Service 交接。新增用途仅限本方案，未授权目录、账本、权限配置或游戏文件。
 
 ## 2026-11-07 — 治理变更 B-11（职责收窄措辞）：角色策略外移、E2 改调门控模块、稳定公开只读入口声明

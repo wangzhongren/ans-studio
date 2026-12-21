@@ -136,7 +136,21 @@ function request(state: Progress, evidence: SessionEvidence, event: VerifierSess
       // Only the evidence port can supply authorized bounds. Never echo the
       // request, an arbitrary exception or a document in a read rejection.
       state.feedback = [diagnostic.reason, diagnostic.action].join('\n');
-      message = json({ ...status(state), ...diagnostic });
+      const reply = { ...status(state), ...diagnostic };
+      message = json(reply);
+      if (diagnostic.field === 'id' && (tool === 'verify_read' || tool === 'verify_search' || tool === 'verify_receipt')) {
+        // Only this reply may carry index data. Preserve complete IDs and
+        // measure the entire serialized envelope, including saved and pending.
+        const suggestions = evidence.suggestions(tool, state.delivered);
+        while (suggestions.length) {
+          const candidate = JSON.stringify({ ...reply, hint: copy().indexHint, suggestions });
+          if (Buffer.byteLength(candidate) <= limit) {
+            message = candidate;
+            break;
+          }
+          suggestions.pop();
+        }
+      }
     } else {
       const report = tool === 'verify_submit' || tool === 'verify_finish';
       state.feedback = report && error instanceof Error ? error.message.slice(0, 400) : copy().readFailed;

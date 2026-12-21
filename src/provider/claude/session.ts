@@ -9,7 +9,7 @@ import type * as SDK from "@anthropic-ai/claude-agent-sdk";
 import type * as Zod from "zod";
 import type { ResolvedRole } from "../../model/role.ts";
 import type { RuntimeAdapter, RuntimeProviderOptions, RoleSession, SessionEvent, RuntimeTurnOutcome, PromptOptions, RuntimeToolEventFactsV1, RuntimeReasoningFactsV1, RuntimeNativeLifecycleFacts, RuntimeActiveToolFact, RuntimeApplicationToolSurfaceFacts, JsonSchema } from "../../model/runtime.ts";
-import { isChiefDecisionExecutionContext, MODEL_REQUEST_FAILED, MODEL_REQUEST_RETRY_EXHAUSTED, VERIFIER_TOOL_NAMES } from "../../model/runtime.ts";
+import { isChiefDecisionExecutionContext, MODEL_REQUEST_FAILED, MODEL_REQUEST_RETRY_EXHAUSTED, VERIFIER_TOOL_NAMES, VERIFIER_REVIEW_TOOL_NAMES, VERIFIER_REVIEW_REJECTION_MESSAGE } from "../../model/runtime.ts";
 import { RUNTIME_CREDENTIAL_ENV_VARS } from "../../common/shared/runtime-shared.ts";
 import { createDiagnosticLogger } from "../../common/shared/diagnostics.ts";
 import { REASONING_EVENT_SUMMARY } from "../../common/runtime-core/reasoning.ts";
@@ -30,7 +30,7 @@ import { NETWORK_OFFLINE_TIMEOUT } from "../../model/runtime.ts";
 import { toClaudeSchema } from "../../common/claude-adapter/schema.ts";
 import { CLAUDE_JUDGE_DISALLOWED_TOOLS, CLAUDE_JUDGE_TOOL_NAMES, assertClaudeJudgeToolSet, claudeJudgeReportToolName, claudeJudgeSystemPromptLine } from "../../common/claude-adapter/judge.ts";
 import { isClaudeImageMimeType, mapClaudeToolResultImages, type ClaudeImageMimeType } from "../../common/claude-adapter/tool-result-images.ts";
-import { abortError, createQueue, isQueryClosedError, waitForTurn } from "../../common/claude-adapter/lifecycle.ts";
+import { abortError, createClaudeReviewTurn, createQueue, isQueryClosedError, waitForTurn } from "../../common/claude-adapter/lifecycle.ts";
 import { DEFAULT_TURN_LAST_RESORT_MS } from "../../common/runtime-core/timeout.ts";
 import { renderInstalledSkillsSection } from "../../common/编排/installed-skills.ts";
 
@@ -53,6 +53,7 @@ type Turn = {
   /** 客户交互/确认一旦出现（等待或已回答），本回合即不可安全重放——运行时状态，非模型自报。 */
   interactionSeen: boolean;
   verifierReplies?: Map<string, (content: string) => boolean>;
+  review?: ReturnType<typeof createClaudeReviewTurn>;
 };
 type Engine = {
   query: SDK.Query;
@@ -258,16 +259,21 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
   // `judgeMode` 隔离原生能力。只读判断和幕僚决策各自校验注入的完整工具集。
   const judgeMode = options.judgeMode === true;
   const verifier = options.verifierSession === true;
+  const review = options.verifierReview;
   const isolated = judgeMode || verifier;
-  const verifierNames = new Set<string>(VERIFIER_TOOL_NAMES);
+  const verifierNames = new Set<string>(review ? VERIFIER_REVIEW_TOOL_NAMES : VERIFIER_TOOL_NAMES);
   const assertIsolatedToolSet = (role?: ResolvedRole) => {
+    if (options.verifierReview !== review || review !== undefined && (!verifier || !review
+      || typeof review.confirmPrompt !== "function" || typeof review.reject !== "function")) {
+      throw new Error("Claude verifier review transport unavailable");
+    }
     if (verifier) {
       const names = new Set(options.tools.map(tool => tool.name));
       if (!options.verifierSession || options.judgeMode || options.chiefDecisionContext !== undefined
         || (role && (role.id !== "verifier" || role.kind !== "built-in-governance"))
         || names.size !== options.tools.length || names.size !== verifierNames.size
         || options.tools.some(tool => !verifierNames.has(tool.name) || typeof tool.confirmVerifierDelivery !== "function")) {
-        throw new Error("Claude requires the isolated built-in verifier and all seven verification tools");
+        throw new Error("Claude requires the isolated built-in verifier and matching verification tools");
       }
       return;
     }
@@ -308,7 +314,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
   const networkRetryWindowMs = options.networkRetryWindowMs ?? DEFAULT_NETWORK_RETRY_WINDOW_MS;
   // P3（2026-10-30）replay-safe 同回合重试策略：clamp 到最多 3 attempts（注入不能放宽上限）；
   // 退避基数/上限/预算可注入小值供测试；1h 最后兜底、5min 看护、默认自动中止 0 均不变。
-  const requestAttemptMax = Math.max(1, Math.min(DEFAULT_REQUEST_ATTEMPT_MAX, Math.floor(options.requestAttemptMax ?? DEFAULT_REQUEST_ATTEMPT_MAX)));
+  const requestAttemptMax = review ? 1 : Math.max(1, Math.min(DEFAULT_REQUEST_ATTEMPT_MAX, Math.floor(options.requestAttemptMax ?? DEFAULT_REQUEST_ATTEMPT_MAX)));
   const requestRetryBaseMs = Math.max(1, Math.floor(options.requestRetryBaseMs ?? DEFAULT_REQUEST_RETRY_BASE_MS));
   const requestRetryMaxDelayMs = Math.max(requestRetryBaseMs, Math.floor(options.requestRetryMaxDelayMs ?? DEFAULT_REQUEST_RETRY_MAX_DELAY_MS));
   const requestRetryBudgetMs = Math.max(0, Math.floor(options.requestRetryBudgetMs ?? DEFAULT_REQUEST_RETRY_BUDGET_MS));
@@ -669,6 +675,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
         if (configured === "low" || configured === "medium" || configured === "high" || configured === "xhigh") return { effort: configured };
         return {};
       };
+      const reviewValidators = new Map<string, (args: unknown) => boolean>();
       const startEngine = async (turn: Turn, compatible: boolean): Promise<Engine> => {
         // 工厂或绑定后的配置漂移必须在加载 SDK 前被拒绝。
         assertMode(role);
@@ -704,6 +711,11 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
         childEnv.ANTHROPIC_API_KEY = apiKey;
         childEnv.CLAUDE_CONFIG_DIR = configDirectory;
         childEnv.CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS = "0";
+        if (review) {
+          childEnv.CLAUDE_CODE_MAX_RETRIES = "0";
+          childEnv.CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES = "0";
+          childEnv.CLAUDE_CODE_DISABLE_REFUSAL_RETRY = "1";
+        }
         if (compatible) {
           childEnv.CLAUDE_CODE_EFFORT_LEVEL = "unset";
           childEnv.CLAUDE_CODE_DISABLE_THINKING = "1";
@@ -731,6 +743,10 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
         const registeredToolNames: string[] = [];
         for (const tool of options.tools) {
           const protectedSchema = claudeAbsentPropertiesSchema(tool.inputSchema);
+          if (review) {
+            const schema = toClaudeSchema(protectedSchema, z);
+            reviewValidators.set(`mcp__ans__${tool.name}`, args => schema.safeParse(args).success);
+          }
           const inputSchema = claudeMcpInputSchema(claudeToolInputWithCallContext(protectedSchema), tool.name);
           server.instance.registerTool(tool.name, {
             description: tool.description,
@@ -768,6 +784,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
                 try {
                   result = await tool.handler({ name: tool.name, args: publicArgs, signal, toolCallId });
                 } finally {
+                  callTurn.review?.finishCall();
                   resumeRequestTimer(callTurn);
                 }
                 if (signal.aborted || current.closed) return { content: [{ type: "text" as const, text: "本轮已中止，工具结果已丢弃" }], isError: true };
@@ -787,9 +804,13 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
                 emitTool(callTurn, { ...facts, phase: "result", origin: "handler-result", result: eventResult }, effectiveOk ? "accepted" : "denied", verifier ? tool.name : text);
                 // MCP completion alone says nothing about what the CLI handed back to the conversation.
                 if (verifier && effectiveOk && verifierReplyId) {
-                  callTurn.verifierReplies ??= new Map();
-                  callTurn.verifierReplies.set(toolCallId, echoed => !signal.aborted &&
-                    tool.confirmVerifierDelivery!(verifierReplyId, toolCallId, echoed));
+                  const confirm = (echoed: string) => !signal.aborted &&
+                    tool.confirmVerifierDelivery!(verifierReplyId, toolCallId, echoed);
+                  if (callTurn.review) callTurn.review.reply(toolCallId, text, () => confirm(text));
+                  else {
+                    callTurn.verifierReplies ??= new Map();
+                    callTurn.verifierReplies.set(toolCallId, confirm);
+                  }
                 }
                 const content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> = [{ type: "text", text }];
                 if (effectiveOk) for (const image of imageMapping.images) content.push(image);
@@ -826,6 +847,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
           skills: [], plugins: [], settings: { disableAllHooks: true }, extraArgs: { "disable-slash-commands": null },
           mcpServers: { ans: server, ...installedMcpConfigs }, env: childEnv, abortController: controller,
           persistSession: !!storage, ...(nativeId ? { resume: nativeId } : {}),
+          ...(review && { includePartialMessages: true }),
           ...(options.modelId?.trim() || env.ANS_CLAUDE_MODEL?.trim() ? { model: options.modelId?.trim() || env.ANS_CLAUDE_MODEL?.trim() } : {}),
           ...reasoningOptions(compatible),
           canUseTool: async () => ({ behavior: "deny", message: chiefDecision
@@ -844,6 +866,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
                 return { decision: "block", reason: "ANS 无法确认原始请求轮次" };
               }
               current.nativeTurns.set(hook.prompt_id, { turn, signal: hookOptions.signal });
+              turn.review?.submit(hook.session_id, hook.prompt.replace(INPUT_CONTEXT_PREFIX, ""));
               if (current.promptFact?.wireUuid === turn.sdkUuid) {
                 current.promptFact.nativeTurnId = hook.prompt_id;
                 if (current === latestNativeEngine && hook.session_id) observedNativeSessionId = hook.session_id;
@@ -858,7 +881,11 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
             // 隔离会话按各自的白名单放行已注册且绑定活动轮次的工具。
             const nativeMatch = !verifier || (hook.session_id === observedNativeSessionId && hook.tool_use_id?.trim()
               && (!_toolUseID || _toolUseID === hook.tool_use_id) && !originalTurn?.verifierReplies?.has(hook.tool_use_id));
-            if (nativeMatch && names.has(hook.tool_name) && (!isolated || isolatedToolNames.has(hook.tool_name.slice("mcp__ans__".length))) && hook.mcp_server?.name === "ans" && hook.mcp_server.source === "sdk" && originalTurn && originalTurn === active && !originalTurn.controller.signal.aborted && !original!.signal.aborted && !controller.signal.aborted && !hookOptions.signal.aborted && hook.tool_input && typeof hook.tool_input === "object" && !Array.isArray(hook.tool_input)) {
+            const validHook = !!(nativeMatch && names.has(hook.tool_name) && (!isolated || isolatedToolNames.has(hook.tool_name.slice("mcp__ans__".length))) && hook.mcp_server?.name === "ans" && hook.mcp_server.source === "sdk" && originalTurn && originalTurn === active && !originalTurn.controller.signal.aborted && !original!.signal.aborted && !controller.signal.aborted && !hookOptions.signal.aborted && hook.tool_input && typeof hook.tool_input === "object" && !Array.isArray(hook.tool_input));
+            if (review && !await originalTurn?.review?.claim(hook.tool_use_id, hook.tool_name, hook.tool_input, validHook)) {
+              return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: VERIFIER_REVIEW_REJECTION_MESSAGE } };
+            }
+            if (validHook && originalTurn && !originalTurn.controller.signal.aborted && !controller.signal.aborted && !hookOptions.signal.aborted) {
               originalTurn.replayUnsafe = true;
               const token = randomUUID();
               current.contexts.set(token, { turn: originalTurn, toolName: hook.tool_name.slice("mcp__ans__".length), toolUseId: hook.tool_use_id, signal: AbortSignal.any([original!.signal, hookOptions.signal]) });
@@ -923,7 +950,16 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
         };
         void (async () => {
           try {
-            for await (const message of current.query) {
+            // Keep the real query open on a review protocol error until the
+            // interrupt below. IteratorClose can otherwise release PreToolUse.
+            const messages = review ? (async function* () {
+              while (true) {
+                const frame = await current.query.next();
+                if (frame.done) return;
+                yield frame.value;
+              }
+            })() : current.query;
+            for await (const message of messages) {
               const fact = current.promptFact;
               if (message.type === "result" && fact && (message.user_message_uuid === fact.wireUuid || message.user_message_uuids?.includes(fact.wireUuid))) {
                 fact.state = "settled"; fact.settledAt = new Date().toISOString();
@@ -935,6 +971,14 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
               }
               const callTurn = active;
               if (current.closed || !callTurn || callTurn.controller.signal.aborted) continue;
+              if (callTurn.review) {
+                try { callTurn.review.observe(message); }
+                catch (error) {
+                  callTurn.replayUnsafe = true;
+                  diagnostics.record("verifier.delivery.unconfirmed", { turnId: callTurn.id });
+                  throw error;
+                }
+              }
               if (verifier && message.type === "system" && message.subtype === "init"
                 && (message.tools.length !== names.size || new Set(message.tools).size !== names.size
                   || message.tools.some(name => !names.has(name)) || message.mcp_servers.length !== 1
@@ -1060,6 +1104,18 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
           } catch (error) {
             current.pumpFailed = true;
             if (!current.closed) {
+              // Closing a query with a pending PreToolUse can release the CLI
+              // to continue with an error result. Interrupt that turn first.
+              if (review) {
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                try {
+                  await Promise.race([current.query.interrupt(), new Promise<void>(resolve => {
+                    timer = setTimeout(resolve, 1000);
+                  })]);
+                } catch {
+                  diagnostics.record("verifier.delivery.unconfirmed", { turnId: active?.id });
+                } finally { clearTimeout(timer); }
+              }
               lastFailureText ??= error instanceof Error ? error.message : String(error);
               const resumeConflict = current.resumeId !== undefined;
               resumeFailed(current);
@@ -1125,6 +1181,10 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
           let compatibleAttempt = reasoningCompatible;
           try {
             const images = promptOptions?.images ?? [];
+            if (review) {
+              if (!coreTurnId || images.length) throw new Error("Claude verifier requires a bound text input");
+              turn.review = createClaudeReviewTurn(review, coreTurnId, turn.sdkUuid, turn.controller.signal, reviewValidators);
+            }
             if (images.some((image) => !isClaudeImageMimeType(image.mimeType))) throw new Error("Claude 不支持此输入图片类型");
             if (!reasoningConfigReported) {
               emitReasoningSystem(turn, "configured", `本会话向 Claude SDK 请求的思考配置：${options.reasoningEffort ?? "SDK 默认"}；模型可能忽略或限制档位，服务端实际采纳未验证。`);
@@ -1204,7 +1264,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
                 stopRequestDeadline();
                 // P3：记录本次失败时的真实可重放性（供重试门槛/诊断/终态如实标注；非模型自报）。
                 lastFailureReplaySafe = !turn.replayUnsafe && !turn.interactionSeen;
-                if (!turn.controller.signal.aborted && !(error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name)) && !teardownError && !compatibleAttempt && !turn.replayUnsafe && isReasoningRejection(lastFailureText)) {
+                if (!review && !turn.controller.signal.aborted && !(error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name)) && !teardownError && !compatibleAttempt && !turn.replayUnsafe && isReasoningRejection(lastFailureText)) {
                   compatibleAttempt = true;
                   if (engine) closeEngine(engine);
                   emitReasoningSystem(turn, "trying", "接口拒绝了本次思考参数，正在按兼容方式继续；已保存设置不变。");

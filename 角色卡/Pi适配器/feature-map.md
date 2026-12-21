@@ -4,6 +4,7 @@
 
 | 功能 | 一句话用途 | 状态 | 文档 |
 | --- | --- | --- | --- |
+| 直交按项审证 | 传送新单首包和逐项答复，核对实发消息和模型响应，按次反馈本地拒绝 | 已实现，待独立验收 | [当前流程](docs/feature/direct-role-capabilities.md) |
 | 思考等级、恢复默认与接口兼容 | 显式档位或 SDK/版本默认重施；明确拒绝 thinking 时单请求去参继续，不重放用户输入/工具；正常结果才保留活会话兼容，默认与显式均有预算保护 | 已实现，独立验收待进行 | [当前流程](docs/feature/pi-runtime.md#思考等级与接口兼容)、[修复记录](docs/fix/2026-10-21_fix_reasoning-compatibility-and-default.md) |
 | 运行时适配器与会话生命周期 | `RuntimeAdapter`/`RoleSession` 接口与 `createAgentSession` 装配封闭（显式 resourceLoader/settingsManager/sessionManager/modelRuntime，不读写 `~/.pi`；SettingsManager.inMemory 钉住压缩缺省）；会话持久化恢复（D-1，生产 `<项目>/.ans/sessions/<角色>/pi/native/`、旧档复制迁移、文件惰性落盘、目录不可写时明确报错不退化为不落盘）；`abort` 停当前轮（P0-2，可选成员）；图片 prompt 透传（K-2） | 已实现 | [session.ts](../../src/provider/pi/session.ts)、[real-adapter.ts](../../src/common/pi-adapter/real-adapter.ts)；[P0-2 变更记录](docs/change/2026-10-13_change_p02-abort-session.md)、[changelog](changelog.md)（2026-10-11、2026-10-13 条目） |
 | 模型接入配置（contextWindow 与网关 500 修复） | contextWindow 解析（系统默认 500000——客户 2026-10-17 裁定，来源 explicit/env/default，非法值抛错）；模板克隆显式收窄 compat 五项（`tool_removal`/`tool_addition` 块不再生成——网关 500 根因修复）＋存量污染会话文件检测防御（跳过或如实新建，不静默） | 已实现 | [provider-config.ts](../../src/common/pi-adapter/provider-config.ts)；[changelog](changelog.md)（2026-10-11、2026-10-12、2026-10-17 条目） |

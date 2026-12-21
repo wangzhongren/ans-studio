@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 
 import { checkEvidence, deriveAcceptanceFact, loadCriteria, parseCriteriaText, readArtifact } from "../../src/common/编排/evidence-check.ts";
@@ -319,7 +319,9 @@ import type { DirectRoleInput } from "../../app/desktop/direct-delivery-roles.ts
 import { DirectDeliveryService, criterionFingerprints, settlePlanningContract } from "../../src/pipeline/orchestration/direct-delivery.ts";
 import { candidateProofs as sessionChecks, sessionVerificationReport, verificationFormat, reusableVerificationRows }
   from "../../src/pipeline/orchestration/direct-delivery.ts";
-import type { DirectSessionSubmission } from "../../src/model/direct-delivery.ts";
+import type { DirectReviewProgress, DirectSessionSubmission } from "../../src/model/direct-delivery.ts";
+import { createDirectDeliveryLedger } from "../../src/provider/direct-delivery/public.ts";
+import { enqueue, reviewProgressValid, workerEvidence, workerReport } from "../../src/service/direct-delivery/public.ts";
 import * as revisions from "../../app/desktop/direct-delivery-change.ts";
 import { repairChoices } from "../../app/desktop/direct-delivery-repair.ts";
 import { completeChangeApply, verificationReport } from "../../src/pipeline/orchestration/direct-delivery.ts";
@@ -1227,12 +1229,27 @@ test("WO-B-C only an exact historical application finding permits a single corre
   assert.equal(scope(), undefined);
 });
 
+// Replay an existing UUIDv4 delivery through the real ledger. A fresh start
+// always chooses v3 and may no longer be overwritten with a legacy history.
+function existingDelivery(root: string, projectRoot: string, identity: string, input: DirectDelivery["inputs"][number], external = false) {
+  const ledger = createDirectDeliveryLedger(root);
+  try {
+    const value: DirectDelivery = { id: "direct-" + randomUUID(), requestId: input.id, projectRoot, identity,
+      runtime: "claude", selfTestProfile: "worker-test/v1", inputs: [input], jobs: [], activity: [], decisions: [] };
+    enqueue(value, "planning", "规划", "起草执行契约");
+    if (external) Object.assign(value, { externalRequests: [{ id: input.id, mode: "submit", textDigest: receiptDigest(input.text) }] });
+    return ledger.create(projectRoot, input.id, value).value;
+  } finally { ledger.close(); }
+}
+
 async function mcpFixture(t: import("node:test").TestContext, onRole?: (input: DirectRoleInput) => Promise<void>) {
   let service!: DirectDeliveryService;
   let host: DesktopDirectDelivery | undefined;
   t.after(async () => { await host?.close(); service?.dispose(); });
   const { order, project, profile, port } = await orderFixture(t, (root, projectRoot) => {
     service = new DirectDeliveryService(root);
+    existingDelivery(root, projectRoot, directDeliveryWorkspace(projectRoot).identity,
+      { id: "original-request", text: "Check the original work order." }, true);
     const created = service.startExternal(projectRoot, directDeliveryWorkspace(projectRoot).identity, "claude",
       { id: "original-request", text: "Check the original work order." });
     assert.ok(created.ok);
@@ -2101,7 +2118,9 @@ test("V2 migration requires an authenticated original card and remains single-us
     service.dispose();
     await fs.rm(root, { recursive: true, force: true });
   });
-  const created = service.start(project, "fixture", "claude", { id: "migration", text: "original verification" });
+  const input = { id: "migration", text: "original verification" };
+  existingDelivery(root, project, "fixture", input);
+  const created = service.start(project, "fixture", "claude", input);
   const fingerprint = frozenDigest("legacy fingerprint");
   const approvalId = receiptDigest([created.id, "audit", "recovery", 2, 2]);
   const detail = "Verification stopped after repeated requests or replies without progress.";
@@ -2270,7 +2289,9 @@ test("Read retry M3 stores exactly one MCP decision, original evidence and one q
     service.dispose();
     await fs.rm(root, { recursive: true, force: true });
   });
-  const created = service.start(project, "isolated", "claude", { id: "read-retry", text: "original review" });
+  const input = { id: "read-retry", text: "original review" };
+  existingDelivery(root, project, "isolated", input);
+  const created = service.start(project, "isolated", "claude", input);
   const { order, job, state, cardId } = readRetryFixture(created.id);
   const original = service.modify(created, current => {
     Object.assign(current, order, { projectRoot: project, requestId: created.requestId });
@@ -2351,4 +2372,469 @@ test("Read retry M3 stores exactly one MCP decision, original evidence and one q
   assert.throws(() => service.retry(halted, job.id));
   assert.throws(() => service.decide(halted, halted.approval!.id, "retry", "", "mcp", refuse, () => true, state.seal));
   assert.equal(service.current(project)!.decisions.filter(decision => decision.id === cardId).length, 1);
+});
+
+// Synthetic metadata only. The host suite separately reopens the real pages.
+function idRetryFixture(taskId = "task") {
+  const { order, job, state: previous, cardId: readId, legacy } = readRetryFixture(taskId);
+  const start = Date.now();
+  const deadline = start + 600_000;
+  job.verifierReadRetry = { version: 1, taskId, revisionId: null, jobId: job.id, candidateId: job.baseId!,
+    attempt: 3, approvalId: readId, seal: previous.seal, previous, deadline, turnId: job.turnId };
+  order.decisions.push({ id: readId, actor: "mcp", option: "retry", at: new Date(start).toISOString(),
+    verifierReadRetry: { jobId: job.id, seal: previous.seal } });
+  const binding = { ...previous.binding, attempt: 4 };
+  const status = { saved: [], pending: previous.pending, next: "请用工具取证并提交剩余编号。" };
+  const reason = "id 须为本次目录已发给你的可读编号。";
+  const action = "用 verify_list 获取编号，正文用 verify_read 或 verify_search，回执用 verify_receipt。";
+  const feedback = reason + "\n" + action;
+  const detail = "连续 4 次未推进验收，超过上限 3 次，已停止本次验收。请核对待验项，补查新证据或提交已核实的条目，齐项后提交总结。\n最近反馈\n" + feedback;
+  const rejected = JSON.stringify({ ...status, field: "id", reason, action });
+  const early = JSON.stringify({ ...status, field: "end", reason: "end 须为起始行至末行之间的整数，含首尾。 [1, 2]",
+    action: "在范围内选择结束行，或省略 end 并按 next 续读。", range: { min: 1, max: 2 } });
+  const calls = ["list", "end", "read", "id", "id", "id", "id"].map((operation, i) => {
+    const callId = "id-call-" + i;
+    const digest = frozenDigest("id-request-" + i);
+    if (operation === "end" || operation === "id") {
+      const message = operation === "end" ? early : rejected;
+      return { callId, digest, tool: operation === "end" ? "verify_receipt" : "verify_search", ok: false,
+        message, result: receiptDigest(message) };
+    }
+    const page = { callId, binding: receiptDigest(JSON.stringify(binding, Object.keys(binding).sort())),
+      request: { op: operation }, ref: "ref-" + i, digest: frozenDigest("id-page-" + i) };
+    return { callId, digest, tool: "verify_" + operation, ok: true, page, delivered: true, result: frozenDigest("id-response-" + i) };
+  });
+  const exchanges = calls.map(({ digest, callId, ok }, i) => ({ id: receiptDigest("exchange-" + i), digest, callId,
+    phase: ok ? "confirmed" : "closed", ...(ok ? { content: true } : {}) }));
+  const state = { ...previous, binding, attempt: 4, feedback, stalled: 4, deadline, calls, exchanges,
+    delivered: calls.flatMap(call => call.page ?? []) };
+  state.seal = receiptDigest({ ...state, seal: undefined });
+  job.failures!.push({ attempt: 4, detail, at: new Date(start).toISOString() });
+  Object.assign(job, { attempt: 4, turnId: "last-turn", detail, exploration: state });
+  const cardId = receiptDigest([taskId, job.id, "recovery", 4, 4]);
+  Object.assign(order.approval!, { id: cardId, details: detail });
+  return { order, job, legacy, previous, state, cardId };
+}
+
+test("ID retry M1–M2 checks both earlier grants, the corrected receipt and four consecutive legacy search rejections", () => {
+  const original = idRetryFixture();
+  assert.ok(DirectDeliveryService.verifierIdRetry(original.order, original.job));
+  assert.deepEqual(DirectDeliveryService.mcpChoices(original.order).map(row => row.id), ["retry"]);
+  type Fixture = ReturnType<typeof idRetryFixture>;
+  const damage: ((fixture: Fixture) => void)[] = [
+    ({ legacy }) => { legacy.trace.pop(); },
+    ({ previous }) => { previous.calls.reverse(); },
+    ({ job }) => { delete job.verifierMigration; },
+    ({ job }) => { delete job.verifierReadRetry; },
+    ({ job }) => { job.verifierReadRetry!.attempt++; },
+    ({ job }) => { job.verifierReadRetry!.deadline = 1; },
+    ({ job }) => { job.failures![0]!.at = new Date(Date.now() + 1000).toISOString(); },
+    ({ job }) => { job.failures![2]!.detail = "other"; },
+    ({ job }) => { Object.assign(job.failures![3]!, { timeout: {} }); },
+    ({ job }) => { Object.assign(job.failures![3]!, { recoveryBlocked: true }); },
+    ({ job }) => { Object.assign(job.failures![3]!, { diagnostic: "other" }); },
+    ({ job }) => { job.attempt++; },
+    ({ job }) => { job.corrections = 4; },
+    ({ job }) => { job.sent = true; },
+    ({ job }) => { job.lease = "busy"; },
+    ({ job }) => { job.response = "result"; },
+    ({ order }) => { order.jobs.push({ ...order.jobs[0]!, id: "other", status: "queued" }); },
+    ({ order }) => { order.approval!.options.push(order.approval!.options[0]!); },
+    ({ order }) => { order.approval!.options[0]!.requiresDetail = true; },
+    ({ order }) => { order.approval!.id = "other"; },
+    ({ order }) => { order.decisions.reverse(); },
+    ({ order }) => { order.decisions[0]!.at = new Date(0).toISOString(); },
+    ({ order }) => { order.decisions[1]!.actor = "delegated"; },
+    ({ order }) => { order.decisions[1]!.at = new Date(0).toISOString(); },
+    ({ order }) => { order.decisions[1]!.verifierReadRetry!.seal = "other"; },
+    ({ order }) => { order.revisionId = "other"; },
+    ({ order }) => { order.queuedChangeInputs = ["change"]; },
+    ({ order }) => { order.closed = "canceled"; },
+    ({ order }) => { order.integrated!.snapshot.id = "other"; },
+    ({ state }) => { state.calls.pop(); },
+    ({ state }) => { state.calls.reverse(); },
+    ({ state }) => { state.exchanges.reverse(); },
+    ({ state }) => { Object.assign(state.calls.at(-1)!, { args: {} }); },
+    ({ state }) => {
+      const first = state.calls[1]!;
+      first.message = JSON.stringify({ ...JSON.parse(first.message!), action: "changed" });
+      first.result = receiptDigest(first.message);
+    },
+    ({ state }) => { state.exchanges[2]!.content = false; },
+    ({ state }) => { state.exchanges[2]!.phase = "pending"; },
+    ({ state }) => { state.exchanges[2]!.id = state.exchanges[1]!.id; },
+    ({ state }) => { state.delivered.reverse(); },
+    ({ state }) => { state.calls.at(-1)!.tool = "verify_read"; },
+    ({ state }) => { state.calls.at(-1)!.digest = frozenDigest("other"); },
+    ({ state }) => { state.calls.at(-1)!.result = frozenDigest("other"); },
+    ({ state }) => { state.calls.at(-1)!.delivered = true; },
+    ({ state }) => { state.pending = []; },
+    ({ state }) => { state.corrections = 3; },
+    ({ state }) => { state.stalled = 3; },
+    ({ state }) => { state.binding.taskId = "other"; },
+    ({ state }) => { state.fingerprint = frozenDigest("other"); },
+    ({ state }) => { Object.assign(state, { summary: "complete" }); },
+    ({ state }) => { Object.assign(state, { submissions: [{}] }); },
+    ...[{ hint: "new" }, { field: "end" }, { action: "other" }, { next: "" }, { accepted: "item" }].map(extra =>
+      ({ state }: Fixture) => {
+        const call = state.calls.at(-1)!;
+        call.message = JSON.stringify({ ...JSON.parse(call.message!), ...extra });
+        call.result = receiptDigest(call.message);
+      }),
+  ];
+  for (const [index, corrupt] of damage.entries()) {
+    const copy = structuredClone(original);
+    copy.order.approval!.recommendedOption = "retry";
+    corrupt(copy);
+    copy.state.seal = receiptDigest({ ...copy.state, seal: undefined });
+    assert.equal(DirectDeliveryService.verifierIdRetry(copy.order, copy.job), false, "damage " + index);
+    assert.deepEqual(DirectDeliveryService.mcpChoices(copy.order), [], "damage " + index);
+  }
+  original.state.seal = frozenDigest("tampered");
+  assert.equal(DirectDeliveryService.verifierIdRetry(original.order, original.job), false);
+});
+
+test("ID retry M3 issues once across handles and restart, preserving the full history through publication", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ans-id-retry-"));
+  const project = path.join(root, "project");
+  await fs.mkdir(project);
+  let service = new DirectDeliveryService(root);
+  const competitor = new DirectDeliveryService(root);
+  t.after(async () => {
+    competitor.dispose();
+    service.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const input = { id: "id-retry", text: "original review" };
+  existingDelivery(root, project, "isolated", input);
+  const created = service.start(project, "isolated", "claude", input);
+  const { order, job, state, cardId } = idRetryFixture(created.id);
+  const original = service.modify(created, current => {
+    Object.assign(current, order, { projectRoot: project, requestId: created.requestId });
+  });
+  const other = competitor.current(project)!;
+  const refuse = () => assert.fail("unexpected issue fallback");
+  const decide = (approved = true, seal = state.seal) => service.decide(original, cardId, "retry", "", "mcp", refuse, () => approved, seal);
+  assert.throws(() => service.retry(original, job.id));
+  assert.throws(() => service.decide(original, cardId, "reply", "resume", "customer", refuse), /cannot authorize/);
+  for (const actor of ["customer", "delegated"] as const)
+    assert.throws(() => service.decide(original, cardId, "retry", "", actor, refuse, undefined, state.seal));
+  assert.throws(() => decide(false));
+  assert.throws(() => decide(true, job.verifierReadRetry!.seal));
+  assert.throws(() => service.decide(original, cardId, "retry", "extra", "mcp", refuse, () => true, state.seal));
+  assert.deepEqual(service.current(project)!.decisions, original.decisions);
+  const queued = decide();
+  assert.throws(() => competitor.decide(other, cardId, "retry", "", "mcp", refuse, () => true, state.seal));
+  assert.equal(queued.approval, undefined);
+  assert.equal(queued.jobs.length, 1);
+  const work = queued.jobs[0]!;
+  assert.equal(work.status, "queued");
+  assert.equal(work.attempt, 4);
+  assert.equal(work.turnId, undefined);
+  assert.deepEqual(work.verifierMigration, job.verifierMigration);
+  assert.deepEqual(work.verifierReadRetry, job.verifierReadRetry);
+  assert.deepEqual(work.failures, job.failures);
+  assert.deepEqual(queued.decisions.slice(0, -1), original.decisions);
+  assert.deepEqual(work.verifierIdRetry?.previous, state);
+  assert.equal(work.verifierIdRetry?.turnId, job.turnId);
+  assert.deepEqual(queued.decisions.at(-1)!.verifierIdRetry, { jobId: job.id, seal: state.seal });
+  assert.ok(DirectDeliveryService.verifierIdHistory(queued, work));
+  service.dispose();
+  service = new DirectDeliveryService(root);
+  assert.deepEqual(service.current(project)!.jobs, queued.jobs);
+  assert.throws(() => decide());
+
+  const published = structuredClone(queued);
+  const review = published.jobs[0]!;
+  const deadline = Date.now() + 600_000;
+  review.verifierIdRetry!.deadline = deadline;
+  review.attempt++;
+  review.status = "done";
+  const proofs = verificationDiscovery().checks();
+  const report = sessionVerificationReport(published, proofs, proofs.map(check => sessionItem(check.criterionId)), "checked");
+  Object.assign(review, { exploration: { version: 2, attempt: review.attempt, deadline,
+    fingerprint: state.fingerprint, rows: report.rows, summary: report.summary } });
+  published.verification = report;
+  published.verificationEvidence = { contractDigest: review.contractDigest!, session: report.session,
+    fingerprints: criterionFingerprints(proofs), rows: report.rows };
+  published.publication = { reportDigest: deliveryVerificationDigest(report, null), digest: frozenDigest("publication"),
+    snapshot: { candidateId: report.candidate, baselineId: published.base!.id, digest: frozenDigest("snapshot"), changes: [] } };
+  assert.equal(verificationFormat(published), "v2");
+  const damage: ((audit: DirectJob, value: DirectDelivery) => void)[] = [
+    audit => { delete audit.verifierReadRetry; },
+    audit => { delete audit.verifierIdRetry; },
+    audit => { audit.verifierReadRetry!.deadline = deadline + 1; },
+    audit => { audit.verifierIdRetry!.deadline = deadline + 1; },
+    audit => { audit.failures![3]!.detail = "changed"; },
+    audit => { audit.attempt++; },
+    audit => { Object.assign(audit.verifierIdRetry!.previous as object, { stalled: 2 }); },
+    (_, value) => { delete value.decisions.at(-1)!.verifierIdRetry; },
+    (_, value) => { value.decisions[0]!.at = new Date(0).toISOString(); },
+  ];
+  for (const mutate of damage) {
+    const copy = structuredClone(published);
+    mutate(copy.jobs[0]!, copy);
+    assert.equal(verificationFormat(copy), "invalid");
+  }
+  delete report.session;
+  delete published.verificationEvidence.session;
+  published.publication.reportDigest = deliveryVerificationDigest(report, null);
+  assert.equal(verificationFormat(published), "invalid");
+  const again = service.modify(queued, current => {
+    const attempt = current.jobs[0]!;
+    attempt.status = "attention";
+    attempt.attempt++;
+    attempt.failures!.push({ attempt: attempt.attempt, detail: job.detail!, at: new Date().toISOString() });
+    current.approval = { ...order.approval!, id: receiptDigest([current.id, job.id, "recovery", 5, 5]), recommendedOption: "retry" };
+  });
+  assert.deepEqual(DirectDeliveryService.mcpChoices(again), []);
+  assert.throws(() => service.retry(again, job.id));
+  assert.throws(() => service.decide(again, again.approval!.id, "retry", "", "mcp", refuse, () => true, state.seal));
+});
+
+function reviewFixture() {
+  const fixture = verificationDiscovery();
+  const { order, checked, snapshot } = fixture;
+  order.verificationVersion = 3;
+  for (const job of order.jobs) job.verificationVersion = 3;
+  const proofs = () => sessionChecks(order, snapshot, checked, "verified-file-port-readback", undefined, 3);
+  return { ...fixture, proofs };
+}
+
+test("V3 handback keeps valid siblings, binds named output and never treats hints as proof", () => {
+  const { order, worker, observation, proofs } = reviewFixture();
+  const run = { entry: "test/test_number.py", channel: "stderr", text: "test_double (test_number.Suite.test_double) ... ok", proofId: "invented" };
+  const file = { path: "number.py", use: "implementation", line: 1, end: 1 };
+  const one = { id: "AC-1", detail: "double", files: [file, { ...file, line: 0 }, { ...file, end: 80 },
+    { ...file, path: "../number.py" }, { ...file, path: "outside.py" }], runs: [run, { ...run, channel: "stdout" }] };
+  const text = JSON.stringify({ summary: " complete ", evidence: [one, { ...one, id: "AC-2" }, { ...one, id: "AC-2" },
+    { ...one, id: "unknown" }] });
+  assert.equal(workerReport(text), "complete");
+  assert.throws(() => workerEvidence("{", order, worker));
+  assert.throws(() => workerEvidence(JSON.stringify({ summary: "a".repeat(4001) }), order, worker));
+  worker.evidence = workerEvidence(text, order, worker);
+  assert.ok(!worker.evidence.some(row => row.id === "unknown"));
+  assert.equal(worker.evidence[0]!.runs[0]!.proofId, undefined);
+  const checks = proofs();
+  const hints = checks[0]!.hints![0]!;
+  assert.deepEqual(hints.files, [file]);
+  assert.deepEqual(hints.runs, [{ ...run, proofId: checks[0]!.proofs[0]!.id }]);
+  assert.ok(hints.gaps?.includes("run") && hints.gaps.includes("file"));
+  assert.ok(checks[1]!.hints![0]!.gaps!.includes("duplicate"));
+  worker.evidence = workerEvidence(JSON.stringify({ summary: "ok" }), order, worker);
+  assert.equal(proofs()[0]!.fingerprint, checks[0]!.fingerprint);
+  assert.ok(proofs()[0]!.proofs[0]!.execution);
+  worker.evidence = workerEvidence(text, order, worker);
+  worker.tests!.push({ ...observation, toolCallId: "another" });
+  assert.ok(proofs()[0]!.hints![0]!.gaps!.includes("ambiguous"));
+  worker.tests![1] = { ...worker.tests![1]!, outcome: { exitCode: 1 } };
+  const conflict = proofs()[0]!;
+  assert.deepEqual(conflict.proofs, []);
+  assert.ok(conflict.missing.length);
+  assert.deepEqual(conflict.retestPaths, [run.entry]);
+});
+
+function sealReview(state: DirectReviewProgress) {
+  state.seal = receiptDigest({ ...state, seal: undefined });
+  return state;
+}
+
+function startReview(value: DirectDelivery, job: DirectJob): DirectReviewProgress {
+  return { version: 3, attempt: job.attempt, deadline: job.reviewDeadline!, fingerprint: frozenDigest("frozen"), seal: "",
+    binding: { version: 3, projectId: value.identity, taskId: value.id, revisionId: value.revisionId ?? null,
+      candidateId: job.baseId!, jobId: job.id, attempt: job.attempt },
+    pending: value.contract!.value.acceptance.map(rule => rule.id), budgets: {}, packages: [], rows: [], submissions: [] };
+}
+
+function settledReview(missing = false) {
+  const { order, proofs, snapshot, checks } = reviewFixture();
+  const source = proofs();
+  const items = source.map(row => sessionItem(row.criterionId));
+  if (missing) items[0] = { ...items[0]!, status: "missing", detail: "missing result", refs: [] };
+  const report = sessionVerificationReport(order, source, items, "untrusted");
+  const audit = enqueue(order, "verification", "verifier", "verify", { baseId: snapshot.id });
+  Object.assign(audit, { status: "done", attempt: 1, reviewDeadline: Date.now() + 600_000 });
+  const state = startReview(order, audit);
+  for (const id of state.pending) {
+    state.budgets[id] = { calls: 1, bytes: 4096, stalled: 0, lookups: 0 };
+    state.packages.push({ id, bytes: 4096, digest: frozenDigest(id), delivered: true, turnId: "turn", attempt: 1 });
+  }
+  Object.assign(state, { rows: report.rows, summary: report.summary, submissions: items, pending: [] });
+  Object.assign(audit, { exploration: sealReview(state) });
+  order.verification = report;
+  order.verificationEvidence = { contractDigest: order.contract!.digest, fingerprints: criterionFingerprints(source),
+    rows: report.rows, session: report.session };
+  order.publication = { snapshot: { baselineId: order.base!.id, candidateId: snapshot.id, digest: frozenDigest("preview"), changes: [] },
+    digest: frozenDigest("publication"), reportDigest: deliveryVerificationDigest(report, null) };
+  assert.equal(verificationFormat(order), "v3");
+  return { order, checks, source, items, state, audit, report };
+}
+
+test("V3 settlement binds every delivery, budget, submission, report version and publication digest", () => {
+  const { order, checks, source, items, state, audit, report } = settledReview();
+  assert.throws(checks);
+  assert.equal(report.session!.version, 3);
+  assert.ok(!report.summary.includes("untrusted"));
+  assert.throws(() => sessionVerificationReport(order, source, [{ ...items[0]!, status: "defect", refs: [] }], "", true));
+  assert.throws(() => sessionVerificationReport(order, source, [{ ...items[0]!, status: "blocked" as never }], "", true));
+  assert.throws(() => sessionVerificationReport(order, [{ ...source[0]!, version: 2 }], items.slice(0, 1), "", true));
+  const mixed = sessionVerificationReport(order, source, [{ ...items[1]!, status: "missing", detail: "missing output" },
+    { ...items[0]!, status: "defect", detail: "expected 6, found 8" }], "", true);
+  assert.deepEqual(mixed.rows.map(row => row.status), ["defect", "missing"]);
+  assert.equal(reusableVerificationRows(order, source).length, items.length);
+  assert.deepEqual(reusableVerificationRows(order, [{ ...source[0]!, joint: true }]), []);
+  for (const alter of [
+    (value: DirectDelivery) => { delete value.verificationVersion; },
+    (value: DirectDelivery) => { delete value.jobs[0]!.verificationVersion; },
+    (value: DirectDelivery) => { value.jobs.at(-1)!.verificationVersion = 2; },
+    (value: DirectDelivery) => { value.verification!.session!.version = 2; },
+    (value: DirectDelivery) => { delete value.verificationEvidence!.session; },
+  ]) {
+    const copy = structuredClone(order);
+    alter(copy);
+    copy.publication!.reportDigest = deliveryVerificationDigest(copy.verification!, null);
+    assert.equal(verificationFormat(copy), "invalid");
+  }
+  for (const alter of [
+    (p: DirectReviewProgress) => { p.packages[0]!.delivered = false; },
+    (p: DirectReviewProgress) => { p.packages[0]!.turnId = ""; },
+    (p: DirectReviewProgress) => { p.packages[0]!.bytes = 48 * 1024 + 1; },
+    (p: DirectReviewProgress) => { p.budgets["AC-1"]!.bytes = 96 * 1024 + 1; },
+    (p: DirectReviewProgress) => { p.budgets["AC-1"]!.calls = 13; },
+    (p: DirectReviewProgress) => { p.binding.projectId = "foreign"; },
+    (p: DirectReviewProgress) => { p.deadline++; },
+    (p: DirectReviewProgress) => { p.submissions[0]!.detail = "changed"; },
+  ]) {
+    const copy = structuredClone(state);
+    alter(copy);
+    Object.assign(audit, { exploration: sealReview(copy) });
+    assert.equal(verificationFormat(order), "invalid");
+  }
+});
+
+test("V3 missing evidence requires the customer and separate approval against the replayed publication", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ans-approval-v3-"));
+  const { order, audit } = settledReview(true);
+  order.projectRoot = root;
+  const option = { id: "accept-missing", label: "accept" };
+  order.approval = { id: "waive", kind: "issue", summary: "incomplete", options: [option], jobId: audit.id };
+  const ledger = createDirectDeliveryLedger(root);
+  try { ledger.create(root, order.requestId, order); } finally { ledger.close(); }
+  const service = new DirectDeliveryService(root);
+  t.after(async () => {
+    service.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const accept = (actor: "customer" | "delegated" | "mcp") => service.decide(order, "waive", option.id, "", actor, value => {
+    value.acceptedMissing = { approvalId: "waive", candidate: audit.baseId!, ids: ["AC-1"] };
+    value.publication!.reportDigest = deliveryVerificationDigest(value.verification!, value.acceptedMissing);
+    value.publication!.digest = directFileDeliveryDigest(value.id, value.contract!.digest, value.publication!.reportDigest, value.publication!.snapshot);
+    value.approval = { id: "publish", jobId: audit.id, kind: "delivery", summary: "unverified", options: [{ id: "approve", label: "ok" }] };
+  }, () => true, order.publication!.digest);
+  assert.throws(() => accept("mcp"));
+  assert.throws(() => accept("delegated"));
+  const approved = accept("customer");
+  assert.notEqual(approved.publication!.digest, order.publication!.digest);
+  assert.equal(approved.verification!.rows[0]!.status, "missing");
+  assert.deepEqual(DirectDeliveryService.mcpChoices(approved), []);
+  const publish = (digest: string) => service.decide(approved, "publish", "approve", "", "customer",
+    () => assert.fail("unexpected fallback"), undefined, digest);
+  assert.throws(() => publish(order.publication!.digest));
+  assert.equal(publish(approved.publication!.digest).jobs.at(-1)!.kind, "delivery");
+});
+
+test("V3 only a signed safe interruption may queue one retry on the same job and preserve budgets after restart", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ans-v3-"));
+  const project = path.join(root, "project");
+  await fs.mkdir(project);
+  const first = new DirectDeliveryService(root);
+  const second = new DirectDeliveryService(root);
+  let restarted: DirectDeliveryService | undefined;
+  t.after(async () => {
+    restarted?.dispose();
+    first.dispose();
+    second.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const created = first.start(project, "isolated", "claude", { id: "new", text: "review" });
+  assert.equal(created.verificationVersion, 3);
+  assert.equal(created.jobs[0]!.verificationVersion, 3);
+  assert.throws(() => first.modify(created, value => { delete value.verificationVersion; }));
+  assert.throws(() => first.modify(created, value => { delete value.jobs[0]!.verificationVersion; }));
+  const fixture = reviewFixture();
+  const queued = first.modify(created, value => {
+    value.contract = fixture.order.contract;
+    value.base = fixture.order.base;
+    value.integrated = fixture.order.integrated;
+    value.jobs[0]!.status = "done";
+    enqueue(value, "verification", "verifier", "review", { baseId: value.integrated!.snapshot.id });
+  });
+  const claim = (value: DirectDelivery) => {
+    const audit = value.jobs.at(-1)!;
+    audit.lease = randomUUID();
+    audit.status = "active";
+    audit.attempt++;
+  };
+  const active = first.modify(queued, claim);
+  const audit = active.jobs.at(-1)!;
+  const state = startReview(active, audit);
+  assert.ok(state.deadline <= Date.now() + 600_000 && state.deadline > Date.now() + 595_000);
+  state.budgets["AC-1"] = { bytes: 500, stalled: 1, lookups: 1, calls: 1 };
+  state.packages.push({ id: "AC-1", bytes: 500, delivered: true, turnId: "turn", attempt: 1, digest: frozenDigest("prompt") });
+  state.stop = "runtime";
+  state.safeToRetry = true;
+  const stop = (value: DirectDelivery, progress: DirectReviewProgress) => {
+    const job = value.jobs.at(-1)!;
+    Object.assign(job, { exploration: sealReview(progress), detail: "offline", status: "attention" });
+    delete job.lease;
+    (job.failures ??= []).push({ attempt: job.attempt, detail: job.detail!, at: new Date().toISOString() });
+    value.approval = { id: receiptDigest([value.id, job.id, "recovery", job.attempt, job.failures.length]), kind: "issue",
+      jobId: job.id, summary: job.detail!, options: [{ id: "retry", label: "retry" }], recommendedOption: "retry" };
+  };
+  const stopped = first.modify(active, value => stop(value, state));
+  const other = second.current(project)!;
+  assert.ok(DirectDeliveryService.verifierReviewRetry(other, other.jobs.at(-1)!));
+  for (const mutation of [
+    (s: DirectReviewProgress) => { s.stop = "timeout"; },
+    (s: DirectReviewProgress) => { s.stop = "blocked"; },
+    (s: DirectReviewProgress) => { s.stop = "revoked"; },
+    (s: DirectReviewProgress) => { delete s.safeToRetry; },
+    (s: DirectReviewProgress) => { s.budgets["AC-1"]!.calls = 12; },
+    (s: DirectReviewProgress) => { s.budgets["AC-1"]!.bytes = 96 * 1024; },
+    (s: DirectReviewProgress) => { s.packages[0]!.delivered = false; },
+  ]) {
+    const copy = structuredClone(state);
+    mutation(copy);
+    const value = structuredClone(stopped);
+    Object.assign(value.jobs.at(-1)!, { exploration: sealReview(copy) });
+    assert.ok(!DirectDeliveryService.verifierReviewRetry(value, value.jobs.at(-1)!));
+    assert.deepEqual(DirectDeliveryService.mcpChoices(value), []);
+  }
+  const fallback = () => assert.fail("unexpected issue fallback");
+  const card = stopped.approval!.id;
+  assert.throws(() => first.retry(stopped, audit.id));
+  assert.throws(() => first.decide(stopped, card, "reply", "resume", "customer", fallback));
+  assert.throws(() => first.decide(stopped, card, "retry", "", "mcp", fallback, () => true, "wrong"));
+  const retry = first.decide(stopped, card, "retry", "", "customer", fallback, undefined, state.seal);
+  assert.throws(() => second.decide(other, card, "retry", "", "mcp", fallback, () => true, state.seal));
+  assert.equal(retry.decisions.length, 1);
+  assert.equal(retry.jobs.at(-1)!.status, "queued");
+  assert.equal(retry.jobs.at(-1)!.id, audit.id);
+  assert.ok(reviewProgressValid(retry, retry.jobs.at(-1)!));
+  restarted = new DirectDeliveryService(root);
+  const next = restarted.modify(restarted.current(project)!, claim);
+  assert.ok(reviewProgressValid(next, next.jobs.at(-1)!));
+  const again = startReview(next, next.jobs.at(-1)!);
+  assert.equal(again.attempt, 2);
+  assert.deepEqual(next.jobs.at(-1)!.verifierReviewRetry!.previous, state);
+  assert.throws(() => restarted!.modify(next, value => stop(value, again)));
+  again.packages = state.packages;
+  again.budgets = state.budgets;
+  again.stop = "runtime";
+  again.safeToRetry = true;
+  const failed = restarted.modify(next, value => stop(value, again));
+  assert.ok(reviewProgressValid(failed, failed.jobs.at(-1)!));
+  assert.ok(!DirectDeliveryService.verifierReviewRetry(failed, failed.jobs.at(-1)!));
+  assert.throws(() => first.decide(failed, failed.approval!.id, "retry", "", "customer", fallback, undefined, again.seal));
+  assert.equal(first.current(project)!.decisions.length, 1);
 });

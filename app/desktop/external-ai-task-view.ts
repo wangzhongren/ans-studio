@@ -2,6 +2,8 @@ import type { DirectApproval, DirectDelivery, DirectDeliveryView, DirectJob } fr
 import { isAddress, isDigest, portableFilePath } from './direct-delivery-file-store.ts';
 import { jointDeclarations, jointProofSources } from './direct-delivery-joint-proof.ts';
 import { hasJoint, sourceView } from './direct-delivery-joint-flow.ts';
+import { reviewOf } from './direct-delivery-session-review.ts';
+import { supersededByRepair } from './direct-delivery-repair.ts';
 
 function jointStatus(value: DirectDelivery, view: DirectDeliveryView) {
   if (!hasJoint(value)) return {};
@@ -85,6 +87,9 @@ function decisionBasis(value: DirectDelivery, approval: DirectApproval) {
 
 export function externalAiTaskStatus(value: DirectDelivery, requestId: string, view: DirectDeliveryView, decision?: ExternalDecision) {
   const info = externalAiTaskReceipt(value, requestId);
+  if (view.approval?.kind === 'issue' && !view.approval.options.length)
+    return { ...info, status: 'attention' as const, blocker: { code: 'work-order-attention', summary: publicText(view.approval.summary) },
+      review: { stop: 'stale' }, decision: { source: 'desktop' as const, kind: 'issue' as const, options: [] } };
   const jobs = currentJobs(value);
   const counts = { queued: 0, active: 0, done: 0, attention: 0 };
   for (const job of jobs) counts[job.status]++;
@@ -96,6 +101,7 @@ export function externalAiTaskStatus(value: DirectDelivery, requestId: string, v
     ...jointStatus(value, view),
     originalRequestId: value.requestId,
     workOrder: { runtime: value.runtime, phase: value.closed ?? externalAiPhase(value), jobs: counts },
+    ...reviewStatus(value),
     ...(info.status === 'attention' ? { blocker: {
       code: needsClarification ? 'clarification-required' : reason ?? 'work-order-attention',
       summary: needsClarification ? 'The planner requested clarification in ANS Studio.'
@@ -110,6 +116,16 @@ export function externalAiTaskStatus(value: DirectDelivery, requestId: string, v
         : { options: view.approval.options.map(({ label, requiresDetail }) => ({ label: publicText(label), requiresDetail: !!requiresDetail })) }),
     } } : {}),
   };
+}
+
+function reviewStatus(value: DirectDelivery) {
+  const audit = currentJobs(value).findLast(job => job.kind === 'verification' && job.verificationVersion === 3);
+  if (!audit || supersededByRepair(value, audit)) return {};
+  const state = reviewOf(audit);
+  const pending = state?.pending ?? value.contract?.value.acceptance.map(row => row.id) ?? [];
+  return { review: { saved: state?.rows.length ?? 0, remaining: pending.length,
+    ...(pending[0] && { current: publicText(pending[0], 160) }),
+    ...(audit.status === 'attention' && { stop: state?.stop ?? 'stale' }) } };
 }
 
 function projectFile(file: string): boolean {

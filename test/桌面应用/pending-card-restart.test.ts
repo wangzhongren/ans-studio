@@ -17,7 +17,7 @@ import { createDemoRuntimeAdapter } from '../../src/provider/runtime/tools.ts';
 import type { VerifierSessionEvent, VerifierToolName } from '../../src/model/runtime.ts';
 import type { DirectDelivery, DirectDeliveryView, DirectJointSource, DirectVerification } from '../../src/model/direct-delivery.ts';
 import { checkJointReport, jointPlan } from '../../app/desktop/direct-delivery-joint-flow.ts';
-import { readPlan } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { enqueue, readPlan } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { createDirectDeliveryLedger } from '../../src/provider/direct-delivery/public.ts';
 import path from "node:path";
 
@@ -402,8 +402,20 @@ test(scenario === 'file-limit' ? 'joint desktop with isolated historical executi
     assert.ok(result.ok, JSON.stringify(result));
   };
   for (const projectRoot of cross ? [upstream, consumer] : [consumer]) {
-    const started = await host.start({ projectRoot, runtime: 'demo', requirement: projectRoot === consumer && scenario !== 'revision' ? objective() : 'Implement rate',
-      requestId: randomUUID() }, ports(projectRoot));
+    const requestId = randomUUID();
+    const requirement = projectRoot === consumer && scenario !== 'revision' ? objective() : 'Implement rate';
+    // v2 verifier and promotion fixtures exercise the original protocol on an already admitted order.
+    const identity = directDeliveryWorkspace(projectRoot).identity;
+    const store = new SharedContracts(root);
+    const ledger = createDirectDeliveryLedger(root);
+    try {
+      store.reserve(identity, requestId, scope(identity));
+      const order: DirectDelivery = { id: 'direct-' + randomUUID(), requestId, projectRoot, identity, runtime: 'demo',
+        selfTestProfile: 'worker-test/v1', inputs: [{ id: requestId, text: requirement }], jobs: [], activity: [], decisions: [] };
+      enqueue(order, 'planning', '规划', '起草执行契约');
+      ledger.create(projectRoot, requestId, order);
+    } finally { store.close(); ledger.close(); }
+    const started = await host.start({ projectRoot, runtime: 'demo', requirement, requestId }, ports(projectRoot));
     assert.ok(started.ok, JSON.stringify(started));
     const draft = await until(projectRoot, row => row.approval?.kind === 'contract');
     if (projectRoot === upstream) taskId = draft.id;

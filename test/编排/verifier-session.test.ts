@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { buildShellApprovalContext } from "../../src/common/编排/shell-approval-context.ts";
-import { VERIFIER_TOOL_NAMES, type RuntimeProviderFactory, type VerifierSessionBinding } from "../../src/model/runtime.ts";
+import { VERIFIER_REVIEW_TOOL_NAMES, VERIFIER_TOOL_NAMES, type RuntimeProviderFactory, type VerifierSessionBinding } from "../../src/model/runtime.ts";
 import type { DirectDelivery } from "../../src/model/direct-delivery.ts";
 import { DirectReportError, sessionVerificationReport, verificationFormat } from "../../src/pipeline/orchestration/direct-delivery.ts";
 import { directTestRuntime, openDirectDeliveryGovernanceSession, openDirectDeliveryWorkerSession,
@@ -73,6 +73,51 @@ test("Pipeline binds the host attempt, forwards native requests and requires sep
   await consume;
   assert.deepEqual(trace, ["request/native-1", "request/native-2", "delivered/native-2"]);
   t.diagnostic(JSON.stringify({ runtime: "demo", tools: VERIFIER_TOOL_NAMES, trace }));
+});
+
+test("Pipeline binds v3 review events to the original host revision and separates the v2 channel", { timeout: 8000 }, async t => {
+  const { project } = await workspace(t);
+  const expected = { ...binding, version: 3 as const, revisionId: "revision-a" };
+  const verifierSession = { ...expected };
+  const prompt = "AC-1 review";
+  const demo: RuntimeProviderFactory = options => {
+    assert.deepEqual(options.tools.map(tool => tool.name), VERIFIER_REVIEW_TOOL_NAMES);
+    assert.equal(options.storage, undefined);
+    assert.equal(options.webSearch, false);
+    assert.deepEqual(options.installedMcpServers, []);
+    const tools = options.tools.map(tool => ({ ...tool, async handler(call: Parameters<typeof tool.handler>[0]) {
+      assert.ok(options.verifierReview!.confirmPrompt(options.currentTurnId()!, prompt));
+      const reply = await tool.handler({ ...call, toolCallId: "submit" });
+      assert.ok(tool.confirmVerifierDelivery!(reply.verifierReplyId!, "submit", reply.message));
+      return reply;
+    } }));
+    return createDemoRuntimeAdapter({ ...options, tools }, [{ name: "verify_submit",
+      args: { id: "AC-1", status: "missing", detail: "Missing assertion", refs: [] } }]);
+  };
+  const input = { roleId: "verifier", runtime: "demo" as const, project, verifierSession };
+  const opening = openDirectDeliveryGovernanceSession(input, { providerFactories: { demo } });
+  verifierSession.revisionId = "revision-b";
+  const session = await opening;
+  t.after(() => session.dispose());
+  const trace: string[] = [];
+  const sent = session.prompt(prompt);
+  for await (const event of session.events()) {
+    assert.equal(event.verifier, undefined);
+    if (event.kind === "settled") break;
+    const review = event.verifierReview;
+    if (!review) continue;
+    assert.deepEqual(review.binding, expected);
+    trace.push(review.phase);
+    if (review.phase === "prompt") assert.equal(review.promptDigest, sha(prompt));
+    if (review.phase === "request") {
+      assert.equal(review.tool, "verify_submit");
+      assert.ok(session.respondVerifier!({ requestId: review.requestId, ok: true, message: "saved" }));
+    }
+  }
+  await sent;
+  assert.deepEqual(trace, ["prompt", "request", "delivered"]);
+  await assert.rejects(openDirectDeliveryGovernanceSession({ ...input, roleId: "chief" }), /独立验收角色/);
+  t.diagnostic(JSON.stringify({ runtime: "demo", tools: VERIFIER_REVIEW_TOOL_NAMES, trace }));
 });
 
 test("Pipeline keeps unbound snapshot empty and rejects invalid owners, attempts and unavailable transports", async t => {

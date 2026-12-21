@@ -30,7 +30,10 @@ import { accessSync, constants, mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { ResolvedRole } from "../../model/role.ts";
-import { isChiefDecisionExecutionContext, VERIFIER_TOOL_NAMES } from "../../model/runtime.ts";
+import {
+  isChiefDecisionExecutionContext, VERIFIER_TOOL_NAMES, VERIFIER_REVIEW_TOOL_NAMES,
+  VERIFIER_REVIEW_REJECTION_MESSAGE, type VerifierReviewTransport, type VerifierReviewRejectionCode,
+} from "../../model/runtime.ts";
 import type {
   WriteGate, RoleSession, RuntimeAdapter, SessionEvent, PromptImage, PromptOptions,
   RuntimeProviderOptions, RuntimeSessionStorage, RuntimeContextSource,
@@ -391,6 +394,7 @@ interface PiCallFacts {
 }
 interface PiToolEventContext {
   verifierReplies?: PiVerifierReply[];
+  verifierReview?: VerifierReviewTransport;
   currentTurnId?: () => string | undefined;
   diagnostics?: DiagnosticLog;
   projectToolEvent?: RuntimeToolEventProjector;
@@ -505,7 +509,7 @@ export function toPiTool(tool: Pick<GovernedTool, "name" | "handler"> & Partial<
     ): Promise<{ content: PiToolResultContent[]; details: unknown; isError: boolean }> {
       const record = (args !== null && typeof args === "object" ? args : {}) as Record<string, unknown>;
       const turnId = context?.currentTurnId?.();
-      const path = extractCallPath(record);
+      const path = context?.verifierReview ? undefined : extractCallPath(record);
       const began = Date.now();
       const facts = context?.callFacts?.get(toolCallId);
       context?.diagnostics?.record("tool.start", { turnId, toolCallId, toolName: tool.name, path });
@@ -703,6 +707,7 @@ export function buildGovernanceExtension(
     factory: (pi: ExtensionAPI): void => {
       const calls = new Map<string, { turnId?: string; path?: string }>();
       const facts = context?.callFacts ?? new Map<string, PiCallFacts>();
+      const rejected = new Set<string>();
       const blocked = (event: ToolCallEvent, reason: string, legacy: SessionEvent): void => {
         if (!context?.projectToolEvent) { emit(legacy); return; }
         const call = facts.get(event.toolCallId);
@@ -749,10 +754,11 @@ export function buildGovernanceExtension(
 
       // 事件映射：执行开始/结束、消息、结束。
       pi.on("tool_execution_start", (event): void => {
-        const metadata = { turnId: context?.currentTurnId?.(), path: extractCallPath(event.args) };
+        const metadata = { turnId: context?.currentTurnId?.(), path: context?.verifierReview ? undefined : extractCallPath(event.args) };
         calls.set(event.toolCallId, metadata);
         const call = { turnId: metadata.turnId, input: displayInput(context?.inputRules?.get(event.toolName), event.args) };
         facts.set(event.toolCallId, call);
+        if (context?.verifierReview) return; // The private mailbox reports review calls without raw SDK inputs.
         context?.diagnostics?.record("tool.execution.start", { ...metadata, toolName: event.toolName, toolCallId: event.toolCallId });
         if (context?.projectToolEvent) {
           emit(projectToolEvent(context.projectToolEvent, { origin: "native-start", phase: "start", runtime: "pi", roleId: context.roleId, toolName: event.toolName, toolCallId: event.toolCallId, ...call }));
@@ -761,11 +767,23 @@ export function buildGovernanceExtension(
         emit({ kind: "tool_call", summary: `模型请求调用 ${event.toolName}${metadata.path !== undefined ? `（目标：${metadata.path}）` : ""}`, detail: { ...metadata, toolName: event.toolName, toolCallId: event.toolCallId, phase: "start" } });
       });
 
-      pi.on("tool_execution_end", (event): void => {
+      pi.on("tool_execution_end", (event, sdk): void => {
         const metadata = calls.get(event.toolCallId);
         calls.delete(event.toolCallId);
         const call = facts.get(event.toolCallId);
         facts.delete(event.toolCallId);
+        if (context?.verifierReview) {
+          // Unknown tools and schema failures skip both tool_call and execute.
+          // The runtime reports its own rejections once execute has run.
+          if (event.isError && metadata?.turnId && !call?.result && !call?.error) {
+            let code: VerifierReviewRejectionCode = "invalid-arguments";
+            if (sdk.signal?.aborted) code = "unconfirmed-delivery";
+            else if (!context.allowedToolNames?.has(event.toolName)) code = "unavailable-tool";
+            context.verifierReview.reject(metadata.turnId, event.toolCallId, event.toolName, code);
+            rejected.add(event.toolCallId);
+          }
+          return;
+        }
         const result = event.result.details !== null && typeof event.result.details === "object" ? event.result.details as Record<string, unknown> : {};
         // F-3-a：成功 submit_report 记账（「本轮已交报告」判据）——截断补发不再催一份已交的报告。
         if (event.toolName === "submit_report" && !event.isError) {
@@ -806,7 +824,13 @@ export function buildGovernanceExtension(
           if (started !== undefined) { thinkingMsTotal += Date.now() - started; thinkingMeasured = true; thinkingStartedAt.delete(part.contentIndex); }
         }
       });
-      pi.on("message_end", (event): void => {
+      if (context?.verifierReview) pi.on("turn_end", () => { rejected.clear(); });
+      pi.on("message_end", (event) => {
+        const message = event.message;
+        if (message.role === "toolResult" && rejected.has(message.toolCallId)) {
+          // Pi validation errors can contain the complete rejected arguments.
+          return { message: { ...message, content: [{ type: "text", text: VERIFIER_REVIEW_REJECTION_MESSAGE }] } };
+        }
         // 思考事实（契约定形：`{version:1, source:"reasoning", reasoning:{text,status,durationMs?}}`；
         // Service 在投影单点脱敏＋预算并**强制覆盖 summary**——此处 summary 只是无投影路径的如实标签）。
         const reasoning = extractReasoningFacts(event.message);
@@ -1000,6 +1024,17 @@ interface PiVerifierReply {
   confirm: NonNullable<GovernedTool["confirmVerifierDelivery"]>;
 }
 
+async function verifierPromptSent(request: Request): Promise<string | undefined> {
+  const { messages } = await request.clone().json() as { messages?: { role?: string; content?: unknown }[] };
+  if (!Array.isArray(messages)) return;
+  const user = messages.at(-1);
+  if (user?.role !== "user") return;
+  const content = user.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content) && content.length === 1 && content[0]?.type === "text"
+    && typeof content[0].text === "string") return content[0].text;
+}
+
 // Check the final serialized Anthropic request. History can repeat IDs, so only
 // the current assistant/user pair can acknowledge a freshly executed tool.
 async function verifierResultsSent(request: Request, replies: PiVerifierReply[]): Promise<PiVerifierReply[]> {
@@ -1025,7 +1060,13 @@ async function verifierResultsSent(request: Request, replies: PiVerifierReply[])
 interface PiReasoningCompatibility {
   confirmedProfile?: string;
   verifierReplies?: PiVerifierReply[];
-  request?: { profile: string; compatible: boolean; signal?: AbortSignal; sent?: PiVerifierReply[] };
+  review?: VerifierReviewTransport;
+  currentTurnId?: () => string | undefined;
+  confirmedTurn?: string;
+  request?: {
+    profile: string; compatible: boolean; signal?: AbortSignal; sent?: PiVerifierReply[];
+    turnId?: string; prompt?: string; expectedReplies?: number;
+  };
   notice?: (summary: string, state: string) => void;
   canConfirm?: () => boolean;
 }
@@ -1080,14 +1121,24 @@ function withReasoningCompatibility(api: ProviderStreams, state: PiReasoningComp
       profile, compatible: state.confirmedProfile === profile, signal: options.signal,
     };
     const replies = state.verifierReplies?.splice(0);
+    if (state.review) {
+      requestState.turnId = state.currentTurnId?.();
+      requestState.expectedReplies = replies?.length;
+    }
     state.request = requestState;
     const nativeFetch = options.fetch ?? globalThis.fetch;
     const send = async (request: Request): Promise<Response> => {
-      if (!replies?.length) return nativeFetch(request);
+      const first = state.review && requestState.turnId !== state.confirmedTurn;
+      if (!first && !replies?.length) return nativeFetch(request);
       requestState.sent = undefined;
-      const matches = await verifierResultsSent(request, replies);
+      requestState.prompt = undefined;
+      const prompt = first ? await verifierPromptSent(request) : undefined;
+      const matches = replies?.length ? await verifierResultsSent(request, replies) : [];
       const response = await nativeFetch(request);
-      if (response.ok && !request.signal.aborted) requestState.sent = matches;
+      if (response.ok && !request.signal.aborted) {
+        requestState.sent = matches;
+        requestState.prompt = prompt;
+      }
       return response;
     };
     const fetch: typeof globalThis.fetch = async (input, init) => {
@@ -1153,7 +1204,7 @@ export function buildReasoningExtension(opts: {
         }
         return changed ? payload : undefined;
       });
-      pi.on("message_end", (event): void => {
+      pi.on("message_end", (event, context): void => {
         const message = event.message as { role?: string; stopReason?: string };
         if (message.role !== "assistant") return;
         const request = opts.state.request;
@@ -1161,8 +1212,19 @@ export function buildReasoningExtension(opts: {
         if (!request || request.signal?.aborted || opts.state.canConfirm?.() === false || !["stop", "length", "toolUse"].includes(message.stopReason ?? "")) return;
         // A successful handler or HTTP status alone is insufficient. The SDK
         // rejects incomplete SSE streams before reporting a normal message_end.
+        const review = opts.state.review;
+        if (review) {
+          const turnId = request.turnId;
+          if (!turnId || turnId !== opts.currentTurnId?.()
+            || request.expectedReplies !== (request.sent?.length ?? 0)) return context.abort();
+          if (turnId !== opts.state.confirmedTurn) {
+            if (!request.prompt || !review.confirmPrompt(turnId, request.prompt)) return context.abort();
+            opts.state.confirmedTurn = turnId;
+          }
+        }
         for (const reply of request.sent ?? []) {
-          if (!reply.signal?.aborted) reply.confirm(reply.replyId, reply.toolCallId, reply.text);
+          const confirmed = !reply.signal?.aborted && reply.confirm(reply.replyId, reply.toolCallId, reply.text);
+          if (!confirmed && review) return context.abort();
         }
         if (!request.compatible) return;
         if (opts.state.confirmedProfile === request.profile) return;
@@ -1665,14 +1727,18 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         ...(tool.promptGuidelines ? { promptGuidelines: [...tool.promptGuidelines] } : {}),
       }));
       if (opts.runtime !== "pi") throw new Error("Pi 适配器只能建立 Pi 会话");
-      const verifierNames = new Set<string>(VERIFIER_TOOL_NAMES);
+      const expectedTools = opts.verifierReview ? VERIFIER_REVIEW_TOOL_NAMES : VERIFIER_TOOL_NAMES;
+      const verifierNames = new Set<string>(expectedTools);
+      if (opts.verifierReview !== undefined && (!verifierMode || typeof opts.currentTurnId !== "function"
+        || typeof opts.verifierReview?.confirmPrompt !== "function"
+        || typeof opts.verifierReview?.reject !== "function")) throw new Error("Pi verifier review requires a bound transport");
       if (verifierMode) {
         if (requestedRole.id !== "verifier" || requestedRole.kind !== "built-in-governance"
           || judgeMode || opts.chiefDecisionContext || opts.storage || opts.sessionDir
           || governedTools.length !== verifierNames.size
           || !governedTools.every(tool => verifierNames.delete(tool.name) && typeof tool.confirmVerifierDelivery === "function"
             && typeof tool.handler === "function" && tool.executionMode === "sequential" && tool.inputSchema)) {
-          throw new Error("Pi verifier requires an isolated in-memory session with all seven verifier tools");
+          throw new Error("Pi verifier requires an isolated in-memory session with the complete versioned tool set");
         }
       } else if (governedTools.some(tool => verifierNames.has(tool.name))) {
         throw new Error("Pi verifier tools require a bound verifier session");
@@ -1736,7 +1802,7 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         diagnostics.record("session.construct.step", { state: "provider" });
         log.stage("构造显式 provider…");
         const verifierReplies: PiVerifierReply[] | undefined = verifierMode ? [] : undefined;
-        const reasoningState: PiReasoningCompatibility = { verifierReplies };
+        const reasoningState: PiReasoningCompatibility = { verifierReplies, review: opts.verifierReview, currentTurnId: opts.currentTurnId };
         const { runtime, model } = await withTimeout(
           (dependencies.buildRuntime ?? buildExplicitRuntime)(cfg, reasoningState),
           constructMs,
@@ -1747,7 +1813,12 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
 
         // 环境封闭：固定的 in-memory settings manager，绝不读 ~/.pi/agent/ 或 <项目>/.pi/ 的设置文件。
         // 不传则 SDK 会回落 SettingsManager.create（sdk.js:76 / resource-loader.js:243）。见 settings.ts。
-        const settingsManager = SettingsManager.inMemory(ANS_SETTINGS_OVERRIDES);
+        // Only the host can authorize a fresh attempt after a review failure.
+        // Do not let SDK transport retries or overflow recovery replay a packet.
+        const settingsManager = SettingsManager.inMemory(opts.verifierReview ? {
+          ...ANS_SETTINGS_OVERRIDES, retry: { enabled: false, provider: { maxRetries: 0 } },
+          compaction: { ...ANS_SETTINGS_OVERRIDES.compaction, enabled: false },
+        } : ANS_SETTINGS_OVERRIDES);
 
         const queue = createEventQueue<SessionEvent>();
         let lifecycle!: TurnLifecycle;
@@ -1766,7 +1837,7 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         const callFacts = new Map<string, PiCallFacts>();
         // F-3-a：成功 submit_report 的 turnId 记账（「本轮已交报告」判据；同轮 = 同一 turnId）。
         let reportTurnId: string | undefined;
-        const turnContext: PiToolEventContext = { verifierReplies, currentTurnId: lifecycle.currentTurnId, diagnostics, projectToolEvent: opts.projectToolEvent, callFacts, roleId: role.id, inputRules: new Map(governedTools.map(tool => [tool.name, tool.displayInputRule])), noteReportSubmitted: (submittedTurnId) => { if (submittedTurnId !== undefined) reportTurnId = submittedTurnId; } };
+        const turnContext: PiToolEventContext = { verifierReplies, verifierReview: opts.verifierReview, currentTurnId: lifecycle.currentTurnId, diagnostics, projectToolEvent: opts.projectToolEvent, callFacts, roleId: role.id, inputRules: new Map(governedTools.map(tool => [tool.name, tool.displayInputRule])), noteReportSubmitted: (submittedTurnId) => { if (submittedTurnId !== undefined) reportTurnId = submittedTurnId; } };
         // 缺失上下文窗口的可见提示也进入事件流，确保界面/用户看得到（不只留在日志里）。
         if (contextWindowNotice !== undefined) emit({ kind: "message", summary: contextWindowNotice });
         // 服务端工具启用行（一次）：日志 + 聊天流各一条 + 诊断（只落计数与状态，不落工具清单外任何内容）。
@@ -1943,7 +2014,7 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         // 注入名（MCP 尚未建连）——确定性安全；前缀面为「未来把 bindExtensions 挪到校验前」留防。
         // 运行期唯一活口闸＝门禁（499-504 同判据，逐调用执行前拦）。
         const activeNames = session.getActiveToolNames();
-        if (verifierMode && VERIFIER_TOOL_NAMES.some(name => !activeNames.includes(name))) {
+        if (verifierMode && expectedTools.some(name => !activeNames.includes(name))) {
           session.dispose();
           throw new Error("Pi verifier tool registration incomplete");
         }

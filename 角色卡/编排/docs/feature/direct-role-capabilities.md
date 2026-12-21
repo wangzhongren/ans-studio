@@ -34,7 +34,9 @@ flowchart TD
   B -->|无绑定| C[验收工具为空]
   B -->|有绑定| D{角色与尝试有效}
   D -->|否| E[停止]
-  D -->|是| F[运行时注册七项专用工具]
+  D -->|旧版 v2| F[运行时注册七项专用工具]
+  D -->|新单 v3| V[主机直送首项，运行时注册五项专用工具]
+  V --> G
   F --> G[主机收到请求并经 Pipeline 调 Service 核验]
   G --> H[主机保存后按请求号答复]
   H --> I{适配器确认实际交付}
@@ -48,6 +50,8 @@ flowchart TD
 ```
 
 [治理入口和 Worker](../../../../src/pipeline/orchestration/run-role.ts)只从主机入参取绑定。普通治理角色无法通过运行时选项注入验收工具。[报告入口](../../../../src/pipeline/orchestration/direct-delivery.ts)按 Service 结果交回证明和报告。主机继续负责逐项保存与续验资格。
+
+新单回交从同一入口取摘要和定位。主机核对修订、候选与验收进度后再重放原件。v3 专用事件使用 verifierReview，首问须有单独的送达确认。定位本身不能证明通过。见[按项审查变更](../change/2026-12-21-evidence-review.md)。
 
 [自测审批](../../../../src/common/编排/shell-approval-context.ts)在完整隔离树上核对默认发现目录，再检查测试授权和入口摘要。歧义或自定义发现请改用显式入口。未批准、工单已变或启动与审计不符时不给有效证明。非零退出回执保留失败事实。见[2026-12-16 变更](../change/2026-12-16-verifier-session.md)。
 

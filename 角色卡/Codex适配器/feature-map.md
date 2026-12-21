@@ -1,6 +1,6 @@
 # Codex适配器功能导航
 
-- [直交工单的 Codex 验收会话](docs/feature/direct-role-capabilities.md)支持同一尝试连续查证、逐项提交和总结，分别核对 Responses 与 Chat 的结果交付。
+- [直交工单的 Codex 验收会话](docs/feature/direct-role-capabilities.md)支持新单逐项签收、补查和提交，旧单连续查证和总结，分别核对 Responses 与 Chat 的交付。
 
 - [使用 Codex 执行受治理角色会话](docs/feature/codex-governed-session.md)：使用 Codex ANS 代理和真实 MCP，保留工具门禁、原轮中止与隔离恢复。当前自有22/22、固定CLI本地假服务回环通过；required/profile与真实工具投影已接入。全仓类型检查通过，在线与桌面最终联调由后继角色接续。
 

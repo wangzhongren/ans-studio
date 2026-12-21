@@ -52,9 +52,9 @@ export function entryProof(candidate: DirectFileSnapshot, criterion: string, job
 /** Keep the actual author and execution records on their original work items. */
 export function candidateProofs(...[value, candidate, checked, mode, , version]: Parameters<typeof serviceProofs>) {
   const joint = jointExecutionChecks(value);
-  // v2 verifies provenance and superseded attempts in Service, including old
+  // Sessions verify provenance and superseded attempts in Service, including old
   // discovery receipts with no explicit inputPath. Do not pre-filter that history.
-  if (version === 2) return serviceProofs(value, candidate, checked, mode, joint, version);
+  if (version === 2 || version === 3) return serviceProofs(value, candidate, checked, mode, joint, version);
   if (value.selfTestProfile !== 'worker-test/v1') return serviceProofs(value, candidate, checked, mode);
   const jobs = value.jobs.map(job => {
     if (!job.tests?.length) return job;
@@ -191,9 +191,9 @@ export function assertRequiredArtifacts(value: DirectDelivery): void {
   const receipts = candidateCommandArtifactReceipts(value);
   const verified = publishedCandidateArtifacts(value);
   const candidate = value.integrated?.snapshot;
-  // The v2 preflight separately reopens the complete scripts and replays
+  // The session preflight separately reopens the complete scripts and replays
   // submissions. Legacy proof IDs cannot represent a derived entry.
-  if (value.verification?.session && verificationFormat(value) !== 'v2')
+  if (value.verification?.session && verificationFormat(value) !== (value.verificationVersion === 3 ? 'v3' : 'v2'))
     throw new Error(mainT('main.directDelivery.independentVerificationMissingEvidence'));
   const checks = value.selfTestProfile === 'worker-test/v1' && candidate
     ? candidateProofs(value, candidate, candidate.files) : [];

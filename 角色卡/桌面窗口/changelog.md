@@ -1,5 +1,9 @@
 # 桌面窗口 变更记录
 
+- 2026-12-21　依据[客户确认](../../docs/communication/2026-12-21-evidence-review.md)、[证据包方案 P1.1](../../docs/planning/2026-12-21-evidence-review.md)和[指派 E1.0](../../docs/scheduling/2026-12-21-evidence-review.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅为新普通及联合直交单 v3 补充直交 Model 类型、`public.ts` 定版与核证结算、`reports.ts` 定位与逐项回执校验、`job-state.ts` 版本绑定和发布摘要等用途。原用途和旧单规则保留，未增删路径或改变归属。
+
+- 2026-12-21　依据[开发指令](../../docs/communication/2026-12-21-verifier-id.md)、[编号纠正方案 P1.0](../../docs/planning/2026-12-21-verifier-id.md)和[指派 V1.0](../../docs/scheduling/2026-12-21-verifier-id.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅为搜索编号错误的单次续验，在原直交 Model、`public.ts` 和 `job-state.ts` 分别补充记录与历史保留类型、资格和封存轨迹及决定入队的原子校验、新旧续验链兼容与报告防降级。原用途保留，路径及审批权不变。
+
 - 2026-12-17　依据[客户确认](../../docs/communication/2026-12-17-verifier-read.md)、[验收读取补充方案 P1.1](../../docs/planning/2026-12-17-verifier-read.md)和[指派 V1.0](../../docs/scheduling/2026-12-17-verifier-read.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅为本次补充方案在原直交 Model、`public.ts`、`job-state.ts` 分别增列一次性续验及保留旧尝试的类型、资格与封存轨迹及决定入队的原子校验、识别续验记录以防报告降级并兼容旧摘要。原用途不变，未增删路径。
 
 - 2026-12-16　依据[客户确认](../../docs/communication/2026-12-16-verifier-session.md)、[连续会话方案 P1.1](../../docs/planning/2026-12-16-verifier-session.md)和[指派 V1.0](../../docs/scheduling/2026-12-16-verifier-session.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。增列 `src/service/direct-delivery/job-state.ts`，仅限正式报告摘要、v2 识别与旧摘要兼容。原直交 Model、`public.ts`、`reports.ts` 分别补充 v2 类型、验收进度与续验校验、逐项证明与回执复用等第 1 节列明用途。新增用途仅限本方案，未授权目录、账本、权限配置或游戏文件。

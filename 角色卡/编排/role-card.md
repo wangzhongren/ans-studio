@@ -8,6 +8,8 @@
 
 必读[连续会话方案 P1.1](../../docs/planning/2026-12-16-verifier-session.md)和[指派 V1.0](../../docs/scheduling/2026-12-16-verifier-session.md)。P 根据运行时会话契约绑定治理会话，在 `src/pipeline/orchestration/direct-delivery.ts` 仅提供直交验收 Pipeline 公开操作，经 Service 公开入口交接并将结果交回桌面。脚本审批须对应实际执行，保留审计。逐项证明与续验资格由桌面窗口负责。
 
+必读[证据包方案 P1.1](../../docs/planning/2026-12-21-evidence-review.md)和[指派 E1.0](../../docs/scheduling/2026-12-21-evidence-review.md)。仅新建的普通和联合直交单启用 v3，包括旧项目的新单。旧单补充、恢复及待写回均沿用原版。P 在 `src/pipeline/orchestration/direct-delivery.ts` 向桌面提供 Worker 回交、逐项核证、进度与结算操作。经 Service 公开入口传递会话绑定和逐项材料，返回核验结果，保留逐命令审批和实际执行回执。业务校验由桌面窗口 V 负责。
+
 ## 系统功能导航
 
 当前导航见[编排功能导航](feature-map.md)。本角色负责的系统功能由本角色在验收后建立稳定功能文档。

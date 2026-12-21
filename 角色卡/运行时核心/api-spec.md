@@ -1,5 +1,13 @@
 # 运行时核心公开接口（ANS-RUNTIME-V2 revision 1 / C1）
 
+## 新直交验收会话 v3
+
+仅绑定版本为 3 的内置 verifier 无持久化 snapshot 使用此约定。原有六个身份字段及 respondVerifier 保持一致。只安装 [VERIFIER_REVIEW_TOOL_NAMES](../../src/model/runtime.ts) 中的四个补查和 verify_submit。提交允许 blocked，此时 detail 说明冲突、依据及待决事项，仍需 refs 数组。
+
+- 适配器使用 `RuntimeProviderOptions.verifierReview`。每次 prompt 在核实本轮用户消息确已送入会话且收到对应的模型响应后，处理其调用前，用完整实发消息调用一次 `confirmPrompt(turnId, actualText)`。成功产生 `SessionEvent.verifierReview` 的 prompt 事件，含绑定和完整用户消息的 UTF-8 SHA-256 小写十六进制摘要。轮次取顶层 turnId，宿主关联本轮原项及包。开启轮次、提示回显和未经核实的助手文本均不能触发确认。
+- request 和 delivered 沿用原回执流程，在 verifierReview 字段传递。适配器须以实际结果调用 confirmVerifierDelivery。只要前一调用尚未应答或成功内容尚未确认，下一调用在核心本地拒绝。签收失败或缺失时停止本轮，不接受迟到结果。
+- 适配器能识别且未进入处理器的拒绝，逐次调用 `reject(turnId, callId, toolName, code)`。已进入处理器的由核心负责。rejected 事件仅含绑定、调用号、lookup／submit／other 分类和错误码。用 `VERIFIER_REVIEW_REJECTION_MESSAGE` 作本地反馈供宿主计字节。由宿主按调用号去重、核预算和执行中止。无原生编号的本地拒绝在核心生成独立编号，不作为有效请求。
+
 ## 直交验收会话 v2
 
 治理入口以 `RuntimeSessionOptions.verifierSession` 传入 [VerifierSessionBinding](../../src/model/runtime.ts)，限定内置 verifier 与无持久化 snapshot。版本固定为 2，无修订传 null，attempt 从 1 开始。每个适配器实例只绑定一次，后续补问复用同一个 RoleSession。

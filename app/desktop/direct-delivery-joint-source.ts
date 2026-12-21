@@ -190,7 +190,7 @@ export function createJointSources({ contracts, files, scope, lookup, verifySour
       const evidence: JointBundle['evidence'] = [];
       const valid = () => active() && current(value, declarations, sources);
       for (const { task, file, author } of selection) {
-        if (task.closed === 'delivered' && verificationFormat(task) === 'v2') {
+        if (task.closed === 'delivered' && ['v2', 'v3'].includes(verificationFormat(task))) {
           authorized(verifySource && valid());
           await verifySource(task, valid);
           authorized(valid());

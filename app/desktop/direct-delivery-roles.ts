@@ -1,5 +1,6 @@
 import { mainT } from "./i18n.ts";
 import type { ProjectConfig } from "../../src/model/role.ts";
+import type { VerifierReviewEvent } from "../../src/model/runtime.ts";
 import type { OperatorChannelFn, ProjectDependencyInstallFn, PromptImage, PromptTurnStartedMetadata, RoleSession, RuntimeKind, VerifierSessionEvent, VerifierSessionBinding, VerifierSessionReply } from "../../src/model/runtime.ts";
 import { openDirectDeliveryGovernanceSession, openDirectDeliveryWorkerSession, type DirectDeliveryWorkerScope, type DirectSyntaxCheck,
   type RuntimeAdapterFactoryOptions } from "../../src/pipeline/orchestration/run-role.ts";
@@ -21,6 +22,11 @@ export interface DirectRoleInput {
   verifier?: {
     binding: VerifierSessionBinding;
     exchange(event: VerifierSessionEvent): Promise<VerifierSessionReply | undefined>;
+    settled(): Promise<string | undefined>;
+  };
+  verifierReview?: {
+    binding: VerifierSessionBinding;
+    exchange(event: VerifierReviewEvent, turnId: string): Promise<VerifierSessionReply | undefined>;
     settled(): Promise<string | undefined>;
   };
   worker?: DirectDeliveryWorkerScope;
@@ -60,6 +66,7 @@ function roleFailureSummary(facts: DirectRoleFailureFacts, started: boolean): st
 
 /** One role turn with an in-memory conversation and a delivery receipt owned by the caller. */
 export async function runDirectRole(input: DirectRoleInput): Promise<string> {
+  const review = input.verifierReview;
   const { verifier, project, runtime, roleId, prompt, images, runtimeOptions, onStart, worker, onSelfTest, shellOperatorChannel, shellArming, signal } = input;
   if (!worker && !roleIds.some(id => id === roleId)) throw new DirectRoleRunError("role-not-available", false, mainT("main.directDelivery.roleUnavailable"));
 
@@ -70,14 +77,15 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
     { outcome: "aborted" }, { cause: signal?.reason });
   try {
     if (signal?.aborted) throw aborted();
-    if (verifier && (worker || roleId !== 'verifier')) throw aborted();
+    if ((verifier || review) && (worker || roleId !== 'verifier')
+      || verifier && (review || verifier.binding.version !== 2) || review && review.binding.version !== 3) throw aborted();
     handle = worker ? await openDirectDeliveryWorkerSession({ roleId, project, runtime, scope: worker, onSelfTest, shellOperatorChannel, shellArming }, {
       ...runtimeOptions, installProjectDependencies: input.installProjectDependencies,
     })
-      : await openDirectDeliveryGovernanceSession({ project, runtime, roleId, verifierSession: verifier?.binding }, runtimeOptions);
+      : await openDirectDeliveryGovernanceSession({ project, runtime, roleId, verifierSession: (review ?? verifier)?.binding }, runtimeOptions);
     if (signal?.aborted) throw aborted();
     signal?.addEventListener("abort", abort, { once: true });
-    if (verifier) {
+    if (verifier || review) {
       const session = handle;
       const events = session.events()[Symbol.asyncIterator]();
       let next: string | undefined = prompt;
@@ -90,8 +98,11 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
             const { value: event, done } = await events.next();
             if (done || signal?.aborted) throw new DirectRoleRunError("role-turn-unsettled", !!turnId, mainT("main.directDelivery.roleTurnUnsettled"));
             if (!turnId || event.turnId !== turnId || event.roleId !== roleId || event.runtime !== runtime) continue;
-            if (event.verifier) {
-              const reply = await verifier.exchange(event.verifier);
+            if (event.verifier || event.verifierReview) {
+              if (event.verifier && !verifier || event.verifierReview && !review) throw aborted();
+              const reply = event.verifierReview
+                ? await review!.exchange(event.verifierReview, turnId)
+                : await verifier!.exchange(event.verifier!);
               if (signal?.aborted || reply && !session.respondVerifier?.(reply))
                 throw new DirectRoleRunError("verifier-response-unknown", true, mainT("main.directDelivery.handbackInterrupted"));
             } else if (event.kind === "settled") {
@@ -109,7 +120,7 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
           abort();
           throw failure instanceof Error ? failure : error;
         }
-        next = await verifier.settled();
+        next = await (review ?? verifier)!.settled();
       }
       return "";
     }

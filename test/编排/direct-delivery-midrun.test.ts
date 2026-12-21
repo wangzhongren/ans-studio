@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import type { DirectDelivery, DirectFileSnapshot, DirectSelfTest } from '../../src/model/direct-delivery.ts';
+import type { DirectDelivery, DirectFileSnapshot, DirectReviewProgress, DirectSelfTest } from '../../src/model/direct-delivery.ts';
+import { createDirectDeliveryLedger } from '../../src/provider/direct-delivery/public.ts';
+import { receiptDigest, reviewProgressValid, workerEvidence, workerReport } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { deliveryVerificationDigest, deliveryView, DirectDeliveryService, enqueue, readyItems, recordDeliveryActivity, reviseApprovedContract, settlePlanningContract }
   from '../../src/service/direct-delivery/public.ts';
 import { compareChangeScope, completeChangeApply, directChangeAllowsJob, directChangeFenced, reusableChangeJobIds, settleChangeFailure, settleChangeReview }
@@ -30,9 +32,18 @@ function fixture(t: TestContext, legacy = false) {
   const service = new DirectDeliveryService(join(root, 'data'));
   t.after(() => { service.dispose(); rmSync(root, { recursive: true, force: true }); });
   const draft = readPlan(JSON.stringify(plan), () => true, true);
+  if (legacy) {
+    const ledger = createDirectDeliveryLedger(join(root, 'data'));
+    try {
+      const old: DirectDelivery = { id: 'prior-delivery', projectRoot: project, identity: 'project-one', runtime: 'claude',
+        requestId: 'request', inputs: [{ id: 'request', text: 'Start project' }], decisions: [], jobs: [] };
+      enqueue(old, 'planning', '规划', 'Plan');
+      ledger.create(project, old.requestId, old);
+    } finally { ledger.close(); }
+  }
   const initial = service.start(project, 'project-one', 'claude', { id: 'request', text: 'Start project' });
+  assert.equal(initial.verificationVersion, legacy ? undefined : 3);
   const pending = service.modify(initial, value => {
-    if (legacy) delete value.selfTestProfile;
     const planning = value.jobs[0]!;
     planning.status = 'done';
     settlePlanningContract(value, draft, planning.id);
@@ -47,6 +58,43 @@ function fixture(t: TestContext, legacy = false) {
   });
   return { project, service, draft, approved, decide, send, answer };
 }
+
+test('Pipeline only accepts v3 worker locators and sealed progress for the current revision and candidate', t => {
+  const { approved: value, service } = fixture(t);
+  const worker = enqueue(value, 'worker', 'alpha-worker', 'Build', { itemId: 'alpha-task' });
+  const hint = { id: 'AC-1', detail: 'Checked alpha', files: [{ use: 'implementation', path: 'alpha.js', line: 1, end: 2 }],
+    runs: [{ entry: 'alpha.js', channel: 'stdout', text: 'alpha ok' }] };
+  const text = JSON.stringify({ summary: ' Built ', evidence: [hint, { ...hint, id: 'AC-2' }] });
+  assert.equal(workerReport(text), 'Built');
+  const hints = workerEvidence(text, value, worker);
+  assert.deepEqual(hints[0], hint);
+  assert.deepEqual(hints.map(row => row.id), ['AC-1', 'AC-3']);
+  assert.deepEqual(workerEvidence(text, { ...value, revisionId: 'changed' }, worker), []);
+  assert.deepEqual(workerEvidence(text, value, { ...worker, verificationVersion: 2 }), []);
+  assert.throws(() => workerEvidence('{}', value, worker), /summary/);
+  const queued = service.modify(value, current => {
+    current.integrated = { snapshot: { id: 'candidate', files: [], operationId: 'merge' }, itemIds: [] };
+    enqueue(current, 'verification', 'verifier', 'Review', { baseId: 'candidate' });
+  });
+  const active = service.modify(queued, current => {
+    Object.assign(current.jobs.at(-1)!, { status: 'active', attempt: 1, lease: 'lease' });
+  });
+  const job = active.jobs.at(-1)!;
+  assert.ok(job.reviewDeadline);
+  const state: DirectReviewProgress = { version: 3, attempt: 1, deadline: job.reviewDeadline,
+    binding: { version: 3, taskId: active.id, projectId: active.identity, candidateId: 'candidate',
+      revisionId: active.revisionId ?? null, jobId: job.id, attempt: 1 },
+    fingerprint: receiptDigest('inputs'), seal: '', rows: [], submissions: [], pending: ['AC-1', 'AC-2', 'AC-3'],
+    packages: [], budgets: {} };
+  state.seal = receiptDigest({ ...state, seal: undefined });
+  Object.assign(job, { exploration: state });
+  assert.equal(reviewProgressValid(active, job), true);
+  assert.equal(reviewProgressValid({ ...active, revisionId: 'changed' }, job), false);
+  assert.equal(reviewProgressValid(active, { ...job, baseId: 'wrong' }), false);
+  assert.equal(reviewProgressValid(active, { ...job, verificationVersion: 2 }), false);
+  state.pending.shift();
+  assert.equal(reviewProgressValid(active, job), false);
+});
 
 test('the planning view follows recorded turns and approved contracts without exposing draft or diagnostic contents', t => {
   const { service, project, draft } = fixture(t);
@@ -123,7 +171,7 @@ test('the planning view follows recorded turns and approved contracts without ex
 });
 
 test('midrun questions hold old publication, preserve signed scope and deduplicate replay after close', t => {
-  const fx = fixture(t);
+  const fx = fixture(t, true);
   const awaiting = fx.service.modify(fx.approved, value => {
     value.approval = { id: 'delivery-card', kind: 'delivery', summary: 'Release', options: [{ id: 'approve', label: 'Approve' }] };
     enqueue(value, 'delivery', '执行', 'Write back');
@@ -573,7 +621,7 @@ test('verification invalidates duplicate newly supplied rows without dropping ot
 });
 
 test('only unaffected passing findings are rebound when a repair produces a new candidate', t => {
-  const { approved } = fixture(t);
+  const { approved } = fixture(t, true);
   const contract = approved.contract!;
   const rule = contract.value.acceptance.find(row => row.id === 'AC-3')!;
   const value: DirectDelivery = { ...approved, contract: { ...contract, value: { ...contract.value, acceptance: [

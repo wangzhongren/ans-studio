@@ -22,10 +22,10 @@ import type { ResolvedRole } from "../../model/role.ts";
 import type {
   InteractionGate, PromptImage, PromptOptions, RoleSession, RuntimeToolErrorFactsV1,
   RuntimeToolEventFactsV1, RuntimeToolEventProjector, RuntimeToolResultFactsV1, RuntimeTurnOutcome,
-  SessionEvent, ToolDefinition, ToolResult,
+  SessionEvent, ToolDefinition, ToolResult, VerifierReviewTransport,
   RuntimeApplicationToolSurfaceFacts, RuntimeNativeLifecycleFacts, RuntimeActiveToolFact, RuntimeNativeToolSurfaceFacts,
 } from "../../model/runtime.ts";
-import { isRuntimeNativeToolSurfaceFacts } from "../../model/runtime.ts";
+import { isRuntimeNativeToolSurfaceFacts, VERIFIER_REVIEW_REJECTION_MESSAGE } from "../../model/runtime.ts";
 import { eventQueue, object, pausedDeadline, observeNativeStop } from "./protocol.ts";
 import { CODEX_IMAGE_UNAVAILABLE_NOTE, CODEX_TOOL_RESULT_IMAGE_MIMES, mapCodexToolResultImages } from "./tool-result-images.ts";
 
@@ -36,6 +36,7 @@ export interface CodexChatSessionOptions {
   systemPrompt: string;
   tools: readonly ToolDefinition[];
   verifierSession?: boolean;
+  verifierReview?: VerifierReviewTransport;
   model: string;
   endpoint: string;
   apiKey: string;
@@ -122,6 +123,7 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
   const role = options.role;
   const redact = options.redact;
   const fetchImpl = options.fetchImpl ?? fetch;
+  const review = options.verifierReview;
   const toolMap = new Map(options.tools.map(tool => [tool.name, tool]));
   const boundRoleId = role.id;
   const toolBindings = [...toolMap].map(([name, tool]) => ({ name, tool, handler: tool.handler }));
@@ -183,18 +185,17 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
     return { role: "user", content: parts };
   };
 
-  const requestModelBody = async (signal: AbortSignal): Promise<Record<string, unknown>> => {
+  const requestModelBody = async (signal: AbortSignal) => {
+    const payload = JSON.stringify({
+      model: options.model, messages, stream: false,
+      ...(toolSpecs.length > 0 ? { tools: toolSpecs, tool_choice: "auto" } : {}),
+    });
     let response: Response;
     try {
       response = await fetchImpl(options.endpoint, {
         method: "POST",
         headers: { Authorization: `Bearer ${options.apiKey}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: options.model,
-          messages,
-          stream: false,
-          ...(toolSpecs.length > 0 ? { tools: toolSpecs, tool_choice: "auto" } : {}),
-        }),
+        body: payload,
         signal,
       });
     } catch (error) {
@@ -213,9 +214,13 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
         (choice.finish_reason !== "stop" && choice.finish_reason !== "tool_calls") ||
         (choice.finish_reason === "tool_calls" && (!Array.isArray(message.tool_calls) || !message.tool_calls.length))))
       throw new Error("Codex chat verifier request has no complete response");
-    return message;
+    if (review && choice.finish_reason === "stop" &&
+        ((message.content !== null && typeof message.content !== "string") ||
+         (message.tool_calls != null && (!Array.isArray(message.tool_calls) || message.tool_calls.length))))
+      throw new Error("Codex chat verifier response is incomplete");
+    return { message, sent: review ? JSON.parse(payload).messages as ChatMessage[] : undefined };
   };
-  const requestModel = async (signal: AbortSignal): Promise<Record<string, unknown>> => {
+  const requestModel = async (signal: AbortSignal) => {
     requestsInFlight++;
     try { return await requestModelBody(signal); }
     finally { requestsInFlight--; }
@@ -226,13 +231,18 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
    * text + `image_url` data-URL parts when the tool result carries valid images (same-turn附图).
    * Fail-closed: failed result / invalid payload ⇒ no image part + honest note.
    */
-  type PendingReply = { tool: ToolDefinition; replyId: string; callId: string; message: string };
+  type PendingReply = { tool: ToolDefinition; replyId: string; callId: string; message: string; index: number };
   const runToolCall = async (turnId: string, call: NormalizedToolCall, signal: AbortSignal, pending: PendingReply[]): Promise<string | ChatContentPart[]> => {
     const proxyName = call.function.name;
     const name = proxyName.startsWith(TOOL_PREFIX) ? proxyName.slice(TOOL_PREFIX.length) : "";
     const tool = toolMap.get(name);
-    const args = parseArguments(call.function.arguments);
+    const args = review && !call.function.arguments.trim() ? undefined : parseArguments(call.function.arguments);
     if (!tool || args === undefined) {
+      if (review) {
+        if (!review.reject(turnId, call.id, name || proxyName, !tool ? "unavailable-tool" : "invalid-arguments"))
+          throw new Error("Codex chat verifier rejection could not be recorded");
+        return VERIFIER_REVIEW_REJECTION_MESSAGE;
+      }
       const message = !tool ? "ANS refused an unregistered tool" : "ANS refused non-object tool arguments";
       emitTool(turnId, { toolName: name || proxyName, toolCallId: call.id, input: { rule: "none", args: {} }, phase: "result", origin: "handler-result" }, "denied", message, { toolName: name, name, toolCallId: call.id, ok: false });
       return message;
@@ -260,7 +270,7 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
     if (options.verifierSession && result.ok) {
       if (!result.verifierReplyId || !deliveredOk || mapping.images.length || text !== result.message)
         throw new Error("Codex chat verifier result cannot be sent unchanged");
-      pending.push({ tool, replyId: result.verifierReplyId, callId: call.id, message: text });
+      pending.push({ tool, replyId: result.verifierReplyId, callId: call.id, message: text, index: messages.length });
     }
     if (mapping.images.length === 0) return text;
     // 工具消息附图：Pi 网关真机探针接受的形状（text + image_url data URL）；图片字节不过 redact。
@@ -353,12 +363,34 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
         let rounds = 0;
         const pending: PendingReply[] = [];
         while (!controller.signal.aborted) {
-          const message = await requestModel(controller.signal);
+          const { message, sent } = await requestModel(controller.signal);
           if (controller.signal.aborted) break;
-          const toolCalls = normalizeToolCalls(message.tool_calls, options.verifierSession);
+          let toolCalls: NormalizedToolCall[];
+          try { toolCalls = normalizeToolCalls(message.tool_calls, options.verifierSession); }
+          catch (error) {
+            // No sound tool-result mapping exists for a malformed or duplicate
+            // call ID. Reject every visible call in the unusable batch.
+            if (review && Array.isArray(message.tool_calls)) {
+              for (const call of message.tool_calls) {
+                const name = typeof call?.function?.name === "string" ? call.function.name : "";
+                review.reject(turnId, call?.id, name.replace(/^ans_/, ""), "invalid-call");
+              }
+            }
+            throw error;
+          }
+          if (review && rounds === 0) {
+            const actual = sent?.[historyMark];
+            if (actual?.role !== "user" || typeof actual.content !== "string" || !review.confirmPrompt(turnId, actual.content))
+              throw new Error("Codex chat verifier prompt delivery could not be confirmed");
+          }
           // A handler returning only prepares a result. A valid reply to the POST containing the
           // tool messages is our first transport acknowledgement. Confirm before any next tool.
           for (const reply of pending) {
+            if (sent) {
+              const actual = sent[reply.index];
+              if (actual?.role !== "tool" || actual.tool_call_id !== reply.callId || actual.content !== reply.message)
+                throw new Error("Codex chat verifier result changed");
+            }
             if (controller.signal.aborted || !reply.tool.confirmVerifierDelivery?.(reply.replyId, reply.callId, reply.message))
               throw new Error("Codex chat verifier delivery could not be confirmed");
           }

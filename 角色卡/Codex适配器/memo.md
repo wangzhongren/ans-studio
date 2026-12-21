@@ -1,5 +1,7 @@
 # Codex适配器工作备忘录
 
+2026-12-21 A2 · [新单签收](docs/change/2026-12-21-evidence-review.md)。固定 CLI 在模型请求之前回显用户和工具消息。升级时复核用户原文、同轮动态调用、工具结果、用量分界和下一批输出。Chat 的成功结束允许显式 null 正文。两端只测受控应答。
+
 2026-10-14：客户确认运行时接入组并指示新建角色、开发。职责与边界已由 ANS Governance 建立；当前尚未实现或验证。
 
 2026-10-14 X0：已永久绑定本角色；读完治理技能、角色边界、项目规则与 ANS-RUNTIME-V2 revision 1。实际 SDK 0.162.1 可传 MCP config，但本机 alpha local config/read 探针发现根 map 覆盖合并而非替换。PM 已授权必要 app-server 运输；第二轮枚举逐个 disabled 后只有 ANS 启用，假外部 MCP 未启动。源码仍未写入。X1 依赖 `src/model/runtime.ts` 已冻结契约；说明与独立影响评估见 `docs/design/2026-10-14_design_codex-governed-transport.md`。装配应添加 CLI 0.162.1 与 MCP SDK 1.32.1，安装后刷新 alpha 来源的协议/隔离证据。

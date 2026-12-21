@@ -1,4 +1,114 @@
-import type { InteractionGate } from "../../model/runtime.ts";
+import type * as SDK from "@anthropic-ai/claude-agent-sdk";
+import { isDeepStrictEqual } from "node:util";
+import type { InteractionGate, VerifierReviewRejectionCode, VerifierReviewTransport } from "../../model/runtime.ts";
+
+// A CLI can issue PreToolUse as soon as one block arrives, before the response
+// has even finished streaming. Wait for the *whole* response, including its
+// stop reason, before admitting any call. A tool_result is only a local echo
+// until a subsequent, distinct response has completed on this same turn.
+export function createClaudeReviewTurn(transport: VerifierReviewTransport, turnId: string, uuid: string,
+  signal: AbortSignal, validators: Map<string, (args: unknown) => boolean>) {
+  type Call = { id: string; name: string; input: unknown };
+  let prompt: string | undefined, session: string | undefined;
+  let stream: { id: string; success?: boolean; calls: Call[] } | undefined;
+  let ready = Promise.withResolvers<void>();
+  const seen = new Set<string>();
+  let confirmed = false, claimed = false;
+  let allowed: Call | undefined;
+  let following: Call[] = [];
+  let pending: { id: string; text: string; confirm(): boolean; echoed?: boolean } | undefined;
+  const fail = (): never => { throw new Error("Claude verifier delivery unconfirmed"); };
+  const reject = (call: Call, code: VerifierReviewRejectionCode) => {
+    if (!transport.reject(turnId, call.id, call.name.replace(/^mcp__ans__/, ""), code)) fail();
+  };
+  function finishCall() {
+    allowed = undefined;
+    claimed = false;
+    for (const call of following) reject(call, "unconfirmed-delivery");
+    following = [];
+  }
+  function complete(calls: Call[]) {
+    if (!confirmed) {
+      if (!prompt || !transport.confirmPrompt(turnId, prompt)) fail();
+      confirmed = true;
+      prompt = undefined;
+    } else if (pending) {
+      if (!pending.echoed || !pending.confirm()) fail();
+      pending = undefined;
+    }
+    // Classify from assistant blocks, including names and invalid arguments
+    // the CLI may drop before PreToolUse or MCP validation. Preserve order.
+    for (const call of calls) {
+      const valid = validators.get(call.name);
+      if (allowed) following.push(call);
+      else if (!call.id?.trim()) reject(call, "invalid-call");
+      else if (!valid) reject(call, "unavailable-tool");
+      else if (!valid(call.input)) reject(call, "invalid-arguments");
+      else allowed = call;
+    }
+    ready.resolve();
+  }
+  signal.addEventListener("abort", () => ready.resolve(), { once: true });
+  return {
+    submit(nativeId: string, actual: string) { session = nativeId; prompt = actual; },
+    async claim(id: string, name: string, input: unknown, live: boolean) {
+      await ready.promise;
+      if (signal.aborted || !allowed || claimed || id !== allowed.id) return false;
+      if (live && name === allowed.name && isDeepStrictEqual(input, allowed.input)) {
+        claimed = true;
+        return true;
+      }
+      reject(allowed, "invalid-call");
+      finishCall();
+      return false;
+    },
+    finishCall,
+    reply(id: string, text: string, confirm: () => boolean) { pending = { id, text, confirm }; },
+    observe(frame: SDK.SDKMessage) {
+      if (signal.aborted) return;
+      if (frame.type === "stream_event" || frame.type === "assistant") {
+        if (!session || frame.session_id !== session || frame.parent_tool_use_id !== null
+          || frame.user_message_uuid && frame.user_message_uuid !== uuid
+          || frame.user_message_uuids && (frame.user_message_uuids.length !== 1 || frame.user_message_uuids[0] !== uuid)) fail();
+      }
+      if (frame.type === "stream_event") {
+        const event = frame.event;
+        if (event.type === "message_start") {
+          const id = event.message.id;
+          if (stream || !id || seen.has(id) || allowed || pending && !pending.echoed
+            || !confirmed && frame.user_message_uuid !== uuid) fail();
+          if (confirmed) ready = Promise.withResolvers<void>();
+          seen.add(id);
+          stream = { id, calls: [] };
+        } else if (!stream) return fail();
+        else if (event.type === "message_delta") {
+          const reason = event.delta.stop_reason;
+          stream.success = stream.calls.length ? reason === "tool_use" : reason === "end_turn" || reason === "stop_sequence";
+        } else if (event.type === "message_stop") {
+          if (!stream.success) fail();
+          complete(stream.calls);
+          stream = undefined;
+        }
+      } else if (frame.type === "assistant") {
+        if (frame.error || frame.aborted || frame.agent_id || frame.resume_reason || frame.supersedes
+          || !stream || frame.message.id !== stream.id || frame.message.role !== "assistant") return fail();
+        for (const block of frame.message.content) if (block.type === "tool_use") stream.calls.push(block);
+      } else if (frame.type === "user" && pending && Array.isArray(frame.message.content)) {
+        for (const block of frame.message.content) {
+          if (block.type !== "tool_result" || block.tool_use_id !== pending.id) continue;
+          const value = block.content;
+          const text = typeof value === "string" ? value : value?.length === 1 && value[0].type === "text" ? value[0].text : undefined;
+          if (pending.echoed || block.is_error || pending.text !== text || frame.message.role !== "user"
+            || frame.session_id !== session || frame.parent_tool_use_id !== null || frame.isSynthetic
+            || "isReplay" in frame && frame.isReplay || "agent_id" in frame && frame.agent_id) fail();
+          pending.echoed = true;
+        }
+      } else if (frame.type === "result" && (!confirmed || stream || allowed || pending || frame.session_id !== session
+        || frame.user_message_uuid !== uuid)) fail();
+      else if (frame.type === "system" && frame.subtype === "api_retry") fail();
+    },
+  };
+}
 
 export function createQueue<T>() {
   const values: T[] = [];

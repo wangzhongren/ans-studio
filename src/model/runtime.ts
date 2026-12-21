@@ -67,7 +67,7 @@ export interface ToolCall {
 
 /** Host-bound identity. Never part of model-supplied tool arguments. */
 export type VerifierSessionBinding = {
-  version: 2; projectId: string; taskId: string; revisionId: string | null;
+  version: 2 | 3; projectId: string; taskId: string; revisionId: string | null;
   candidateId: string; jobId: string; attempt: number;
 };
 export const VERIFIER_TOOL_NAMES = Object.freeze([
@@ -97,9 +97,35 @@ export type VerifierSessionEvent = {
 } & { [K in VerifierToolName]: { tool: K; args: VerifierToolArgs[K] } }[VerifierToolName];
 export type VerifierSessionReply = { requestId: string; ok: boolean; message: string };
 
+/** Version 3 receives one criterion directly, without progress and finish calls. */
+export const VERIFIER_REVIEW_TOOL_NAMES = Object.freeze([
+  "verify_list", "verify_search", "verify_read", "verify_receipt", "verify_submit",
+] as const);
+export type VerifierReviewToolName = typeof VERIFIER_REVIEW_TOOL_NAMES[number];
+export type VerifierReviewToolArgs = Pick<VerifierToolArgs, Exclude<VerifierReviewToolName, "verify_submit">> & {
+  verify_submit: Omit<VerifierToolArgs["verify_submit"], "status"> & {
+    status: VerifierToolArgs["verify_submit"]["status"] | "blocked";
+  };
+};
+export const VERIFIER_REVIEW_REJECTION_MESSAGE = "Rejected. Use one declared tool for the current criterion.";
+export type VerifierReviewRejectionCode = "invalid-arguments" | "invalid-call" | "unavailable-tool" | "unconfirmed-delivery";
+export type VerifierReviewEvent = { binding: VerifierSessionBinding } & (
+  | { phase: "prompt"; promptDigest: string }
+  | { phase: "rejected"; callId: string; category: "lookup" | "submit" | "other"; code: VerifierReviewRejectionCode }
+  | ({ phase: "request" | "delivered"; requestId: string; callId: string } &
+    { [K in VerifierReviewToolName]: { tool: K; args: VerifierReviewToolArgs[K] } }[VerifierReviewToolName])
+);
+/** Trusted adapter only. Confirm the complete sent user message against a successful model response
+ * before dispatching any of its tools. A local echo or turn start is insufficient. */
+export interface VerifierReviewTransport {
+  confirmPrompt(turnId: string, actualText: string): boolean;
+  reject(turnId: string, callId: string, toolName: string, code: VerifierReviewRejectionCode): boolean;
+}
+
 export interface SessionEvent {
   /** Live only. A tool's normal accepted/denied display event is never a delivery acknowledgement. */
   verifier?: VerifierSessionEvent;
+  verifierReview?: VerifierReviewEvent;
   runtime?: RuntimeKind;
   roleId?: string;
   turnId?: string;
@@ -4960,8 +4986,9 @@ export interface RuntimeSessionStorage {
 }
 
 export interface RuntimeProviderOptions {
-  /** Isolated snapshot with the seven verifier tools. No native tools or external MCP. */
+  /** Isolated snapshot with versioned verifier tools. No native tools or external MCP. */
   verifierSession?: true;
+  verifierReview?: VerifierReviewTransport;
   /** Isolated direct-delivery roles use the supplied contract and do not load project skill metadata. */
   projectSkills?: false;
   /** The host can suppress native search, regardless of the user's opt-in environment variable. */

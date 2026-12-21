@@ -12,13 +12,15 @@ import { repairChoices } from '../../app/desktop/direct-delivery-repair.ts';
 import { DirectRoleRunError, runDirectRole, type DirectRoleInput } from '../../app/desktop/direct-delivery-roles.ts';
 import { createMainI18n, mainLocale } from '../../app/desktop/i18n.ts';
 import { progressOf, storeProgress } from '../../app/desktop/direct-delivery-session-recovery.ts';
+import { reviewOf } from '../../app/desktop/direct-delivery-session-review.ts';
+import { externalAiTaskStatus } from '../../app/desktop/external-ai-task-view.ts';
 import { createEventQueue } from '../../src/common/pi-adapter/event-queue.ts';
 import { registerControlledDisplayProfile } from '../runtime-core/fixtures.ts';
 import type { RuntimeProviderFactory, SessionEvent, VerifierToolName, VerifierSessionEvent } from '../../src/model/runtime.ts';
 import { pathToFileURL } from 'node:url';
 import { baselineReverificationScope } from '../../app/desktop/direct-delivery-verification.ts';
 import type { DirectDelivery, DirectDeliveryResult, DirectDeliveryView } from '../../src/model/direct-delivery.ts';
-import { candidateProofs, deliveryView, deriveExecutionContract, enqueue, readPlan, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { candidateProofs, deliveryView, deriveExecutionContract, DirectDeliveryService, enqueue, readPlan, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { createDirectDeliveryLedger } from '../../src/provider/direct-delivery/public.ts';
 
 const roles = [
@@ -51,7 +53,7 @@ async function observe(host: DesktopDirectDelivery, root: string, check: (curren
   assert.fail(JSON.stringify(await host.read(root)));
 }
 
-async function fixture(t: TestContext, historical = true) {
+async function fixture(t: TestContext, historical: boolean | 'v2' = true) {
   const temporary = await realpath(await mkdtemp(path.join(tmpdir(), 'ans-direct-test-')));
   const root = path.join(temporary, 'profile');
   const projectRoot = path.join(temporary, 'project');
@@ -72,7 +74,7 @@ async function fixture(t: TestContext, historical = true) {
           const identity = receiptDigest([projectRoot, stat.dev, stat.ino, stat.birthtimeMs]);
           const value: DirectDelivery = { id: 'direct-' + randomUUID(), requestId: input.requestId, projectRoot, identity,
             runtime: input.runtime, inputs: [{ id: input.requestId, text: input.requirement, ...(input.images?.length ? { images: input.images } : {}) }],
-            jobs: [], activity: [], decisions: [] };
+            jobs: [], activity: [], decisions: [], ...(historical === 'v2' && { selfTestProfile: 'worker-test/v1' }) };
           enqueue(value, 'planning', '规划', '起草执行契约');
           ledger.create(projectRoot, input.requestId, value);
         }
@@ -657,6 +659,147 @@ test('an interrupted model request leaves a decision on the same work order and 
   assert.equal(runner.check().planning, 1);
 });
 
+async function passReview(input: DirectRoleInput, stop?: 'blocked' | 'runtime' | 'delivery') {
+  const turnId = randomUUID();
+  input.onStart?.({ turnId, roleId: input.roleId, runtime: input.runtime });
+  const { binding, exchange, settled } = input.verifierReview!;
+  assert.equal(binding.version, 3);
+  const failure = new DirectRoleRunError('MODEL_REQUEST_FAILED', true, 'controlled failure',
+    { errorCode: 'MODEL_REQUEST_FAILED', replaySafe: true, outcome: 'failed' });
+  if (stop === 'delivery') throw failure;
+  await exchange({ phase: 'prompt', binding, promptDigest: createHash('sha256').update(input.prompt).digest('hex') }, turnId);
+  let { packet } = JSON.parse(input.prompt.split('\n').at(-1)!);
+  while (packet) {
+    if (stop && packet.id === 'AC-2') {
+      if (stop === 'runtime') throw failure;
+      await exchange({ binding, phase: 'request', tool: 'verify_submit', callId: randomUUID(), requestId: randomUUID(),
+        args: { id: packet.id, status: 'blocked', refs: packet.refs, detail: 'Conflicting requirements. Pick one export. PRIVATE_BODY' } }, turnId);
+      assert.fail('blocked must end the session');
+    }
+    const request = { binding, tool: 'verify_submit' as const, callId: randomUUID(), requestId: randomUUID(),
+      args: { id: packet.id, status: 'pass' as const, refs: packet.refs, detail: 'Verified the actual module export in the frozen file.' } };
+    const reply = await exchange({ ...request, phase: 'request' }, turnId);
+    assert.ok(reply?.ok, reply?.message ?? 'missing response');
+    await exchange({ ...request, phase: 'delivered' }, turnId);
+    packet = JSON.parse(reply.message).packet;
+  }
+  assert.equal(await settled(), undefined);
+  return '';
+}
+
+for (const scenario of ['runtime', 'blocked', 'delivery', 'twice'] as const)
+test('v3 keeps item counts and limits explicit retry / ' + scenario, async t => {
+  const fx = await fixture(t, false);
+  const attempts: number[] = [];
+  const role = roleFixture();
+  const host = fx.open(async input => {
+    if (input.roleId === 'chief') {
+      input.onStart?.({ turnId: randomUUID(), roleId: input.roleId, runtime: input.runtime });
+      return JSON.stringify({ ...plan, acceptance: roles.map((row, index) => ({ ...plan.acceptance[0]!,
+        id: 'AC-' + (index + 1), paths: row.writePaths, behavior: 'Check the function exported in ' + row.writePaths[0] })) });
+    }
+    if (input.roleId === 'verifier') {
+      attempts.push(input.verifierReview!.binding.attempt);
+      if (attempts.length === 2) assert.equal(JSON.parse(input.prompt.split('\n').at(-1)!).packet.id, 'AC-2');
+      return passReview(input, scenario === 'twice' ? 'runtime' : attempts.length === 1 ? scenario : undefined);
+    }
+    if (input.roleId === 'worker-alpha') {
+      assert.match(input.prompt, /AC-1/);
+      assert.doesNotMatch(input.prompt, /AC-2/);
+      return role.run({ ...input, onSelfTest: undefined });
+    }
+    return role.run(input);
+  });
+  const { projectRoot, ports } = fx;
+  const started = value(await host.start({ projectRoot, requestId: 'review-' + scenario, requirement: 'original request', runtime: 'claude' }, ports));
+  const planCard = await observe(host, projectRoot, view => !!view.approval);
+  value(await host.decide(projectRoot, started.id, planCard.approval!.id, 'approve', '', ports));
+  const issue = await observe(host, projectRoot, view => !!view.approval);
+  const db = createDirectDeliveryLedger(fx.root);
+  try {
+    const current = db.latest<DirectDelivery>(projectRoot)!;
+    const state = reviewOf(current.jobs.at(-1)!)!;
+    assert.ok(state, current.jobs.at(-1)?.detail ?? 'missing state');
+    assert.equal(state.stop, scenario === 'twice' ? 'runtime' : scenario);
+    assert.equal(state.rows.length, scenario === 'delivery' ? 0 : 1);
+    assert.equal(current.verification, undefined);
+    const status = externalAiTaskStatus(current, current.requestId, issue);
+    assert.deepEqual(status.review, { saved: state.rows.length, remaining: state.pending.length, current: state.pending[0], stop: state.stop });
+    assert.ok(issue.approval?.details?.includes(state.pending[0]!));
+    assert.doesNotMatch(JSON.stringify([status, issue]), /PRIVATE_BODY/);
+    const decide = (option: string) => host.decide(projectRoot, started.id, issue.approval!.id, option, '', ports);
+    assert.equal((await decide('reply')).ok, false);
+    assert.equal((await decide('accept-missing')).ok, false);
+    if (scenario === 'blocked' || scenario === 'delivery') {
+      assert.equal((await decide('retry')).ok, false);
+      assert.deepEqual(issue.approval?.options.map(row => row.id), ['revise', 'cancel']);
+      return;
+    }
+    assert.equal(issue.approval?.recommendedOption, 'retry');
+    const decisions = await Promise.all([decide('retry'), decide('retry')]);
+    assert.equal(decisions.filter(row => row.ok).length, 1, JSON.stringify(decisions));
+    const next = await observe(host, projectRoot, view => !!view.approval);
+    const latest = db.latest<DirectDelivery>(projectRoot)!;
+    const resumed = reviewOf(latest.jobs.at(-1)!)!;
+    assert.deepEqual(attempts, [1, 2]);
+    assert.deepEqual(resumed.rows[0], state.rows[0]);
+    assert.ok(resumed.budgets['AC-2']!.bytes > state.budgets['AC-2']!.bytes);
+    assert.equal(latest.decisions.filter(row => row.option === 'retry').length, 1);
+    if (scenario === 'twice') {
+      assert.equal(resumed.stop, 'runtime');
+      assert.deepEqual(next.approval?.options.map(row => row.id), ['revise', 'cancel']);
+      assert.equal((await host.decide(projectRoot, started.id, next.approval!.id, 'retry', '', ports)).ok, false);
+    } else {
+      assert.equal(next.approval?.kind, 'delivery');
+      await t.test('v3 desktop and MCP keep the active repair visible across candidate replacement', async () => {
+        // Freeze the interval between a repair integration and the read-only retest.
+        // The real verification journal still names the previous candidate.
+        const repair = structuredClone(latest);
+        const decisionId = repair.approval!.id;
+        delete repair.approval;
+        delete repair.verification;
+        delete repair.publication;
+        repair.decisions.push({ id: decisionId, actor: 'customer', option: 'repair', at: new Date().toISOString() });
+        const baseId = receiptDigest('newly integrated candidate');
+        repair.integrated!.snapshot = { ...repair.integrated!.snapshot, id: baseId };
+        const assignment = enqueue(repair, 'assignment', '执行', 'Retest', { baseId });
+        assignment.status = 'done';
+        const worker = enqueue(repair, 'worker', 'worker-alpha', 'Retest', { baseId, itemId: 'item-alpha', evidenceOnly: true });
+        worker.status = 'active';
+        worker.lease = randomUUID();
+        repair.repairPlan = { contractDigest: repair.contract!.digest, revisionId: repair.revisionId, decisionId,
+          waves: [[{ itemId: 'item-alpha', mode: 'write', paths: ['alpha.js'], criteria: [{ id: 'AC-1', detail: 'repair' }] }],
+            [{ itemId: 'item-alpha', mode: 'self-test', paths: ['alpha.js'], criteria: [{ id: 'AC-1', detail: 'retest' }] }]],
+          waveIndex: 1, active: { assignmentId: assignment.id, workerIds: [worker.id] } };
+        try {
+          db.update(projectRoot, () => repair);
+          const working = value(await host.read(projectRoot));
+          assert.equal(working.approval, undefined);
+          assert.equal(working.verification, undefined);
+          const mcp = externalAiTaskStatus(repair, repair.requestId, working);
+          assert.equal(mcp.status, 'executing');
+          assert.equal(mcp.review, undefined);
+          assert.equal(mcp.decision, undefined);
+          assert.equal((await host.decide(projectRoot, repair.id, decisionId, 'approve', '', ports)).ok, false);
+          worker.status = 'attention';
+          delete worker.lease;
+          repair.approval = { id: randomUUID(), jobId: worker.id, kind: 'issue', summary: 'Retest interrupted',
+            options: [{ id: 'cancel', label: 'Cancel' }] };
+          db.update(projectRoot, () => repair);
+          const stopped = value(await host.read(projectRoot));
+          assert.deepEqual(stopped.approval, repair.approval);
+          assert.equal(externalAiTaskStatus(repair, repair.requestId, stopped).decision?.options.length, 1);
+          delete repair.repairPlan;
+          db.update(projectRoot, () => repair);
+          assert.deepEqual(value(await host.read(projectRoot)).approval?.options, [], 'Unexplained candidate changes still block actions');
+        } finally { db.update(projectRoot, () => latest); }
+      });
+      value(await host.decide(projectRoot, started.id, next.approval!.id, 'approve', '', ports));
+      await observe(host, projectRoot, view => !!view.receipt);
+    }
+  } finally { db.close(); }
+});
+
 test('a new delivery adopts legacy approved project roles and keeps the Worker within the current work item', async t => {
   const fx = await fixture(t, false);
   const existing = {
@@ -677,11 +820,10 @@ test('a new delivery adopts legacy approved project roles and keeps the Worker w
 
   const candidate = { ...plan, objectives: ['Apply a narrow follow-up'], roles: [{ ...roles[0]!, duty: 'A different draft duty' }],
     workItems: [items[0]!], acceptance: [{ ...plan.acceptance[0]!, paths: ['alpha.js'] }] };
-  const normal = roleFixture();
   let publishedVersion: string | undefined;
   const documents = path.join(fx.projectRoot, '.ans', 'roles');
   const host = fx.open(async input => {
-    if (input.roleId === 'verifier') return normal.run(input);
+    if (input.roleId === 'verifier') return passReview(input);
     input.onStart?.({ turnId: randomUUID(), roleId: input.roleId, runtime: input.runtime });
     if (input.roleId === 'chief') {
       assert.match(input.prompt, /worker-alpha.*alpha\.js.*alpha-extra\.js/);
@@ -710,7 +852,9 @@ test('a new delivery adopts legacy approved project roles and keeps the Worker w
     assert.ok(claim.ok);
     await writeFile(targetPath, content);
     await claim.value.finish('succeeded', 'fixture observed');
-    return '{"summary":"Applied narrow change."}';
+    assert.match(input.prompt, /"evidence"/);
+    return JSON.stringify({ summary: 'Applied narrow change.', evidence: [{ id: 'AC-1', detail: 'Export added.',
+      files: [{ use: 'evidence', path: 'alpha.js', line: 1, end: 1 }], runs: [] }] });
   });
   const request = value(await host.start({ projectRoot: fx.projectRoot, requestId: 'reuse-request', requirement: 'One-file follow-up', runtime: 'claude' }, fx.ports));
   const ready = await observe(host, fx.projectRoot, view => !!view.approval);
@@ -723,6 +867,9 @@ test('a new delivery adopts legacy approved project roles and keeps the Worker w
   const ledger = createDirectDeliveryLedger(fx.root);
   try {
     const final = ledger.latest<DirectDelivery>(fx.projectRoot)!;
+    assert.equal(final.verificationVersion, 3);
+    assert.equal(final.jobs.find(job => job.kind === 'worker')?.evidence?.[0]?.files[0]?.path, 'alpha.js');
+    assert.equal(reviewOf(final.jobs.find(job => job.kind === 'verification')!)?.packages[0]?.delivered, true);
     assert.equal(final.contract?.decisionId, undefined);
     assert.deepEqual(final.contract?.roleReuse, { deliveryId: historical.id, contractDigest: signed.digest,
       decisionId: historical.contract!.decisionId, rosterDigest: publishedVersion });
@@ -771,8 +918,8 @@ test('evidence repair authorizes only the missing file and keeps the earlier val
 });
 
 for (const runtime of ['pi', 'codex', 'claude'] as const)
-test('new delivery sends missing behavioral evidence to the original owner and binds the approved script to the candidate / ' + runtime, async t => {
-  const fx = await fixture(t, false);
+test('v2 delivery sends missing behavioral evidence to the original owner and binds the approved script to the candidate / ' + runtime, async t => {
+  const fx = await fixture(t, 'v2');
   const sourcePath = 'pricing.mjs';
   const scriptPath = 'pricing.spec.mjs';
   const roleId = 'pricing-owner';
@@ -947,7 +1094,7 @@ test('new delivery sends missing behavioral evidence to the original owner and b
 });
 
 test('missing command artifacts return to the original owner with read-only source, and preflight protects source publication', async t => {
-  const fx = await fixture(t, false);
+  const fx = await fixture(t, 'v2');
   const roleId = 'package-owner';
   const itemId = 'item-package';
   const source = 'app.mjs';
@@ -1354,7 +1501,7 @@ test('a saved Worker response cannot settle a denied dependency request after re
 });
 
 test('an existing candidate can reverify large installed exports once after ordinary baseline recovery', async t => {
-  const fx = await fixture(t, false);
+  const fx = await fixture(t, 'v2');
   const itemId = 'item-package';
   const roleId = 'package-owner';
   const vendor = 'third-party/library.js';
@@ -1574,7 +1721,16 @@ test('verification snapshots replay once across restarts and remain invisible to
     ledger.update(fx.projectRoot, () => prior);
     turns.length = 0;
     const reopened = fx.open(respond);
-    value(await reopened.resume(fx.ports));
+    const resumed = value(await reopened.resume(fx.ports));
+    if (version) {
+      assert.equal(resumed.approval?.kind, 'issue');
+      assert.deepEqual(resumed.approval.options, []);
+      assert.equal((await reopened.decide(fx.projectRoot, prior.id, resumed.approval.id, 'retry', '', fx.ports)).ok, false);
+      const status = externalAiTaskStatus(prior, prior.requestId, resumed);
+      assert.equal(status.status, 'attention');
+      assert.deepEqual(status.decision?.options, []);
+      assert.deepEqual(ledger.get<DirectDelivery>(fx.projectRoot), prior);
+    }
     value(await reopened.resume(fx.ports));
     const result = await observe(reopened, fx.projectRoot, view => !!view.approval, 1500);
     await reopened.close();
@@ -1839,6 +1995,167 @@ test('original desktop migration through project MCP and reverse loading of v2 s
       value(await restarted.resume(ports));
       await check(restarted, phase === 'exhausted' ? 'active' : phase, phase === 'exhausted');
     }
+    if (savedRow) return;
+    await t.test('H ID M1-M3 replay migration, read and search archives through a single explicit decision', async t => {
+      const app = path.resolve('release-output/verifier-read-1217-win/win-unpacked/resources/app/app/desktop');
+      const entry = path.join(app, 'direct-delivery.ts');
+      if (!await lstat(entry).then(() => true, () => false)) return t.skip('Read retry comparison package unavailable');
+      assert.equal(createHash('sha256').update(await readFile(entry)).digest('hex'),
+        'e140ab3f3f9edc37d7d59b6f1b43d9f1cd533de88ad4fdef590860a6682ebc15');
+      const last = await import(pathToFileURL(entry).href) as typeof import('../../app/desktop/direct-delivery.ts');
+      const files = await import(pathToFileURL(path.join(app, 'direct-delivery-files.ts')).href) as typeof import('../../app/desktop/direct-delivery-files.ts');
+      restore(frozen);
+      const previousHost = new last.DesktopDirectDelivery({ root, files: files.createDirectFilePort(root,
+        { windowsLocalAppData: path.dirname(root) }), contractScope: () => scope, runRole: async input => {
+          input.onStart?.({ turnId: randomUUID(), runtime: input.runtime, roleId: input.roleId });
+          const use = channel(input);
+          const list = await use('verify_list', { id: 'index', items: [] });
+          const id = list.entries!.find(row => row.path === 'alpha.js')!.id;
+          const receipt = list.entries!.find(row => row.kind === 'receipt' && row.items?.includes('AC-2'))!.id;
+          for (const offset of [0, 1, 2]) await use('verify_read', { id, offset, items: ['AC-1'] });
+          await use('verify_receipt', { id: receipt, items: ['AC-2'], channel: 'stdout', end: 98 }, { ok: false });
+          await use('verify_search', { id, items: ['AC-1'], query: 'sum' });
+          for (let i = 0; i < 4; i++)
+            await use('verify_search', { id: 'unissued', items: ['AC-1'], query: 'sum' }, { ok: false });
+          await input.verifier!.settled();
+          assert.fail('Expected the fourth ID rejection to stop');
+        } });
+      t.after(() => previousHost.close());
+      const previousDigest = await card(previousHost);
+      assert.ok((await decide(previousHost, approval, previousDigest)).ok);
+      const issue = await observe(previousHost, projectRoot, view => view.approval?.kind === 'issue');
+      await previousHost.close();
+      const id = issue.approval!.id;
+      const before = read();
+      const job = before.jobs.at(-1)!;
+      const state = progressOf(job)!;
+      assert.deepEqual([job.attempt, job.corrections, state.stalled, state.corrections], [4, 3, 4, 4], job.detail ?? '');
+      assert.equal(JSON.parse(state.calls[4]!.message!).field, 'end');
+      assert.equal(state.exchanges![5]!.content, true);
+      assert.ok(DirectDeliveryService.verifierIdRetry(before, job), job.detail ?? '');
+      const saved = new Map<string, DirectDelivery>();
+      const capture = t.mock.method(proto, 'update', function (this: typeof ledger, key: string,
+        fn: (row: DirectDelivery) => DirectDelivery, requestId?: string) {
+        const next = update.call(this, key, fn as (row: unknown) => unknown, requestId) as DirectDelivery;
+        const work = next.jobs.at(-1)!;
+        const progress = progressOf(work);
+        if (work.verifierIdRetry && progress) {
+          const phase = progress.seal === state.seal ? work.status : progress.delivered.length ? 'started' : 'saved';
+          if (!saved.has(phase)) saved.set(phase, structuredClone(next));
+        }
+        return next;
+      });
+      const host = open();
+      assert.equal((await host.retry(projectRoot, job.id, ports)).ok, false);
+      assert.equal((await host.decide(projectRoot, before.id, id, 'reply', 'again', ports)).ok, false);
+      assert.ok(!status(host)?.options.some(row => row.optionId === 'retry'));
+      const digest = await card(host);
+      assert.equal((await decide(host, approval, digest)).ok, false);
+      assert.equal((await decide(host, id, previousDigest)).ok, false);
+      active = false;
+      assert.equal((await decide(host, id, digest)).ok, false);
+      active = true;
+      await writeFile(drift, 'change baseline');
+      assert.equal((await decide(host, id, digest)).ok, false);
+      await unlink(drift);
+      for (const change of ['content', 'result', 'prior']) {
+        const copy = structuredClone(before);
+        const work = copy.jobs.at(-1)!;
+        const attempt = progressOf(work)!;
+        if (change === 'content') attempt.exchanges![1]!.content = false;
+        if (change === 'result') attempt.calls[0]!.result = '0'.repeat(64);
+        if (change === 'prior') {
+          const previous = work.verifierReadRetry!.previous as typeof state;
+          previous.calls[0]!.result = '0'.repeat(64);
+          previous.seal = receiptDigest({ ...previous, seal: undefined });
+          work.verifierReadRetry!.seal = copy.decisions.at(-1)!.verifierReadRetry!.seal = previous.seal;
+        }
+        storeProgress(work, attempt);
+        assert.ok(DirectDeliveryService.verifierIdRetry(copy, work), change);
+        restore(copy);
+        assert.ok(!status(host)?.options.some(row => row.optionId === 'retry'));
+        await setTimeout(100);
+        assert.ok(!status(host)?.options.some(row => row.optionId === 'retry'), change);
+      }
+      restore(before);
+      const verified = await card(host);
+      launches = 0;
+      const decisions = await Promise.all([decide(host, id, verified), decide(host, id, verified)]);
+      assert.equal(decisions.filter(row => row.ok).length, 1);
+      const finished = async (current: DesktopDirectDelivery, phase: string) => {
+        const result = await observe(current, projectRoot, view => !!view.approval);
+        const after = read();
+        const work = after.jobs.at(-1)!;
+        const retry = work.verifierIdRetry!;
+        const failed = phase === 'exhausted' || phase === 'drift' || phase === 'damaged' || phase === 'revoked';
+        assert.equal(result.approval!.kind, failed ? 'issue' : 'delivery', result.approval!.details ?? '');
+        assert.deepEqual(after.decisions.slice(0, -1), before.decisions);
+        assert.equal(after.decisions.at(-1)!.id, id);
+        assert.equal(work.id, job.id);
+        assert.equal(work.attempt, 5);
+        assert.deepEqual(work.failures!.slice(0, 4), job.failures);
+        assert.deepEqual(work.verifierMigration, job.verifierMigration);
+        assert.deepEqual(work.verifierReadRetry, job.verifierReadRetry);
+        assert.deepEqual(retry.previous, state);
+        assert.equal(retry.turnId, job.turnId);
+        assert.equal(retry.seal, state.seal);
+        if (phase !== 'queued') assert.equal(retry.deadline, saved.get('active')!.jobs.at(-1)!.verifierIdRetry!.deadline);
+        assert.equal(launches, !failed || phase === 'exhausted' ? 1 : 0);
+        assert.equal((await decide(current, id, verified)).ok, false);
+        if (failed) assert.ok(!status(current)?.options.some(row => row.optionId === 'retry'));
+        else {
+          assert.equal(progressOf(work)!.deadline, retry.deadline);
+          assert.deepEqual(result.verification?.rows.map(row => row.status), ['pass', 'pass']);
+          assert.ok(DirectDeliveryService.verifierIdHistory(after, work));
+        }
+        assert.equal(result.receipt, undefined);
+        t.diagnostic(JSON.stringify({ phase, attempt: work.attempt, launches, approval: result.approval!.kind }));
+        await current.close();
+      };
+      await finished(host, 'concurrent');
+      capture.mock.restore();
+      const passed = read();
+      const publish = createDirectFilePort(root, { windowsLocalAppData: path.dirname(root) });
+      // Exercise both the approval and final replay without publishing into the
+      // fixture shared by the remaining compatibility tests.
+      let writes = 0;
+      const approvalHost = new DesktopDirectDelivery({ root, files: { ...publish, publish: async () => {
+        writes++;
+        throw new Error('Isolated publication boundary');
+      } }, contractScope: () => scope, runRole: async () => assert.fail('No new verification') });
+      t.after(() => approvalHost.close());
+      const damaged = structuredClone(passed);
+      damaged.jobs.at(-1)!.verifierIdRetry!.historyDigest = '0'.repeat(64);
+      restore(damaged);
+      const sign = () => approvalHost.decide(projectRoot, before.id, passed.approval!.id, 'approve', '', ports);
+      assert.equal((await sign()).ok, false);
+      assert.equal(writes, 0);
+      restore(passed);
+      value(await sign());
+      await observe(approvalHost, projectRoot, row => row.approval?.kind === 'issue');
+      assert.equal(writes, 1);
+      assert.equal(read().receipt, undefined);
+      await approvalHost.close();
+      for (const phase of ['queued', 'active', 'saved', 'exhausted', 'damaged', 'drift', 'revoked']) {
+        const checkpoint = structuredClone(saved.get(['queued', 'saved'].includes(phase) ? phase : 'active')!);
+        const work = checkpoint.jobs.at(-1)!;
+        assert.equal(work.attempt, phase === 'queued' ? 4 : 5);
+        if (phase === 'damaged') work.verifierIdRetry!.historyDigest = '0'.repeat(64);
+        if (phase === 'drift') await writeFile(drift, 'changed before launch');
+        if (phase === 'revoked') scope.grants.clear();
+        restore(checkpoint);
+        launches = 0;
+        const restarted = open(phase === 'exhausted');
+        value(await restarted.resume(ports));
+        value(await restarted.resume(ports));
+        if (phase === 'revoked') {
+          await observe(restarted, projectRoot, view => !!view.approval);
+          scope.grants.set(identity, 'scope');
+        }
+        await finished(restarted, phase);
+        if (phase === 'drift') await unlink(drift);
+      }
+    });
   });
   let partial: DirectDelivery | undefined;
   let late: ReturnType<typeof channel> | undefined;

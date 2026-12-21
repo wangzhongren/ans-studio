@@ -5,7 +5,7 @@
 
 | 功能 | 一句话用途 | 状态 | 文档 |
 | --- | --- | --- | --- |
-| 直交连续验收 | 只用授权工具逐项核证，沿原卡恢复和重放 | 已接线，待独立验收 | [当前流程](docs/feature/direct-role-capabilities.md) · [会话规格](api-spec.md) · [变更记录](docs/change/2026-12-16-verifier-session.md) |
+| 直交连续验收 | 新单按项交包与签收，旧单沿原卡恢复和重放 | 已接线，待独立验收 | [当前流程](docs/feature/direct-role-capabilities.md) · [会话规格](api-spec.md) · [逐项审证](docs/change/2026-12-21-evidence-review.md) · [连续会话](docs/change/2026-12-16-verifier-session.md) · [读取续验](docs/change/2026-12-17-verifier-read.md) · [编号纠正](docs/change/2026-12-21-verifier-id.md) |
 | 应用图标 | 窗口与 macOS 运行中 Dock 使用「双括号字印」PNG，与 README 共用资源 | 已接入 | [接入记录](docs/change/2026-10-14_change_bracket-seal-icon.md) |
 | 窗口生命周期与自绘标题栏接线 | 无边框窗口（`frame:false`、无默认菜单）、三窗口钮/最大化态经 IPC 驱动、关窗释放本窗口 IPC、mac 重开可再建 | 已实现 | 归档：[三栏功能说明](../桌面应用/docs/feature/2026-10-11_feature_desktop-three-pane.md)、[空态收敛与标题栏](../桌面应用/changelog.md)（2026-10-11 条目） |
 | preload 受限 IPC 桥 | `contextBridge` 白名单通道，不暴露任何 Node 能力；两通道兼容（单发/合帧批） | 已实现 | 归档：[api-spec](../桌面应用/api-spec.md)（IPC 通道全表） |

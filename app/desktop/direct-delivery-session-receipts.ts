@@ -230,10 +230,11 @@ function jointDetails(rule: DirectJointDeclaration, cites: Citation[], files: Ma
   }));
 }
 
-export function validateCitations(value: DirectDelivery, check: DirectCriterionProof, args: VerifierToolArgs['verify_submit'],
-  cites: Citation[], rules: DirectJointDeclaration[], files: Map<string, string>, scripts: Set<string>) {
-  const rule = value.contract!.value.acceptance.find(row => row.id === args.id)!;
-  const joint = rules.find(row => row.criterionId === args.id);
+// A test inspection may cite code exercised by its own verified entry. Use
+// exactly the same scope for packaging, explicit reads and citation checks.
+export function citationPaths(value: DirectDelivery, check: DirectCriterionProof, joint: DirectJointDeclaration | undefined,
+  files: Map<string, string>) {
+  const rule = value.contract!.value.acceptance.find(row => row.id === check.criterionId)!;
   const paths = new Set([...check.paths ?? [], ...joint?.modules.map(row => row.path) ?? []]);
   const runs = check.proofs.flatMap(proof => proof.execution ?? []);
   if (behavioral(rule) && rule.capability !== 'module-shell') {
@@ -243,6 +244,15 @@ export function validateCitations(value: DirectDelivery, check: DirectCriterionP
       for (const path of files.keys()) if (item?.paths.some(p => p === path || p.endsWith('/') && path.startsWith(p))) paths.add(path);
     }
   }
+  return paths;
+}
+
+export function validateCitations(value: DirectDelivery, check: DirectCriterionProof, args: VerifierToolArgs['verify_submit'],
+  cites: Citation[], rules: DirectJointDeclaration[], files: Map<string, string>, scripts: Set<string>) {
+  const rule = value.contract!.value.acceptance.find(row => row.id === args.id)!;
+  const joint = rules.find(row => row.criterionId === args.id);
+  const paths = citationPaths(value, check, joint, files);
+  const runs = check.proofs.flatMap(proof => proof.execution ?? []);
   ensure(cites.every(cite => cite.entry.path ? paths.has(cite.entry.path) : cite.entry.kind !== 'receipt'
     || cite.entry.items?.includes(rule.id)), 'Wrong input for this criterion. Check the paths and receipt.');
   const body = cites.filter(cite => !cite.index && cite.entry.path);

@@ -476,10 +476,14 @@ test('VF E2 · authorized external module readback and publication above the old
 });
 
 import { sessionEvidence, evidenceDiagnostic, type SessionPage } from '../../app/desktop/direct-delivery-session-evidence.ts';
+import { verifierExchange, checkVerifierBudget } from '../../app/desktop/direct-delivery-session.ts';
+import { beginProgress, storeProgress } from '../../app/desktop/direct-delivery-session-recovery.ts';
 import { createMainI18n, mainLocale } from '../../app/desktop/i18n.ts';
 import { validateCitations, type Citation } from '../../app/desktop/direct-delivery-session-receipts.ts';
 import type { VerifierSessionEvent, VerifierToolArgs } from '../../src/model/runtime.ts';
-import { criterionFingerprints, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { criterionFingerprints, receiptDigest, workerEvidence } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { bindJointTest } from '../../app/desktop/direct-delivery-joint-proof.ts';
+import type { JointBundle } from '../../app/desktop/direct-delivery-joint-source-workspace.ts';
 
 const drawEntry = [
   'import scene',
@@ -532,8 +536,8 @@ async function frozenSession(testBody = drawEntry, stdout = 'pixels: 5\n', behav
       { ...common, id: 'merge', kind: 'integration', workerIds: ['worker'] },
     ] };
   let current = true;
-  const open = () => sessionEvidence(value, { project: binding, candidate, checked, dependencyInstalls: [], artifactEvidence: {},
-    withArtifacts: rows => rows }, { readCandidate: async () => assert.fail() }, undefined, () => current);
+  const open = (bundle?: JointBundle) => sessionEvidence(value, { project: binding, candidate, checked, dependencyInstalls: [], artifactEvidence: {},
+    withArtifacts: rows => rows }, { readCandidate: async () => assert.fail() }, bundle, () => current);
   const evidence = await open();
   const pages: SessionPage[] = [];
   const items = ['AC-1'];
@@ -557,6 +561,121 @@ async function frozenSession(testBody = drawEntry, stdout = 'pixels: 5\n', behav
     refs: [{ id: impl.ref, use: 'implementation' }, { id: assertion.ref, use: 'assertion' }, { id: run.ref, use: 'result' }] };
   return { args, pages, value, evidence, prepare, ask, open, receipt, items, file, testFile, revoke() { current = false; } };
 }
+
+async function reviewSession(...inputs: Parameters<typeof frozenSession>) {
+  const data = await frozenSession(...inputs);
+  const { value } = data;
+  value.verificationVersion = 3;
+  for (const job of value.jobs) job.verificationVersion = 3;
+  const worker = value.jobs[1];
+  const binding = { version: 3 as const, taskId: value.id, projectId: value.identity, revisionId: null,
+    candidateId: value.integrated!.snapshot.id, jobId: 'verifier', attempt: 1 };
+  return { ...data, worker, binding };
+}
+
+test('F v3 · signed package references suffice, replay checks bytes, purpose, binding, criterion and authorization', async () => {
+  const { value, worker, binding, args, open, revoke } = await reviewSession();
+  worker.evidence = workerEvidence(JSON.stringify({ summary: 'done', evidence: [{
+    id: args.id, detail: 'untrusted notes', files: [
+      { use: 'implementation', path: 'scene.py', line: 1, end: 2 },
+      { use: 'call', path: 'test_scene.py', line: 7, end: 7 },
+      { use: 'assertion', path: 'test_scene.py', line: 8, end: 8 },
+      { use: 'implementation', path: '../other.py', line: 1, end: 99 },
+    ], runs: [{ entry: 'test_scene.py', channel: 'stdout', text: 'pixels: 5' }],
+  }] }), value, worker);
+  const view = await open();
+  const { packet, pages } = view.packageFor(args.id, binding, 0);
+  assert.equal(packet.excerpts.find(row => row.use === 'assertion')!.text, 'assert rec.calls == [5]');
+  assert.equal(packet.excerpts.find(row => row.use === 'result')!.text, 'pixels: 5');
+  assert.deepEqual(packet.gaps, ['file']);
+  assert.equal(JSON.stringify(packet).includes('../other.py'), false);
+  const input = { ...args, refs: packet.refs };
+  assert.throws(() => view.submit(input, []));
+  assert.throws(() => view.submit(input, view.packageFor(args.id, { ...binding, attempt: 2 }, 0).pages));
+  assert.throws(() => view.submit(input, pages.map(page => ({ ...page, digest: fileDigest('other') }))));
+  assert.throws(() => view.submit({ ...input, refs: [...input.refs, { id: pages[0].ref, use: 'result' }] }, pages));
+  assert.throws(() => view.submit({ ...input, id: 'AC-2' }, pages));
+  assert.throws(() => view.packageFor(args.id, { ...binding, taskId: 'other' }, 0));
+  const row = view.submit(input, pages);
+  const next = view.packageFor('AC-2', binding, 1);
+  const delivered = JSON.parse(JSON.stringify([...pages, ...next.pages]));
+  const row2 = view.submit({ ...args, id: 'AC-2', refs: next.packet.refs }, delivered);
+  assert.equal(JSON.stringify((await open()).packageFor(args.id, binding, 0).packet), JSON.stringify(packet));
+  const result = (await open()).report([row2, row], delivered, '');
+  assert.equal(result.session?.version, 3);
+  assert.deepEqual(result.rows.map(row => row.id), ['AC-1', 'AC-2']);
+  assert.ok(result.summary);
+  view.blocked({ ...input, status: 'blocked', detail: 'Conflict with the measured range. Decide the required range.' }, pages);
+  assert.throws(() => view.blocked({ ...input, status: 'blocked' }, []));
+  revoke();
+  assert.throws(() => view.replay(delivered));
+  assert.throws(() => view.packageFor(args.id, binding, 0));
+});
+
+test('F v3 · missing hints fall back to verified bytes, lookups are scoped, searches cannot prove a finding', async () => {
+  const { args, binding, open, worker } = await reviewSession();
+  const view = await open();
+  const { packet, pages } = view.packageFor(args.id, binding, 0);
+  assert.deepEqual(packet.gaps, ['file', 'run']);
+  assert.equal(view.submit({ ...args, refs: packet.refs }, pages).status, 'pass');
+  const next = view.packageFor('AC-2', binding, 1);
+  const delivered = [...pages, ...next.pages];
+  const event = { phase: 'request' as const, binding, callId: 'lookup', requestId: 'request' };
+  const items = ['AC-2'];
+  const list = view.prepare({ ...event, tool: 'verify_list', args: { id: 'index', items } }, delivered);
+  assert.deepEqual(JSON.parse(list.message).entries.map((row: Entry) => row.path), ['scene.py']);
+  const script = packet.excerpts.find(row => row.use === 'assertion')!.id;
+  assert.throws(() => view.prepare({ ...event, tool: 'verify_read', args: { id: script, items } }, delivered));
+  assert.throws(() => view.prepare({ ...event, tool: 'verify_list', args: { id: 'index', items: [args.id, ...items] } }, delivered));
+  const id = next.packet.excerpts[0].id;
+  const search = view.prepare({ ...event, tool: 'verify_search', args: { id, items, query: 'draw' } }, delivered);
+  const submit = (page: SessionPage) => view.submit({ ...args, id: 'AC-2', refs: [{ id: page.ref, use: 'evidence' }] }, [...delivered, page]);
+  assert.throws(() => submit(search.page));
+  const read = view.prepare({ ...event, tool: 'verify_read', args: { id, items } }, delivered);
+  assert.equal(submit(read.page).status, 'pass');
+  const original = worker.tests![0];
+  worker.tests = [{ ...original, output: { ...original.output!, stdout: 'different: 5' } }];
+  const changed = await open();
+  assert.throws(() => changed.replay(delivered));
+});
+
+test('F v3 · large complete output has a resumable excerpt, an incomplete receipt never grants a result', async t => {
+  const { args, binding, open, worker } = await reviewSession(drawEntry, 'pixels: 5\n' + '😀'.repeat(28000));
+  const view = await open();
+  const { packet, pages } = view.packageFor(args.id, binding, 0);
+  const bytes = Buffer.byteLength(JSON.stringify(packet));
+  const output = packet.excerpts.find(row => row.use === 'result')!;
+  assert.ok(bytes <= 40 * 1024 && output.next && output.omitted && output.originalTruncated === false);
+  t.diagnostic(JSON.stringify({ bytes, excerpts: pages.length, next: !!output.next }));
+  const { op: _, ...argsNext } = output.next;
+  const reply = view.prepare({ phase: 'request', binding, callId: 'next', requestId: 'request',
+    tool: 'verify_receipt', args: { ...argsNext, channel: 'stdout' } }, pages);
+  assert.equal(JSON.parse(reply.message).text.slice(0, 2), '😀');
+  const original = worker.tests![0];
+  worker.tests = [{ ...original, output: { ...original.output!, stdoutTruncated: true } }];
+  const incomplete = await open();
+  const replacement = incomplete.packageFor(args.id, binding, 0);
+  assert.ok(replacement.packet.conditions.missing.length && !replacement.packet.refs.some(row => row.use === 'result'));
+  assert.throws(() => incomplete.submit({ ...args, refs: packet.refs }, pages));
+});
+
+test('F v3 · joint package binds each use to real code and one measured stdout', async () => {
+  const { args, binding, open, value, worker } = await reviewSession(drawEntry, 'scene.py pixels: 5\n');
+  const joint = { criterionId: args.id, workItemId: 'draw', entry: 'test_scene.py', modules: [{ path: 'scene.py' }] };
+  const contract = { ...value.contract!.value, objectives: ['joint/v1 ' + JSON.stringify(joint)] };
+  const digest = deriveExecutionContract(contract).contractSha256;
+  value.contract = { ...value.contract!, value: contract, digest };
+  value.decisions.push({ id: 'plan', actor: 'customer', at: new Date().toISOString(), option: 'approve' });
+  for (const job of value.jobs) job.contractDigest = digest;
+  worker.tests = [bindJointTest(value, worker, worker.tests![0], [])];
+  const view = await open({ sources: [], evidence: [], current: () => true, accepts: () => false });
+  const { packet, pages } = view.packageFor(args.id, binding, 0);
+  assert.deepEqual(packet.refs.map(row => row.use), ['implementation', 'call', 'assertion', 'result']);
+  const record = view.submit({ ...args, refs: packet.refs }, pages);
+  assert.equal(record.detail, args.detail);
+  assert.equal(view.report([record], pages, '', true).rows[0].status, 'pass');
+  assert.throws(() => view.submit({ ...args, refs: packet.refs.slice(1) }, pages));
+});
 
 test('F v2 · delivery precedes reference use, byte range, channel, ownership, replay and authorization are enforced', async () => {
   const { args, pages, evidence, ask, receipt, items, file, open, revoke, value } = await frozenSession();
@@ -847,5 +966,168 @@ test('F R2 · clipped long Chinese lines use real UTF-16 cursors, serialized bud
   assert.equal(chunks.join(''), expected);
   assert.equal(submit(pages.at(-1)!.ref, { line: 3 }).status, 'pass');
   (await open()).replay(JSON.parse(JSON.stringify(pages)));
+});
+
+function idExchange(value: DirectDelivery, evidence: Awaited<ReturnType<typeof sessionEvidence>>) {
+  const job: DirectDelivery['jobs'][number] = { id: 'verification', role: 'verifier', title: 'Check',
+    kind: 'verification', status: 'active', attempt: 1 };
+  const state = beginProgress(value, job, evidence, evidence.fingerprint, Date.now() + 600000, false);
+  const verifier = verifierExchange(state, async () => evidence, () => storeProgress(job, state));
+  async function call(tool: VerifierSessionEvent['tool'], args: VerifierSessionEvent['args'], confirm = true) {
+    const requestId = randomUUID();
+    const event = { phase: 'request', binding: state.binding, tool, args, requestId, callId: requestId } as VerifierSessionEvent;
+    const reply = await verifier.exchange(event);
+    assert.ok(reply && Buffer.byteLength(reply.message) <= 48 * 1024);
+    assert.equal(state.calls.at(-1)?.result, receiptDigest(reply.message));
+    const acknowledge = () => verifier.exchange({ ...event, phase: 'delivered' });
+    if (reply.ok && confirm) await acknowledge();
+    return { reply, body: JSON.parse(reply.message), acknowledge, replay: () => verifier.exchange(event) };
+  }
+  return { call, job, state, verifier };
+}
+
+test('F I1–I3 · ID hints are issued only on delivery and corrected tools submit genuine references', async t => {
+  const { value, evidence, items, file, testFile, receipt, args } = await frozenSession();
+  const { call, state } = idExchange(value, evidence);
+  const list = await call('verify_list', { id: 'index', items: [] }, false);
+  const early = await call('verify_read', { id: file.id!, items });
+  assert.equal(early.reply.ok, false);
+  assert.equal(early.body.suggestions, undefined);
+  assert.match(early.body.action, /verify_list/);
+  assert.doesNotMatch(early.reply.message, /scene|[a-f0-9]{24}/);
+  assert.equal(state.delivered.length, 0);
+  await list.acknowledge();
+  assert.equal(state.stalled, 0);
+  assert.deepEqual(await early.replay(), early.reply);
+  const search = (id: string) => call('verify_search', { id, items, query: 'PRIVATE-QUERY' });
+  const unknown = await search('PRIVATE-ID');
+  const wrong = await search(receipt.id!);
+  assert.equal(unknown.reply.ok, false);
+  assert.equal(unknown.body.field, 'id');
+  assert.equal(wrong.reply.message, unknown.reply.message);
+  assert.doesNotMatch(wrong.reply.message, /PRIVATE|pixels|def draw|sha256/);
+  assert.deepEqual(wrong.body.pending, ['AC-1', 'AC-2']);
+  assert.match(wrong.body.hint, /ref/);
+  const [source, scriptFile, execution] = wrong.body.suggestions;
+  assert.deepEqual(source, { id: file.id, kind: 'file', name: 'scene.py', tools: ['verify_read', 'verify_search'] });
+  assert.equal(scriptFile.id, testFile.id);
+  assert.deepEqual(execution, { id: receipt.id, kind: 'receipt', name: 'test_scene.py', tools: ['verify_receipt'],
+    channels: ['stdout', 'stderr'], items });
+  assert.ok(source.id && scriptFile.id && execution.id);
+  const receiptError = await call('verify_receipt', { id: source.id, items, channel: 'stdout' });
+  assert.deepEqual(receiptError.body.suggestions[0], execution);
+  assert.equal(state.delivered.length, 1);
+  assert.deepEqual([state.stalled, state.corrections], [3, 3]);
+  assert.deepEqual(await wrong.replay(), wrong.reply);
+  assert.deepEqual([state.stalled, state.corrections], [3, 3]);
+  const hit = await call('verify_search', { id: source.id, items, query: 'def draw' });
+  assert.deepEqual(hit.body.hits, [{ line: 1, offset: 0 }]);
+  assert.deepEqual([state.stalled, state.corrections, state.feedback], [0, 0, undefined]);
+  const impl = await call('verify_read', { id: source.id, items });
+  const assertion = await call('verify_read', { id: scriptFile.id, items });
+  const output = await call('verify_receipt', { id: execution.id, items: execution.items, channel: 'stdout' });
+  assert.match(impl.body.text, /def draw/);
+  assert.equal(output.body.text, 'pixels: 5\n');
+  const refs = [impl, assertion, output].map(({ body }, index) => ({ use: args.refs[index].use, id: body.ref }));
+  assert.equal((await call('verify_submit', { ...args, refs })).body.accepted, 'AC-1');
+  t.diagnostic(JSON.stringify({ rejection: wrong.body, bytes: Buffer.byteLength(wrong.reply.message), result: receiptDigest(wrong.reply.message) }));
+});
+
+test('F I2–I3 · carried pages, unissued IDs, revocation, four rejections and deadline on restart', async () => {
+  const { value, evidence, pages, file, items, revoke } = await frozenSession();
+  assert.deepEqual(evidence.suggestions('verify_read', [{ ...pages[0], carried: true }]), []);
+  const { call, state, verifier, job } = idExchange(value, evidence);
+  const index = await call('verify_list', { id: 'index', items: [] });
+  const bad = () => call('verify_search', { id: index.body.ref, items, query: 'PRIVATE' });
+  const first = await bad();
+  assert.ok(first.body.suggestions.length);
+  const restart = beginProgress(value, job, evidence, evidence.fingerprint, state.deadline + 600000, false);
+  assert.equal(restart.deadline, state.deadline);
+  assert.throws(() => checkVerifierBudget({ ...restart, deadline: Date.now() }));
+  for (let count = 2; count <= 4; count++) {
+    checkVerifierBudget(state);
+    assert.equal((await bad()).reply.message, first.reply.message);
+    assert.deepEqual([state.stalled, state.corrections], [count, count]);
+  }
+  assert.equal(state.calls.length, 5);
+  assert.equal(state.delivered.length, 1);
+  assert.equal(state.feedback, first.body.reason + '\n' + first.body.action);
+  await assert.rejects(verifier.settled(), error => {
+    assert.match(String(error), /4/);
+    assert.doesNotMatch(String(error), /scene|suggestions|PRIVATE|[a-f0-9]{24}/);
+    return true;
+  });
+  revoke();
+  assert.throws(() => evidence.suggestions('verify_search', pages));
+  assert.throws(() => evidence.prepare({ binding: state.binding, callId: 'x', requestId: 'x', phase: 'request',
+    tool: 'verify_read', args: { id: file.id!, items } }, pages));
+});
+
+test('F I2 · labels are bounded index data, only acknowledged readable pages contribute, entire reply fits 48 KiB', async t => {
+  const { value, evidence, items } = await frozenSession();
+  const longName = '🔎汉'.repeat(65) + '.py';
+  const extra = ['PRIVATE-DIR/' + longName, 'PRIVATE-UNREADABLE.py', 'abc\u202ePRIVATE.py',
+    ...Array.from({ length: 300 }, (_, index) => 'data/file-' + index + '.py')].map((path, index) => {
+    const text = 'PRIVATE-CONTENT';
+    return { path, size: Buffer.byteLength(text), sha256: fileDigest(text), ...(index !== 1 && { text }) };
+  });
+  const checked = [...extra, ...evidence.checked];
+  const files = checked.map(({ path, size, sha256 }) => ({ path, size, sha256 }));
+  const candidate = { ...value.integrated!.snapshot, files, id: receiptDigest(files) };
+  value.integrated!.snapshot = candidate;
+  const view = await sessionEvidence(value, { project: { projectRoot: value.projectRoot, deliveryId: value.id },
+    candidate, checked, dependencyInstalls: [], artifactEvidence: {}, withArtifacts: rows => rows,
+    shared: 'PRIVATE-SHARED', baselineComparison: 'PRIVATE-DIFF' }, { readCandidate: async () => assert.fail() }, undefined, active);
+  const { call, state } = idExchange(value, view);
+  const first = await call('verify_list', { id: 'index', items: [] });
+  assert.ok(first.body.next);
+  const later = await call('verify_list', first.body.next, false);
+  const unissued = later.body.entries[0].id;
+  const wrong = await call('verify_read', { id: unissued, items });
+  assert.equal(wrong.reply.ok, false);
+  assert.ok(!wrong.reply.message.includes(unissued));
+  assert.doesNotMatch(wrong.reply.message, /PRIVATE|\u202e/);
+  const choices = wrong.body.suggestions;
+  assert.equal(choices.length, 8);
+  assert.equal(choices[0].id, first.body.entries[0].id);
+  assert.ok(choices[0].name.endsWith('.py') && choices[0].name.includes('…'));
+  assert.equal(Buffer.from(choices[0].name).toString(), choices[0].name);
+  assert.equal(choices[1].id, first.body.entries[2].id);
+  assert.equal(choices[1].name, undefined);
+  await later.acknowledge();
+  assert.equal((await call('verify_read', { id: unissued, items })).body.text, 'PRIVATE-CONTENT');
+  // Synthetic oversized status padding exercises the serialized budget even
+  // though ordinary contracts limit criterion counts and identifier lengths.
+  const { suggestions, hint, ...fallback } = wrong.body;
+  const space = 48 * 1024 - Buffer.byteLength(JSON.stringify(fallback)) - 3;
+  state.pending.push('x'.repeat(space));
+  const tight = await call('verify_read', { id: 'PRIVATE', items });
+  assert.equal(Buffer.byteLength(tight.reply.message), 48 * 1024);
+  assert.deepEqual(tight.body, { ...fallback, pending: state.pending });
+  assert.match(tight.body.action, /verify_list/);
+  t.diagnostic(JSON.stringify({ indexBytes: Buffer.byteLength(first.reply.message),
+    rejectedBytes: Buffer.byteLength(wrong.reply.message), fallbackBytes: Buffer.byteLength(tight.reply.message) }));
+});
+
+test('F I2 · receipt paths and sources cannot inject labels, nameless documents keep their categories', async () => {
+  const { value, evidence, items } = await frozenSession();
+  const view = await sessionEvidence(value, { project: { projectRoot: value.projectRoot, deliveryId: value.id },
+    candidate: value.integrated!.snapshot, checked: evidence.checked, dependencyInstalls: [], artifactEvidence: {},
+    withArtifacts: rows => rows, shared: 'PRIVATE-SHARED', baselineComparison: 'PRIVATE-DIFF' },
+  { readCandidate: async () => assert.fail() }, undefined, active);
+  const receipt = view.entries.find(row => row.kind === 'receipt')!;
+  receipt.entry = 'C:\\PRIVATE\\run.py';
+  receipt.source = 'PRIVATE-SOURCE';
+  receipt.items?.push('/PRIVATE/unrelated');
+  view.entries[0].path = '/home/PRIVATE/body.py';
+  const { call } = idExchange(value, view);
+  await call('verify_list', { id: 'index', items: [] });
+  const rejected = await call('verify_receipt', { id: 'PRIVATE-REQUEST', channel: 'stdout', items });
+  assert.doesNotMatch(rejected.reply.message, /PRIVATE|run\.py|body\.py/);
+  const [run, source, , shared, diff] = rejected.body.suggestions;
+  assert.equal(run.id, receipt.id);
+  assert.equal(run.name, undefined);
+  assert.equal(source.name, undefined);
+  assert.deepEqual([shared.kind, diff.kind], ['shared', 'diff']);
 });
 

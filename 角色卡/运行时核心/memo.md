@@ -1,5 +1,7 @@
 # 运行时核心工作备忘录
 
+2026-12-21 · R · [逐项验收 v3](docs/change/2026-12-21-evidence-review.md)。三端按真实传输确认完整用户消息，再处理本轮调用。仅在途清空后收下一次请求。本地拒绝与实际送达经独立 verifierReview 事件通知宿主，旧单仍走 verifier。[核心自测](../../release-output/evidence-review-1221-check/R/05-tests.txt)通过，真实传输与预算由接入方另验。
+
 2026-12-16 · R · [直交独立验收 v2](docs/change/2026-12-16-verifier-session.md)。Provider 自持内存队列和逐次答复标识。只消费顶层 verifier 事件，requestId 不替代原生 callId。已答复的工具必须另核实际送达，普通展示事件没有确认权。隔离自测见 [R](../../release-output/verifier-session-1216-check/R/)，真实适配器、宿主及原单另验。
 
 2026-11-07 P1-A Amendment-1（`implemented-unverified`；接口评审前实施增补，写集不变）：修复 P1.6 内部不一致——§4.4 受限谓词引用 `applicationMediation.nativeInstanceId`，§4.3 形状却未列该字段。只加法：`RuntimeSessionToolSurfaceFacts.applicationMediation` 增**必填** `nativeInstanceId:string`（`applicationMediation` 本身仍可选；`RuntimeApplicationToolSurfaceFacts` 不变）；包装层 `composeRuntimeApplicationMediation` 构造 verified 时填 `input.nativeInstanceId`（绑定期值，门槛已核对 `fact.nativeInstanceId === nativeInstanceId === nativeLifecycle.instanceId`），身份核对逻辑逐字不变、缺失/不匹配仍缺席 fail-closed。测试增 Amendment-1 用例（三处同源恒等 + 缺失/不匹配/Codex native 事实不一致不 verified）。runtime 写前→写后 489/452/33/4→490/453/33/4（+1/+1、零新红零新 skip，失败/跳过集合逐条一致）；typecheck 0。契约自本增补起冻结：编排门可直接用 `applicationMediation.nativeInstanceId`（P1-C 由其 owner 按新字段更新）。候选 runtime `368559b7…e9e5`/session `3de01091…a692b`/test `6e33db5a…c608`（聚合 `2dabae04…aa74`，见证据），未跑真实模型、未 commit。证据见 [P1-A 证据](docs/change/2026-11-07_P1-A_application-mediation-contract-evidence.md)「Amendment-1」节。

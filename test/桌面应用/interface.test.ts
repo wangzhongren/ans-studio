@@ -60,7 +60,9 @@ import type { RoleSessionHandle } from "../../src/pipeline/orchestration/run-rol
 import { createDesktopOperatorChannel } from "../../app/desktop/operator-channel.ts";
 import { createDemoRuntimeAdapter } from "../../src/provider/runtime/tools.ts";
 import { openDirectDeliveryWorkerSession, inspectRoleSessionOpenFailure, recheckRoleSessionOpenFailure } from "../../src/pipeline/orchestration/run-role.ts";
-import { candidateProofs, criterionFingerprints, readPlan, receiptDigest } from "../../src/pipeline/orchestration/direct-delivery.ts";
+import { candidateProofs, criterionFingerprints, enqueue, readPlan, receiptDigest } from "../../src/pipeline/orchestration/direct-delivery.ts";
+import { SharedContracts } from "../../app/desktop/shared-contract.ts";
+import { randomUUID } from "node:crypto";
 import { createDirectDeliveryLedger } from "../../src/provider/direct-delivery/public.ts";
 import { beginGitHostAction, endGitHostAction, inspectGitHostCoordinator } from "../../src/pipeline/orchestration/trunk-runtime.ts";
 import { listProject as listFixtureProject, type ProjectListing } from "../../src/service/role/resolve-role.ts";
@@ -1830,7 +1832,17 @@ function contractFixture(runRole: NonNullable<ConstructorParameters<typeof Deskt
   };
   const db = new DatabaseSync(path.join(profile, "shared-contracts.sqlite"));
   const ledger = createDirectDeliveryLedger(profile);
-  return { a, b, profile, projects, ports, connect, db, ledger, get host() { return host; },
+  // These v2 verifier scenarios resume an admitted external request, including its pinned shared contract.
+  function historicalRequest(id: string, text: string) {
+    const store = new SharedContracts(profile);
+    try { store.reserve(b.identity, id, b.contractScope); } finally { store.close(); }
+    const order: DirectDelivery = { id: "direct-" + randomUUID(), requestId: id, identity: b.identity,
+      projectRoot: b.projectRoot, runtime: "claude", selfTestProfile: "worker-test/v1", inputs: [{ id, text }],
+      jobs: [], activity: [], decisions: [] };
+    enqueue(order, "planning", "规划", "起草执行契约");
+    ledger.create(b.projectRoot, id, { ...order, externalRequests: [{ id, mode: "submit", textDigest: receiptDigest(text) }] });
+  }
+  return { a, b, profile, projects, ports, connect, db, ledger, historicalRequest, get host() { return host; },
     async restart() { await host.close(); host = open(); },
     async close() { for (const listener of listeners) listener.close(); await host.close(); db.close(); ledger.close(); fixture.cleanup(); } };
 }
@@ -2111,7 +2123,7 @@ test("desktop worker deadline is one hour, with ten-minute governance and legacy
   const read = () => fx.ledger.latest<DirectDelivery>(projectRoot)!;
   try {
     const started = await fx.host.start({ projectRoot, requestId: "deadline", runtime: "claude", requirement: "Implement orders" },
-      { ...ports, async decide({ recommendedOption }) {
+      { ...ports, decisionMode: () => ({ enabled: true }), async decide({ recommendedOption }) {
         if (recommendedOption !== "approve") return;
         turns.push(["decision", deadlines.at(-1)!.ms]);
         return { id: "approve", detail: "" };
@@ -2201,6 +2213,7 @@ test("work order recovery checks the original verification, evidence and permiss
       const publisher = await fx.connect(fx.a), consumer = await fx.connect(fx.b);
       const pin = (await publisher("ans_publish_contract", { version: "v1", body: sharedData.body })).value;
       assert.ok((await consumer("ans_bind_contract", pin)).ok);
+      fx.historicalRequest("test", "Implement orders");
       assert.ok((await consumer("ans_submit_task", { requestId: "test", requirement: "Implement orders" })).ok);
       const first = await wait(row => row.approval?.kind === "contract");
       assert.ok((await fx.host.decide(root, first.id, first.approval!.id, "approve", "", manual)).ok);
@@ -2519,6 +2532,7 @@ test("shared contract reaches planning retries, revision review, delegation, ass
     const pin = (await publish("ans_publish_contract", { version: "v1", ...sharedData })).value;
     assert.ok((await consume("ans_bind_contract", pin)).ok);
     const start = { requestId: "implement", requirement: "Only implement the order model." };
+    fx.historicalRequest(start.requestId, start.requirement);
     const task = (await consume("ans_submit_task", start)).value;
     assert.deepEqual(task.sharedContract, { ...pin, updateAvailable: false });
     const initial = await waitFor(row => row.approval?.kind === "contract");
@@ -2662,6 +2676,7 @@ test("delegation recovery retains the original verified card, retries only that 
         const publisher = await fx.connect(fx.a), target = await fx.connect(fx.b);
         const pin = (await publisher("ans_publish_contract", { version: "original", body: secretContract })).value;
         assert.ok((await target("ans_bind_contract", pin)).ok);
+        fx.historicalRequest("implement", "Implement orders.");
         assert.ok((await target("ans_submit_task", { requestId: "implement", requirement: "Implement orders." })).ok);
         const first = await until(row => row.approval?.kind === "contract");
         assert.ok((await fx.host.decide(root, first.id, first.approval!.id, "approve", "", fx.ports(fx.b))).ok);

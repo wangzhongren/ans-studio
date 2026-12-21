@@ -12,6 +12,10 @@
 
 必读[验收读取补充方案 P1.1](../../docs/planning/2026-12-17-verifier-read.md)和[指派 V1.0](../../docs/scheduling/2026-12-17-verifier-read.md)。V 仅在[第 1 节](boundary.md)三份既有文件补充已迁移原作业的一次性续验职责。在 `src/model/direct-delivery.ts` 定义续验及旧尝试保留类型，在 `public.ts` 依据 H 核实的实物和封存轨迹原子校验续验资格与决定入队，在 `job-state.ts` 按需识别该记录，防止报告降级并兼容旧摘要。V 与 H 对齐封存、结算及恢复输入，保留旧尝试与迁移次数，沿用原证明标准。
 
+必读[编号纠正方案 P1.0](../../docs/planning/2026-12-21-verifier-id.md)和[指派 V1.0](../../docs/scheduling/2026-12-21-verifier-id.md)。V 仅在上述三份原文件补充搜索编号错误后的单次续验。在 `src/model/direct-delivery.ts` 定义本次记录与历史保留类型，在 `public.ts` 依据 H 核实的实物，原子校验资格、封存轨迹和决定入队，在 `job-state.ts` 兼容校验新旧续验链，防止报告降级。保留旧次数和原始记录，沿用现有审批与写回标准。
+
+必读[证据包方案 P1.1](../../docs/planning/2026-12-21-evidence-review.md)和[指派 E1.0](../../docs/scheduling/2026-12-21-evidence-review.md)。仅新建的普通和联合直交单启用 v3，包括旧项目的新单。旧单补充、恢复及待写回均沿用原版。V 在 `src/model/direct-delivery.ts` 定义工单和作业版本、定位、包引用与签收、逐项判断、进度预算、停因、重试及报告类型。经编排接收回交和核证请求，在 `public.ts` 定版、校验进度与重放、卡片与决定、结算与写回，受限重试须原子入队。在 `reports.ts` 解析 Worker 定位与归属，逐项匹配普通及联合证明和回执，校验引用与结果后复用、汇总。在 `job-state.ts` 绑定版本，互核进度与报告，维护发布摘要，兼容旧版并拒绝降级。
+
 维护桌面原生窗口与验收浏览器移除回归测试，写入范围仅增补 `test/桌面应用/durable-acceptance-browser.test.ts` 单文件。
 
 同时维护**B 受限项目文档读取**专属能力：本角色是 `src/model/project-document.ts` 的唯一主属，负责边界逐文件列出的 B Pipeline、Service 与 Provider。该职责限 B/r2 的已列文档只读链路，不授权整个 `src/`、各层目录或 `common/`，不承接其他角色的运行时、编排或写门禁能力。

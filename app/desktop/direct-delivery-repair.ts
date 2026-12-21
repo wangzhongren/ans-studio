@@ -49,6 +49,15 @@ export function currentRepairPlan(value: DirectDelivery): DirectRepairPlan | und
   return plan?.contractDigest === value.contract?.digest && plan?.revisionId === value.revisionId ? plan : undefined;
 }
 
+// Between repair waves integration may already have replaced the candidate.
+// The completed audit belongs to the retired report until a new audit is queued.
+export function supersededByRepair(value: DirectDelivery, audit: DirectJob): boolean {
+  if (audit.status !== 'done' || value.verification || value.publication) return false;
+  const plan = currentRepairPlan(value);
+  return !!plan?.active && value.decisions.some(row => row.id === plan.decisionId
+    && (row.option === 'repair' || row.option === 'repair-investigate'));
+}
+
 export function repairWorkerTarget(value: DirectDelivery, job: DirectJob): DirectRepairTarget | undefined {
   const plan = currentRepairPlan(value);
   if (!plan?.active?.workerIds.includes(job.id)) return undefined;

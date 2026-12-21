@@ -118,3 +118,4 @@
   - 最终：**23 pass / 0 fail / 0 insufficient / 1 N/A**（AC-23 整体；AC-24 仅 O11 子句 N/A）→ 总体 **通过（pass）**，仅对当前候选（HEAD `4c3a6e4` + 54 文件）；T3/typecheck/受影响证据因候选未变复用有效。非阻断项沿用 v1（面板撤销无选中角色边界、api-spec EOF、多引擎、write-sequencing 排除、未录屏、无 task_ops）。未 commit/push；不授权提交/推送/合并/发布。
 - 2026-12-16 [设置窗口 B1](2026-12-16-settings-window-b1.md) 已按 P1.1 固定 W1–W5，B2 待候选及原始证据，限隔离配置。
 - 2026-12-16 [设置窗口 B2](2026-12-16-settings-window-b2.md) W1–W5 通过，37 项候选 85B521C78CC1，隔离实包 sw-ZIyMve，客户原配置启动由沟通衔接。
+- 2026-12-21 [逐项审证 B2](2026-12-21-evidence-review-b2.md) 4936659B2712 通过 [B1](2026-12-21-evidence-review-b1.md) 十项，仅限隔离候选 EBFB85C0E958。19 项受控模型 3.465 秒。保留七项既有失败与跳过记录，未测在线模型、未操作原单。

@@ -2,6 +2,8 @@
 
 记录本角色掌握的事实、待核实事项与续接线索。不写全局规则，不抄任务状态。
 
+2026-12-21 · [逐项审证](docs/feature/direct-role-capabilities.md)。Pi SDK 1.1.0 的未知工具及参数错误会绕过 tool_call，须从 tool_execution_end 识别，message_end 替换错误原文。签收只取出站请求和同次正常响应。SDK 默认断流后重发三次，新版验收须关闭自动重试与压缩重放，旧版保持原行为。见[实测](docs/change/2026-12-21-evidence-review.md)。
+
 - 2026-10-11：角色由 bootstrap 建立。负责 `src/provider/pi/`，实现设计文档 §6 的 `RuntimeAdapter` 与 `RoleSession`。源码尚未创建。
 - 2026-10-11：**以下行为尚未实测，不得当作已知事实**（设计文档 §7）：
   - V1：禁用内置工具后，能否注册**同名**的 `write` 覆盖它——能则模型提示词不用改。

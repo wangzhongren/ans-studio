@@ -1,5 +1,7 @@
 # Claude 适配器实现报告
 
+**[直交验收 v3](docs/feature/direct-role-capabilities.md)** 核心同时传 verifierSession、verifierReview 和五项工具。UserPromptSubmit 去掉本轮传输标记后保留完整用户消息，响应流按 UUID、原生会话和消息号关联，成功结束后才调 confirmPrompt。下一份响应确认先前成功回显的原文，再处理当前调用。按助手块顺序调用 reject 报告本地拒绝，单批至多执行一次有效调用。
+
 **[直交验收 v2](docs/change/2026-12-16-verifier-session.md)** 只允许内置 verifier 在 `verifierSession: true` 下使用核心提供的七项工具。SDK 初始化目录需匹配且 ans 服务已连接。该模式使用 PreToolUse 的原始 tool_use_id。仅同一活动轮次、同一会话、未取消的成功 user.tool_result 可凭单段文本调用 confirmVerifierDelivery，原文一致时核心发出交付事件。私有应答标识不透传。原生会话中断后不另开查询接续上一轮。
 
 实现对应 [ANS-RUNTIME-V2 revision 1](../项目管理/docs/design/2026-10-14_design_multi-runtime-integration.md) 与 [冻结的核心契约](../运行时核心/api-spec.md)。公开入口为 `src/provider/claude/session.ts::createClaudeRuntimeAdapter(options: RuntimeProviderOptions, dependencies?: ClaudeAdapterDependencies): RuntimeAdapter`，同步返回适配器。`composeContext` 组合固定角色、边界、`contextSections` 与工具指南；`bindRole` 只读取注入存储；SDK/Zod 在首次实际 prompt 懒加载。

@@ -41,7 +41,35 @@ export function original(group, folder) {
   return { task, worker, receipt, expected };
 }
 
-export function verifierClient(client, folder) {
+// The sole live baseline for the ID recovery. Earlier fixtures stay offline.
+export function idOriginal(group, folder) {
+  check(group === 'D', 'group');
+  const live = readFileSync(new URL('../../docs/acceptance/2026-12-17-verifier-read-live.json', import.meta.url));
+  check(sha(live) === 'd269ccf5bf17b46fef15ed6f6303a23edd192693abf285330970b7a45083353b', 'live');
+  const expected = JSON.parse(live).groups.D;
+  const bytes = readFileSync(join(folder, 'D.json'));
+  check(sha(bytes) === expected.rowSha, 'copy');
+  const task = JSON.parse(bytes);
+  const job = task.jobs.at(-1), state = job.exploration;
+  const worker = task.jobs.findLast(row => row.kind === 'worker'), receipt = worker.tests.at(-1);
+  const hash = value => sha(JSON.stringify(value));
+  check(task.id === expected.task && task.requestId === 'mistbell1216-D-v1' && job.id === expected.job
+    && task.approval.jobId === job.id && job.attempt === expected.attempt && job.revisionId === task.revisionId
+    && job.baseId === expected.candidate && task.integrated.snapshot.id === job.baseId
+    && task.approval.id === hash([task.id,job.id,'recovery',job.attempt,job.failures.length])
+    && task.approval.id.startsWith(expected.cardPrefix) && !job.verifierIdRetry
+    && job.verifierReadRetry.seal === expected.previousSeal && state.seal === expected.seal
+    && state.seal === hash({...state,seal:undefined}) && state.pending.length === expected.pending
+    && state.stalled === 4 && state.corrections === 4 && job.corrections === 3, 'id-card');
+  check(hash(receipt) === 'f1c8b81073d6c42d4e2192fc3dd5e77b9afb7bd86ff6425f1e20669b789a20fd'
+    && receipt.inputs.length === 2 && receipt.strictAudit.status === 'passed' && receipt.process.started
+    && receipt.writeAuditPassed && receipt.outcome.exitCode === 0, 'copy-receipt');
+  return { task, worker, receipt, expected: { ...expected, count:expected.pending,
+    inputHashes:Object.fromEntries(receipt.inputs.map(x=>[x.path,x.sha256])), auditDigest:receipt.strictAudit.digest,
+    originSha:'eb3ac470c7d8a8d05e33691c2930654d1af86c3bd0a7e544724a2767ee5f1cc8' } };
+}
+
+export function verifierClient(client, folder, baseline = original) {
   const sent = new Set();
   const invoke = async (name, args) => {
     const reply = await client.callTool({ name, arguments: args });
@@ -49,7 +77,7 @@ export function verifierClient(client, folder) {
     return reply.structuredContent.value;
   };
   return async function inspect(group, projectId, { renew = false, refresh = 40, review, follow = false } = {}) {
-    const { task, worker, receipt, expected } = original(group, folder);
+    const { task, worker, receipt, expected } = baseline(group, folder);
     const listed = await invoke('ans_list_projects', {});
     if (projectId === undefined) {
       const matches = listed.projects.filter(p => p.name === group);
@@ -61,6 +89,8 @@ export function verifierClient(client, folder) {
       const response = await invoke(name, { id: task.id, idType: 'taskId', projectId });
       check(response.taskId === task.id && response.originalRequestId === task.requestId
         && response.requestId === task.requestId && response.sharedContract?.digest === task.sharedContract.digest, 'identity');
+      if (baseline === idOriginal) check(response.sharedContract.contractId === task.sharedContract.contractId
+        && response.sharedContract.version === task.sharedContract.version, 'contract-version');
       return response;
     };
     const status = () => read('ans_get_task_status');
@@ -90,6 +120,7 @@ export function verifierClient(client, folder) {
       && s.decision?.kind === 'issue' && s.decision.approvalId === task.approval.id
       && s.decision.basis?.issue?.attempt === expected.attempt && s.decision.basis.issue.jobKind === 'verification'
       && s.decision.basis.executionContract?.digest === task.contract.digest
+      && (baseline !== idOriginal || s.decision.options.filter(o=>o.optionId==='retry').length <= 1)
       && digest.test(s.decision.decisionDigest), 'card');
     let card = await status();
     validate(card);
@@ -138,7 +169,7 @@ export function verifierClient(client, folder) {
 
 // Retain the copied client in this process. Only the explicit first read starts
 // stdio, so an old desktop can exit before the replacement bridge is opened.
-export function retainedClient(text, expectedExe, expectedProfile, folder, connect) {
+export function retainedClient(text, expectedExe, expectedProfile, folder, connect, baseline = original) {
   let server;
   try { server = JSON.parse(text).mcpServers['ans-studio']; } catch { throw new Error('configuration'); }
   const bridge = win32.join(win32.dirname(expectedExe),'resources','app','app','desktop','external-ai-mcp.mjs');
@@ -154,12 +185,12 @@ export function retainedClient(text, expectedExe, expectedProfile, folder, conne
   return {
     async run(line) {
       const match = /^(check|renew|read) ([ABCD])$/.exec(line);
-      check(match && !closed, 'instruction');
+      check(match && !closed && (baseline !== idOriginal || match[2] === 'D'), 'instruction');
       const [,action,group] = match;
       if (action === 'renew') check(reviews.has(group), 'check-first');
       if (!client) {
         client = await connect({ command:expectedExe, args:[bridge], env, stderr:'ignore' });
-        inspect = verifierClient(client,folder);
+        inspect = verifierClient(client,folder,baseline);
       }
       const review = reviews.get(group);
       reviews.delete(group);
@@ -186,13 +217,13 @@ async function connect(options) {
 
 async function hold(folder) {
   check(process.platform === 'win32' && folder, 'platform');
-  for (const group of 'ABCD') original(group,folder);
+  idOriginal('D',folder);
   const expected = fileURLToPath(new URL('../../release-output/slipstream-local-win/win-unpacked/ANS Studio.exe',import.meta.url));
   const profile = join(process.env.APPDATA,'ans-cli');
   const copy = execFileSync(join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe'),
     ['-NoProfile','-NonInteractive','-Command','[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw'],
     { encoding:'utf8', windowsHide:true, stdio:['ignore','pipe','ignore'], maxBuffer:16384 });
-  const session = retainedClient(copy,expected,profile,folder,connect);
+  const session = retainedClient(copy,expected,profile,folder,connect,idOriginal);
   const input = createInterface({ input:process.stdin, terminal:false });
   console.log('HELD');
   try {

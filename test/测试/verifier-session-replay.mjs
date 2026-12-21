@@ -6,8 +6,12 @@ import { tmpdir } from 'node:os';
 import { setTimeout as wait } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { original, sha, retainedClient } from './verifier-session-mcp.mjs';
+import { idOriginal, original, sha, retainedClient } from './verifier-session-mcp.mjs';
 
+const idRecovery = process.argv.at(-1) === '--id';
+if (idRecovery) process.argv.pop();
+const baseline = idRecovery ? idOriginal : original;
+const renewal = idRecovery ? 'verifierIdRetry' : 'verifierReadRetry';
 const folder = process.argv[2];
 const archive = process.argv[3];
 const app = realpathSync(process.argv[4] ?? '.');
@@ -53,7 +57,7 @@ const unwrap = x => { check(x.ok, x.code); return x.value; };
 const print = row => console.log(JSON.stringify(row));
 const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'ans-q1-')));
 const profiles = {};
-for (const group of 'ABCD') {
+for (const group of idRecovery ? ['owner','D'] : 'ABCD') {
   const root = join(tmp, group);
   mkdirSync(root);
   profiles[group] = directDeliveryWorkspace(root);
@@ -86,7 +90,7 @@ function contract(root, value, project, client) {
   const store = new SharedContractStore(root);
   const binding = { target: project.identity, client, ...ref };
   try {
-    store.publish(client, profiles.A.identity, ref, data);
+    store.publish(client, (profiles.owner ?? profiles.A).identity, ref, data);
     store.bind(binding);
     store.reserve(binding, value.requestId);
     store.attach(project.identity, value.requestId, value.id);
@@ -136,8 +140,8 @@ async function oldProof(value, files, project, shared, prior) {
     value.contract, value.base, candidate, basis, [], preview, artifactEvidence, undefined,
     checked.map(file => file.path), port.fingerprint, shared]);
   const session = await sessionEvidence(value,inputs,{},undefined,()=>true);
-  const progress = job.exploration;
-  if (prior) {
+  const history = idRecovery ? [job.verifierReadRetry.previous, job.exploration] : [job.exploration];
+  function remap(progress) {
     // Reissue only successful pages for the temporary workspace. Rejected
     // arguments were never retained, so their digests remain opaque metadata.
     const ids = new Map(prior.session.entries.map((entry,i)=>[entry.id,session.entries[i].id]));
@@ -151,15 +155,26 @@ async function oldProof(value, files, project, shared, prior) {
       const {page,message}=session.prepare(event,progress.delivered);
       check(['line','end','offset','sha256'].every(k=>page[k]===call.page[k]),'mapped-range');
       Object.assign(call,{page,digest:receiptDigest(stable([event.binding,event.tool,args])),result:receiptDigest(message)});
+      if (progress.exchanges) progress.exchanges.find(x=>x.callId===call.callId).digest = call.digest;
       progress.delivered.push(page);
     }
     progress.fingerprint = fingerprint(session);
     progress.seal = receiptDigest({...progress,seal:undefined});
+  }
+  if (prior) {
+    history.forEach(remap);
+    if (idRecovery) {
+      job.verifierReadRetry.seal = history[0].seal;
+      value.decisions.at(-1).verifierReadRetry.seal = history[0].seal;
+    }
     state.fingerprint = job.verifierMigration.fingerprint = fingerprint(evidence);
   }
   check(fingerprint(evidence)===state.fingerprint,'legacy-fingerprint');
-  check(DirectDeliveryService.verifierReadRetry(value,job),'static-qualification');
-  check(replayReadAttempt(value,job,session,fingerprint(session))===progress.seal,'v2-proof');
+  check(DirectDeliveryService[renewal](value,job),'static-qualification');
+  for (const progress of history) {
+    const archived = {...job, attempt:progress.attempt, exploration:progress};
+    check(replayReadAttempt(value,archived,session,fingerprint(session))===progress.seal,'v2-proof');
+  }
   return { entries:evidence.entries, session, fingerprint:fingerprint(evidence) };
 }
 
@@ -175,12 +190,25 @@ function negative(value) {
     timeout: (_v,j)=>j.failures.at(-1).timeout=true,
     blocked: (_v,j)=>j.failures.at(-1).recoveryBlocked=true,
     underway: (_v,j)=>j.lease='busy',
+    ...idRecovery ? {
+      exchange: (_v,_j,e)=>e.exchanges.pop(),
+      tool: (_v,_j,e)=>e.calls.at(-1).tool='verify_read',
+      sealed: (_v,j)=>j.verifierReadRetry.previous.calls.pop(),
+      migrate: (_v,j)=>delete j.verifierMigration,
+      submitted: (_v,_j,e)=>e.submissions.push({}),
+      clock: v=>v.decisions.at(-1).at='1970-01-01T00:00:00Z',
+      settled: v=>v.receipt={},
+      conflicting: v=>v.change={},
+      attempt: (_v,j)=>j.attempt++,
+      wrongTail: (_v,_j,e)=>e.calls.at(-1).message=e.calls[4].message,
+      repeated: (_v,j)=>j.verifierIdRetry={},
+    } : {},
   };
   for (const [key,alter] of Object.entries(cases)) {
     const copy = structuredClone(value), job = copy.jobs.at(-1), e = job.exploration;
     alter(copy,job,e);
     e.seal = receiptDigest({...e,seal:undefined});
-    check(!DirectDeliveryService.verifierReadRetry(copy,job),'accepted-'+key);
+    check(!DirectDeliveryService[renewal](copy,job),'accepted-'+key);
     rejected.push(key);
   }
   return rejected;
@@ -208,6 +236,26 @@ function fixture(stats, snapshot) {
         const packet = JSON.parse(text.split('\n').at(-1));
         check(packet.candidate === stats.candidate && packet.pending.length === stats.count, 'packet');
         const { entries } = await use('verify_list', { id: 'index', items: [] });
+        if (idRecovery) {
+          const receipt = entries.find(e=>e.kind==='receipt');
+          const search = id=>use('verify_search',{id,items:packet.pending,query:'def '},false);
+          const unknown = await search('not-issued');
+          const wrong = await search(receipt.id);
+          check(wrong.field==='id' && !wrong.ref && wrong.pending.length===packet.pending.length
+            && stable(wrong)===stable(unknown) && !stable(wrong).includes('not-issued'),'independent-suggestions');
+          const ids = wrong.suggestions;
+          check(ids.every(x=>entries.some(e=>e.id===x.id && e.readable))
+            && ids.some(x=>x.id===receipt.id && x.tools.join()==='verify_receipt')
+            && entries.filter(e=>e.kind==='file').every(e=>ids.some(x=>x.id===e.id
+              && x.tools.join()==='verify_read,verify_search')), 'authorized-ids');
+          stats.hints = { count:ids.length, bytes:Buffer.byteLength(JSON.stringify(wrong)), equal:true };
+          if (stats.restart==='fail-again') {
+            await search('not-issued');
+            await search('not-issued');
+            queue.push({ kind:'settled', summary:'no progress', detail:{ outcome:'completed' } });
+            return;
+          }
+        }
         const pages = async entry => {
           const file = entry.kind === 'file';
           let next = { id: entry.id, items: entry.items ?? packet.pending,
@@ -224,6 +272,13 @@ function fixture(stats, snapshot) {
         const files = entries.filter(e => e.kind === 'file');
         const hit = await use('verify_search', { id:files[1].id, items:packet.pending, query:'def ' });
         check(hit.text === 'def ', 'literal-search');
+        if (idRecovery) {
+          // confirmVerifierDelivery enqueues the event. Wait for its actual commit.
+          for (let i=0;i<200 && !snapshot().jobs.at(-1).exploration.calls.at(-1).delivered;i++) await wait(10);
+          const saved = snapshot().jobs.at(-1).exploration;
+          check(saved.calls.at(-1).delivered && saved.stalled===0 && saved.corrections===0,'cleared');
+          stats.cleared=true;
+        }
         const business = await pages(files[0]);
         const script = await pages(files[1]);
         const output = [];
@@ -256,10 +311,10 @@ function fixture(stats, snapshot) {
 const safe = e => /^[a-z0-9_-]{1,80}$/i.test(e.message) ? e.message : e.name + '-' + sha(String(e.message)).slice(0,12);
 
 async function run(group, stats) {
-  const { task: value, expected } = original(group, folder);
+  const { task: value, expected } = baseline(group, folder);
   const project = { identity: profiles[group].identity, projectRoot: profiles[group].root };
   const { identity, projectRoot } = project;
-  const root = join(tmp,'profile-' + group);
+  const root = join(tmp,'profile-' + group + (stats.restart ?? ''));
   mkdirSync(root);
   const files = createDirectFilePort(root, { windowsLocalAppData: tmp });
   const publish = files.publish;
@@ -276,6 +331,15 @@ async function run(group, stats) {
   const shared = contract(root,value,project,client);
   const job = value.jobs.at(-1);
   const prior = await oldProof(value,files,project,shared);
+  if (idRecovery) {
+    const e = job.exploration;
+    check(!e.calls[4].ok && JSON.parse(e.calls[4].message).field==='end'
+      && e.calls[5].ok && e.exchanges[5].content && e.exchanges[5].phase==='confirmed'
+      && e.calls.slice(-4).every((c,i)=>!c.ok && c.digest===expected.tail_call_bindingDigest_resultDigest_stalled[i][1]
+        && c.result===expected.tail_call_bindingDigest_resultDigest_stalled[i][2]),'F2');
+    stats.originalReadSeal=job.verifierReadRetry.seal;
+    stats.originalAttempt=job.attempt;
+  }
   stats.denied = negative(value);
   stats.archived = { seal:job.exploration.seal, pages:job.exploration.delivered.length,
     rejected:job.exploration.calls.filter(call=>!call.ok && !call.page).length };
@@ -314,13 +378,13 @@ async function run(group, stats) {
     return runDirectRole(input);
   } });
   let host = open();
-  const restartAt = { A:'queued', B:'active' }[group];
+  const restartAt = stats.restart === 'fail-again' ? undefined : stats.restart ?? { A:'queued', B:'active' }[group];
   const proto = Object.getPrototypeOf(ledger), update = proto.update;
   let checkpoint, closing;
   if (restartAt) proto.update = function(...args) {
     const record = update.apply(this,args);
     const latest = record.jobs.at(-1);
-    if (!checkpoint && latest.verifierReadRetry && latest.status===restartAt) {
+    if (!checkpoint && latest[renewal] && latest.status===restartAt) {
       checkpoint = structuredClone(record);
       closing = host.close();
     }
@@ -337,8 +401,20 @@ async function run(group, stats) {
       check(!request && args.optionId === 'retry','decision');
       request = body;
       const send = payload=>host.externalAiDecide(payload,selection,'claude',ports);
-      for (const override of [{approvalId:job.verifierMigration.approvalId},{decisionDigest:'0'.repeat(64)}])
+      for (const override of [{approvalId:job.verifierMigration.approvalId},{decisionDigest:'0'.repeat(64)},
+        ...idRecovery ? [{approvalId:job.verifierReadRetry.approvalId}] : []])
         check(!(await send({...body,arguments:{...args,...override}})).ok,'stale-decision');
+      if (idRecovery) {
+        active=false;
+        check(!(await send(body)).ok,'revoked-decision');
+        active=true;
+        const bytes=readFileSync(blob);
+        writeFileSync(blob,'changed-after-preview');
+        check(!(await send(body)).ok,'drift-decision');
+        writeFileSync(blob,bytes);
+        check(snapshot().approval.id===jobCard && !snapshot().jobs.at(-1)[renewal],'atomic-rejection');
+        stats.submissionDenied=['revoked','changed','old-cards','wrong-digest'];
+      }
       if (group==='D') {
         // Exercise two competing authorized transports only inside the fixture.
         const replies = await Promise.all([send(body),send(body)]);
@@ -356,7 +432,8 @@ async function run(group, stats) {
       ELECTRON_RUN_AS_NODE:'1',ANS_MCP_LAUNCH_CLIENT:'1',ANS_MCP_LAUNCH_PROFILE:root,
       ANS_MCP_LAUNCH_ID:'x'.repeat(43),ANS_MCP_LAUNCH_SECRET:'y'.repeat(43),
     } } } });
-  const held = retainedClient(config,exe,root,folder,async () => ({ ...transport, async close() {} }));
+  const jobCard=value.approval.id;
+  const held = retainedClient(config,exe,root,folder,async () => ({ ...transport, async close() {} }),baseline);
   try {
     const noRetry = () => check(!unwrap(status()).decision.options.some(o => o.optionId === 'retry'),'early');
     noRetry();
@@ -380,12 +457,12 @@ async function run(group, stats) {
       proto.update = update;
       const saved = checkpoint.jobs.at(-1);
       check(saved.exploration.seal===job.exploration.seal && saved.attempt===job.attempt+Number(restartAt==='active')
-        && !!saved.verifierReadRetry.deadline===(restartAt==='active'),'checkpoint-attempt');
+        && !!saved[renewal].deadline===(restartAt==='active'),'checkpoint-attempt');
       check(receiptDigest(snapshot())===receiptDigest(checkpoint),'checkpoint-committed');
       host = open();
       unwrap(await host.resume(ports));
       unwrap(await host.resume(ports));
-      stats.resumed={phase:restartAt,attempt:saved.attempt,deadline:saved.verifierReadRetry.deadline};
+      stats.resumed={phase:restartAt,attempt:saved.attempt,deadline:saved[renewal].deadline};
     }
     check(!(await host.externalAiDecide(request,selection,'claude',ports)).ok,'duplicate');
     stats.duplicateDenied = true;
@@ -403,13 +480,25 @@ async function run(group, stats) {
     Object.assign(stats,{ approval:task.approval?.kind,attempt:v.attempt, rows:state?.rows?.length, deliveredPages:state?.delivered?.length,
       callsSaved:state?.calls?.length, submissions:state?.submissions?.length, report:task.publication?.reportDigest,
       stage: v.status, accepted:task.verification?.rows.filter(r=>r.status==='pass').length });
-    check(v.id===job.id && v.attempt===job.attempt+1 && receiptDigest(v.failures)===receiptDigest(job.failures)
+    const failedAgain=stats.restart==='fail-again';
+    check(v.id===job.id && v.attempt===job.attempt+1
+      && receiptDigest(failedAgain ? v.failures.slice(0,-1) : v.failures)===receiptDigest(job.failures)
       && receiptDigest(v.verifierMigration)===receiptDigest(job.verifierMigration)
-      && receiptDigest(v.verifierReadRetry.previous)===receiptDigest(job.exploration)
-      && v.verifierReadRetry.turnId===job.turnId && v.verifierReadRetry.deadline===state.deadline
+      && receiptDigest(v[renewal].previous)===receiptDigest(job.exploration)
+      && (!idRecovery || receiptDigest(v.verifierReadRetry)===receiptDigest(job.verifierReadRetry))
+      && v[renewal].turnId===job.turnId && v[renewal].deadline===state.deadline
       && (!stats.resumed?.deadline || stats.resumed.deadline===state.deadline)
       && receiptDigest(task.decisions.slice(0,-1))===receiptDigest(value.decisions)
       && task.decisions.filter(d=>d.id===value.approval.id && d.actor==='mcp').length===1,'history');
+    if (failedAgain) {
+      check(v.status==='attention' && v.failures.length===job.failures.length+1 && state.stalled===4
+        && state.corrections===4 && !state.rows.length && state.pending.length===19 && !task.publication
+        && !task.receipt && !task.verification && !DirectDeliveryService.verifierIdRetry(task,v)
+        && !DirectDeliveryService.mcpChoices(task).some(o=>o.id==='retry'),'retry-again');
+      noRetry();
+      stats.stopped={ stalled:state.stalled, corrections:state.corrections, pending:state.pending.length, retry:false };
+      return;
+    }
     check(task.approval?.kind==='delivery' && stats.accepted===stats.count && stats.submissions===stats.count
       && state.version===2 && state.summary && stats.deliveredPages>0,'settlement');
     // Local fixture customer only, after all items and the private report are present.
@@ -431,9 +520,15 @@ async function run(group, stats) {
 }
 
 try {
-  for (const group of 'ABCD') {
-    const { expected } = original(group,folder);
-    const stats = { group, count:expected.count, candidate:expected.candidate, sessions:0, prompts:0, calls:{} };
+  for (const group of idRecovery ? ['D'] : 'ABCD') for (const restart of idRecovery ? ['queued','active','fail-again'] : [undefined]) {
+    if (restart) {
+      const root = join(tmp,group+'-'+restart);
+      mkdirSync(root);
+      profiles[group]=directDeliveryWorkspace(root);
+    }
+    const { expected } = baseline(group,folder);
+    const stats = { group, restart, controlledModel:true, simulatedApproval:true, count:expected.count,
+      candidate:expected.candidate, sessions:0, prompts:0, calls:{} };
     try { await run(group,stats); }
     catch(e) {
       stats.error=safe(e);

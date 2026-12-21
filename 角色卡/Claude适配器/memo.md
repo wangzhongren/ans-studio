@@ -1,5 +1,7 @@
 # Claude适配器工作备忘录
 
+2026-12-21 [A3 逐项签收](docs/change/2026-12-21-evidence-review.md)。PreToolUse 早于 message_stop，故障时先 interrupt 后 close。隔离复测 144/144，受控 HTTP 模型，未访问真实服务。
+
 2026-12-16 A3 [直交验收 v2](docs/change/2026-12-16-verifier-session.md)。回环确认 SDK user.tool_result 单段原文可核实，下一次请求中 CLI 可能追加换行，空正文可能多请求一次。测试需隔离用户目录，Windows 临时目录清理须容纳 CLI 退出时间。原生回环与核心套件 140/140，未连接真实模型。
 
 2026-10-14：固定 Claude适配器；客户授权 ANS-RUNTIME-V2 revision1 必需开发。本角色只修改边界中 session、private common、tests 与自身资料。

@@ -1,5 +1,5 @@
 import type { DurableExecutionContract, DurableResult } from './durable-workflow.ts';
-import type { DirectCommandArtifact, DirectWorkerTestInput, ImplementationSelfTestObservation, ProjectDependencyReceipt, PromptImage, RuntimeKind, VerifierToolArgs } from './runtime.ts';
+import type { DirectCommandArtifact, DirectWorkerTestInput, ImplementationSelfTestObservation, ProjectDependencyReceipt, PromptImage, RuntimeKind, VerifierSessionBinding, VerifierToolArgs } from './runtime.ts';
 
 export type DirectInput = { id: string; text: string; images?: readonly PromptImage[] };
 export type DirectSelfTestProfile = 'worker-test/v1';
@@ -26,6 +26,26 @@ export type DirectPlanDiagnostic = { field: string; message: string };
 export type DirectPlanDraftFailure = { attempt: number; sha256: string; text?: string; issues: readonly DirectPlanDiagnostic[] };
 /** Application-supplied digest over the actual delivered ranges and their locators. */
 export type DirectSessionSubmission = VerifierToolArgs['verify_submit'] & { basisDigest: string };
+/** Untrusted locators. Only the application may associate a verified execution proof. */
+export type DirectWorkerEvidence = {
+  id: string; detail: string;
+  files: { use: 'implementation' | 'assertion' | 'call' | 'evidence'; path: string; line: number; end: number; module?: string }[];
+  runs: { entry: string; channel: 'stdout' | 'stderr'; text: string; proofId?: string }[];
+  gaps?: string[];
+};
+export type DirectReviewPackage = {
+  id: string; digest: string; bytes: number; attempt: number; delivered: boolean;
+  turnId?: string; requestId?: string; callId?: string;
+};
+export type DirectReviewStop = 'runtime' | 'timeout' | 'budget' | 'input' | 'tools' | 'delivery' | 'canceled' | 'revoked' | 'stale' | 'blocked';
+export type DirectReviewBudget = { bytes: number; lookups: number; calls: number; stalled: number };
+/** Shared part of the sealed exploration. The host also retains private calls and replayable references. */
+export type DirectReviewProgress = {
+  version: 3; attempt: number; deadline: number; fingerprint: string; binding: VerifierSessionBinding; seal: string;
+  submissions: DirectSessionSubmission[]; rows: DirectVerification['rows']; pending: string[]; summary?: string;
+  packages: DirectReviewPackage[]; budgets: Record<string, DirectReviewBudget>; reused?: string[];
+  stop?: DirectReviewStop; safeToRetry?: true; blocked?: { id: string; detail: string };
+};
 export type DirectExecutionEvidence = {
   jobId: string; turnId: string; toolCallId: string; entry: string;
   receiptDigest: string; stdoutDigest: string; stderrDigest: string;
@@ -39,6 +59,8 @@ export type DirectVerifierReadRetry = {
   /** Assigned once by the host in the claim transaction, before opening the new session. */
   deadline?: number;
 };
+/** The separate ID correction preserves both older grants and their failed attempts. */
+export type DirectVerifierIdRetry = DirectVerifierReadRetry & { historyDigest: string };
 export type DirectJob = {
   id: string;
   kind: 'planning' | 'baseline' | 'assignment' | 'worker' | 'integration' | 'verification' | 'delivery';
@@ -54,9 +76,12 @@ export type DirectJob = {
   failedPlans?: DirectPlanDraftFailure[];
   recoveredPlan?: boolean;
   verificationDraft?: { basis: string; rows: DirectVerification['rows'] };
-  verificationVersion?: 2;
+  verificationVersion?: 2 | 3;
+  reviewDeadline?: number;
+  verifierReviewRetry?: { approvalId: string; previous: DirectReviewProgress };
   verifierMigration?: { version: 2; approvalId: string; attempt: number; fingerprint: string; legacy: unknown };
   verifierReadRetry?: DirectVerifierReadRetry;
+  verifierIdRetry?: DirectVerifierIdRetry;
   verificationRecovery?: { sourceJobId: string; report: DirectVerification;
     dependencyEvidence?: { reason: 'dependency-provenance'; basis: string } };
   contractDigest?: string;
@@ -68,6 +93,7 @@ export type DirectJob = {
   workerIds?: string[];
   binding?: DirectFileBinding;
   workerReceipt?: DirectFileWorkerReceipt;
+  evidence?: DirectWorkerEvidence[];
   writes?: { id: string; path: string; digest: string; outcome?: string }[];
   tests?: DirectSelfTest[];
   dependencyInstalls?: ProjectDependencyReceipt[];
@@ -95,7 +121,7 @@ export type DirectFileWorkerReceipt = { binding: DirectFileBinding; id: string; 
 export type DirectFileDeliverySnapshot = { baselineId: string; candidateId: string; digest: string; changes: readonly DirectFileChange[] };
 
 export type DirectVerification = {
-  session?: { version: 2; submissions: DirectSessionSubmission[] };
+  session?: { version: 2 | 3; submissions: DirectSessionSubmission[] };
   candidate: string;
   summary: string;
   rows: { id: string; status: 'pass' | 'defect' | 'missing'; detail: string; evidence?: string[]; retestPaths?: string[]; repairPaths?: string[] }[];
@@ -170,6 +196,7 @@ type DirectContract = { value: DurableExecutionContract; digest: string;
 );
 
 export type DirectDelivery = {
+  verificationVersion?: 3;
   sharedContract?: DirectJointSource['sharedContract'];
   id: string;
   requestId: string;
@@ -188,7 +215,9 @@ export type DirectDelivery = {
   jobs: DirectJob[];
   activity?: DirectDeliveryActivity[];
   decisions: { id: string; option: string; label?: string; detail?: string; at: string; actor: 'customer' | 'delegated' | 'mcp';
-    verifierReadRetry?: { jobId: string; seal: string } }[];
+    verifierReadRetry?: { jobId: string; seal: string };
+    verifierReviewRetry?: { jobId: string; seal: string };
+    verifierIdRetry?: { jobId: string; seal: string } }[];
   approval?: DirectApproval;
   draft?: { contract: DurableExecutionContract; digest: string };
   contract?: DirectContract;

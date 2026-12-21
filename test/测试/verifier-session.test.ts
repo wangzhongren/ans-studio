@@ -4,7 +4,7 @@ import { join, win32 } from 'node:path';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
-const { retainedClient, original, verifierClient } = await import(new URL('./verifier-session-mcp.mjs', import.meta.url).href);
+const { retainedClient, original, idOriginal, verifierClient } = await import(new URL('./verifier-session-mcp.mjs', import.meta.url).href);
 const command = 'C:\\fixture\\ANS Studio.exe';
 const profile = 'C:\\fixture\\temporary';
 const bridge = win32.join(win32.dirname(command),'resources','app','app','desktop','external-ai-mcp.mjs');
@@ -41,10 +41,25 @@ test('A corrupted private input prevents even project listing', async t => {
 });
 
 const folder = process.env.ANS_Q1_COPY;
-test('Pinned B card rejects stale, wrong candidate and receipt. Uncertain decision is followed only by reads',
+const idFolder = process.env.ANS_ID_COPY;
+test('ID recovery refuses other groups before connecting and rejects unreviewed decisions', async () => {
+  let starts = 0;
+  const held = retainedClient(config(),command,profile,idFolder,async () => { starts++; },idOriginal);
+  for (const group of 'ABC') for (const action of ['check','renew','read'])
+    await assert.rejects(held.run(action+' '+group),/instruction/);
+  await assert.rejects(held.run('renew D'),/check-first/);
+  await held.close();
+  assert.equal(starts,0);
+});
+
+for (const [group,folder,load,card] of [
+  ['B',process.env.ANS_Q1_COPY,original,'5e8d0710f497'],
+  ['D',idFolder,idOriginal,'6c1e8d7e92a0'],
+] as const)
+test('Pinned '+group+' card rejects stale, wrong candidate and receipt. Uncertain decision is followed only by reads',
   { skip: !folder && 'Private Q0 rows not supplied' }, async () => {
-    const {task,worker,receipt,expected} = original('B',folder);
-    const projectId = 'launch-' + 'B'.repeat(43);
+    const {task,worker,receipt,expected} = load(group,folder);
+    const projectId = 'launch-' + group.repeat(43);
     const identity = { taskId:task.id, requestId:task.requestId, originalRequestId:task.requestId, sharedContract:task.sharedContract };
     const status = { ...identity, status:'attention', blocker:{ jobId:expected.job, jobKind:'verification' },
       workOrder:{ runtime:'claude',jobs:{ active:0,queued:0 } }, decision:{ kind:'issue',approvalId:task.approval.id,
@@ -59,7 +74,7 @@ test('Pinned B card rejects stale, wrong candidate and receipt. Uncertain decisi
     const inspect = verifierClient({ async callTool({ name }: { name:string }) {
       calls.push(name);
       const ok = (value:unknown) => ({ structuredContent:{ ok:true,value } });
-      if (name === 'ans_list_projects') return ok({ projects:[{ projectId,name:'B' }] });
+      if (name === 'ans_list_projects') return ok({ projects:[{ projectId,name:group }] });
       if (name === 'ans_get_task_status') {
         const copy = structuredClone(status);
         if (mode === 'stale' && ++reads===2) copy.decision.decisionDigest='2'.repeat(64);
@@ -72,8 +87,8 @@ test('Pinned B card rejects stale, wrong candidate and receipt. Uncertain decisi
         return ok(copy);
       }
       throw new Error('lost');
-    } },folder);
-    const renew = (review?:string) => inspect('B',projectId,{ renew:true,review });
+    } },folder,load);
+    const renew = (review?:string) => inspect(group,projectId,{ renew:true,review });
     await assert.rejects(renew(),/candidate/);
     mode='receipt';
     await assert.rejects(renew(),/receipt/);
@@ -81,8 +96,8 @@ test('Pinned B card rejects stale, wrong candidate and receipt. Uncertain decisi
     await assert.rejects(renew(),/stale/);
     assert.ok(!calls.includes('ans_decide_task'));
     mode='lost';
-    const checked=await inspect('B',projectId);
-    assert.equal(checked.cardPrefix,'5e8d0710f497');
+    const checked=await inspect(group,projectId);
+    assert.equal(checked.cardPrefix,card);
     assert.equal(checked.attempt,4);
     const pinned=status.decision.approvalId;
     status.decision.approvalId=task.jobs.at(-1).verifierMigration.approvalId;

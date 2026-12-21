@@ -1,5 +1,7 @@
 # Codex适配器实现报告
 
+2026-12-21 · [按项签收](docs/change/2026-12-21-evidence-review.md)。新单在 `verifierSession: true` 上增加 `verifierReview` 和五个 `VERIFIER_REVIEW_TOOL_NAMES` 工具。每轮经 `confirmPrompt(turnId, actualText)` 确认传输，局部拒绝经 `reject(turnId, callId, toolName, code)` 上报。成功结果沿用私有回执，下一次模型响应前不确认。无此通道的旧单沿用下述七工具。
+
 2026-12-16 · [直交验收专用会话](docs/feature/direct-role-capabilities.md)。仅当核心传入 `verifierSession: true`，内置 verifier 才可使用 Model 声明的七个工具。要求注入工具带 `confirmVerifierDelivery`，成功返回的 `verifierReplyId` 仅留在适配器内存中。动态端与 Chat 都保留原始调用号。配置或传输核对失败不确认交付。
 
 适配器已实现。X1 原 14 项证据保留在[实施记录](docs/change/2026-10-14_change_codex-governed-session.md)；X1S 可选空白地址修复后自有 **16/16** 与全仓严格类型检查通过，见[修复记录](docs/fix/2026-10-14_fix_blank-base-url-default.md)。稳定 CLI `0.162.1` 的无模型配置/schema 探针已由[装配](../装配/api-spec.md)通过，用户入口最终整合由后继角色接续。正式契约仅引用 `src/model/runtime.ts` 和[运行时核心接口](../运行时核心/api-spec.md)。

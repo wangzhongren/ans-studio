@@ -8,7 +8,7 @@
 | 单文件 | `src/interface/cli/govern.ts` | `ans govern` 命令的解析与输出 |
 | 单文件 | `src/interface/cli/init.ts` | `ans init` 命令的解析与输出 |
 | 单文件 | `src/pipeline/orchestration/run-role.ts` | 普通角色会话的编排 |
-| 单文件 | `src/pipeline/orchestration/direct-delivery.ts` | 仅限连续会话方案 P1.1 的直交验收 Pipeline 公开操作和 Service 交接 |
+| 单文件 | `src/pipeline/orchestration/direct-delivery.ts` | 仅限连续会话方案 P1.1 的直交验收 Pipeline 公开操作和 Service 交接。证据包方案 P1.1 另限新普通及联合直交单 v3 的Worker 回交、逐项核证、进度与结算的 Pipeline 公开操作及 Service 交接 |
 | 单文件 | `src/pipeline/orchestration/govern-session.ts` | 治理 bootstrap 会话的编排 |
 | 单文件 | `src/pipeline/orchestration/shell-arming.ts` | shell 闸装配（I-1 三层链 + su 只读档） |
 | 单文件 | `src/pipeline/orchestration/flow-state.ts` | 流程状态 YAML 契约的 Pipeline 公共出口（桌面自动验收门消费；实现同源于 src/common/编排/flow-state.ts） |

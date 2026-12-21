@@ -6,7 +6,7 @@ import path from "node:path";
 import os from "node:os";
 import { randomUUID, createHash } from "node:crypto";
 import type { ResolvedRole } from "../../model/role.ts";
-import { isChiefDecisionExecutionContext, VERIFIER_TOOL_NAMES } from "../../model/runtime.ts";
+import { isChiefDecisionExecutionContext, VERIFIER_TOOL_NAMES, VERIFIER_REVIEW_TOOL_NAMES, VERIFIER_REVIEW_REJECTION_MESSAGE, type VerifierReviewRejectionCode } from "../../model/runtime.ts";
 import type { RuntimeAdapter, RuntimeProviderOptions, RoleSession, SessionEvent, ToolDefinition, ToolResult, RuntimeTurnOutcome, RuntimeToolEventFactsV1, RuntimeToolResultFactsV1, RuntimeToolErrorFactsV1, InstalledMcpServerV1, RuntimeNativeLifecycleFacts, RuntimeActiveToolFact, RuntimeNativeFactoryPreparation, RuntimeNativeFactoryPlanFacts } from "../../model/runtime.ts";
 import { object, deferred, eventQueue, pausedDeadline, bounded, webSearchRow, mcpToolName, mcpToolCallNative, reasoningRejection, observeNativeStop } from "../../common/codex-adapter/protocol.ts";
 import type { CodexRpcConnection, CodexEngineInput, CodexEngineFactory } from "../../common/codex-adapter/protocol.ts";
@@ -156,13 +156,17 @@ function assertJudgeToolSet(tools: readonly ToolDefinition[]): JudgeToolFlavor {
 /** Chief's bounded decision context is a separate closed capability, never a judge tool set. */
 function assertIsolatedToolSet(options: RuntimeProviderOptions, role?: ResolvedRole): void {
   const verifierTools = options.tools.filter(tool => VERIFIER_TOOL_NAMES.some(name => name === tool.name));
+  const review = options.verifierReview;
+  if (review !== undefined && (!options.verifierSession || typeof review?.confirmPrompt !== "function" || typeof review?.reject !== "function"))
+    throw new Error("Codex verifier review requires a bound delivery channel");
   if (options.verifierSession) {
+    const expected = review ? VERIFIER_REVIEW_TOOL_NAMES : VERIFIER_TOOL_NAMES;
     if (options.judgeMode || options.chiefDecisionContext || options.storage ||
         (role && (role.id !== "verifier" || role.kind !== "built-in-governance")) ||
-        options.tools.length !== VERIFIER_TOOL_NAMES.length ||
-        new Set(verifierTools.map(tool => tool.name)).size !== VERIFIER_TOOL_NAMES.length ||
+        options.tools.length !== expected.length ||
+        !expected.every(name => verifierTools.some(tool => tool.name === name)) ||
         verifierTools.some(tool => typeof tool.confirmVerifierDelivery !== "function" || typeof tool.handler !== "function")) {
-      throw new Error("Codex verifier requires the isolated built-in verifier and seven delivery-aware tools");
+      throw new Error("Codex verifier requires the isolated built-in verifier and version-matched delivery-aware tools");
     }
     return;
   }
@@ -360,6 +364,8 @@ async function nativeEngine(input: CodexEngineInput, cliPath?: string): Promise<
 }
 
 interface TurnState {
+  reviewInput?: string;
+  reviewConfirmed?: boolean;
   ansId: string;
   coreTurnId?: string;
   rawSettled?: ReturnType<typeof deferred<void>>;
@@ -498,11 +504,12 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
   }
   const judgeMode = options.judgeMode === true;
   const verifier = options.verifierSession === true;
+  const review = options.verifierReview;
   // 判断模式：装配前做结构性工具集校验（零副作用）；普通角色会话不受影响。
   assertIsolatedToolSet(options);
   const chiefDecision = options.chiefDecisionContext === undefined ? undefined : structuredClone(options.chiefDecisionContext);
   const assertMode = (role: ResolvedRole) => {
-    if (Boolean(options.verifierSession) !== verifier) throw new Error("Codex verifier mode changed before binding");
+    if (Boolean(options.verifierSession) !== verifier || review !== options.verifierReview) throw new Error("Codex verifier mode changed before binding");
     assertIsolatedToolSet(options, role);
     if (JSON.stringify(options.chiefDecisionContext) !== JSON.stringify(chiefDecision)) throw new Error("Codex bounded Chief context changed before binding");
   };
@@ -518,7 +525,8 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
     if (verifier) {
       return { systemPrompt: [
         role.cardText,
-        "Use only ans_verify_* tools for this verification attempt. Submit each item and finish with ans_verify_finish.",
+        review ? "Use only ans_verify_* tools. Submit the current criterion with ans_verify_submit. Wait for its result before the next call."
+          : "Use only ans_verify_* tools for this verification attempt. Submit each item and finish with ans_verify_finish.",
         ...(options.contextSections ?? []),
         ...options.tools.flatMap(tool => tool.promptGuidelines ?? []),
       ].join("\n\n") };
@@ -593,6 +601,7 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
           systemPrompt: context.systemPrompt,
           tools: options.tools,
           verifierSession: verifier,
+          verifierReview: review,
           model: config.model,
           endpoint: chatCompletionsEndpoint(config.baseUrl),
           apiKey: config.key,
@@ -668,6 +677,20 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
         quarantined = true; turn.reason = "failed"; turn.controller.abort(); turn.done.resolve("failed");
         void engine!.close().catch(error => { turn.failure = config.redact(error); });
       };
+      // The SDK completes userMessage before the model POST. Require an actual
+      // model message or a same-turn dynamic request in addition to that echo.
+      const observeReviewResponse = (turn: TurnState) => {
+        if (!review) return;
+        if (!turn.reviewConfirmed) {
+          if (!turn.reviewInput || !review.confirmPrompt(turn.ansId, turn.reviewInput)) {
+            quarantineForbidden(turn, "Codex verifier prompt delivery could not be confirmed");
+            return;
+          }
+          turn.reviewConfirmed = true;
+          turn.reviewInput = undefined;
+        }
+        confirmReplies(turn, false);
+      };
       // Projected display text is already protected; never recursively scrub its opaque IDs.
       const emitTool = (turn: TurnState, facts: RuntimeToolEventFactsV1, legacyKind: SessionEvent["kind"], legacySummary: string, legacyDetail: unknown) => {
         if (!options.projectToolEvent) {
@@ -709,7 +732,9 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
         await mkdir(nativeHome, { recursive: true });
         await storage?.validateNativeDirectory?.();
         const provider = `ans_${instanceId.replaceAll("-", "")}`;
-        const providerDefinition = `model_providers.${provider}={name="ANS Codex",base_url=${JSON.stringify(config.baseUrl)},env_key="CODEX_API_KEY",wire_api="responses",requires_openai_auth=false}`;
+        // Only the host can authorize a new review attempt after a transport failure.
+        const retryPolicy = review ? ",request_max_retries=0,stream_max_retries=0" : "";
+        const providerDefinition = `model_providers.${provider}={name="ANS Codex",base_url=${JSON.stringify(config.baseUrl)},env_key="CODEX_API_KEY",wire_api="responses",requires_openai_auth=false${retryPolicy}}`;
         const environment = { PATH: environmentSnapshot.PATH ?? path.dirname(process.execPath), CODEX_HOME: nativeHome, CODEX_API_KEY: config.key };
         const engineFactory = options.engineFactory ?? ((input: CodexEngineInput) => nativeEngine(input, options.cliPath));
         const connect = async (disabled: readonly string[], injectReasoning = true, reasoningCatalog?: TemporaryReasoningCatalog) => {
@@ -827,15 +852,29 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
           const params = object(input, "dynamic tool request");
           const original = active;
           const denied = (message: unknown) => ({ success: false, contentItems: [{ type: "inputText", text: config.redact(message) }] });
-          if (!original || original.controller.signal.aborted || original.completed || params.threadId !== nativeId || typeof params.turnId !== "string" || params.namespace != null) return denied("ANS refused unknown or stale native tool call");
+          if (!original || original.controller.signal.aborted || original.completed || params.threadId !== nativeId || typeof params.turnId !== "string" || (!review && params.namespace != null)) return denied("ANS refused unknown or stale native tool call");
           original.outputSeen = true; // G-5 降级闸：模型已发起原生工具调用＝请求面被接受（不可能再算「产出任何内容前」）。
           // Requests that precede the turn/start response wait for that response, keeping this state.
           const expectedTurn = await original.ready.promise;
           if (params.turnId !== expectedTurn || active !== original || original.controller.signal.aborted || original.completed) return denied("ANS refused unknown or stale native turn");
           const proxyName = typeof params.tool === "string" ? params.tool : "";
           const name = proxyName.startsWith("ans_") ? proxyName.slice(4) : "";
+          if (review) {
+            const id = typeof params.callId === "string" ? params.callId : "";
+            const reject = (code: VerifierReviewRejectionCode) => {
+              review.reject(original.ansId, id, name || proxyName, code);
+              return denied(VERIFIER_REVIEW_REJECTION_MESSAGE);
+            };
+            if (requestContext?.signal.aborted) return reject("invalid-call");
+            observeReviewResponse(original);
+            if (original.controller.signal.aborted) return reject("unconfirmed-delivery");
+            if (!id.trim()) return reject("invalid-call");
+            if (params.namespace != null || !toolMap.has(name)) return reject("unavailable-tool");
+            if (!params.arguments || typeof params.arguments !== "object" || Array.isArray(params.arguments)) return reject("invalid-arguments");
+          }
           if (!toolMap.has(name) || typeof params.callId !== "string" || !params.callId.trim()) return denied("ANS refused an unregistered tool");
-          if (original.calls.has(params.callId)) return denied("ANS refused a repeated native tool call");
+          // The v3 host owns replay validation across requests and sessions.
+          if (!review && original.calls.has(params.callId)) return denied("ANS refused a repeated native tool call");
           original.calls.add(params.callId);
           const token = randomUUID();
           let callId = params.callId;
@@ -867,7 +906,19 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
           } catch (error) { return denied(error); }
           finally { calls.delete(token); requestContext?.signal.removeEventListener("abort", cancelledUpstream); }
         };
-        engine.onServerRequest(nativeToolHandler);
+        // Preserve wire order even if a later local rejection needs no MCP round trip.
+        let reviewed = Promise.resolve();
+        const serveTool: typeof nativeToolHandler = (...args) => {
+          if (!review || args[0] !== "item/tool/call") return nativeToolHandler(...args);
+          const turn = active;
+          const result = reviewed.then(() => {
+            if (!turn || turn !== active) throw new Error("Codex verifier request no longer belongs to the active turn");
+            return nativeToolHandler(...args);
+          });
+          reviewed = result.then(() => {}, () => {});
+          return result;
+        };
+        engine.onServerRequest(serveTool);
         const context = await composeContext(role);
         // G-4 V2：线程级恰等——白名单外显式 enabled=false 不变；白名单内 enabled=true（白名单空＝逐字现状）。
         const threadConfig: Record<string, unknown> = { ...safetyConfig(cwd, config.webSearch), mcp_servers: Object.fromEntries(allServers.map(name => [name, { enabled: allowedServers.has(name) }])) };
@@ -927,6 +978,17 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
               }
               if (verifier && (method === "item/started" || method === "item/completed")) {
                 const item = object(params.item, "native verifier item");
+                if (review && method === "item/completed" && item.type === "userMessage") {
+                  const parts = item.content;
+                  if (turn.reviewInput !== undefined || turn.reviewConfirmed || !Array.isArray(parts) || parts.length !== 1 ||
+                      parts[0]?.type !== "text" || typeof parts[0].text !== "string") {
+                    quarantineForbidden(turn, "Codex verifier user message changed");
+                    return;
+                  }
+                  turn.reviewInput = parts[0].text;
+                }
+                if (review && method === "item/completed" && item.type === "agentMessage" && typeof item.text === "string")
+                  observeReviewResponse(turn);
                 if (["commandExecution", "fileChange", "mcpToolCall", "webSearch", "imageView", "imageGeneration", "collabAgentToolCall"].includes(String(item.type))) {
                   quarantineForbidden(turn, "Codex reported a forbidden native verifier tool");
                   return;
@@ -945,7 +1007,7 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
                   }
                   pending.stage = "echoed";
                 }
-                if (method === "item/started" && ["agentMessage", "dynamicToolCall"].includes(String(item.type)))
+                if (!review && method === "item/started" && ["agentMessage", "dynamicToolCall"].includes(String(item.type)))
                   confirmReplies(turn, false);
               }
               if (method === "item/completed") {
@@ -1018,7 +1080,8 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
                 const completed = object(params.turn);
                 const outcome = turn.reason ?? (completed.status === "completed" ? "completed" : completed.status === "interrupted" ? "aborted" : "failed");
                 if (verifier && outcome === "completed") {
-                  if (completed.error || [...pendingReplies.values()].some(reply => reply.stage === "prepared" || reply.stage === "mapped")) {
+                  if (completed.error || (review && (!turn.reviewConfirmed || pendingReplies.size)) ||
+                      [...pendingReplies.values()].some(reply => reply.stage === "prepared" || reply.stage === "mapped")) {
                     quarantineForbidden(turn, "Codex verifier result completion missing");
                     return;
                   }
@@ -1029,6 +1092,8 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
                 turn.terminal.resolve();
                 turn.terminalSeen = true;
                 turn.done.resolve(outcome);
+              } else if (review && method === "error" && params.willRetry === true) {
+                quarantineForbidden(turn, "Codex verifier transport cannot retry automatically");
               } else if (method === "error" && params.willRetry !== true) {
                 turn.reason = "failed"; turn.failureFacts = params.error;
                 turn.failure = config.redact(object(params.error ?? {}).message ?? "Codex turn failed"); turn.done.resolve("failed");
@@ -1149,7 +1214,7 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
               let outcome = await turn.done.promise;
               const attempted = new Set<string | undefined>([attemptedEffort]);
               let compatibilityAttempted = false;
-              while (outcome === "failed" && !compatibilityConfirmed && attemptedEffort !== undefined
+              while (!review && outcome === "failed" && !compatibilityConfirmed && attemptedEffort !== undefined
                   && !turn.outputSeen && !turn.controller.signal.aborted && attempted.size <= 2) {
                 const rejection = reasoningRejection(turn.failureFacts ?? turn.failure);
                 if (!rejection) break;
@@ -1258,6 +1323,7 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
           })();
         }
         async function startNativeTurn(turn: TurnState, input: readonly Record<string, unknown>[], effort: string | undefined, retry = false): Promise<void> {
+          turn.reviewInput = undefined;
           turn.reason = undefined; turn.failure = undefined; turn.failureFacts = undefined;
           turn.nativeId = undefined;
           // The first ready promise may already be captured by an early native tool request.
@@ -1293,7 +1359,7 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
             const reconnected = await connect(foreignServers, originalStrategy, replacement);
             engine = reconnected.connected;
             activeReasoningCatalog = replacement;
-            engine.onServerRequest(nativeToolHandler);
+            engine.onServerRequest(serveTool);
             subscribeNotifications(engine);
             if (turn.controller.signal.aborted) {
               quarantined = true;

@@ -13,7 +13,7 @@ entries:
     purpose: 普通角色会话的编排
   - kind: file
     path: src/pipeline/orchestration/direct-delivery.ts
-    purpose: 仅限连续会话方案 P1.1 的直交验收 Pipeline 公开操作和 Service 交接
+    purpose: 仅限连续会话方案 P1.1 的直交验收 Pipeline 公开操作和 Service 交接。证据包方案 P1.1 另限新普通及联合直交单 v3 的Worker 回交、逐项核证、进度与结算的 Pipeline 公开操作及 Service 交接
   - kind: file
     path: src/pipeline/orchestration/govern-session.ts
     purpose: 治理 bootstrap 会话的编排

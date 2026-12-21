@@ -67,8 +67,10 @@ export function verifyProgress(value: DirectDelivery, job: DirectJob, evidence: 
 export function replayReadAttempt(value: DirectDelivery, job: DirectJob, evidence: SessionEvidence, fingerprint: string) {
   verifyProgress(value, job, evidence, fingerprint);
   const state = progressOf(job)!;
-  const delivered = state.delivered.filter(page => page.carried);
-  for (const call of state.calls) {
+  let delivered = state.delivered.filter(page => page.carried).length;
+  for (const [index, call] of state.calls.entries()) {
+    if (call.ok && call.tool === 'verify_progress' && receiptDigest(stable([state.binding, call.tool, {}])) !== call.digest)
+      throw new Error(exploreText().stale);
     if (!call.ok || !call.page) continue;
     const { op, ...input } = call.page.request;
     const args = { ...input, ...(call.page.channel ? { channel: call.page.channel } : {}) };
@@ -76,13 +78,28 @@ export function replayReadAttempt(value: DirectDelivery, job: DirectJob, evidenc
       requestId: call.callId } as VerifierSessionEvent;
     if (call.tool !== 'verify_' + op || receiptDigest(stable([state.binding, call.tool, args])) !== call.digest)
       throw new Error(exploreText().stale);
-    const { message, page } = evidence.prepare(event, delivered);
+    // verifyProgress has already replayed the grants in delivery order.
+    // Reuse that log to avoid reopening every prefix of a long session.
+    const { message, page } = evidence.prepare(event, state.delivered);
     if (receiptDigest(message) !== call.result || receiptDigest(page) !== receiptDigest(call.page)
-      || receiptDigest(page) !== receiptDigest(state.delivered[delivered.length])) throw new Error(exploreText().stale);
-    delivered.push(page);
+      || receiptDigest(page) !== receiptDigest(state.delivered[delivered++])) throw new Error(exploreText().stale);
+    if (state.exchanges) {
+      const body = JSON.parse(message);
+      const exchange = state.exchanges[index];
+      if (exchange?.callId !== call.callId || exchange.content !== !!(body.entries?.length || body.hits?.length || body.text?.length))
+        throw new Error(exploreText().stale);
+    }
   }
-  if (delivered.length !== state.delivered.length) throw new Error(exploreText().stale);
+  if (delivered !== state.delivered.length) throw new Error(exploreText().stale);
   return state.seal;
+}
+
+export function replayRenewals(value: DirectDelivery, job: DirectJob, evidence: SessionEvidence, fingerprint: string) {
+  for (const retry of [job.verifierReadRetry, job.verifierIdRetry]) {
+    if (!retry) continue;
+    const archived = { ...job, attempt: retry.attempt, exploration: retry.previous };
+    if (retry.seal !== replayReadAttempt(value, archived, evidence, fingerprint)) throw new Error(exploreText().stale);
+  }
 }
 
 export function beginProgress(value: DirectDelivery, job: DirectJob, evidence: SessionEvidence, fingerprint: string,
