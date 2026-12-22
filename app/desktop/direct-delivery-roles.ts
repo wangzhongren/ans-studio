@@ -26,6 +26,8 @@ export interface DirectRoleInput {
   };
   verifierReview?: {
     binding: VerifierSessionBinding;
+    /** A private teardown receipt, never inferred from a tool reply. */
+    isolated?(): void;
     exchange(event: VerifierReviewEvent, turnId: string): Promise<VerifierSessionReply | undefined>;
     settled(): Promise<string | undefined>;
   };
@@ -116,7 +118,11 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
         const received = consume();
         try { await Promise.all([received, sent]); }
         catch (error) {
-          const failure = await Promise.race([received.catch(err => err), new Promise(resolve => setImmediate(resolve))]);
+          // Core queues its final delivery signal before terminating a started
+          // turn, even when the prompt promise rejects before our file replay.
+          const failure = review?.binding.ackRule && turnId
+            ? await received.catch(err => err)
+            : await Promise.race([received.catch(err => err), new Promise(resolve => setImmediate(resolve))]);
           abort();
           throw failure instanceof Error ? failure : error;
         }
@@ -171,5 +177,6 @@ export async function runDirectRole(input: DirectRoleInput): Promise<string> {
   } finally {
     signal?.removeEventListener("abort", abort);
     await handle?.dispose();
+    if (handle) review?.isolated?.();
   }
 }

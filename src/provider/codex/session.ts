@@ -159,6 +159,8 @@ function assertIsolatedToolSet(options: RuntimeProviderOptions, role?: ResolvedR
   const review = options.verifierReview;
   if (review !== undefined && (!options.verifierSession || typeof review?.confirmPrompt !== "function" || typeof review?.reject !== "function"))
     throw new Error("Codex verifier review requires a bound delivery channel");
+  if (review?.ackRule === 1 && (review.rule !== 3 || typeof review.conflict !== "function" || typeof review.rejectionMessage !== "function"))
+    throw new Error("Codex verifier requires the acknowledgement channel");
   if (options.verifierSession) {
     const expected = review ? VERIFIER_REVIEW_TOOL_NAMES : VERIFIER_TOOL_NAMES;
     if (options.judgeMode || options.chiefDecisionContext || options.storage ||
@@ -656,8 +658,10 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
       const confirmReplies = (turn: TurnState, terminal: boolean) => {
         for (const [callId, reply] of pendingReplies) {
           if (reply.stage !== "awaiting-model" && !(terminal && reply.stage === "echoed")) continue;
-          if (turn.controller.signal.aborted || !reply.tool.confirmVerifierDelivery?.(reply.replyId, callId, reply.message))
+          if (turn.controller.signal.aborted || !reply.tool.confirmVerifierDelivery?.(reply.replyId, callId, reply.message)) {
+            if (!turn.controller.signal.aborted) review?.conflict?.(turn.ansId, callId);
             throw new Error("Codex verifier delivery refused");
+          }
           pendingReplies.delete(callId);
         }
       };
@@ -798,7 +802,10 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
             handlerStarted = true;
             runningTools.set(callId, { id: callId, name, turnId: turn.ansId });
             emitTool(turn, { ...facts, phase: "start", origin: "handler-start" }, "tool_call", name, { toolName: name, name, toolCallId: callId, args });
-            try { return await tool.handler({ name, args, toolCallId: callId, signal: turn.controller.signal }); }
+            try {
+              return await tool.handler({ name, args, toolCallId: callId, signal: turn.controller.signal,
+                ...(review?.rule === 3 && { verifierSourceTurnId: turn.ansId }) });
+            }
             catch (error) {
               displayError = {};
               if (error instanceof Error) displayError = { message: error.message };
@@ -821,8 +828,10 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
           const modelMessage = imageMapping.invalid ? `${result.message}${CODEX_IMAGE_UNAVAILABLE_NOTE}` : result.message;
           if (verifier && result.ok) {
             if (!result.verifierReplyId || !deliveredOk || imageMapping.images.length || Buffer.byteLength(modelMessage) > 65536 ||
-                config.redact(modelMessage) !== modelMessage)
+                config.redact(modelMessage) !== modelMessage) {
+              review?.conflict?.(turn.ansId, callId);
               throw new Error("Codex verifier result cannot be sent unchanged");
+            }
             pendingReplies.set(callId, { tool, replyId: result.verifierReplyId, message: modelMessage, stage: "prepared" });
           }
           const resultFacts: RuntimeToolResultFactsV1 = { ok: deliveredOk, message: modelMessage, ...(result.execution !== undefined ? { execution: result.execution } : {}) };
@@ -862,8 +871,8 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
           if (review) {
             const id = typeof params.callId === "string" ? params.callId : "";
             const reject = (code: VerifierReviewRejectionCode) => {
-              review.reject(original.ansId, id, name || proxyName, code);
-              return denied(VERIFIER_REVIEW_REJECTION_MESSAGE);
+              review.reject(original.ansId, id, name || proxyName, code, params.arguments);
+              return denied(review.rejectionMessage?.(original.ansId, id) ?? VERIFIER_REVIEW_REJECTION_MESSAGE);
             };
             if (requestContext?.signal.aborted) return reject("invalid-call");
             observeReviewResponse(original);
@@ -897,8 +906,11 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
               const pending = pendingReplies.get(callId);
               const content = mapped.items[0];
               if (!pending || mapped.invalid || mapped.items.length !== 1 || content?.type !== "inputText" ||
-                  content.text !== pending.message || active !== original || original.completed || original.controller.signal.aborted)
+                  content.text !== pending.message || active !== original || original.completed || original.controller.signal.aborted) {
+                if (active === original && !original.completed && !original.controller.signal.aborted)
+                  review?.conflict?.(original.ansId, callId);
                 return denied("Codex verifier result unavailable");
+              }
               pending.stage = "mapped";
             }
             if (mapped.invalid) return { success: false, contentItems: [{ type: "inputText", text: config.redact(CODEX_IMAGE_UNAVAILABLE_NOTE) }] };
@@ -996,12 +1008,16 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
                 if (method === "item/completed" && item.type === "dynamicToolCall") {
                   const callId = String(item.id);
                   const pending = pendingReplies.get(callId);
-                  if (!pending && item.success !== true) return; // native rejection has no successful reply
+                  if (!pending && item.success !== true) {
+                    // A known denial may be echoed while the preceding lookup still awaits delivery.
+                    if (review?.ackRule !== 1 || !pendingReplies.size || review.rejectionMessage?.(turn.ansId, callId)) return;
+                  }
                   const content = item.contentItems;
                   if (pending?.stage !== "mapped" || typeof item.id !== "string" || item.namespace != null ||
                       item.tool !== "ans_" + pending.tool.name || item.status !== "completed" || item.success !== true ||
                       !Array.isArray(content) || content.length !== 1 || content[0]?.type !== "inputText" ||
                       content[0].text !== pending.message) {
+                    review?.conflict?.(turn.ansId, callId);
                     quarantineForbidden(turn, "Codex verifier result was not confirmed");
                     return;
                   }
@@ -1171,6 +1187,7 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
             if (disposed || quarantined) throw new Error("Codex session is disposed or quarantined; create a new session");
             if (active) throw new Error("Codex session already has an active turn");
             const coreTurnId = options.currentTurnId();
+            if (review?.rule === 3 && !coreTurnId?.trim()) throw new Error("Codex verifier requires a source turn");
             const turn: TurnState = { ansId: coreTurnId ?? randomUUID(), coreTurnId, rawSettled: deferred<void>(), controller: new AbortController(), ready: deferred<string>(), done: deferred<RuntimeTurnOutcome>(), terminal: deferred<void>(), completed: false, calls: new Set(), searchCalls: 0, outputSeen: false, reasoningStarted: new Map() };
             // Abort can resolve ready before turn/start so early tool requests fail closed.
             active = turn;
@@ -1184,7 +1201,7 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
                   : `本会话向 Codex SDK 请求的思考等级：${config.reasoningEffort}；服务端实际采纳未验证。`;
               emit(turn, "message", summary, { source: "system", reasonCode: "reasoning-configuration", state: "configured" });
             }
-            // 整轮**最后兜底**（唯一自动整轮上限；缺省 1 小时）：`promptTimeoutMs` 只看护到点检查，绝不在这里 abort。
+            // 进展验收由宿主按组计时，其余整轮兜底缺省 1 小时。`promptTimeoutMs` 只看护到点检查。
             // 计时沿 InteractionGate 可暂停＝按有效运行时间计（确认卡等待不触发兜底）。文案与「到点检查」明确区分；
             // outcome 仍走既有 `timed_out` 枚举（契约不变），诊断由 failure 文本承载。
             const lastResortMs = options.turnLastResortMs ?? DEFAULT_TURN_LAST_RESORT_MS;
@@ -1192,7 +1209,7 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
               if (turn.completed || turn.stopping) return;
               turn.failure ??= `Codex 本轮运行超过最后兜底（${lastResortMs}ms），已中止以免无限挂起。`;
               void stop(turn, "timed_out").catch(error => { turn.failure = config.redact(error); });
-            });
+            }, verifier, review);
             try {
               // A failed/cancelled E1 attempt changed process-level model metadata. Restore the
               // original catalog before the next request; an effort scalar alone is insufficient.

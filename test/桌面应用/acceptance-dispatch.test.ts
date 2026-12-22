@@ -7,7 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import type { DirectDelivery, DirectJointDeclaration, DirectJointSource } from '../../src/model/direct-delivery.ts';
 import type { DurableExecutionContract, DurableResult } from '../../src/model/durable-workflow.ts';
-import { deliveryVerificationDigest, deriveExecutionContract } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { deliveryVerificationDigest, deriveExecutionContract, displayContract, readPlan, readChangeReview,
+  settlePlanningContract, deliveryView } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { createDirectFilePort, directFileDeliveryDigest } from '../../app/desktop/direct-delivery-files.ts';
 import { fileDigest } from '../../app/desktop/direct-delivery-file-store.ts';
 import { SharedContracts, type ContractScope } from '../../app/desktop/shared-contract.ts';
@@ -478,12 +479,416 @@ test('VF E2 · authorized external module readback and publication above the old
 import { sessionEvidence, evidenceDiagnostic, type SessionPage } from '../../app/desktop/direct-delivery-session-evidence.ts';
 import { verifierExchange, checkVerifierBudget } from '../../app/desktop/direct-delivery-session.ts';
 import { beginProgress, storeProgress } from '../../app/desktop/direct-delivery-session-recovery.ts';
+import { beginReview, recountReview, reviewSession as hostReview, storeReview, verifyReview } from '../../app/desktop/direct-delivery-session-review.ts';
+import type { VerifierReviewEvent } from '../../src/model/runtime.ts';
 import { createMainI18n, mainLocale } from '../../app/desktop/i18n.ts';
 import { validateCitations, type Citation } from '../../app/desktop/direct-delivery-session-receipts.ts';
 import type { VerifierSessionEvent, VerifierToolArgs } from '../../src/model/runtime.ts';
 import { criterionFingerprints, receiptDigest, workerEvidence } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { bindJointTest } from '../../app/desktop/direct-delivery-joint-proof.ts';
 import type { JointBundle } from '../../app/desktop/direct-delivery-joint-source-workspace.ts';
+
+
+// Original synthetic evidence. No Python or compiled code runs in this fixture.
+const driver = 'tests/check.py';
+const suite = 'tests/ScaleChecks.cs';
+const logic = 'core/Scaler.cs';
+const harness = 'tests/Meter.cs';
+const counter = 'core/Counter.cs';
+const service = 'core/Factory.cs';
+const cases = ['idle', 'increment', 'reset', 'resume'];
+const specimen: Record<string, string> = {
+  [driver]: [
+    'import subprocess',
+    'HARNESS = ["tests/Meter.cs"]',
+    'CHECKS = "tests/ScaleChecks.cs"',
+    'config = {"tests":list(HARNESS) + [CHECKS,]}',
+    'entries = [("scale", "Metrics.ScaleChecks")]',
+    'lines = ["class Generated { static int Main() {"]',
+    'for index, (label, type_name) in enumerate(entries):',
+    '    lines.append("int rc" + str(index) + " = " + type_name + ".Run();")',
+    'lines.append("return 0; }}")',
+    'entry_path.write_text("".join(lines))',
+    'sources = ["core/Scaler.cs", "core/Counter.cs", "core/Factory.cs"] + config["tests"]',
+    'subprocess.run(["csc", entry_path] + sources, check=True)',
+    'subprocess.run([exe_path])',
+  ].join('\n'),
+  [logic]: 'class Scaler { int current; public void Step(int x) { switch(x) { case 1: this.Add(); break; } } public void Add() {\n current += 3;\n } public int Read() { return current; } }',
+  [service]: 'interface ICounter { void Advance(int x); int Read(); } class Factory { public static ICounter Open() { return new Counter(); } }',
+  [counter]: 'class Counter:ICounter { Scaler unit; public Counter(){ this.unit = new Scaler(); } public void Advance(int x) { this.unit.Step(x); } public int Read() { return this.unit.Read(); } }',
+  [harness]: [
+    'class Meter {',
+    ' public static bool Probe(string expected, Func<string> fn) {',
+    '   string wanted = expected == null ? string.Empty : expected;',
+    '   string value = fn();',
+    '   string observed = value == null ? string.Empty : value;',
+    '   return string.Equals(wanted, observed, StringComparison.Ordinal);',
+    ' }',
+    ' public static void Check(string id, string source, string input, string expected, Func<string> actual) {',
+    '   bool ok = Probe(expected, actual); Console.WriteLine(ok);',
+    ' }',
+    '}',
+  ].join('\n'),
+  [suite]: [
+    'namespace Metrics { class ScaleChecks {',
+    ' static ICounter NewMeter() { return Factory.Open(); }',
+    ' public static int Run() { VerifySamples(); return 0; }',
+    ' static void VerifySamples() {',
+    ...cases.map((kind, i) => '   Meter.Check("scale-ac1-' + kind + '", "' + suite + ':' + (4 + i) + '", "amount=1", "value=3", () => { ICounter actual = NewMeter(); actual.Advance(1); int measured = actual.Read(); return "value=" + measured; });'),
+    ' }',
+    '}}',
+  ].join('\n'),
+  ...Object.fromEntries(Array.from({ length: 11 }, (_, i) => ['support/leaf-' + i + '.txt', 'part ' + i])),
+};
+
+async function splitReceipt(change: Record<string, string> = {}, output = (text: string) => text, hidden = false) {
+  const source = { ...specimen, ...change };
+  const testSha = fileDigest([harness, suite].map(path => path + '\0' + source[path] + '\0').join(''));
+  const rows = cases.map((kind, i) => '[' + (12 + i) + '] PASS | id=scale-ac1-' + kind + ' | source=' + suite + ':' + (4 + i)
+    + ' | input=amount=1 | expected=value=3 | actual=value=3 | testSha=' + testSha + ' | sourceSha=' + fileDigest(source[suite]));
+  const stdout = output(rows.join('\n') + '\n').padEnd(66870, '.');
+  const { value } = await frozenSession();
+  const checked = Object.entries(source).map(([path, text]) => ({ path, size: Buffer.byteLength(text), sha256: fileDigest(text),
+    ...(hidden && path === suite ? { textOmission: 'not-utf8' as const } : { text }) }));
+  const files = checked.map(({ path, size, sha256 }) => ({ path, size, sha256 }));
+  const candidate = { files, id: receiptDigest(files), operationId: 'merge' };
+  const part = files.filter(row => row.path.startsWith('core/'));
+  const tests = files.filter(row => !part.includes(row));
+  const paths = part.map(row => row.path);
+  const support = tests.map(row => row.path);
+  const contract: DurableExecutionContract = {
+    schemaVersion: 1, objectives: ['Scale'], outOfScope: [],
+    roles: [{ id: 'owner', duty: 'Scale', writePaths: paths }, { id: 'tester', duty: 'Verify', writePaths: support }],
+    workItems: [{ id: 'logic', roleId: 'owner', paths, dependsOn: [] },
+      { id: 'integration', roleId: 'tester', paths: support, dependsOn: ['logic'] }],
+    acceptance: [
+      { id: 'AC-1', behavior: 'Measure scaled results on stdout', stage: 'A11', capability: 'module-shell', source: 'task-command',
+        evidence: ['command-receipt'], workItemId: 'logic' },
+      { id: 'AC-2', behavior: 'Inspect implementation', stage: 'A12b', capability: 'module-inspection', source: 'candidate-file', evidence: ['file'], paths: [logic] },
+      { id: 'AC-3', behavior: 'Check assertions', stage: 'A12b', capability: 'module-inspection', source: 'candidate-file', evidence: ['file'], paths: [logic] },
+    ], reviewTeams: [{ id: 'review', duty: 'Independent', criterionIds: ['AC-1', 'AC-2', 'AC-3'] }],
+  };
+  const contractDigest = deriveExecutionContract(contract).contractSha256;
+  const template = value.jobs[1];
+  const inputs = files.map(({ path, sha256 }) => ({ path, sha256 }));
+  const base = template.tests![0];
+  const run = { ...base, argv: ['python', driver], inputPath: driver, inputSha256: inputs[0].sha256,
+    roleId: 'tester', inputs, commandEvidence: { entries: [inputs[0]] },
+    process: { started: true as const, transport: { kind: 'direct' as const, executable: path.join(value.projectRoot, 'python'), argv: [driver] } },
+    output: { stdout, stderr: stdout, stdoutTruncated: false, stderrTruncated: false } };
+  const mismatch = structuredClone(run);
+  mismatch.toolCallId = 'stale';
+  mismatch.inputs[0].sha256 = mismatch.inputSha256 = fileDigest('# older entry');
+  mismatch.commandEvidence.entries[0].sha256 = mismatch.inputSha256;
+  const worker = (id: string, itemId: string, role: string, authored: typeof files) => {
+    const binding = { ...template.binding!, taskId: id, operationId: id, paths: authored.map(row => row.path) };
+    return { ...template, id, itemId, role, binding, contractDigest, verificationVersion: 3 as const,
+      workerReceipt: { binding, id: 'receipt-' + id, changes: authored.map(row => ({ path: row.path, before: null, after: row.sha256 })) },
+      writes: authored.map(row => ({ id: row.path, path: row.path, digest: row.sha256, outcome: 'succeeded' as const })),
+      tests: role === 'tester' ? [mismatch, run] : [] };
+  };
+  const items = ['logic', 'integration'];
+  const jobs = [worker('worker', 'integration', 'tester', tests), worker('build', 'logic', 'owner', part)];
+  const common = { contractDigest, verificationVersion: 3 as const };
+  const job = { ...common, reviewRule: 3 as const, ackRule: 1 as const, receiptRule: 1 as const, reviewDeadline: 0, attempt: 1,
+    kind: 'verification' as const, status: 'active' as const, title: 'verify', id: 'receipt-verify', role: 'verifier', baseId: candidate.id };
+  value.contract = { value: contract, digest: contractDigest, decisionId: 'plan' };
+  value.reviewRule = value.verificationVersion = 3;
+  value.integrated = { snapshot: candidate, itemIds: items };
+  value.jobs = [{ ...value.jobs[0], ...common, role: 'owner', itemIds: ['logic'] },
+    { ...value.jobs[0], ...common, id: 'assign-test', role: 'tester', itemIds: ['integration'] }, ...jobs,
+    { ...value.jobs[2], ...common, workerIds: jobs.map(row => row.id) }, job];
+  const open = (rule = true) => sessionEvidence(value, { project: template.binding!, candidate, checked, dependencyInstalls: [], artifactEvidence: {},
+    withArtifacts: rows => rows }, { readCandidate: async () => assert.fail() }, undefined, () => true, true, rule ? 1 : undefined);
+  const evidence = await open();
+  const binding = { version: 3, rule: 3, ackRule: 1, receiptRule: 1, projectId: value.identity, taskId: value.id, revisionId: null,
+    jobId: job.id, teamId: 'review', candidateId: candidate.id, contractDigest, attempt: 1 } as const;
+  const pages: SessionPage[] = [];
+  const packet = evidence.packageFor('AC-1', binding, 0, 'session').packet;
+  const read = (tool: string, args: object) => {
+    const callId = 'call-' + pages.length;
+    const result = evidence.prepare({ phase: 'request', binding, tool, callId, requestId: callId,
+      args: { items: ['AC-1'], ...args } } as VerifierReviewEvent, pages, 'session', 'turn');
+    pages.push(result.page);
+    return { ...result.page, body: JSON.parse(result.message) };
+  };
+  const entries = read('verify_list', { id: 'index' }).body.entries as typeof evidence.entries;
+  const entry = entries.find(e => e.source === 'execution');
+  const file = (path: string) => read('verify_read', { id: entries.find(row => row.path === path)!.id });
+  const submit = (channel = 'stdout', line = 1) => {
+    const impl = file(logic), tests = file(suite), probe = file(harness);
+    const result = read('verify_receipt', { id: entry!.id, channel });
+    assert.ok(result.body.next);
+    return evidence.submit({ id: 'AC-1', status: 'pass', detail: 'Verified measurements',
+      refs: [{ id: impl.ref, use: 'implementation', line: 2, end: 2 }, { id: tests.ref, use: 'call', line: line + 4, end: line + 4 },
+        { id: probe.ref, use: 'assertion' }, { id: result.ref, use: 'result', line, end: line }] }, pages);
+  };
+  return { packet, open, evidence, submit, pages, read, entries, entry, run, mismatch, value, jobs };
+}
+
+test('receipt-v1 cross-work-item split C# assertions, same-length receipts, paged output and replay', async t => {
+  const { packet, open, evidence, submit, pages, entries, entry, run, mismatch, jobs } = await splitReceipt();
+  assert.deepEqual(packet.conditions.missing, []);
+  assert.equal(jobs[1].tests.length, 0);
+  assert.equal(entries.filter(row => row.source === 'execution').length, 1);
+  assert.equal(run.output.stdout.length, 66870);
+  assert.equal(mismatch.output.stdout.length, 66870);
+  assert.equal(run.inputs.length, 17);
+  assert.equal(entry?.sha256, receiptDigest(run));
+  assert.equal(entry?.issuer?.itemId, 'integration');
+  assert.equal(entry?.issuer?.roleId, 'tester');
+  assert.equal(packet.runs[0]!.receiptDigest, entry!.sha256);
+  assert.deepEqual(evidence.proofs[0]!.retestPaths, []);
+  assert.equal(evidence.proofs[2]!.proofs.find(p => p.execution)?.execution?.receiptDigest, entry!.sha256);
+  assert.notEqual((await open(false)).fingerprint, evidence.fingerprint);
+  for (let n = 1; n <= 4; ++n) assert.equal(submit('stdout', n).status, 'pass');
+  const saved = submit();
+  assert.equal((await open()).report([saved], pages, 'ok', true).rows[0]!.status, 'pass');
+  assert.throws(() => submit('stderr'));
+  t.diagnostic(JSON.stringify({ inputs: run.inputs.length, stale: receiptDigest(mismatch), current: entry!.sha256,
+    stdout: fileDigest(run.output.stdout), chars: run.output.stdout.length, fingerprint: evidence.fingerprint }));
+});
+
+
+test('receipt-v1 read authorization bounds search, body, package, submission and replay', async () => {
+  const { packet, read, submit, entries, evidence } = await splitReceipt({}, undefined, true);
+  const blocked = entries.find(row => row.path === suite)!;
+  assert.equal(blocked.readable, false);
+  assert.equal(blocked.id, undefined);
+  assert.equal(packet.excerpts.some(row => row.path === suite), false);
+  const ok = await splitReceipt();
+  const prior = ok.entries.find(row => row.path === suite)!;
+  assert.notEqual(ok.evidence.fingerprint, evidence.fingerprint);
+  assert.throws(() => read('verify_read', { id: prior.id }));
+  assert.throws(() => read('verify_search', { id: prior.id, query: 'Check' }));
+  assert.throws(() => submit());
+  const row = ok.submit();
+  assert.throws(() => evidence.report([row], ok.pages, 'ok', true));
+});
+
+test('receipt-v1 refuses broken generation, dispatch, comparison, substitution, constants and mismatched output fields', async () => {
+  for (const [path, from, to] of [
+    [driver, '.Run();', '.Ignore();'], [driver, 'subprocess.run([exe_path])', 'print("PASS")'],
+    [driver, 'subprocess.run(["csc", entry_path] + sources, check=True)', 'print("csc")'],
+    [suite, 'VerifySamples();', 'return 0;'], [suite, 'actual.Advance(1);', ''],
+    [suite, 'return "value=" + measured;', 'return "value=3";'],
+    [service, 'return new Counter()', 'return new Substitute()'],
+    [counter, 'this.unit.Step(x)', 'Mock.Step(x)'], [logic, 'this.Add()', 'Skip()'],
+    [harness, 'Probe(expected, actual)', 'true'], [harness, 'value = fn()', 'value = expected'],
+    [harness, 'wanted, observed', 'wanted, wanted'],
+  ]) {
+    const changed = specimen[path].replace(from, to);
+    assert.notEqual(changed, specimen[path]);
+    const sample = await splitReceipt({ [path]: changed });
+    assert.throws(() => sample.submit(), /generated entry/, from);
+  }
+  for (const field of ['id', 'source', 'input', 'expected', 'actual', 'testSha', 'sourceSha', 'PASS']) {
+    const sample = await splitReceipt({}, text => text.replace(field === 'PASS' ? field : field + '=', field === 'PASS' ? 'FAIL' : field + '=wrong-'));
+    assert.throws(() => sample.submit(), /generated entry/, field);
+  }
+  const summary = await splitReceipt({}, () => '93/93 passed');
+  assert.throws(() => summary.submit(), /generated entry/);
+});
+
+test('receipt-v1 inspection requires executions only for behavior, and failed observations remain visible', async () => {
+  const { open, jobs, run } = await splitReceipt();
+  const broken = structuredClone(run);
+  broken.outcome = { ...broken.outcome, exitCode: 1 };
+  broken.toolCallId = 'bad';
+  jobs[0].tests.push(broken);
+  const view = await open();
+  assert.ok(view.proofs[0]!.missing.length);
+  assert.equal(view.proofs[1]!.missing.length, 0);
+  assert.ok(view.proofs[2]!.missing.length);
+  assert.ok(view.entries.some(row => row.issuer?.status === 'failed'));
+  jobs[0].tests = [];
+  const absent = await open();
+  assert.ok(absent.proofs[0]!.missing.length);
+  assert.equal(absent.proofs[1]!.missing.length, 0);
+  assert.ok(absent.proofs[2]!.missing.length);
+});
+
+
+test('receipt-v1 only the selected compilation can supply the case, its source, and ordered test digest', async () => {
+  const source = specimen[driver].replace(/config = .*\nentries = .*/, [
+    'IMPLEMENTATION = "core/Scaler.cs"',
+    'ALL_SRC = [IMPLEMENTATION, "core/Counter.cs", "core/Factory.cs"]',
+    'groups = {"quick":{"src": list(ALL_SRC), "tests": list(HARNESS) + [CHECKS], "entries":[("scale","Metrics.ScaleChecks")]},',
+    '          "full":{"src": list(ALL_SRC), "tests": list(HARNESS) + [CHECKS], "entries":[("scale","Metrics.ScaleChecks")]}}',
+    'parser.add_argument("--group", default="full", choices=sorted(groups.keys()))',
+    'config = groups[args.group]',
+    'entries = list(config["entries"])',
+    'test_files = list(config["tests"])',
+    'src_files = list(config["src"])',
+  ].join('\n')).replace(/^sources = .*$/m, 'sources = [path for path in src_files]\nsources.extend(path for path in test_files)');
+  const ok = await splitReceipt({ [driver]: source });
+  assert.equal(ok.submit().status, 'pass');
+  const start = source.indexOf('"full"');
+  for (const [from, to] of [['list(ALL_SRC)', '["core/Factory.cs", "core/Counter.cs"]'],
+    ['list(HARNESS) + [CHECKS]', '[CHECKS]'], ['Metrics.ScaleChecks', 'Metrics.OtherChecks'], ['sources.extend', 'unused.append']]) {
+    const changed = source.slice(0, start) + source.slice(start).replace(from, to);
+    assert.notEqual(source, changed);
+    const wrong = await splitReceipt({ [driver]: changed });
+    assert.throws(() => wrong.submit(), /generated entry/, from);
+  }
+});
+
+
+test('receipt-v1 resolves local interface returns, overloads and constructor chaining without following substitutes', async () => {
+  const files: Record<string, string> = {
+    [suite]: specimen[suite].replace('NewMeter() { return Factory.Open(); }',
+      'NewMeter(int seed) { ICounter c = Factory.Open(seed); c.Advance(0); return c; }')
+      .replaceAll('NewMeter();', 'NewMeter(4);'),
+    [service]: specimen[service].replace('return new Counter(); }',
+      'return new Counter(); } public static ICounter Open(int seed) { return new Counter(seed); }'),
+    [counter]: specimen[counter].replace('Scaler unit; public Counter(){',
+      'private readonly Scaler unit; public Counter() : this(4) {} public Counter(int seed) {'),
+  };
+  for (const setup of [files, { ...files, [suite]: files[suite].replace('Factory.Open(seed)', 'Factory.Open()') }]) {
+    const sample = await splitReceipt(setup);
+    for (let i = 1; i <= 4; ++i) assert.equal(sample.submit('stdout', i).status, 'pass');
+  }
+  for (const [path, from, to] of [
+    [suite, 'return c;', 'c = new Substitute(); return c;'],
+    [suite, 'return c;', 'return new Substitute();'],
+    [service, 'new Counter(seed)', 'new Substitute(seed)'],
+    [counter, 'new Scaler()', 'new Substitute()'],
+    [counter, 'this.unit.Step(x)', 'this.unit.Read()'],
+  ]) {
+    const sample = await splitReceipt({ ...files, [path]: files[path].replace(from, to) });
+    assert.throws(() => sample.submit(), /generated entry/, from);
+  }
+});
+
+import { replayCompiledJoint, type CompiledJointReview } from '../../app/desktop/direct-delivery-receipt-chain.ts';
+
+async function localJointSample(change: Record<string, string> = {}, output = (s: string) => s,
+  modules = [logic, counter, service]) {
+  const sample = await splitReceipt(change, output);
+  const { value, jobs } = sample;
+  const declaration = { criterionId: 'AC-19', workItemId: 'integration', entry: driver,
+    modules: modules.map(path => ({ path })) };
+  const original = value.contract!.value;
+  const contract = { ...original, objectives: ['joint/v1 ' + JSON.stringify(declaration)],
+    reviewTeams: [{ ...original.reviewTeams![0], criterionIds: [...original.reviewTeams![0].criterionIds, declaration.criterionId] }],
+    acceptance: [...original.acceptance, { ...original.acceptance[0], id: declaration.criterionId, workItemId: 'integration' }] };
+  const digest = deriveExecutionContract(contract).contractSha256;
+  value.contract = { ...value.contract!, value: contract, digest };
+  value.decisions.push({ id: 'plan', actor: 'customer', at: new Date().toISOString(), option: 'approve' });
+  for (const job of value.jobs) job.contractDigest = digest;
+  const worker = value.jobs.find(row => row.id === jobs[0].id)!;
+  worker.tests = [bindJointTest(value, worker, sample.run, [])];
+  const view = await sessionEvidence(value, { project: worker.binding!, candidate: value.integrated!.snapshot,
+    checked: sample.evidence.checked, dependencyInstalls: [], artifactEvidence: {}, withArtifacts: rows => rows },
+  { readCandidate: async () => assert.fail() }, { sources: [], evidence: [], current: () => true, accepts: () => false },
+  () => true, true, 1);
+  const check = view.proofs.find(row => row.criterionId === declaration.criterionId)!;
+  assert.deepEqual(check.missing, []);
+  const files = new Map(view.checked.map(file => [file.path, file.text!]));
+  const entry = view.entries.find(e => e.source === 'execution')!;
+  const cite = (path: string, use: Citation['use'], line: number): Citation => ({
+    use, entry: view.entries.find(e => e.path === path)!, line, offset: 0, quote: files.get(path)!.split('\n')[line - 1],
+  });
+  const result: Citation = { entry, line: 1, offset: 0, channel: 'stdout', use: 'result', quote: sample.run.output.stdout.split('\n')[0] };
+  const cites = declaration.modules.flatMap(({ path }) => [
+    cite(path, 'implementation', path === logic ? 2 : 1), cite(suite, 'call', 5), cite(harness, 'assertion', 6), result,
+  ]);
+  const contexts = new Map<string, CompiledJointReview>();
+  const validate = (references = cites) => validateCitations(value, check, { id: declaration.criterionId, status: 'pass',
+    refs: [], detail: 'Scale and forward the reading.' }, references, [declaration], files, new Set([driver]), contexts);
+  const replay = (detail: string, context = contexts.get(declaration.criterionId)!) =>
+    replayCompiledJoint(declaration, view.checked, detail, check, context);
+  return { validate, replay, contexts, cites, result, check, declaration, view, value };
+}
+
+test('receipt-v1 compiled joint requires measured state on every cited link and one authenticated run', async () => {
+  const { validate, replay, contexts, cites, result, check } = await localJointSample();
+  const detail = validate();
+  assert.equal(JSON.parse(detail).length, 3);
+  assert.ok(replay(detail));
+  assert.equal(replay(detail.replace('value=3', 'value=5')), false);
+  const context = contexts.get('AC-19')!;
+  assert.equal(replay(detail, { ...context, proofId: fileDigest('other') }), false);
+  assert.equal(replay(detail, { ...context, cites: cites.map(c => c === result ? { ...c, line: 2 } : c) }), false);
+  assert.throws(() => validate(cites.slice(0, -4)));
+  assert.throws(() => validate(cites.map((c, i) => i === 3 ? { ...c, entry: { ...c.entry, sha256: fileDigest('other') } } : c)));
+  assert.throws(() => validate(cites.map(c => c === result ? { ...c, channel: 'stderr' } : c)));
+  check.receiptRule = undefined;
+  assert.equal(replay(detail), false);
+  assert.throws(() => validate());
+  for (const [path, before, after] of [
+    [logic, 'return current;', 'return 3;'],
+    [counter, 'this.unit.Step(x)', 'this.unit.Step(0)'],
+    [counter, 'this.unit.Read()', '3'],
+    [counter, 'this.unit.Step(x)', 'this.unit.Read()'],
+    [suite, 'int measured = actual.Read()', 'int measured = 3'],
+    [suite, 'int measured = actual.Read()', 'ICounter unrelated = NewMeter(); int measured = unrelated.Read()'],
+  ]) {
+    const sample = await localJointSample({ [path]: specimen[path].replace(before, after) });
+    assert.throws(() => sample.validate(), /each module/, before);
+  }
+  for (const output of ['93/93 PASS', 'SHA256 ' + logic + ' = ' + fileDigest(specimen[logic])]) {
+    const sample = await localJointSample({}, () => output + '\n');
+    assert.throws(() => sample.validate(), /each module/);
+  }
+});
+
+
+test('receipt-v1 compiled joint tracks a concrete implementation of an interface and the particular record updated', async () => {
+  const port = 'core/ICounter.cs', data = 'core/Reading.cs';
+  const source = {
+    [driver]: specimen[driver].replace('"core/Factory.cs"', '"core/Factory.cs", "core/ICounter.cs", "core/Reading.cs"'),
+    [service]: specimen[service].slice(specimen[service].indexOf('class Factory')),
+    [port]: 'interface ICounter { void Advance(int x); int Read(); }',
+    [data]: 'class Reading { public int current; }',
+    [logic]: specimen[logic].replace('int current;', 'Reading value, other; public Scaler(){ this.value = new Reading(); this.other = new Reading(); }')
+      .replace('current += 3', 'this.value.current += 3').replace('return current;', 'return this.value.current;'),
+  };
+  const sample = await localJointSample(source, undefined, [logic, counter, service, port, data]);
+  const references = sample.cites.map(cite => {
+    if (cite.use !== 'call') return cite;
+    const quote = 'actual.Advance(1);';
+    return { ...cite, offset: cite.quote.indexOf(quote), quote };
+  });
+  assert.ok(sample.replay(sample.validate(references)));
+  const wrong = await localJointSample({ ...source, [logic]: source[logic].replace('return this.value.', 'return this.other.') },
+    undefined, [logic, counter, service, port, data]);
+  assert.throws(() => wrong.validate(), /each module/);
+  const untouched = await localJointSample({ ...source, [data]: source[data] + ' class Dormant { public int unrelated; }' },
+    undefined, [logic, counter, service, port, data]);
+  const invalid = untouched.cites.map(c => c.entry.path === data
+    ? { ...c, offset: c.quote.indexOf('int unrelated;'), quote: 'int unrelated;' } : c);
+  assert.throws(() => untouched.validate(invalid), /each module/);
+});
+
+
+test('receipt-v1 joint page resolution and report replay rebuild the same measured chain', async () => {
+  const { view, value, cites, declaration } = await localJointSample();
+  const id = declaration.criterionId;
+  const binding = { version: 3, rule: 3, ackRule: 1, receiptRule: 1, projectId: value.identity, taskId: value.id, revisionId: null,
+    jobId: 'receipt-verify', teamId: 'review', candidateId: value.integrated!.snapshot.id, contractDigest: value.contract!.digest, attempt: 1 } as const;
+  const pages: SessionPage[] = [];
+  const read = (tool: string, args: object) => {
+    const callId = 'page-' + pages.length;
+    const { page } = view.prepare({ phase: 'request', binding, tool, callId, requestId: callId,
+      args: { items: [id], ...args } } as VerifierReviewEvent, pages, 'session', 'turn');
+    pages.push(page);
+    return page.ref;
+  };
+  read('verify_list', { id: 'index' });
+  const seen = new Map<string, string>();
+  const refs = cites.map(({ entry, use, channel, line }) => {
+    if (!seen.has(entry.id!)) seen.set(entry.id!, read(channel ? 'verify_receipt' : 'verify_read',
+      { id: entry.id, ...(channel && { channel }) }));
+    return { id: seen.get(entry.id!)!, use, line, end: line };
+  });
+  const args = { id, refs, status: 'pass' as const, detail: 'Confirmed measured count in one execution.' };
+  const saved = view.submit(args, pages);
+  assert.equal(view.report([saved], pages, '', true).rows[0].status, 'pass');
+  assert.throws(() => view.report([saved], pages.slice(0, -1), '', true));
+  assert.throws(() => view.submit({ ...args, refs: refs.map(ref =>
+    ref.use === 'result' ? { ...ref, line: 2, end: 2 } : ref) }, pages));
+});
 
 const drawEntry = [
   'import scene',
@@ -573,6 +978,86 @@ async function reviewSession(...inputs: Parameters<typeof frozenSession>) {
   return { ...data, worker, binding };
 }
 
+test('F v3 · review replays sealed progress with a saved row and isolates old grants from new coverage', async t => {
+  const { value, binding, open, args } = await reviewSession();
+  const evidence = await open();
+  const job: DirectDelivery['jobs'][number] = { id: binding.jobId, kind: 'verification', role: 'verifier', title: 'isolated',
+    status: 'active', baseId: binding.candidateId, contractDigest: value.contract!.digest,
+    verificationVersion: 3, reviewDeadline: Date.now() + 600_000, attempt: 1 };
+  value.jobs.push(job);
+  const verify = () => verifyReview(value, JSON.parse(JSON.stringify(job)), evidence, evidence.fingerprint);
+  async function start() {
+    const state = beginReview(value, job, evidence, evidence.fingerprint, false);
+    if (job.attempt === 1) delete state.rule;
+    const save = () => storeReview(job, state);
+    save();
+    const session = hostReview(state, evidence, async () => { verify(); return evidence; }, save,
+      job.verifierReviewRetry?.previous);
+    const turn = 'turn-' + state.attempt;
+    const { exchange } = session.verifierReview;
+    await exchange({ phase: 'prompt', binding: state.binding, promptDigest: fileDigest(session.prompt) }, turn);
+    let seq = 0;
+    const tool = async (name: string, input: object) => {
+      const callId = String(++seq);
+      const event = { binding: state.binding, callId, requestId: 'req-' + callId, tool: name, args: input };
+      const reply = await exchange({ ...event, phase: 'request' } as VerifierReviewEvent, turn);
+      if (reply!.ok) await exchange({ ...event, phase: 'delivered' } as VerifierReviewEvent, turn);
+      verify();
+      return reply!;
+    };
+    return { state, tool, packet: JSON.parse(session.prompt.split('\n').at(-1)!).packet };
+  }
+  const first = await start();
+  const accepted = await first.tool('verify_submit', { ...args, refs: first.packet.refs });
+  const { packet } = JSON.parse(accepted.message);
+  const items = [packet.id];
+  const id = packet.excerpts[0].id;
+  const list = { items, id: 'index' };
+  await first.tool('verify_list', list);
+  await first.tool('verify_search', { items, id, query: 'draw' });
+  await first.tool('verify_search', { items, id, query: 'canvas' });
+  await assert.rejects(first.tool('verify_read', { items, id: 'unissued' }));
+  const recount = recountReview(value, job, evidence, evidence.fingerprint);
+  assert.equal(recount.id, 'AC-2');
+  assert.equal(recount.budgets['AC-2'].stalled, 1);
+  const previous = structuredClone(first.state);
+  const approvalId = receiptDigest([value.id, job.id, 'recovery', 1, 1]);
+  const at = new Date().toISOString();
+  const choice = { id: approvalId, option: 'retry', actor: 'customer' as const, at };
+  job.failures = [{ at, attempt: 1, detail: 'isolated legacy stop' }];
+  job.verifierReviewRetry = { approvalId, previous, recount };
+  const recountDigest = receiptDigest(['review-progress/v2', value.identity, value.id, value.revisionId, job.id,
+    job.contractDigest, job.baseId, job.failures[0], recount, [], choice]);
+  value.decisions.push({ ...choice, verifierReviewRetry: { jobId: job.id, seal: previous.seal, recountDigest } });
+  job.attempt = 2;
+  job.reviewDeadline = Date.now() + 600_000;
+  const second = await start();
+  const b = second.state.budgets[packet.id];
+  assert.equal(second.state.rows.length, 1);
+  assert.equal(second.state.rule, 2);
+  assert.equal(b.bytes, recount.budgets[packet.id].bytes + second.state.packages.at(-1)!.bytes);
+  assert.notDeepEqual(packet.refs, second.packet.refs);
+  assert.ok(second.state.delivered.every(page => !page.request.items.includes(packet.id)
+    || !previous.delivered.some(old => old.ref === page.ref)));
+  const streaks = [b.stalled];
+  await second.tool('verify_list', list);
+  streaks.push(b.stalled);
+  await second.tool('verify_search', { items, id, query: 'dra' });
+  streaks.push(b.stalled);
+  await second.tool('verify_search', { items, id, query: 'def' });
+  streaks.push(b.stalled);
+  await second.tool('verify_read', { items, id, offset: 1 });
+  streaks.push(b.stalled);
+  assert.equal((await second.tool('verify_submit', { ...args, id: packet.id, refs: packet.refs })).ok, false);
+  streaks.push(b.stalled);
+  assert.equal((await second.tool('verify_submit', { ...args, id: packet.id, refs: second.packet.refs })).ok, true);
+  streaks.push(b.stalled);
+  assert.deepEqual(streaks, [1, 2, 3, 0, 1, 2, 0]);
+  assert.equal(verify()!.rows.length, 2);
+  assert.deepEqual(previous, first.state);
+  t.diagnostic(JSON.stringify({ saved: second.state.rows.length, streaks, budget: b }));
+});
+
 test('F v3 · signed package references suffice, replay checks bytes, purpose, binding, criterion and authorization', async () => {
   const { value, worker, binding, args, open, revoke } = await reviewSession();
   worker.evidence = workerEvidence(JSON.stringify({ summary: 'done', evidence: [{
@@ -647,6 +1132,7 @@ test('F v3 · large complete output has a resumable excerpt, an incomplete recei
   const output = packet.excerpts.find(row => row.use === 'result')!;
   assert.ok(bytes <= 40 * 1024 && output.next && output.omitted && output.originalTruncated === false);
   t.diagnostic(JSON.stringify({ bytes, excerpts: pages.length, next: !!output.next }));
+  assert.ok('op' in output.next && 'items' in output.next);
   const { op: _, ...argsNext } = output.next;
   const reply = view.prepare({ phase: 'request', binding, callId: 'next', requestId: 'request',
     tool: 'verify_receipt', args: { ...argsNext, channel: 'stdout' } }, pages);
@@ -657,6 +1143,32 @@ test('F v3 · large complete output has a resumable excerpt, an incomplete recei
   const replacement = incomplete.packageFor(args.id, binding, 0);
   assert.ok(replacement.packet.conditions.missing.length && !replacement.packet.refs.some(row => row.use === 'result'));
   assert.throws(() => incomplete.submit({ ...args, refs: packet.refs }, pages));
+});
+
+
+test('receipt-v1 stale joint origin cannot supply a run to an ordinary item', async () => {
+  const { value, worker, evidence } = await reviewSession(drawEntry, 'scene.py pixels: 5\n');
+  const declaration = { criterionId: 'AC-1', workItemId: 'draw', entry: 'test_scene.py', modules: [{ path: 'scene.py' }] };
+  const { acceptance } = value.contract!.value;
+  const contract = { ...value.contract!.value, objectives: ['joint/v1 ' + JSON.stringify(declaration)],
+    acceptance: [...acceptance, { ...acceptance[0], id: 'AC-3' }] };
+  const digest = deriveExecutionContract(contract).contractSha256;
+  value.contract = { ...value.contract!, value: contract, digest };
+  value.decisions.push({ id: 'plan', actor: 'customer', at: new Date().toISOString(), option: 'approve' });
+  for (const job of value.jobs) job.contractDigest = digest;
+  worker.tests = [bindJointTest(value, worker, worker.tests![0], [])];
+  const open = (current: boolean) => sessionEvidence(value, {
+    project: worker.binding!, candidate: value.integrated!.snapshot, checked: evidence.checked, dependencyInstalls: [],
+    artifactEvidence: {}, withArtifacts: rows => rows,
+  }, { readCandidate: async () => assert.fail() }, { sources: [], evidence: [], current: () => true, accepts: () => false },
+  () => true, current, 1);
+  const valid = await open(true);
+  assert.ok(valid.proofs[2].proofs.some(row => row.execution?.receiptDigest === receiptDigest(worker.tests![0])));
+  assert.equal(valid.proofs[2].missing.length, 0);
+  const expired = await open(false);
+  assert.notEqual(valid.fingerprint, expired.fingerprint);
+  assert.ok(expired.proofs[2].missing.length && expired.proofs[0].missing.length);
+  assert.ok(!expired.entries.some(entry => entry.source === 'execution'));
 });
 
 test('F v3 · joint package binds each use to real code and one measured stdout', async () => {
@@ -1129,5 +1641,39 @@ test('F I2 · receipt paths and sources cannot inject labels, nameless documents
   assert.equal(run.name, undefined);
   assert.equal(source.name, undefined);
   assert.deepEqual([shared.kind, diff.kind], ['shared', 'diff']);
+});
+
+test('T1.0 B • normalize once before signing, project both duties, require explicit revisions', async () => {
+  const { value } = await frozenSession();
+  const raw = displayContract(value.contract!.value);
+  const parse = (plan: unknown, mode?: 'initial' | 'revised') =>
+    readPlan(JSON.stringify(plan), active, true, 'worker-test/v1', mode);
+  const plan = parse(raw, 'initial');
+  const team = { id: 'review-all', duty: '独立核验全部验收项', criterionIds: ['AC-1','AC-2'] };
+  assert.deepEqual(plan, parse({ ...raw, reviewTeams: [team] }, 'initial'));
+  assert.deepEqual(displayContract(plan.contract).reviewTeams, [team]);
+  assert.equal(parse(raw).contract.reviewTeams, undefined);
+  assert.throws(() => parse(raw, 'revised'));
+  const revise = (contract: unknown) => readChangeReview(JSON.stringify({ kind: 'change', summary: 'Review',
+    contract, affectedItemIds: ['draw'] }), active, true, 'worker-test/v1', 'revised');
+  assert.throws(() => revise(raw));
+  assert.equal(revise(displayContract(plan.contract)).kind, 'change');
+  for (const reviewTeams of [null, [], [{ ...team, criterionIds: ['AC-2'] }], [{ ...team, writePaths: ['scene.py'] }],
+    [{ ...team, id: 'artist' }], [{ ...team, criterionIds: ['AC-1','AC-1'] }]])
+    assert.throws(() => parse({ ...raw, reviewTeams }, 'initial'));
+  value.reviewRule = 3;
+  value.inputs = [{ id: 'fixture', text: 'Inspect the scene' }];
+  delete value.contract;
+  value.jobs = [{ id: 'planning', kind: 'planning', title: 'Plan', role: 'planner', status: 'done',
+    attempt: 1, reviewRule: 3, verificationVersion: 3 }];
+  assert.equal(settlePlanningContract(value, plan, 'planning'), false);
+  assert.deepEqual(deliveryView(value).planning?.contract?.reviewTeams, [team]);
+  assert.match(value.approval!.details!, /review-all/);
+  value.approvedRoleRoster = { roles: plan.contract.roles, source: { deliveryId: 'earlier',
+    decisionId: 'approved', contractDigest: plan.digest } };
+  delete value.approval;
+  assert.equal(settlePlanningContract(value, plan, 'planning'), true);
+  assert.deepEqual(value.approvedRoleRoster.roles.map(row => row.id), ['artist']);
+  assert.deepEqual(deliveryView(value).planning?.contract?.reviewTeams, [team]);
 });
 

@@ -149,6 +149,7 @@ export interface DirectDeliveryPlanningView {
     objectives: readonly string[];
     workItems: readonly { id: string; roleId: string; dependsOn: readonly string[] }[];
     acceptance: readonly { id: string; behavior: string }[];
+    reviewTeams?: readonly { id: string; duty: string; criterionIds: readonly string[] }[];
   };
 }
 

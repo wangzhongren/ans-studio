@@ -2,6 +2,10 @@
 
 记录本角色掌握的事实、待核实事项与续接线索。不写全局规则，不抄任务状态。
 
+2026-12-22 · [查询等待与失联](docs/change/2026-12-22-review-ack.md)。SDK 可能在丢失 agent_settled 时返回 prompt。新签收规则需单独核实原生事件。若因回显缺失或冲突主动清理 SDK，先锁本轮失败，避免误记用户取消。
+
+2026-12-22 · [分组验收](docs/change/2026-12-22-review-team.md)。Pi SDK 1.1.0 的 Anthropic 非严格序列化丢弃顶层 additionalProperties，rule 3 需在 before_provider_request 补回。只在核实请求的 message_end 记来源。旧调用可能在下一轮才首次进入 execute，别按回调时刻补轮次。
+
 2026-12-21 · [逐项审证](docs/feature/direct-role-capabilities.md)。Pi SDK 1.1.0 的未知工具及参数错误会绕过 tool_call，须从 tool_execution_end 识别，message_end 替换错误原文。签收只取出站请求和同次正常响应。SDK 默认断流后重发三次，新版验收须关闭自动重试与压缩重放，旧版保持原行为。见[实测](docs/change/2026-12-21-evidence-review.md)。
 
 - 2026-10-11：角色由 bootstrap 建立。负责 `src/provider/pi/`，实现设计文档 §6 的 `RuntimeAdapter` 与 `RoleSession`。源码尚未创建。

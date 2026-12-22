@@ -1,7 +1,7 @@
 // Shared ANS tool execution. Owner: 运行时核心. SDK adapters receive handlers by injection.
 import { coreToolTarget, utf8Prefix } from "../../common/runtime-core/tool-display.ts";
 import { createEventQueue } from "../../common/runtime-core/event-queue.ts";
-import { isVerifierSessionBinding, verifierReviewCategory } from "../../common/runtime-core/verifier-session.ts";
+import { isVerifierSessionBinding, verifierCallPayload, verifierReviewCategory } from "../../common/runtime-core/verifier-session.ts";
 import { resolveProjectList } from "../../common/runtime-core/list-dir.ts";
 import { sensitiveClass, SHELL_JUDGE_MAX_LIST_ENTRIES } from "../../common/runtime-core/shell-judge/policy.ts";
 import { isolatePackageManifest, readPackageManifest, verifyPackageLock } from "../../common/runtime-core/governed-package-lock.ts";
@@ -120,7 +120,7 @@ import type { DurableRequestWorkflowStartFn } from "../../model/durable-workflow
 import type { GovernanceMatrixFn } from "../../model/governance-matrix.ts";
 import {
   CONTRACT_SCHEMA_TOPICS,
-  VERIFIER_TOOL_NAMES, VERIFIER_REVIEW_TOOL_NAMES, VERIFIER_REVIEW_REJECTION_MESSAGE,
+  VERIFIER_TOOL_NAMES, VERIFIER_REVIEW_TOOL_NAMES, VERIFIER_REVIEW_REJECTION_MESSAGE, VERIFIER_REVIEW_WAIT_MESSAGE,
   GOVERNANCE_SLUG_PATTERN,
   REFACTOR_SCOPE_ITEMS_MAX,
   STABLE_WRITE_CONTENT_MAX_CHARS,
@@ -6691,14 +6691,21 @@ export async function createVerifierTransport(input: VerifierSessionBinding, run
   const binding = structuredClone(input);
   if (!isVerifierSessionBinding(binding)) throw new Error("Invalid verifier session binding");
   const queue = createEventQueue<SessionEvent>();
-  const schemas = verifierToolDescriptions(binding.version);
+  const schemas = verifierToolDescriptions(binding.version, binding.rule);
   let names: readonly VerifierSessionEvent["tool"][] = VERIFIER_TOOL_NAMES;
   if (binding.version === 3) names = VERIFIER_REVIEW_TOOL_NAMES;
   const { fromJSONSchema } = await import("zod");
-  let turn: { id: string; signal: AbortSignal; expected?: string; confirmed?: boolean; failed?: boolean } | undefined;
+  let turn: {
+    id: string; signal: AbortSignal; expected?: string; confirmed?: boolean; failed?: boolean;
+    requests?: Set<string>; submitted?: boolean;
+    ack?: {
+      calls: Map<string, { digest: string; rejection?: string }>;
+      waiting?: { requestId: string; callId: string }; attemptedSubmit?: boolean; conflict?: boolean;
+    };
+  } | undefined;
   type ToolEvent = VerifierSessionEvent | Extract<VerifierReviewEvent, { tool: string }>;
   type Exchange = {
-    event: ToolEvent; signal: AbortSignal; cancel(): void; resolve(result: ToolResult): void;
+    turnId: string; event: ToolEvent; signal: AbortSignal; cancel(): void; resolve(result: ToolResult): void;
     answered?: { message: string };
   };
   const pending = new Map<string, Exchange>();
@@ -6707,16 +6714,44 @@ export async function createVerifierTransport(input: VerifierSessionBinding, run
     pending.delete(exchange.event.requestId);
   }
   function emitReview(turnId: string, event: VerifierReviewEvent) {
+    const payload = binding.rule === 3 ? { ...event, binding, sourceTurnId: turnId } as VerifierReviewEvent : event;
     queue.push({ runtime, roleId: "verifier", turnId, kind: "message", summary: event.phase,
-      verifierReview: structuredClone(event) });
+      verifierReview: structuredClone(payload) });
   }
   function emit(turnId: string, event: ToolEvent) {
     if (binding.version === 3) return emitReview(turnId, event as VerifierReviewEvent);
     queue.push({ runtime, roleId: "verifier", turnId, kind: "message", summary: event.tool,
       verifier: structuredClone(event as VerifierSessionEvent) });
   }
+  // Remember only the digest and local feedback. Successful calls still go to the host for replay.
+  function conflict(turnId: string, callId?: string) {
+    if (!turn?.ack || turn.id !== turnId || turn.ack.conflict) return false;
+    turn.failed = turn.ack.conflict = true;
+    emitReview(turnId, { binding, phase: "rejected", code: "delivery-conflict", category: "other",
+      callId: typeof callId === "string" && callId.trim() ? callId : turn.ack.waiting?.callId || randomUUID() });
+    return true;
+  }
+  function identify(turnId: string, callId: string, name: string, args: unknown) {
+    if (!turn?.ack || turn.id !== turnId || turn.ack.conflict) return;
+    const payload = verifierCallPayload(name, args);
+    const digest = payload && createHash("sha256").update(payload).digest("hex");
+    const prior = turn.ack.calls.get(callId);
+    if (!digest || typeof callId !== "string" || !callId.trim() || (prior && prior.digest !== digest)) {
+      conflict(turnId, callId);
+      return;
+    }
+    return prior ?? { digest };
+  }
   let review: VerifierReviewTransport | undefined;
   if (binding.version === 3) review = {
+    ...(binding.rule === 3 && { rule: binding.rule }),
+    ...(binding.ackRule === 1 && {
+      ackRule: binding.ackRule, conflict,
+      ...(binding.receiptRule === 1 && { receiptRule: binding.receiptRule }),
+      rejectionMessage(turnId: string, callId: string) {
+        if (turn?.id === turnId && !turn.ack?.conflict) return turn.ack?.calls.get(callId)?.rejection;
+      },
+    }),
     confirmPrompt(turnId, actualText) {
       if (!turn || turn.id !== turnId || turn.signal.aborted || turn.failed || turn.confirmed) return false;
       if (!turn.expected || turn.expected !== actualText) {
@@ -6728,8 +6763,29 @@ export async function createVerifierTransport(input: VerifierSessionBinding, run
       emitReview(turnId, { binding, phase: "prompt", promptDigest: createHash("sha256").update(actualText).digest("hex") });
       return true;
     },
-    reject(turnId, callId, toolName, code) {
+    reject(turnId, callId, toolName, code, args) {
       if (!turn || turn.id !== turnId || turn.signal.aborted) return false;
+      if (turn.ack) {
+        const identity = identify(turnId, callId, toolName, args);
+        if (!identity) return false;
+        if (identity.rejection) return true;
+        if (turn.submitted || turn.failed) return false;
+        if (turn.requests?.has(callId)) {
+          conflict(turnId, callId);
+          return false;
+        }
+        const category = verifierReviewCategory(toolName);
+        const waitingFor = turn.ack.waiting;
+        if (waitingFor && code === "unconfirmed-delivery" && category !== "other"
+          && turn.confirmed && pending.size === 1 && pending.get(waitingFor.requestId)?.answered) {
+          turn.ack.calls.set(callId, { ...identity, rejection: VERIFIER_REVIEW_WAIT_MESSAGE });
+          emitReview(turnId, { binding, phase: "rejected", code: "waiting-delivery", callId, category,
+            argumentDigest: identity.digest, waitingFor });
+          return true;
+        }
+        turn.ack.calls.set(callId, { ...identity, rejection: VERIFIER_REVIEW_REJECTION_MESSAGE });
+      }
+      if (turn.submitted) return false;
       if (typeof callId !== "string" || !callId.trim()) callId = randomUUID();
       if (!["invalid-arguments", "invalid-call", "unavailable-tool", "unconfirmed-delivery"].includes(code))
         code = "invalid-call";
@@ -6746,10 +6802,19 @@ export async function createVerifierTransport(input: VerifierSessionBinding, run
         const callId = call.toolCallId;
         const inactive = { ok: false, message: "Inactive verifier turn or missing tool call ID" };
         if (!turn || turn.signal.aborted || call.signal?.aborted) return inactive;
-        const turnId = turn.id;
-        const reject = (code: VerifierReviewRejectionCode) => {
-          review?.reject(turnId, callId ?? "", name, code);
+        // A delayed native call may first reach this handler after the next prompt was confirmed.
+        // Unknown and expired sources cannot be charged to the active criterion, even as rejections.
+        const turnId = binding.rule === 3 ? call.verifierSourceTurnId : turn.id;
+        if (turnId !== turn.id)
           return { ok: false, message: VERIFIER_REVIEW_REJECTION_MESSAGE };
+        const identity = turn.ack && identify(turnId, callId ?? "", call.name, call.args);
+        if (turn.ack && !identity) return { ok: false, message: VERIFIER_REVIEW_REJECTION_MESSAGE };
+        if (identity?.rejection) return { ok: false, message: identity.rejection };
+        if (turn.submitted && (!callId || !turn.requests?.has(callId)))
+          return { ok: false, message: VERIFIER_REVIEW_REJECTION_MESSAGE };
+        const reject = (code: VerifierReviewRejectionCode) => {
+          review?.reject(turnId, callId ?? "", name, code, call.args);
+          return { ok: false, message: review?.rejectionMessage?.(turnId, callId ?? "") ?? VERIFIER_REVIEW_REJECTION_MESSAGE };
         };
         if (call.name !== name || typeof callId !== "string" || !callId.trim()) {
           if (review) return reject("invalid-call");
@@ -6764,30 +6829,42 @@ export async function createVerifierTransport(input: VerifierSessionBinding, run
             " (" + issue?.code + "). Check the declared fields and retry." };
         }
         const requestId = randomUUID();
+        if (turn.ack && identity) {
+          turn.ack.calls.set(callId, identity);
+          if (name === "verify_submit") turn.ack.attemptedSubmit = true;
+        }
         const signal = call.signal ? AbortSignal.any([turn.signal, call.signal]) : turn.signal;
         const event = { binding, phase: "request", requestId, callId, tool: name, args: parsed.data } as ToolEvent;
         const end = lifecycle.beginTool(name, turnId);
         return new Promise<ToolResult>(resolve => {
-          const exchange: Exchange = { event, signal, resolve, cancel() {
+          const exchange: Exchange = { turnId, event, signal, resolve, cancel() {
             remove(exchange);
             if (review && turn?.id === turnId) turn.failed = true;
             if (!exchange.answered) resolve({ ok: false, message: "Verifier exchange cancelled" });
           } };
           pending.set(requestId, exchange);
+          turn?.requests?.add(callId);
           signal.addEventListener("abort", exchange.cancel, { once: true });
           emit(turnId, event);
         }).finally(end);
       },
       confirmVerifierDelivery(replyId, toolCallId, message) {
         const exchange = pending.get(replyId);
-        if (!exchange?.answered || exchange.event.tool !== name || exchange.event.callId !== toolCallId) return false;
+        if (!exchange) return false;
+        if (!exchange.answered || exchange.event.tool !== name || exchange.event.callId !== toolCallId) {
+          conflict(exchange.turnId, exchange.event.callId);
+          return false;
+        }
         remove(exchange);
-        if (!turn || exchange.signal.aborted || turn.failed) return false;
+        if (!turn || exchange.turnId !== turn.id || exchange.signal.aborted || turn.failed) return false;
         if (exchange.answered.message !== message) {
+          conflict(exchange.turnId, exchange.event.callId);
           if (review) turn.failed = true;
           return false;
         }
-        emit(turn.id, { ...exchange.event, phase: "delivered" });
+        if (binding.rule === 3 && name === "verify_submit") turn.submitted = true;
+        if (turn.ack) turn.ack.waiting = undefined;
+        emit(exchange.turnId, { ...exchange.event, phase: "delivered" });
         return true;
       },
     };
@@ -6798,15 +6875,25 @@ export async function createVerifierTransport(input: VerifierSessionBinding, run
       if (review && turn && turn.id === id && !turn.failed && !turn.confirmed && turn.expected === undefined) turn.expected = text;
     },
     setTurn(id?: string, signal?: AbortSignal) {
+      // Abort can clear the live exchange first. Keep the original pairing until the stream closes.
+      if (turn?.confirmed && turn.ack?.waiting && !turn.ack.conflict && !turn.ack.attemptedSubmit) {
+        const waitingFor = turn.ack.waiting;
+        emitReview(turn.id, { binding, phase: "rejected", code: "missing-delivery", category: "lookup",
+          callId: waitingFor.callId, waitingFor });
+      }
       for (const exchange of pending.values()) exchange.cancel();
-      turn = id && signal ? { id, signal } : undefined;
+      turn = id && signal ? { id, signal, ...(binding.rule === 3 && { requests: new Set<string>() }),
+        ...(binding.ackRule === 1 && { ack: { calls: new Map() } }) } : undefined;
     },
     respond(reply: VerifierSessionReply) {
       const exchange = pending.get(reply?.requestId);
       if (!turn || !exchange || exchange.signal.aborted || exchange.answered ||
         typeof reply.ok !== "boolean" || typeof reply.message !== "string" || !reply.message.trim()) return false;
-      if (reply.ok) exchange.answered = { message: reply.message };
-      else remove(exchange);
+      if (reply.ok) {
+        exchange.answered = { message: reply.message };
+        if (turn.ack && exchange.event.tool !== "verify_submit")
+          turn.ack.waiting = { requestId: reply.requestId, callId: exchange.event.callId };
+      } else remove(exchange);
       exchange.resolve({ ok: reply.ok, message: reply.message, ...(reply.ok ? { verifierReplyId: reply.requestId } : {}) });
       return true;
     },

@@ -23,13 +23,13 @@ import type { OrchestrationEvent, TaskHandback } from "../../src/common/编排/h
 
 // Isolate host transport from file proof validation. Persist through JSON and
 // run the real Pipeline review guard on every refresh, including partial rows.
-import { beginReview, reviewFailure, reviewOf, reviewSession, storeReview, verifyReview } from '../../app/desktop/direct-delivery-session-review.ts';
+import { beginReview, recountReview, replayBindingConflict, teamEvidence, reviewFailure, reviewOf, reviewSession, storeReview, verifyReview } from '../../app/desktop/direct-delivery-session-review.ts';
 import { DirectRoleRunError } from '../../app/desktop/direct-delivery-roles.ts';
 import { fileDigest } from '../../app/desktop/direct-delivery-file-store.ts';
 import { receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import type { SessionEvidence } from '../../app/desktop/direct-delivery-session-evidence.ts';
 import type { DirectDelivery, DirectJob, DirectSessionSubmission } from '../../src/model/direct-delivery.ts';
-import type { VerifierReviewEvent, VerifierToolArgs } from '../../src/model/runtime.ts';
+import type { VerifierLegacyReviewEvent, VerifierReviewEvent, VerifierToolArgs } from '../../src/model/runtime.ts';
 
 function reviewFixture(size = 8, count = 2) {
   const items = Array.from({ length: count }, (_, index) => ({ id: 'check-' + index }));
@@ -63,7 +63,7 @@ function reviewFixture(size = 8, count = 2) {
   const session = () => reviewSession(state, evidence, async () => { verify(); return evidence; }, save);
   save();
   const { binding } = state;
-  const submit = (index: number): VerifierReviewEvent => ({
+  const submit = (index: number): VerifierLegacyReviewEvent => ({
     binding, phase: 'request', requestId: 'request-' + index, callId: 'submit-' + index, tool: 'verify_submit',
     args: { id: items[index]!.id, detail: 'verified', status: 'pass', refs: [{ id: items[index]!.id, use: 'evidence' }] },
   });
@@ -231,7 +231,7 @@ test('review replays the archived attempt and carries counters but discards unju
   assert.equal(second.stop, undefined);
   const persist = () => storeReview(job, second);
   persist();
-  const retry = reviewSession(second, evidence, async () => { f.verify(); return evidence; }, persist);
+  const retry = reviewSession(second, evidence, async () => { f.verify(); return evidence; }, persist, job.verifierReviewRetry.previous);
   const binding = retry.verifierReview.binding;
   assert.equal(binding.attempt, 2);
   await retry.verifierReview.exchange({ phase: 'prompt', promptDigest: fileDigest(retry.prompt), binding }, 'retry');
@@ -243,8 +243,10 @@ test('review replays the archived attempt and carries counters but discards unju
   assert.throws(f.verify);
 });
 
-test('review caps lookups including local rejects and stops on the twelfth call across delivered pages', async () => {
+test('legacy review caps lookups including local rejects and stops on the twelfth call across delivered pages', async () => {
   const f = reviewFixture();
+  delete f.state.rule;
+  f.save();
   const host = await f.start('calls');
   for (let i = 0; i < 4; ++i) {
     const read: VerifierReviewEvent = { phase: 'request', callId: 'call' + i, requestId: 'lookup' + i,
@@ -264,6 +266,993 @@ test('review caps lookups including local rejects and stops on the twelfth call 
   assert.equal(f.state.budgets['check-0']!.calls, 12);
   assert.equal(f.state.budgets['check-0']!.lookups, 4);
   f.verify();
+  const recounted = recountReview(f.value, f.job, f.evidence, f.fingerprint);
+  assert.deepEqual(recounted.budgets['check-0'], { ...f.state.budgets['check-0'], lookups: 6 });
+});
+
+import { runReviewTeams } from '../../app/desktop/direct-delivery-review-teams.ts';
+import { sessionEvidence } from '../../app/desktop/direct-delivery-session-evidence.ts';
+import { deriveExecutionContract, criterionFingerprints } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import type { DurableExecutionContract } from '../../src/model/durable-workflow.ts';
+
+// Isolated frozen file bytes and command receipt matching the file-port tests.
+const drawEntry = [
+  'import scene',
+  'class Recording:',
+  '    def draw(self, x):',
+  '        if type(x) != int: raise ValueError()',
+  '        self.calls.append(x)',
+  'rec = Recording()',
+  'scene.draw(rec, 5)',
+  'assert rec.calls == [5]',
+  'print("pixels:", rec.calls[0])',
+].join('\n');
+
+async function groupedSession(testBody = drawEntry, stdout = 'pixels: 5\n', behavior = 'Measure pixels on stdout',
+  sourceText = 'def draw(canvas, x):\n    canvas.draw(x)\n', receiptRule?: 1) {
+  const root = path.resolve(os.tmpdir(), 'isolated-session');
+  const checked = [['scene.py', sourceText], ['test_scene.py', testBody]]
+    .map(([path, text]) => ({ path, text, size: Buffer.byteLength(text), sha256: fileDigest(text) }));
+  const files = checked.map(({ path, sha256, size }) => ({ path, sha256, size }));
+  const paths = files.map(row => row.path);
+  const contract: DurableExecutionContract = {
+    schemaVersion: 1, objectives: ['Measure pixels'], outOfScope: [],
+    roles: [{ id: 'artist', duty: 'Draw', writePaths: paths }],
+    workItems: [{ id: 'draw', roleId: 'artist', paths, dependsOn: [] }],
+    acceptance: [
+      { id: 'AC-1', behavior, stage: 'A11', capability: 'module-shell', source: 'task-command',
+        evidence: ['command-receipt'], workItemId: 'draw' },
+      { id: 'AC-2', behavior: 'Inspect business code', stage: 'A12b', capability: 'module-inspection',
+        source: 'candidate-file', evidence: ['file'], paths: ['scene.py'] },
+      { id: 'AC-3', behavior: 'Check draw arguments', stage: 'A12b', capability: 'module-inspection',
+        source: 'candidate-file', evidence: ['file'], paths: ['scene.py'] },
+    ],
+    reviewTeams: [
+    { id: 'behavior', duty: 'Check the call', criterionIds: ['AC-3', 'AC-1'] },
+    { id: 'code', duty: 'Read business code', criterionIds: ['AC-2'] },
+    ],
+  };
+  const candidate = { id: receiptDigest(files), files, operationId: 'merge' };
+  const binding = { paths, deliveryId: 'task', baseId: 'base', projectRoot: root, workspaceRoot: path.join(root, 'work'),
+    taskId: 'worker', operationId: 'worker' };
+  const contractDigest = deriveExecutionContract(contract).contractSha256;
+  const common = { title: 'draw', role: 'artist', attempt: 1, status: 'done' as const, contractDigest, baseId: 'base' };
+  const inputs = files.map(({ path, sha256 }) => ({ path, sha256 }));
+  const value: DirectDelivery = { id: 'task', projectRoot: root, identity: 'project', runtime: 'claude', selfTestProfile: 'worker-test/v1',
+    requestId: 'request', inputs: [], decisions: [], contract: { value: contract, digest: contractDigest, decisionId: 'plan' },
+    integrated: { snapshot: candidate, itemIds: ['draw'] }, jobs: [
+      { ...common, id: 'assign', kind: 'assignment', itemIds: ['draw'] },
+      { ...common, id: 'worker', kind: 'worker', itemId: 'draw', binding, turnId: 'turn',
+        writes: files.map(file => ({ id: file.path, path: file.path, digest: file.sha256, outcome: 'succeeded' })),
+        workerReceipt: { binding, id: 'receipt', changes: files.map(file => ({ path: file.path, before: null, after: file.sha256 })) },
+        tests: [{ cwd: binding.workspaceRoot, argv: ['python', paths[1]], roleId: 'artist', turnId: 'turn', toolCallId: 'run',
+          profile: 'worker-test/v1', inputs, inputPath: paths[1], inputSha256: inputs[1].sha256, commandEvidence: { entries: [inputs[1]] },
+          reviewedBy: 'operator', writeAuditPassed: true, strictAudit: { status: 'passed', digest: fileDigest('audit') },
+          process: { started: true, transport: { kind: 'direct', executable: path.join(root, 'python'), argv: [paths[1]] } },
+          outcome: { exitCode: 0 }, output: { stdout, stderr: 'pixels: 5\n', stdoutTruncated: false, stderrTruncated: false } }] },
+      { ...common, id: 'merge', kind: 'integration', workerIds: ['worker'] },
+    ] };
+  value.verificationVersion = 3;
+  value.reviewRule = 3;
+  for (const work of value.jobs) work.verificationVersion = 3;
+  const job: DirectJob = { ...common, kind: 'verification', role: 'verifier', title: 'check', id: 'verify',
+    verificationVersion: 3, reviewRule: 3, status: 'active', lease: 'local', reviewDeadline: Date.now() + 600000,
+    baseId: candidate.id };
+  if (receiptRule) Object.assign(job, { id: 'receipt-verify', reviewDeadline: 0, ackRule: 1, receiptRule });
+  value.jobs.push(job);
+  let current = true;
+  const open = () => sessionEvidence(value, { project: binding, candidate, checked, dependencyInstalls: [], artifactEvidence: {},
+    withArtifacts: rows => rows }, { readCandidate: async () => assert.fail() }, undefined, () => current, true, receiptRule);
+  const evidence = await open();
+
+  const options = {
+    value, job, evidence, fingerprint: evidence.fingerprint, sameArtifacts: false,
+    guard() { assert.ok(current); },
+    save(update: (value: DirectDelivery, job: DirectJob) => void) {
+      update(value, job);
+      return JSON.parse(JSON.stringify(value)) as DirectDelivery;
+    },
+    refresh: open,
+  };
+  const verify = () => verifyReview(value, JSON.parse(JSON.stringify(job)), evidence, evidence.fingerprint);
+  return { options, verify, job, value, evidence, revoke() { current = false; } };
+}
+
+type TeamRun = Parameters<typeof runReviewTeams>[0]['run'];
+async function groupTurn([session, started]: Parameters<TeamRun>, prompt = session.prompt, index = 0) {
+  const { binding, exchange, settled } = session.verifierReview;
+  assert.equal(binding.rule, 3);
+  const sourceTurnId = binding.teamId + '-' + index;
+  started(sourceTurnId);
+  const origin = { binding, sourceTurnId };
+  await exchange({ ...origin, phase: 'prompt', promptDigest: fileDigest(prompt) }, sourceTurnId);
+  const packet = JSON.parse(prompt.split('\n').at(-1)!).packet;
+  assert.equal(packet.team.id, binding.teamId);
+  const invoke = (tool: string, args: object, callId = 'shared', source = sourceTurnId) => {
+    const event = { binding, sourceTurnId: source, tool, args, callId, requestId: index + '-' + callId };
+    const send = (phase: string) => exchange({ ...event, phase } as VerifierReviewEvent, sourceTurnId);
+    return { ask: () => send('request'), ack: () => send('delivered') };
+  };
+  const pass = invoke('verify_submit', { status: 'pass', detail: 'Checked the actual draw call.', refs: packet.refs });
+  return { packet, invoke, pass, settled, sourceTurnId };
+}
+
+type AckJournal = ReturnType<typeof beginReview>;
+const firstJournal = (job: DirectJob) => reviewOf(job)!.teams![0] as AckJournal;
+
+function localSignal(session: Parameters<TeamRun>[0], sourceTurnId: string, code: 'waiting-delivery' | 'missing-delivery' | 'delivery-conflict',
+  callId: string, requestId: string, extra?: string) {
+  const { binding, exchange } = session.verifierReview;
+  assert.equal(binding.rule, 3);
+  return exchange({ phase: 'rejected', binding, sourceTurnId, category: extra === 'pre' ? 'submit' : 'lookup',
+    code, callId: extra ?? callId, waitingFor: { callId, requestId },
+    ...(extra && { argumentDigest: fileDigest('controlled-' + extra) }) }, sourceTurnId);
+}
+
+async function finishTurn(turn: Awaited<ReturnType<typeof groupTurn>>) {
+  const answer = await turn.pass.ask();
+  assert.ok(answer?.ok, answer?.message ?? 'missing handoff');
+  await turn.pass.ack();
+  return turn.settled();
+}
+
+const slidingGroups = () => groupedSession(undefined, undefined, undefined,
+  'def draw(canvas, x):\n    canvas.draw(x)\n' + Array.from({ length: 8 }, (_, i) => '# keyword' + i).join('\n'), 1);
+
+test('receipt-v1 rechecks each group on wake and accepts progress in one turn beyond an hour', async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const { options, verify, job } = await slidingGroups();
+  let late: (() => Promise<unknown>) | undefined;
+  let silent = false;
+  const task = runReviewTeams({ ...options, async run(...args) {
+    const turn = await groupTurn(args);
+    const signal = args[2];
+    if (turn.packet.id === 'AC-2') {
+      late = turn.pass.ask;
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => { silent = true; resolve(); }));
+      return;
+    }
+    const list = turn.invoke('verify_list', { id: 'index' }, 'list');
+    const entry = JSON.parse((await list.ask())!.message).entries.find((row: { path: string }) => row.path === 'scene.py');
+    t.mock.timers.tick(599999);
+    assert.equal(firstJournal(job).progressAt, now);
+    await list.ack();
+    assert.equal(firstJournal(job).progressAt, now + 599999);
+    for (let i = 0; i < 7; ++i) {
+      t.mock.timers.tick(590000);
+      assert.ok(silent && !signal.aborted);
+      const search = turn.invoke('verify_search', { id: entry.id, query: 'keyword' + i }, 'search-' + i);
+      assert.ok((await search.ask())?.ok);
+      await search.ack();
+      assert.equal(firstJournal(job).progressAt, Date.now());
+    }
+    const prompt = await finishTurn(turn);
+    await finishTurn(await groupTurn(args, prompt!, 1));
+  } });
+  await assert.rejects(task);
+  const [active, idle] = reviewOf(job)!.teams!;
+  assert.ok(active.summary && !active.stop && active.progressAt! - now > 3600000);
+  assert.equal(idle.stop, 'timeout');
+  assert.equal(idle.progressAt, now);
+  const prior = reviewOf(job)!.seal;
+  await assert.rejects(late!());
+  assert.equal(prior, reviewOf(job)!.seal);
+  assert.equal(verify(), undefined);
+  t.diagnostic(JSON.stringify({ elapsed: active.progressAt! - now, completed: active.rows.length, stopped: idle.stop }));
+});
+
+test('receipt-v1 repeats do not refresh and the fourth consecutive stall stops only that group', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const { options, verify, job } = await slidingGroups();
+  await assert.rejects(runReviewTeams({ ...options, async run(...args) {
+    const turn = await groupTurn(args);
+    if (turn.packet.id === 'AC-2') return finishTurn(turn);
+    for (let i = 0; i <= 4; ++i) {
+      t.mock.timers.tick(10000);
+      const list = turn.invoke('verify_list', { id: 'index' }, 'list-' + i);
+      assert.ok((await list.ask())!.ok);
+      await list.ack();
+    }
+  } }));
+  const state = firstJournal(job);
+  assert.equal(state.stop, 'budget');
+  assert.equal(state.budgets['AC-1'].stalled, 4);
+  assert.equal(state.progressAt, state.startedAt! + 10000);
+  assert.equal(verify(), undefined);
+});
+
+test('receipt-v1 restart preserves start time, a silent group expires without a new prompt', async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const { options, verify, job } = await slidingGroups();
+  let initial: DirectJob | undefined;
+  await assert.rejects(runReviewTeams({ ...options, save(update) {
+    const saved = options.save(update);
+    initial ??= structuredClone(job);
+    return saved;
+  }, async run() { throw new Error('interrupted'); } }));
+  Object.assign(job, initial);
+  t.mock.timers.tick(600000);
+  let dispatches = 0;
+  await assert.rejects(runReviewTeams({ ...options, async run() { ++dispatches; } }));
+  assert.equal(dispatches, 0);
+  assert.ok(reviewOf(job)!.teams!.every(row => row.stop === 'timeout' && row.progressAt === now && row.startedAt === now));
+  assert.equal(verify(), undefined);
+});
+
+test('ack-v1 retains one pending result across same-batch refusals and replays actual delivery order', async t => {
+  const { options, verify, job } = await groupedSession();
+  job.ackRule = 1;
+  await runReviewTeams({ ...options, async run(...args) {
+    const turn = await groupTurn(args);
+    if (turn.packet.id === 'AC-2') return finishTurn(turn);
+    const list = turn.invoke('verify_list', { id: 'index' }, 'first');
+    assert.ok((await list.ask())!.ok);
+    for (const extra of ['more', 'pre']) await localSignal(args[0], turn.sourceTurnId, 'waiting-delivery', 'first', '0-first', extra);
+    assert.equal(firstJournal(job).budgets['AC-1']!.stalled, 2);
+    assert.equal(firstJournal(job).rows.length, 0);
+    await list.ack();
+    const journal = firstJournal(job);
+    assert.equal(journal.calls[0]!.deliveredAfter, 3);
+    assert.equal(journal.budgets['AC-1']!.stalled, 0);
+    await localSignal(args[0], turn.sourceTurnId, 'waiting-delivery', 'first', '0-first', 'pre');
+    assert.equal(journal.seal, firstJournal(job).seal);
+    const prompt = await finishTurn(turn);
+    await finishTurn(await groupTurn(args, prompt!, 1));
+  } });
+  assert.equal(verify()?.rows.length, 3);
+  const journal = firstJournal(job);
+  t.diagnostic(JSON.stringify({ deliveredAfter: journal.calls[0]!.deliveredAfter, usage: journal.budgets['AC-1'] }));
+  journal.calls[0]!.deliveredAfter = 2;
+  assert.throws(verify);
+});
+
+test('ack-v1 isolates missing lookups repeatedly, revokes old references, keeps confirmed coverage and one deadline', async t => {
+  const { options, verify, job } = await groupedSession();
+  job.ackRule = 1;
+  const deadline = job.reviewDeadline;
+  let sessions = 0;
+  let old: Awaited<ReturnType<typeof groupTurn>> | undefined;
+  const stalls: number[] = [];
+  await runReviewTeams({ ...options, async run(...args) {
+    const session = args[0];
+    if (session.verifierReview.binding.teamId === 'code') return finishTurn(await groupTurn(args));
+    const n = sessions++;
+    if (n) assert.ok(firstJournal(job).calls.at(-1)?.voided);
+    const turn = await groupTurn(args, session.prompt, n);
+    if (old) {
+      assert.notDeepEqual(old.packet.refs, turn.packet.refs);
+      await assert.rejects(old.pass.ask());
+      const stolen = turn.invoke('verify_submit', { status: 'pass', refs: old.packet.refs, detail: 'Stale source' }, 'stale');
+      if (n === 6) assert.equal((await stolen.ask())?.ok, false);
+    }
+    const list = turn.invoke('verify_list', { id: 'index' }, 'list');
+    const result = await list.ask();
+    await list.ack();
+    stalls.push(firstJournal(job).budgets['AC-1']!.stalled);
+    const script = JSON.parse(result!.message).entries.find((row: { path: string }) => row.path === 'test_scene.py');
+    const search = turn.invoke('verify_search', { id: script.id, query: drawEntry.split('\n')[n]!.trim() }, 'search');
+    assert.ok((await search.ask())?.ok);
+    await search.ack();
+    if (n === 6) {
+      const prompt = await finishTurn(turn);
+      await finishTurn(await groupTurn(args, prompt!, n + 1));
+      return;
+    }
+    old = turn;
+    const lost = turn.invoke('verify_read', { id: script.id }, 'lost');
+    assert.ok((await lost.ask())?.ok);
+    await localSignal(session, turn.sourceTurnId, 'missing-delivery', 'lost', n + '-lost');
+    if (n % 2 === 0) await turn.settled();
+    session.verifierReview.isolated!();
+    if (n % 2) throw new DirectRoleRunError('interrupted', true, 'stream ended', { outcome: 'failed' });
+  } });
+  assert.equal(verify()?.rows.length, 3);
+  const state = firstJournal(job);
+  assert.equal(state.deadline, deadline);
+  assert.equal(state.turns.filter(turn => turn.isolated).length, 6);
+  assert.equal(new Set(state.turns.map(turn => turn.sessionId)).size, 7);
+  assert.equal(state.calls.filter(call => call.voided).length, 6);
+  assert.deepEqual(stalls, [0, 2, 2, 2, 2, 2, 3]);
+  t.diagnostic(JSON.stringify({ sessions, stalls, voided: 6, saved: state.rows.length }));
+});
+
+test('ack-v1 four voided lookups stop exactly the affected group and no extra session starts', async () => {
+  const { options, verify, job } = await groupedSession();
+  job.ackRule = 1;
+  let count = 0;
+  await assert.rejects(runReviewTeams({ ...options, async run(...args) {
+    if (args[0].verifierReview.binding.teamId === 'code') return finishTurn(await groupTurn(args));
+    const n = count++;
+    const turn = await groupTurn(args, args[0].prompt, n);
+    await turn.invoke('verify_list', { id: 'index' }, 'lost').ask();
+    await localSignal(args[0], turn.sourceTurnId, 'missing-delivery', 'lost', n + '-lost');
+    args[0].verifierReview.isolated!();
+  } }));
+  assert.equal(count, 4);
+  assert.equal(firstJournal(job).stop, 'budget');
+  assert.equal(firstJournal(job).budgets['AC-1']!.stalled, 4);
+  assert.equal(reviewOf(job)!.teams![1]!.rows.length, 1);
+  assert.equal(verify(), undefined);
+});
+
+test('ack-v1 waits for positive isolation, rejects conflicts and forbids retrying a submit even after acknowledgement', async () => {
+  for (const mode of ['no-isolation', 'conflict', 'unknown-submit', 'unsettled-submit', 'other-id', 'no-signal']) {
+    const { options, verify, job } = await groupedSession();
+    job.ackRule = 1;
+    let opens = 0;
+    await assert.rejects(runReviewTeams({ ...options, async run(...args) {
+      const turn = await groupTurn(args);
+      if (turn.packet.id === 'AC-2') return finishTurn(turn);
+      ++opens;
+      try {
+        if (mode.endsWith('submit')) {
+          await turn.pass.ask();
+          if (mode === 'unsettled-submit') await turn.pass.ack();
+        } else {
+          await turn.invoke('verify_list', { id: 'index' }, 'lost').ask();
+          if (mode !== 'no-signal') await localSignal(args[0], turn.sourceTurnId,
+            mode === 'conflict' ? 'delivery-conflict' : 'missing-delivery', 'lost', mode === 'other-id' ? 'bad' : '0-lost');
+        }
+      } finally { if (mode !== 'no-isolation') args[0].verifierReview.isolated!(); }
+    } }));
+    const journal = firstJournal(job);
+    assert.equal(opens, 1);
+    assert.equal(journal.stop, 'delivery');
+    assert.equal(journal.rows.length, mode.endsWith('submit') ? 1 : 0);
+    assert.ok(!journal.calls.some(call => call.voided));
+    assert.equal(verify(), undefined);
+  }
+});
+
+// Reconstruct the target under the previous protocol. The two source seals
+// here are fixtures. The source journals are replayed in the old conflict test.
+async function lostTarget(data: Awaited<ReturnType<typeof groupedSession>>) {
+  const { options, job, value } = data;
+  const { reviewTeams: _, ...contract } = value.contract!.value;
+  delete value.reviewRule;
+  value.contract = { ...value.contract!, value: contract, digest: deriveExecutionContract(contract).contractSha256 };
+  for (const row of value.jobs) row.contractDigest = value.contract.digest;
+  const seal = fileDigest('sealed-source'), previousSeal = fileDigest('source-first');
+  const source: DirectJob = { id: 'source', kind: 'verification', title: 'archive', role: 'verifier', status: 'done',
+    baseId: job.baseId, contractDigest: job.contractDigest, verificationVersion: 3, attempt: 2, reviewReplacementId: job.id,
+    verifierReviewRetry: { previous: { ...reviewFixture().state, seal: previousSeal }, approvalId: 'first' } };
+  Object.assign(source, { exploration: { version: 3, seal } });
+  value.jobs.splice(value.jobs.indexOf(job), 0, source);
+  job.reviewSourceId = source.id;
+  const migration = { id: receiptDigest([value.id, source.id, 'recovery', 2, 2]), option: 'retry', actor: 'customer' as const,
+    at: new Date().toISOString() };
+  const authorizationDigest = fileDigest('scope');
+  const link = { jobId: source.id, replacementId: job.id, seal, previousSeal, authorizationDigest };
+  const historyDigest = receiptDigest(['direct-binding/v3', value.projectRoot, value.identity, value.runtime,
+    value.id, source, [], migration, link]);
+  value.decisions.push({ ...migration, verifierBindingRetry: { ...link, historyDigest } });
+  options.evidence = await options.refresh();
+  options.fingerprint = options.evidence.fingerprint;
+  await assert.rejects(runReviewTeams({ ...options, async run(...args) {
+    const turn = await groupTurn(args);
+    const list = turn.invoke('verify_list', { id: 'index' }, 'old-list');
+    await list.ask();
+    await list.ack();
+    const search = turn.invoke('verify_search', { id: turn.packet.excerpts[0].id, query: 'draw' }, 'old-search');
+    assert.ok((await search.ask())!.ok);
+  } }));
+  const previous = reviewOf(job)!;
+  assert.equal(previous.stop, 'delivery');
+  assert.equal(verifyReview(value, job, options.evidence, options.fingerprint), undefined);
+  const approvalId = receiptDigest([value.id, job.id, 'recovery', 1, 1]);
+  const at = new Date().toISOString();
+  job.failures = [{ at, attempt: 1, detail: 'delivery' }];
+  const ack = { ackRule: 1 as const, seal: previous.seal, authorizationDigest };
+  job.verifierReviewRetry = { approvalId, previous: structuredClone(previous), ack };
+  const choice = { id: approvalId, option: 'retry', actor: 'customer' as const, at };
+  const ackDigest = receiptDigest(['direct-ack/v1', value.projectRoot, value.identity, value.runtime, value.id,
+    job.id, job.reviewSourceId, job.revisionId, job.contractDigest, job.baseId, job.failures[0], ack, value.decisions, choice]);
+  value.decisions.push({ ...choice, verifierReviewRetry: { jobId: job.id, seal: previous.seal, ackDigest } });
+  job.attempt = 2;
+  job.reviewDeadline = Date.now() + 600_000;
+  job.ackRule = 1;
+  return previous;
+}
+
+test('ack-v1 fresh and migrated attempts page through UTF-8 beyond 96 KiB, recover on the same item and rotate only at a boundary', async t => {
+  for (const migrated of [false, true]) {
+    const output = 'pixels: 5\\n' + '😀多'.repeat(17000);
+    const data = await groupedSession(drawEntry, output);
+    const { options, value, job } = data;
+    const original = migrated ? await lostTarget(data) : undefined;
+    job.ackRule = 1;
+    let runs = 0;
+    const { fingerprint, evidence } = options;
+    const verify = () => verifyReview(value, job, evidence, fingerprint);
+    const initial = original?.budgets['AC-1']!.bytes ?? 0;
+    let charged = initial;
+    await runReviewTeams({ ...options, async run(...args) {
+      const session = args[0];
+      if (session.verifierReview.binding.teamId === 'code') return finishTurn(await groupTurn(args));
+      const n = runs++;
+      const turn = await groupTurn(args, session.prompt, n);
+      if (n === 2) {
+        assert.equal(turn.packet.id, migrated ? 'AC-2' : 'AC-3');
+        const prompt = await finishTurn(turn);
+        if (migrated) await finishTurn(await groupTurn(args, prompt!, 3));
+        return;
+      }
+      assert.equal(turn.packet.id, 'AC-1');
+      assert.ok(Buffer.byteLength(JSON.stringify(turn.packet)) <= 40 * 1024);
+      charged += Buffer.byteLength(session.prompt);
+      const excerpt = turn.packet.excerpts.find((row: { use: string }) => row.use === 'result');
+      let text = excerpt.text;
+      let next = excerpt.next;
+      let pages = 0;
+      while (next) {
+        const page = turn.invoke('verify_receipt', next, 'page-' + (++pages));
+        const answer = await page.ask();
+        assert.ok(answer?.ok);
+        const size = Buffer.byteLength(answer.message);
+        assert.ok(size <= 48 * 1024);
+        charged += size;
+        const part = JSON.parse(answer.message);
+        text += part.text;
+        next = part.next;
+        await page.ack();
+      }
+      assert.equal(text, output);
+      assert.ok(pages >= 2 && charged > 96 * 1024);
+      if (n) {
+        // The old target already saw the directory. Reading identical pages
+        // again cannot clear its streak. Find a new position before re-listing.
+        const search = turn.invoke('verify_search', { id: turn.packet.excerpts[0].id, query: 'canvas' }, 'fresh-hit');
+        const result = await search.ask();
+        assert.ok(result?.ok && JSON.parse(result.message).hits.length);
+        charged += Buffer.byteLength(result.message);
+        await search.ack();
+      }
+      const list = turn.invoke('verify_list', { id: 'index' }, 'after');
+      charged += Buffer.byteLength((await list.ask())!.message);
+      if (!n) {
+        await localSignal(session, turn.sourceTurnId, 'missing-delivery', 'after', '0-after');
+        session.verifierReview.isolated!();
+        return;
+      }
+      await list.ack();
+      const answer = await turn.pass.ask();
+      assert.ok(answer?.ok && JSON.parse(answer.message).rotate);
+      charged += Buffer.byteLength(answer.message);
+      await turn.pass.ack();
+      assert.equal(await turn.settled(), undefined);
+    } });
+    assert.equal(runs, 3);
+    assert.equal(verify()?.rows.length, 3);
+    const journal = firstJournal(job);
+    assert.equal(journal.budgets['AC-1']!.bytes, charged);
+    assert.equal(journal.attempt, migrated ? 2 : 1);
+    if (original) assert.deepEqual(job.verifierReviewRetry!.previous, original);
+    t.diagnostic(JSON.stringify({ migrated, attempt: job.attempt, initial, charged, runs, items: verify()?.rows.length }));
+    journal.budgets['AC-1']!.bytes--;
+    assert.throws(verify);
+  }
+});
+
+test('ack-v1 exact 96 KiB still permits the next query, a new turn and an accepted judgment', async () => {
+  const { options, verify, job, evidence } = await groupedSession();
+  job.ackRule = 1;
+  const sizes = new Map<string, number>();
+  const prepare = evidence.prepare;
+  evidence.prepare = (...args) => {
+    const result = prepare(...args);
+    const event = args[0];
+    const size = 'callId' in event ? sizes.get(event.callId) : undefined;
+    if (size) result.message += ' '.repeat(size - Buffer.byteLength(result.message));
+    return result;
+  };
+  let sequence = 0;
+  const state = await runReviewTeams({ ...options, refresh: async () => evidence, async run(...args) {
+    const turn = await groupTurn(args, args[0].prompt, sequence++);
+    if (turn.packet.id !== 'AC-1') return finishTurn(turn);
+    sizes.set('first', 48 * 1024);
+    sizes.set('second', 48 * 1024 - Buffer.byteLength(args[0].prompt));
+    for (const key of ['first', 'second', 'third']) {
+      const lookup = turn.invoke('verify_list', { id: 'index' }, key);
+      assert.ok((await lookup.ask())!.ok);
+      await lookup.ack();
+      if (key === 'second') assert.equal(firstJournal(job).budgets['AC-1']!.bytes, 96 * 1024);
+    }
+    const { binding, exchange, settled } = args[0].verifierReview;
+    const prompt = await settled();
+    assert.ok(prompt && binding.rule === 3);
+    const turnId = 'after-threshold';
+    args[1](turnId);
+    const origin = { binding, sourceTurnId: turnId };
+    await exchange({ ...origin, phase: 'prompt', promptDigest: fileDigest(prompt) }, turnId);
+    const event = { ...origin, requestId: 'later', callId: 'accepted', tool: 'verify_submit' as const,
+      args: { status: 'pass' as const, detail: 'Verified the call', refs: turn.packet.refs } };
+    assert.ok((await exchange({ ...event, phase: 'request' }, turnId))?.ok);
+    await exchange({ ...event, phase: 'delivered' }, turnId);
+    assert.equal(await settled(), undefined);
+  } });
+  assert.ok(state.budgets['AC-1']!.bytes > 96 * 1024);
+  assert.equal(verify()?.rows.length, 3);
+});
+
+test('ack-v1 restart cannot infer receipt or reopen a session with a pending lookup', async () => {
+  const { options, value, job, evidence } = await groupedSession();
+  job.ackRule = 1;
+  let interrupted: DirectJob | undefined;
+  await assert.rejects(runReviewTeams({ ...options, async run(...args) {
+    const turn = await groupTurn(args);
+    if (turn.packet.id !== 'AC-1') return finishTurn(turn);
+    await turn.invoke('verify_list', { id: 'index' }, 'lost').ask();
+    interrupted = JSON.parse(JSON.stringify(job));
+    throw new Error('interrupted');
+  } }));
+  assert.ok(interrupted);
+  const team = value.contract!.value.reviewTeams![0]!;
+  const resumed = beginReview(value, interrupted, evidence, evidence.fingerprint, false, team);
+  assert.equal(resumed.stop, 'delivery');
+  assert.equal(resumed.calls.length, 1);
+  assert.ok(!resumed.calls[0]!.voided && !resumed.calls[0]!.delivered);
+  const scoped = teamEvidence(evidence, team);
+  const open = () => reviewSession(resumed, scoped, async () => scoped, () => {});
+  assert.throws(open);
+  resumed.deadline = Date.now() - 1;
+  delete resumed.stop;
+  assert.throws(open);
+  assert.equal(resumed.stop, 'timeout');
+});
+
+test('ack-v1 oversized criterion paths stay readable via the signed index without supplying proof', async () => {
+  const { options, value, job } = await groupedSession();
+  const contract = value.contract!.value;
+  const paths = Array.from({ length: 20 }, (_, i) => i + '-' + '证'.repeat(1500) + '.py');
+  Object.assign(contract.acceptance[1]!, { paths });
+  const digest = deriveExecutionContract(contract).contractSha256;
+  value.contract!.digest = digest;
+  for (const row of value.jobs) row.contractDigest = digest;
+  job.ackRule = 1;
+  const evidence = await options.refresh();
+  const binding = { version: 3 as const, rule: 3 as const, ackRule: 1 as const, teamId: 'code',
+    taskId: value.id, projectId: value.identity, revisionId: null, contractDigest: digest,
+    jobId: job.id, candidateId: job.baseId!, attempt: 1 };
+  const session = 'fixture';
+  const { packet, pages } = evidence.packageFor('AC-2', binding, 0, session);
+  assert.ok(packet.details?.id && packet.omitted && Buffer.byteLength(JSON.stringify(packet)) <= 40 * 1024);
+  const items = ['AC-2'];
+  const event = { phase: 'request' as const, binding, callId: 'list', requestId: 'list' };
+  const index = evidence.prepare({ ...event, tool: 'verify_list', args: { id: 'index', items } }, pages, session);
+  assert.equal(JSON.parse(index.message).entries[0].id, packet.details.id);
+  pages.push(index.page);
+  let text = '';
+  let next: { id: string; offset?: number; line?: number } | undefined = { id: packet.details.id };
+  while (next) {
+    const callId = 'part-' + pages.length;
+    const result = evidence.prepare({ ...event, callId, requestId: callId, tool: 'verify_read',
+      args: { ...next, items } }, pages, session);
+    assert.ok(Buffer.byteLength(result.message) <= 48 * 1024);
+    const body = JSON.parse(result.message);
+    text += body.text;
+    next = body.next;
+    pages.push(result.page);
+  }
+  assert.deepEqual(JSON.parse(text).criterion.paths, paths);
+  evidence.replay(pages);
+  assert.throws(() => evidence.submit({ id: 'AC-2', detail: 'Only metadata', status: 'defect',
+    refs: [{ id: pages[1]!.ref, use: 'evidence' }] }, pages));
+});
+
+test('bound teams overlap, replay same native call once, check original excerpts and merge in criterion order', async t => {
+  const { options, verify, job, value, evidence } = await groupedSession(drawEntry, 'pixels: 5\n' + '😀'.repeat(27000));
+  const arrivals: string[] = [];
+  const active = new Set<string>();
+  const logs: string[] = [];
+  let peak = 0;
+  const state = await runReviewTeams({ ...options, async run(...args) {
+    const team = args[0].verifierReview.binding.teamId!;
+    arrivals.push(team);
+    logs.push(team + ':start');
+    active.add(team);
+    peak = Math.max(peak, active.size);
+    let prompt: string | undefined = args[0].prompt;
+    let index = 0;
+    while (prompt) {
+      const turn = await groupTurn(args, prompt, index++);
+      const { packet, pass, invoke } = turn;
+      assert.equal(packet.id, team === 'behavior' ? (index === 1 ? 'AC-1' : 'AC-3') : 'AC-2');
+      if (packet.id === 'AC-1') {
+        const result = packet.excerpts.find((part: { use: string }) => part.use === 'result');
+        assert.ok(result.next && !('items' in result.next) && !('op' in result.next));
+        const next = invoke('verify_receipt', result.next, 'more');
+        const reply = await next.ask();
+        assert.ok(reply?.ok);
+        assert.ok(!('items' in (JSON.parse(reply.message).next ?? {})));
+        await next.ack();
+      }
+      const reply = await pass.ask();
+      assert.ok(reply?.ok, reply?.message ?? 'no response');
+      assert.ok(reviewOf(job)!.rows.some(row => row.id === packet.id));
+      assert.equal(JSON.parse(reply.message).packet, undefined);
+      await pass.ack();
+      const stamp = () => reviewOf(job)!.teams!.find(row => row.binding.teamId === team)!.seal;
+      const saved = stamp();
+      assert.deepEqual(await pass.ask(), reply);
+      await pass.ack();
+      assert.equal(stamp(), saved);
+      prompt = await turn.settled();
+    }
+    active.delete(team);
+    logs.push(team + ':end');
+  } });
+  assert.equal(peak, 2);
+  assert.deepEqual(arrivals, ['behavior', 'code']);
+  assert.deepEqual(state.rows.map(row => row.id), ['AC-1', 'AC-2', 'AC-3']);
+  assert.equal(new Set(state.teams!.map(row => row.deadline)).size, 1);
+  const report = verify()!;
+  assert.equal(report.summary, 'pass 3 · defect 0 · missing 0');
+  t.diagnostic(JSON.stringify({ planned: 2, actual: arrivals.length, peak, logs }));
+  const nextJob: DirectJob = { id: 'verify-2', kind: 'verification', status: 'active', role: 'verifier', attempt: 1,
+    title: 'recheck', baseId: job.baseId, contractDigest: job.contractDigest, reviewRule: 3, verificationVersion: 3,
+    reviewDeadline: Date.now() + 600000, lease: 'again' };
+  job.status = 'done';
+  value.jobs.push(nextJob);
+  value.verificationEvidence = { contractDigest: job.contractDigest!, rows: report.rows,
+    fingerprints: criterionFingerprints(evidence.proofs), session: report.session };
+  const reused = await runReviewTeams({ ...options, job: nextJob, sameArtifacts: true,
+    save(update) { update(value, nextJob); return value; }, async run() { assert.fail('unexpected reviewer'); } });
+  assert.deepEqual(reused.reused, ['AC-1', 'AC-2', 'AC-3']);
+  const reusedReport = verifyReview(value, nextJob, evidence, evidence.fingerprint)!;
+  assert.deepEqual(reusedReport.rows, report.rows);
+  assert.deepEqual(reusedReport.session?.submissions, report.session?.submissions);
+  assert.deepEqual(reusedReport.session?.teams?.map(team => team.reused), [['AC-1', 'AC-3'], ['AC-2']]);
+  assert.throws(() => verifyReview(value, nextJob, evidence, 'changed'));
+});
+
+test('bound teams prevent same-batch and late unreferenced submissions after the next prompt is signed', async () => {
+  for (const mode of ['late', 'batch', 'unknown', 'blocked']) {
+    const { options, verify, job } = await groupedSession();
+    await assert.rejects(runReviewTeams({ ...options, async run(...args) {
+      let turn = await groupTurn(args);
+      await turn.pass.ask();
+      if (turn.packet.id === 'AC-2') { await turn.pass.ack(); await turn.settled(); return; }
+      if (mode === 'unknown') return turn.settled();
+      await turn.pass.ack();
+      const first = turn.sourceTurnId;
+      if (mode !== 'batch') turn = await groupTurn(args, (await turn.settled())!, 1);
+      const request = turn.invoke('verify_submit', { status: mode === 'blocked' ? 'blocked' : 'missing',
+        detail: 'No authoritative input', refs: [] }, 'unused', mode === 'late' ? first : turn.sourceTurnId);
+      await request.ask();
+    } }));
+    const state = reviewOf(job)!;
+    assert.equal(state.stop, mode === 'blocked' ? 'blocked' : 'delivery');
+    assert.deepEqual(state.pending, ['AC-3']);
+    assert.equal(state.budgets['AC-3']!.calls, mode === 'blocked' ? 1 : 0);
+    assert.ok(state.teams![1]!.summary);
+    assert.equal(verify(), undefined);
+  }
+});
+
+test('bound directory and citations stay with their team and criterion even when both inspect the same file', async () => {
+  const { options, verify } = await groupedSession();
+  let foreign: { script: string; ref: string } | undefined;
+  const state = await runReviewTeams({ ...options, async run(...args) {
+    const turn = await groupTurn(args);
+    if (turn.packet.id === 'AC-1') {
+      foreign = { script: turn.packet.excerpts.find((row: { use: string }) => row.use === 'assertion').id,
+        ref: turn.packet.refs[0].id };
+      await turn.pass.ask();
+      await turn.pass.ack();
+      const next = await groupTurn(args, (await turn.settled())!, 1);
+      await next.pass.ask();
+      await next.pass.ack();
+      await next.settled();
+      return;
+    }
+    assert.ok(foreign);
+    const list = turn.invoke('verify_list', { id: 'index' }, 'list');
+    const entries = JSON.parse((await list.ask())!.message).entries;
+    await list.ack();
+    assert.deepEqual(entries.map((item: { path: string }) => item.path), ['scene.py']);
+    const denied = turn.invoke('verify_read', { id: foreign.script }, 'other-team-script');
+    assert.equal((await denied.ask())!.ok, false);
+    const swapped = turn.invoke('verify_submit', { status: 'pass', detail: 'Wrong team',
+      refs: [{ id: foreign.ref, use: 'evidence' }] }, 'other-team-ref');
+    assert.equal((await swapped.ask())!.ok, false);
+    for (const tool of ['verify_read', 'verify_search']) {
+      const query = turn.invoke(tool, { id: entries[0].id, ...(tool === 'verify_search' && { query: 'draw' }) }, tool);
+      assert.ok((await query.ask())!.ok);
+      await query.ack();
+    }
+    const missing = turn.invoke('verify_submit', { status: 'missing', detail: 'No independent evidence.', refs: [] });
+    assert.ok((await missing.ask())!.ok);
+    await missing.ack();
+    await turn.settled();
+  } });
+  assert.equal(state.rows[1]!.status, 'missing');
+  assert.equal(verify()?.summary, 'pass 2 · defect 0 · missing 1');
+});
+
+test('safe group retry carries budgets and leaves the other group sealed and idle', async () => {
+  const { options, verify, job, value } = await groupedSession();
+  await assert.rejects(runReviewTeams({ ...options, async run(...args) {
+    const turn = await groupTurn(args);
+    if (turn.packet.id === 'AC-2') throw new DirectRoleRunError('MODEL_REQUEST_FAILED', true, 'failed',
+      { outcome: 'failed', errorCode: 'MODEL_REQUEST_FAILED', replaySafe: true });
+    await turn.pass.ask();
+    await turn.pass.ack();
+    const next = await groupTurn(args, (await turn.settled())!, 1);
+    await next.pass.ask();
+    await next.pass.ack();
+    await next.settled();
+  } }));
+  const previous = reviewOf(job)!;
+  assert.ok(previous.safeToRetry);
+  const approvalId = receiptDigest([value.id, job.id, 'recovery', 1, 1]);
+  const at = new Date().toISOString();
+  job.failures = [{ at, attempt: 1, detail: 'failed' }];
+  job.verifierReviewRetry = { approvalId, previous: structuredClone(previous) };
+  value.decisions.push({ id: approvalId, option: 'retry', actor: 'customer', at,
+    verifierReviewRetry: { jobId: job.id, seal: previous.seal } });
+  job.attempt = 2;
+  job.reviewDeadline = Date.now() + 600000;
+  const state = await runReviewTeams({ ...options, async run(...args) {
+    const turn = await groupTurn(args);
+    assert.equal(turn.packet.id, 'AC-2');
+    await turn.pass.ask();
+    await turn.pass.ack();
+    await turn.settled();
+  } });
+  assert.equal(JSON.stringify(state.teams![0]), JSON.stringify(previous.teams![0]));
+  assert.ok(state.budgets['AC-2']!.bytes > previous.budgets['AC-2']!.bytes);
+  assert.equal(verify()?.rows.length, 3);
+});
+
+// Supply deterministic, paged host replies. The separate file-port tests
+// exercise real document selection and validation of citations.
+function pagedFixture(legacy = false, locale: 'zh-CN' | 'en-US' = 'zh-CN', targetBytes = 0) {
+  const f = reviewFixture(0, 1);
+  if (legacy) delete f.state.rule;
+  f.state.locale = locale;
+  f.save();
+  const id = 'check-0';
+  const items = [id];
+  const b = f.state.budgets[id]!;
+  const base = f.evidence.packageFor;
+  let padding = 0;
+  f.evidence.packageFor = (...args) => {
+    const { packet, pages } = base(...args);
+    Object.assign(packet, { data: 'a'.repeat(padding), excerpts: [{ text: 'alpha' }] });
+    Object.assign(pages[0]!, { request: { op: 'read', items, id: 'doc' }, line: 1, offset: 0 });
+    return { packet, pages };
+  };
+  if (targetBytes) padding = targetBytes - Buffer.byteLength(f.session().prompt);
+  f.evidence.prepare = event => {
+    if (event.phase !== 'request') throw new Error();
+    const { channel, ...args } = event.args as VerifierToolArgs['verify_receipt'];
+    const op = event.tool.slice(7);
+    if (args.id === 'unissued') throw new Error();
+    const query = 'query' in args && args.query;
+    const body = op === 'list' ? { entries: ['one', 'two', 'three'].slice(args.offset ?? 0).map(id => ({ id })) }
+      : op === 'search' ? { hits: query === 'empty' ? [] : [{ line: query === 'TryStartDash' ? 7 : 3, offset: 1 }] }
+      : { text: 'alpha beta '.slice(args.offset ?? 0) };
+    const request = { ...args, op };
+    const page = { request, ref: event.callId, callId: event.callId, channel, binding: 'fixture',
+      digest: receiptDigest([request, channel]), line: args.line ?? 1, offset: args.offset ?? 0 };
+    let message = JSON.stringify(body);
+    // Synthetic serialized pages of a specified total UTF-8 size.
+    if (args.end) message = JSON.stringify({ ...body, padding: '字' }).replace('字',
+      '字' + 'x'.repeat(args.end - Buffer.byteLength(JSON.stringify({ ...body, padding: '字' }))));
+    return { page, message } as ReturnType<SessionEvidence['prepare']>;
+  };
+  function lookup(n: number, tool: 'verify_list' | 'verify_search' | 'verify_read' | 'verify_receipt', args: object) {
+    return { binding: f.binding, phase: 'request', callId: 'c' + n, requestId: 'r' + n, tool,
+      args: { items, id: 'doc', ...args } } as Extract<VerifierReviewEvent, { phase: 'request' | 'delivered' }>;
+  }
+  return { ...f, b, lookup };
+}
+
+test('old blocking conflict requires replay of both sealed attempts and exact first rejected lookup', async () => {
+  const f = pagedFixture(true, 'zh-CN', 32027);
+  const { job, value, evidence, fingerprint } = f;
+  const first = await f.start('first');
+  for (const event of [
+    f.lookup(0, 'verify_read', { id: 'unissued' }), f.lookup(1, 'verify_list', { id: 'index' }),
+    f.lookup(2, 'verify_search', { query: 'DashCooldown' }), f.lookup(3, 'verify_search', { query: 'TryStartDash' }),
+  ]) {
+    const reply = await first.exchange(event);
+    if (!reply?.ok) continue;
+    const receipt = first.exchange({ ...event, phase: 'delivered' });
+    if (event.callId === 'c3') await assert.rejects(receipt);
+    else await receipt;
+  }
+  const previous = structuredClone(f.state);
+  const recount = recountReview(value, job, evidence, fingerprint);
+  const approvalId = receiptDigest([value.id, job.id, 'recovery', 1, 1]);
+  const at = new Date().toISOString();
+  const choice = { id: approvalId, option: 'retry', actor: 'customer' as const, at };
+  job.failures = [{ at, attempt: 1, detail: 'legacy stop' }];
+  job.verifierReviewRetry = { approvalId, previous, recount };
+  const recountDigest = receiptDigest(['review-progress/v2', value.identity, value.id, value.revisionId, job.id,
+    job.contractDigest, job.baseId, job.failures[0], recount, [], choice]);
+  value.decisions.push({ ...choice, verifierReviewRetry: { jobId: job.id, seal: previous.seal, recountDigest } });
+  job.attempt = 2;
+  job.reviewDeadline = Date.now() + 600_000;
+  const state = beginReview(value, job, evidence, fingerprint, false);
+  const save = () => storeReview(job, state);
+  save();
+  const second = reviewSession(state, evidence, async () => { f.verify(); return evidence; }, save, previous);
+  const { exchange, binding } = second.verifierReview;
+  await exchange({ phase: 'prompt', binding, promptDigest: fileDigest(second.prompt) }, 'second');
+  for (let i = 0; i < 4; i++) {
+    const reply = exchange({ phase: 'request', binding, callId: 'list-' + i, requestId: 'req-' + i,
+      tool: 'verify_list', args: { id: 'index', items: [] } }, 'second');
+    if (i === 3) await assert.rejects(reply);
+    else assert.equal((await reply)?.ok, false);
+  }
+  const check = () => replayBindingConflict(value, job, evidence, fingerprint);
+  assert.deepEqual(check(), { rule: 3, seal: state.seal, previousSeal: previous.seal });
+  state.calls[0]!.digest = fileDigest('other');
+  save();
+  assert.throws(check);
+  assert.deepEqual(previous, f.state);
+});
+
+test('review replays a completed request refusal, new directory and two distinct hit locations under both rules', async t => {
+  for (const legacy of [true, false]) for (const locale of ['zh-CN', 'en-US'] as const) {
+    const f = pagedFixture(legacy, locale, legacy ? 32027 : 0);
+    const host = await f.start('AC-1');
+    const old = /每项最多补查四次|Four lookups per item/;
+    assert.equal(old.test(host.prompt), legacy);
+    const calls = [
+      f.lookup(0, 'verify_read', { id: 'unissued' }),
+      f.lookup(1, 'verify_list', { id: 'index' }),
+      f.lookup(2, 'verify_search', { query: 'DashCooldown' }),
+      f.lookup(3, 'verify_search', { query: 'TryStartDash' }),
+    ];
+    const streaks = [];
+    const bytes = [f.b.bytes];
+    for (const [i, event] of calls.entries()) {
+      if (legacy && i === 3) {
+        // Pad only the synthetic wire reply to reproduce the observed byte boundary.
+        const prepare = f.evidence.prepare;
+        const remaining = 35497 - f.b.bytes;
+        f.evidence.prepare = (...args) => {
+          const result = prepare(...args);
+          if ('callId' in args[0] && args[0].callId === event.callId) result.message = result.message.padEnd(remaining);
+          return result;
+        };
+      }
+      const reply = await host.exchange(event);
+      assert.equal(reply!.ok, i > 0);
+      if (i) {
+        const receipt = host.exchange({ ...event, phase: 'delivered' });
+        if (legacy && i === 3) await assert.rejects(receipt);
+        else await receipt;
+      }
+      streaks.push(f.b.stalled);
+      bytes.push(f.b.bytes);
+      f.verify();
+    }
+    const first = f.state.calls[0]!;
+    assert.deepEqual([first.ok, first.code, first.page, first.delivered], [false, undefined, undefined, undefined]);
+    assert.deepEqual(streaks, legacy ? [1, 2, 3, 4] : [1, 0, 0, 0]);
+    t.diagnostic(JSON.stringify({ locale, legacy, streaks, bytes }));
+    if (legacy) {
+      const recount = () => recountReview(f.value, f.job, f.evidence, f.fingerprint);
+      assert.equal(f.b.bytes, 35497);
+      assert.deepEqual(recount().budgets['check-0'], { ...f.b, stalled: 0 });
+      const last = f.state.calls.at(-1)!;
+      delete last.delivered;
+      f.save();
+      assert.throws(recount);
+      last.delivered = true;
+      f.state.calls.reverse();
+      f.save();
+      assert.throws(recount);
+    }
+  }
+});
+
+test('review counts overlapping coverage, distinct channels and locations, then accepts after twelve calls', async t => {
+  const f = pagedFixture();
+  const host = await f.start('more');
+  const steps = [
+    f.lookup(1, 'verify_read', { offset: 6 }),
+    f.lookup(2, 'verify_read', { offset: 0 }), // packet and first read cover all non-space units
+    f.lookup(3, 'verify_list', { id: 'index', offset: 1 }),
+    f.lookup(4, 'verify_list', { id: 'index' }),
+    f.lookup(5, 'verify_list', { id: 'index', offset: 2 }),
+    f.lookup(6, 'verify_search', { query: 'DashCooldown' }),
+    f.lookup(7, 'verify_search', { query: 'Dash' }),
+    f.lookup(8, 'verify_search', { query: 'empty' }),
+    f.lookup(9, 'verify_receipt', { id: 'run', channel: 'stdout', offset: 6 }),
+    f.lookup(10, 'verify_receipt', { id: 'run', channel: 'stdout' }),
+    f.lookup(11, 'verify_receipt', { id: 'run', channel: 'stdout', offset: 2 }),
+    f.lookup(12, 'verify_receipt', { id: 'run', channel: 'stderr', offset: 2 }),
+    f.lookup(13, 'verify_read', { id: 'other' }),
+  ];
+  const streaks = [];
+  for (const event of steps) {
+    const reply = await host.exchange(event);
+    assert.deepEqual(reply, await host.exchange(event));
+    await host.exchange({ ...event, phase: 'delivered' });
+    await host.exchange({ ...event, phase: 'delivered' });
+    streaks.push(f.b.stalled);
+    f.verify();
+  }
+  assert.deepEqual(streaks, [0, 1, 0, 0, 1, 0, 1, 2, 0, 0, 1, 0, 0]);
+  assert.ok((await host.exchange(f.submit(0)))!.ok);
+  assert.equal(f.verify()!.rows.length, 1);
+  assert.deepEqual([f.b.calls, f.b.lookups, f.b.stalled], [14, 13, 0]);
+  t.diagnostic(JSON.stringify({ streaks, budget: f.b }));
+});
+
+test('review accounts for serialized UTF-8 through 48 and 96 KiB, without classifying input as a stall', async () => {
+  for (const excess of [0, 1]) {
+    const f = pagedFixture();
+    const host = await f.start('bytes');
+    const first = f.lookup(1, 'verify_read', { end: 48 * 1024 });
+    assert.equal(Buffer.byteLength((await host.exchange(first))!.message), 48 * 1024);
+    await host.exchange({ ...first, phase: 'delivered' });
+    const before = f.b.bytes;
+    const last = f.lookup(2, 'verify_read', { line: 2, end: 96 * 1024 - before + excess });
+    if (excess) await assert.rejects(host.exchange(last));
+    else {
+      await host.exchange(last);
+      await assert.rejects(host.exchange({ ...last, phase: 'delivered' }));
+    }
+    assert.equal(f.state.stop, 'input');
+    assert.equal(f.b.bytes, excess ? before : 96 * 1024);
+    f.verify();
+  }
+});
+
+test('review preserves prior input and history when a packet or response exceeds capacity', async () => {
+  const overhead = Buffer.byteLength(JSON.stringify({ id: 'check-0', saved: 0, data: '' }));
+  const fitting = reviewFixture(40 * 1024 - overhead, 1);
+  await fitting.start('fits');
+  fitting.verify();
+  const large = reviewFixture(40 * 1024 - overhead + 1, 1);
+  assert.throws(large.session);
+  assert.equal(large.state.stop, 'input');
+  large.verify();
+  const f = pagedFixture();
+  const host = await f.start('oversize');
+  const bytes = f.b.bytes;
+  await assert.rejects(host.exchange(f.lookup(0, 'verify_read', { end: 48 * 1024 + 1 })));
+  assert.deepEqual([f.b.bytes, f.state.stop, f.b.stalled, f.b.calls], [bytes, 'input', 0, 1]);
+  f.verify();
+  const near = pagedFixture();
+  const limited = await near.start('near');
+  for (const n of [1, 2]) {
+    const end = Math.min(48 * 1024, 96 * 1024 - near.b.bytes - 1);
+    const read = near.lookup(n, 'verify_read', { line: n, end });
+    await limited.exchange(read);
+    await limited.exchange({ ...read, phase: 'delivered' });
+  }
+  await assert.rejects(limited.exchange({ phase: 'rejected', category: 'submit', binding: near.binding,
+    code: 'invalid-arguments', callId: 'too-large' }));
+  assert.deepEqual([near.state.stop, near.b.bytes, near.state.calls.length], ['input', 96 * 1024 - 1, 3]);
+  near.verify();
+});
+
+test('review rejects genuine legacy stalls and a new packet that cannot fit the remaining input', async () => {
+  for (const full of [false, true]) {
+    const f = pagedFixture(true, 'zh-CN', 32027);
+    const host = await f.start('spent');
+    if (full) {
+      const event = f.lookup(0, 'verify_read', { end: 48000 });
+      await host.exchange(event);
+      await host.exchange({ ...event, phase: 'delivered' });
+    }
+    for (let i = 0; i < 4; ++i) {
+      const event = full && !i ? f.lookup(i + 1, 'verify_list', { id: 'index' })
+        : f.lookup(i + 1, 'verify_read', { id: 'unissued' });
+      if (i === 3) await assert.rejects(host.exchange(event));
+      else if ((await host.exchange(event))!.ok) await host.exchange({ ...event, phase: 'delivered' });
+    }
+    f.verify();
+    assert.throws(() => recountReview(f.value, f.job, f.evidence, f.fingerprint));
+  }
 });
 
 function queue<T>() {

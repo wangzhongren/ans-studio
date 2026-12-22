@@ -1,5 +1,7 @@
 # 编排公开接口（ANS-RUNTIME-V2 revision 1 / O1）
 
+2026-12-22 · [直交分组契约](docs/change/2026-12-22-review-team.md)。共享解析器 `parseExecutionContract(input, { ...context, mode: 'direct-delivery' })` 要求 `reviewTeams`，元素类型为 `DurableExecutionContractReviewTeam`。模式只由宿主传入，缺省时保持六字段。分组参与摘要，不参与开发角色派生。
+
 状态：接线已实现；本角色 238/238 回归、严格 scoped tsc exit 0。默认适配器、根入口与桌面整体验证仍待各属主。唯一 runtime 类型入口 `src/model/runtime.ts`；枚举只读引用 `src/common/shared/runtime-shared.ts`，编排 args 旧出口仅兼容转出。
 
 Pipeline 公开入口 `src/pipeline/orchestration/run-role.ts`：

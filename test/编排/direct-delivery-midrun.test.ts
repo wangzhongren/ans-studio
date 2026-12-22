@@ -26,23 +26,32 @@ const plan = {
   ],
 };
 
-function fixture(t: TestContext, legacy = false) {
+const groupedPlan = { ...plan, reviewTeams: [
+  { id: 'review-modules', duty: 'Check module self-tests', criterionIds: ['AC-1', 'AC-2'] },
+  { id: 'review-integration', duty: 'Check the integrated behavior', criterionIds: ['AC-3'] },
+] };
+
+function fixture(t: TestContext, protocol: 'legacy' | 'prior-v3' | 'grouped' = 'grouped', initialPlan = groupedPlan) {
   const root = mkdtempSync(join(tmpdir(), 'ans-direct-change-'));
   const project = join(root, 'project');
   const service = new DirectDeliveryService(join(root, 'data'));
   t.after(() => { service.dispose(); rmSync(root, { recursive: true, force: true }); });
-  const draft = readPlan(JSON.stringify(plan), () => true, true);
-  if (legacy) {
+  if (protocol !== 'grouped') {
     const ledger = createDirectDeliveryLedger(join(root, 'data'));
     try {
       const old: DirectDelivery = { id: 'prior-delivery', projectRoot: project, identity: 'project-one', runtime: 'claude',
+        ...(protocol === 'prior-v3' && { verificationVersion: 3, selfTestProfile: 'worker-test/v1' }),
         requestId: 'request', inputs: [{ id: 'request', text: 'Start project' }], decisions: [], jobs: [] };
       enqueue(old, 'planning', '规划', 'Plan');
       ledger.create(project, old.requestId, old);
     } finally { ledger.close(); }
   }
   const initial = service.start(project, 'project-one', 'claude', { id: 'request', text: 'Start project' });
-  assert.equal(initial.verificationVersion, legacy ? undefined : 3);
+  assert.equal(initial.verificationVersion, protocol === 'legacy' ? undefined : 3);
+  assert.equal(initial.reviewRule, protocol === 'grouped' ? 3 : undefined);
+  const draft = protocol === 'grouped'
+    ? readPlan(JSON.stringify(initialPlan), () => true, true, initial.selfTestProfile, 'initial')
+    : readPlan(JSON.stringify(plan), () => true, true, initial.selfTestProfile);
   const pending = service.modify(initial, value => {
     const planning = value.jobs[0]!;
     planning.status = 'done';
@@ -59,8 +68,9 @@ function fixture(t: TestContext, legacy = false) {
   return { project, service, draft, approved, decide, send, answer };
 }
 
-test('Pipeline only accepts v3 worker locators and sealed progress for the current revision and candidate', t => {
-  const { approved: value, service } = fixture(t);
+for (const protocol of ['prior-v3', 'grouped'] as const)
+test(`Pipeline only accepts v3 worker locators and sealed progress for the current revision and candidate (${protocol})`, t => {
+  const { approved: value, service } = fixture(t, protocol);
   const worker = enqueue(value, 'worker', 'alpha-worker', 'Build', { itemId: 'alpha-task' });
   const hint = { id: 'AC-1', detail: 'Checked alpha', files: [{ use: 'implementation', path: 'alpha.js', line: 1, end: 2 }],
     runs: [{ entry: 'alpha.js', channel: 'stdout', text: 'alpha ok' }] };
@@ -80,19 +90,56 @@ test('Pipeline only accepts v3 worker locators and sealed progress for the curre
     Object.assign(current.jobs.at(-1)!, { status: 'active', attempt: 1, lease: 'lease' });
   });
   const job = active.jobs.at(-1)!;
-  assert.ok(job.reviewDeadline);
+  if (protocol === 'grouped') {
+    assert.equal(job.receiptRule, 1);
+    assert.equal(job.reviewDeadline, 0);
+  } else {
+    assert.equal(job.receiptRule, undefined);
+    assert.ok(job.reviewDeadline);
+    assert.ok(job.reviewDeadline > Date.now());
+  }
   const state: DirectReviewProgress = { version: 3, attempt: 1, deadline: job.reviewDeadline,
     binding: { version: 3, taskId: active.id, projectId: active.identity, candidateId: 'candidate',
       revisionId: active.revisionId ?? null, jobId: job.id, attempt: 1 },
     fingerprint: receiptDigest('inputs'), seal: '', rows: [], submissions: [], pending: ['AC-1', 'AC-2', 'AC-3'],
     packages: [], budgets: {} };
   state.seal = receiptDigest({ ...state, seal: undefined });
-  Object.assign(job, { exploration: state });
+  let saved = state;
+  if (protocol === 'grouped') {
+    assert.equal(job.ackRule, 1);
+    for (const team of groupedPlan.reviewTeams) {
+      const legacy: DirectReviewProgress = { ...state, rule: 3, pending: [...team.criterionIds],
+        binding: { ...state.binding, version: 3, rule: 3, teamId: team.id, contractDigest: job.contractDigest! } };
+      legacy.seal = receiptDigest({ ...legacy, seal: undefined });
+      assert.throws(() => DirectDeliveryService.mergeReviewTeam(active, job, legacy), /Invalid verification team update/);
+      assert.equal(legacy.binding.rule, 3);
+      const budgets = Object.fromEntries(team.criterionIds.map(id => [id, { bytes: 0, calls: 0, lookups: 0, stalled: 0 }]));
+      const journal = { ...legacy, ackRule: job.ackRule, binding: { ...legacy.binding, ackRule: job.ackRule },
+        turns: [], calls: [], budgets };
+      journal.seal = receiptDigest({ ...journal, seal: undefined });
+      const mixed = { ...journal, binding: legacy.binding };
+      mixed.seal = receiptDigest({ ...mixed, seal: undefined });
+      assert.throws(() => DirectDeliveryService.mergeReviewTeam(active, job, mixed), /Invalid verification team update/);
+      assert.throws(() => DirectDeliveryService.mergeReviewTeam(active, job, journal), /Invalid verification team update/);
+      const startedAt = Date.now();
+      const current = { ...journal, receiptRule: job.receiptRule, startedAt, progressAt: startedAt,
+        binding: { ...journal.binding, receiptRule: job.receiptRule } };
+      current.seal = receiptDigest({ ...current, seal: undefined });
+      const staleBinding = { ...current, binding: journal.binding };
+      staleBinding.seal = receiptDigest({ ...staleBinding, seal: undefined });
+      assert.throws(() => DirectDeliveryService.mergeReviewTeam(active, job, staleBinding), /Invalid verification team update/);
+      saved = DirectDeliveryService.mergeReviewTeam(active, job, current);
+      assert.equal(saved.receiptRule, 1);
+      assert.equal(saved.teams?.at(-1)?.progressAt, startedAt);
+    }
+    assert.deepEqual(saved.teams?.map(row => row.binding.teamId), groupedPlan.reviewTeams.map(row => row.id));
+    assert.deepEqual(saved.pending, state.pending);
+  } else Object.assign(job, { exploration: state });
   assert.equal(reviewProgressValid(active, job), true);
   assert.equal(reviewProgressValid({ ...active, revisionId: 'changed' }, job), false);
   assert.equal(reviewProgressValid(active, { ...job, baseId: 'wrong' }), false);
   assert.equal(reviewProgressValid(active, { ...job, verificationVersion: 2 }), false);
-  state.pending.shift();
+  saved.pending.shift();
   assert.equal(reviewProgressValid(active, job), false);
 });
 
@@ -152,7 +199,7 @@ test('the planning view follows recorded turns and approved contracts without ex
   });
   const projected = service.view(planningProject)?.planning;
   assert.equal(projected?.status, 'awaiting-approval');
-  assert.deepEqual(projected?.contract, { digest: draft.digest, objectives: draft.contract.objectives,
+  assert.deepEqual(projected?.contract, { digest: draft.digest, objectives: draft.contract.objectives, reviewTeams: groupedPlan.reviewTeams,
     workItems: draft.contract.workItems.map(({ id, roleId, dependsOn }) => ({ id, roleId, dependsOn })),
     acceptance: draft.contract.acceptance.map(({ id, behavior }) => ({ id, behavior })) });
   const approved = service.decide(pending, pending.approval!.id, 'approve', '', 'delegated', () => assert.fail('Unrelated issue handler called.'));
@@ -171,7 +218,7 @@ test('the planning view follows recorded turns and approved contracts without ex
 });
 
 test('midrun questions hold old publication, preserve signed scope and deduplicate replay after close', t => {
-  const fx = fixture(t, true);
+  const fx = fixture(t, 'legacy');
   const awaiting = fx.service.modify(fx.approved, value => {
     value.approval = { id: 'delivery-card', kind: 'delivery', summary: 'Release', options: [{ id: 'approve', label: 'Approve' }] };
     enqueue(value, 'delivery', '执行', 'Write back');
@@ -244,7 +291,8 @@ test('clarification releases the hold and a targeted objective revision requires
   const clarified = fx.send('clarification-answer', 'Only alpha, make it blue');
   assert.equal(clarified.change?.id, clarification.change?.id);
   assert.deepEqual(clarified.change?.context, [{ id: 'ambiguous', text: 'Change the display' }]);
-  const draft = readPlan(JSON.stringify({ ...plan, objectives: [...plan.objectives, 'Alpha display must be blue'] }), () => true, true);
+  const draft = readPlan(JSON.stringify({ ...groupedPlan, objectives: [...plan.objectives, 'Alpha display must be blue'] }),
+    () => true, true, fx.approved.selfTestProfile, 'revised');
   const proposed = fx.answer(clarified, { kind: 'change', draft, summary: 'Change the alpha display', affectedItemIds: ['alpha-task'] });
   assert.equal(proposed.approval?.kind, 'change');
   assert.equal(proposed.changeMessages?.at(-1)?.approvalId, proposed.approval?.id);
@@ -264,7 +312,7 @@ test('clarification releases the hold and a targeted objective revision requires
 });
 
 test('same-digest revision admits only unaffected source receipts and rechecks hashes on the new candidate', t => {
-  const fx = fixture(t, true);
+  const fx = fixture(t, 'legacy');
   const base: DirectFileSnapshot = { id: 'base', operationId: 'base-capture', files: [] };
   const file = (id: string) => ({ path: `${id}.js`, sha256: id === 'alpha' ? '1'.repeat(64) : '2'.repeat(64), size: 80 });
   const done = (value: DirectDelivery, id: string, withTest: boolean) => {
@@ -322,7 +370,7 @@ test('same-digest revision admits only unaffected source receipts and rechecks h
 });
 
 test('chat projects each executed round from its ledger and leaves ambiguous archived findings unassigned', t => {
-  const fx = fixture(t, true);
+  const fx = fixture(t, 'legacy');
   const snapshot: DirectFileSnapshot = { id: 'unchanged-candidate', operationId: 'capture', files: [] };
   const recordRound = (value: DirectDelivery, summary: string, finding: string) => {
     value.base = snapshot;
@@ -424,14 +472,15 @@ for (const runtime of ['node', 'python'] as const) test(`an approved ${runtime} 
     { id: 'base-worker', duty: 'Own dependency', writePaths: ['dep.js'] }],
   workItems: [{ id: 'feature-task', roleId: 'core-worker', paths: [source, script], dependsOn: ['base-task'] },
     { id: 'base-task', roleId: 'base-worker', paths: ['dep.js'], dependsOn: [] }],
+  reviewTeams: [{ id: 'review-feature', duty: 'Check feature behavior', criterionIds: ['AC-1', 'AC-3'] }],
   acceptance: [{ ...plan.acceptance[0]!, workItemId: 'feature-task', behavior: 'Reject invalid feature input' },
     { ...plan.acceptance[2]!, paths: [source] }] };
-  if (runtime === 'python') assert.throws(() => readPlan(JSON.stringify(raw), () => true, true), /语法检查/);
+  if (runtime === 'python') assert.throws(() => readPlan(JSON.stringify(raw), () => true, true, undefined, 'initial'), /语法检查/);
   if (runtime === 'node') {
     const otherLanguage = JSON.stringify(raw).replaceAll(source, 'src/core.rs').replaceAll(script, 'tests/feature.rs');
-    assert.doesNotThrow(() => readPlan(otherLanguage, () => true, true, 'worker-test/v1'));
+    assert.doesNotThrow(() => readPlan(otherLanguage, () => true, true, 'worker-test/v1', 'initial'));
   }
-  const draft = readPlan(JSON.stringify(raw), () => true, true, 'worker-test/v1');
+  const draft = readPlan(JSON.stringify(raw), () => true, true, 'worker-test/v1', 'initial');
   const value: DirectDelivery = { ...approved, jobs: [], contract: { value: draft.contract, digest: draft.digest, decisionId: 'approved-test-contract' } };
   assert.equal(value.selfTestProfile, 'worker-test/v1');
   const files = [source, script, 'dep.js', 'unrelated-existing.txt'].map((path, i) => ({ path, sha256: String(i + 1).repeat(64), size: 20 }));
@@ -522,8 +571,8 @@ test('a failed midrun review stays fenced and has a single recommended retry', t
 
 test('an unchanged-scope dependency revision keeps the old signature attached to its own digest', t => {
   const fx = fixture(t);
-  const draft = readPlan(JSON.stringify({ ...plan, workItems: plan.workItems.map(row => row.id === 'child-task'
-    ? { ...row, dependsOn: ['beta-task'] } : row) }), () => true, true);
+  const draft = readPlan(JSON.stringify({ ...groupedPlan, workItems: plan.workItems.map(row => row.id === 'child-task'
+    ? { ...row, dependsOn: ['beta-task'] } : row) }), () => true, true, fx.approved.selfTestProfile, 'revised');
   const pending = fx.send('implementation-change', 'Schedule the child after beta');
   const applying = fx.answer(pending, { kind: 'change', draft, summary: 'Reorder one dependency', affectedItemIds: ['child-task'] });
   const job = applying.jobs.find(row => row.id === applying.change?.jobId)!;
@@ -538,10 +587,10 @@ test('an unchanged-scope dependency revision keeps the old signature attached to
 });
 
 test('a revised independent check keeps unchanged proof-only work when an affected item is identified', () => {
-  const original = readPlan(JSON.stringify(plan), () => true, true).contract;
+  const original = readPlan(JSON.stringify(groupedPlan), () => true, true, 'worker-test/v1', 'initial').contract;
   const behavior = 'Alpha changes while the two files continue to work together';
   const updated = (next: (row: typeof plan.acceptance[number]) => typeof plan.acceptance[number]) =>
-    readPlan(JSON.stringify({ ...plan, acceptance: plan.acceptance.map(next) }), () => true, true).contract;
+    readPlan(JSON.stringify({ ...groupedPlan, acceptance: plan.acceptance.map(next) }), () => true, true, 'worker-test/v1', 'revised').contract;
   const samePaths = updated(row => row.id === 'AC-3' ? { ...row, behavior } : row);
   assert.deepEqual(compareChangeScope(original, samePaths, ['alpha-task']), {
     requiresApproval: true, affectedItemIds: ['alpha-task', 'child-task'],
@@ -556,13 +605,15 @@ test('a revised independent check keeps unchanged proof-only work when an affect
   assert.deepEqual(compareChangeScope(original, explicitOwner, ['alpha-task']).affectedItemIds, ['alpha-task', 'beta-task', 'child-task']);
 });
 
+function alphaInspection(t: TestContext, criterionIds: string[]) {
+  return fixture(t, 'grouped', { ...plan,
+    acceptance: criterionIds.map(id => ({ ...plan.acceptance[2]!, id, paths: ['alpha.js'] })),
+    reviewTeams: [{ id: 'review-alpha', duty: 'Inspect alpha', criterionIds }],
+  }).approved;
+}
+
 test('verification binds evidence to each criterion and retains good rows when cross-references are rejected', t => {
-  const { approved } = fixture(t);
-  const contract = approved.contract!;
-  const example = contract.value.acceptance.find(row => row.id === 'AC-3')!;
-  const value: DirectDelivery = { ...approved, contract: { ...contract, value: { ...contract.value,
-    acceptance: ['AC-2', 'AC-3', 'AC-15'].map(id => ({ ...example, id, paths: ['alpha.js'] })),
-  } } };
+  const value = alphaInspection(t, ['AC-2', 'AC-3', 'AC-15']);
   const candidate = { id: 'frozen-candidate', operationId: 'verify', files: [{ path: 'alpha.js', sha256: 'f'.repeat(64), size: 10 }] };
   const checks = candidateProofs(value, candidate, candidate.files);
   const ids = checks.map(check => check.proofs[0]!.id);
@@ -621,7 +672,7 @@ test('verification invalidates duplicate newly supplied rows without dropping ot
 });
 
 test('only unaffected passing findings are rebound when a repair produces a new candidate', t => {
-  const { approved } = fixture(t, true);
+  const { approved } = fixture(t, 'legacy');
   const contract = approved.contract!;
   const rule = contract.value.acceptance.find(row => row.id === 'AC-3')!;
   const value: DirectDelivery = { ...approved, contract: { ...contract, value: { ...contract.value, acceptance: [
@@ -655,12 +706,8 @@ test('only unaffected passing findings are rebound when a repair produces a new 
 });
 
 test('verification rejects unsupported reported repair paths and cannot pass with omitted text', t => {
-  const { approved } = fixture(t);
-  const contract = approved.contract!;
-  const rule = contract.value.acceptance.find(row => row.id === 'AC-3')!;
-  const value: DirectDelivery = { ...approved, contract: { ...contract, value: { ...contract.value,
-    acceptance: [{ ...rule, paths: ['alpha.js'] }],
-  } } };
+  const value = alphaInspection(t, ['AC-3']);
+  const rule = value.contract!.value.acceptance[0]!;
   const candidate: DirectFileSnapshot = { id: 'with-long-file', operationId: 'verify', files: [
     { path: 'alpha.js', sha256: 'a'.repeat(64), size: 200_000 },
   ] };

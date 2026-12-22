@@ -1264,9 +1264,11 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
             const settleUnderlying = () => { underlyingFinished = true; turn.providerFinished = true; quarantined = false; refreshDisposalEvidence(); };
             underlying.then(settleUnderlying, settleUnderlying);
             const work = underlying.then(async () => { if (!streamEnded) await terminalPromise; });
-            // 整轮上限＝最后兜底（客户裁定 2026-10-17）：promptTimeoutMs 仅属看护到点检查，**不再**用于 abort。
-            // InteractionGate 暂停语义不变——确认卡等待期间按有效运行时间暂停计时。
-            await withPausableTimeout(raceAbort(work, turn.controller.signal, "本轮运行"), provider.options.turnLastResortMs ?? DEFAULT_TURN_LAST_RESORT_MS, "本轮最后兜底", provider.options.interactionGate);
+            // 新验收由宿主按已核实的组进展决定何时停止。所有模式仍接受取消。
+            const running = raceAbort(work, turn.controller.signal, "本轮运行");
+            if (verifierBinding?.receiptRule === 1) await running;
+            else await withPausableTimeout(running, provider.options.turnLastResortMs ?? DEFAULT_TURN_LAST_RESORT_MS,
+              "本轮最后兜底", provider.options.interactionGate);
           } catch (error) {
             failure = error;
             // 只有本层「最后兜底」到点才用兜底文案；适配器自身的 timed_out 保持原摘要（不冒充兜底）。
@@ -1293,6 +1295,9 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
             quarantined = underlying !== undefined && !underlyingFinished;
           } finally {
             if(plan)deliveryPreflight=true;
+            // Ending the native stream is not a successful end-of-turn acknowledgement.
+            if (verifierBinding?.ackRule === 1 && turn.outcome === "completed" && !turn.rawSettledAt)
+              turn.outcome = "failed";
             active = undefined;
             endedTurns.add(turn.id);
             provider.setTurn();

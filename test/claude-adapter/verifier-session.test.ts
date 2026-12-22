@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { reviewSession, reviewFailure, type Review } from "../../app/desktop/direct-delivery-session-review.ts";
+import type { SessionEvidence } from "../../app/desktop/direct-delivery-session-evidence.ts";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
-import { VERIFIER_REVIEW_TOOL_NAMES, type VerifierReviewEvent } from "../../src/model/runtime.ts";
+import { VERIFIER_REVIEW_TOOL_NAMES, VERIFIER_REVIEW_WAIT_MESSAGE, type VerifierReviewEvent } from "../../src/model/runtime.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import * as SDK from "@anthropic-ai/claude-agent-sdk";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { VERIFIER_TOOL_NAMES, type RoleSession, type RuntimeProviderOptions, type VerifierSessionBinding } from "../../src/model/runtime.ts";
 import type { ResolvedRole } from "../../src/model/role.ts";
 import { createVerifierTransport } from "../../src/provider/runtime/tools.ts";
@@ -235,18 +239,249 @@ type Call = [string, string, object];
 const one: Call = ["a", "verify_submit", submit("A")];
 const mixed: Call[] = [["unknown", "verify_finish", {}], ["bad", "verify_read", { invalid: "private-arg" }],
   one, ["early", "verify_submit", submit("B")]];
-const cases = ["review", "rotate", "prompt-edited", "echo-edited", "echo-dropped", "echo-only",
+const teamBinding = { ...reviewBinding, rule: 3 as const, teamId: "integration", contractDigest: "fixture" };
+const missing = { status: "missing", detail: "No evidence", refs: [] };
+const teamBatches: Call[][] = [
+  [["old-list", "verify_list", { id: "index", items: [] }], ["list", "verify_list", { id: "index" }]],
+  [["search", "verify_search", { id: "doc", query: "needle" }]],
+  [["read", "verify_read", { id: "doc", line: 1 }]],
+  [["receipt", "verify_receipt", { id: "log", channel: "stdout" }]],
+  [["old-id", "verify_submit", submit("A")], ["spoof", "verify_submit", { ...missing, verifierSourceTurnId: "fake" }],
+    ["pass", "verify_submit", { status: "pass", detail: "ok", refs: [{ id: "qA", use: "result" }] }],
+    ["early", "verify_submit", missing]],
+  [],
+  [["missing", "verify_submit", missing]], [],
+  [["blocked", "verify_submit", { ...missing, status: "blocked" }]], [],
+  [["defect", "verify_submit", { ...missing, status: "defect", repairPaths: ["src/app.ts"] }]], [],
+];
+const ackBinding = { ...teamBinding, ackRule: 1 as const };
+const receiptBinding = { ...ackBinding, receiptRule: 1 as const };
+const ackLookup: Call = ["a", "verify_search", { id: "doc", query: "fixture" }];
+const ackEarly: Call = ["early", "verify_submit", missing];
+const ackBatches: Call[][] = [
+  [ackLookup, ["extra", "verify_list", { id: "index" }], ackEarly], [ackEarly],
+  [["fresh", "verify_submit", missing]], [],
+];
+const ackCases = ["ack-batch", "ack-changed", "ack-edited", "ack-wrong-id", "ack-drop", "ack-interrupt",
+  "ack-submit", "ack-unsettled"] as const;
+const cases = ["review", "rotate", "team", "team-tamper", "prompt-edited", "echo-edited", "echo-dropped", "echo-only",
   "interrupted", "cross-session", "cancel", "503"] as const;
+
+// Exercise the actual desktop exchange and accounting. Only the frozen evidence
+// and durable store are fixtures. Issue distinct package and page IDs on reopen.
+function desktopFixture(receipts = false) {
+  const state: Review = { version: 3, rule: 3, ackRule: 1, binding: receipts ? receiptBinding : ackBinding, locale: "zh-CN",
+    fingerprint: "fixture", deadline: Date.now() + 600000, seal: "", attempt: 1, pending: ["A"],
+    ...(receipts && { receiptRule: 1, deadline: 0, startedAt: Date.now(), progressAt: Date.now() }),
+    turns: [], calls: [], packages: [], submissions: [], delivered: [], rows: [],
+    budgets: { A: { bytes: 0, calls: 0, stalled: 0, lookups: 0 } } };
+  const evidence = {
+    items: [{ id: "A" }],
+    packageFor: (id: string, _binding: unknown, _saved: number, ref: string) => ({ packet: { id, ref }, pages: [] }),
+    prepare: ({ tool, args }: { tool: string; args: { line?: number } }, _pages: unknown, ref: string) => ({
+      page: { request: { op: tool.slice(7), ...args }, ref },
+      message: JSON.stringify(tool === "verify_list" ? { entries: [{ id: "doc" }] }
+        : { text: "match", hits: [{ line: args.line ?? 1, offset: 0 }] }),
+    }),
+    replay() {},
+    submit: (args: object) => args,
+    report: (submissions: object[]) => ({ rows: submissions, session: { submissions }, summary: "fixture" }),
+  } as unknown as SessionEvidence;
+  return { state, open: () => reviewSession(state, evidence, async () => evidence, () => {}) };
+}
+
+// The real adapter, SDK tool registration, in-memory client, core and desktop
+// exchange run on one logical clock. No subprocess or external service.
+test("Claude receipt clock keeps one progressing prompt alive and preserves independent stops", async t => {
+  for (const mode of ["progress", "legacy", "first-byte", "idle", "abort", "interrupted", "altered"] as const) await t.test(mode, async t => {
+    const start = Date.now();
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
+    const { state, open } = desktopFixture(true);
+    const host = open();
+    const transport = await createVerifierTransport(mode === "legacy" ? ackBinding : receiptBinding, "claude");
+    const turn = "clock-turn", signal = new AbortController().signal;
+    transport.setTurn(turn, signal);
+    transport.expectPrompt(turn, host.prompt);
+    const events = transport.queue.stream[Symbol.asyncIterator]();
+    const exchange = async (phase: VerifierReviewEvent["phase"]) => {
+      const { value: event } = await events.next();
+      assert.equal(event.verifierReview.phase, phase);
+      const reply = await host.verifierReview.exchange(event.verifierReview, turn);
+      if (reply) assert.ok(reply.ok && transport.respond(reply));
+    };
+    const ready = Promise.withResolvers<void>(), closed = Promise.withResolvers<void>();
+    const client = new Client({ name: "clock", version: "1" });
+    let queries = 0;
+    const query: typeof SDK.query = ({ prompt, options }) => {
+      queries++;
+      const native = "native", opts = options!;
+      const frames = (async function* () {
+        assert.equal(opts.env?.CLAUDE_CODE_MAX_RETRIES, "0");
+        const server = opts.mcpServers!.ans;
+        assert.equal(server.type, "sdk");
+        const [a, b] = InMemoryTransport.createLinkedPair();
+        await server.instance.connect(b);
+        await client.connect(a);
+        const user = (await (prompt as AsyncIterable<SDK.SDKUserMessage>)[Symbol.asyncIterator]().next()).value;
+        const hook = { prompt_id: "native-prompt", session_id: native, transcript_path: "fixture", cwd: "." };
+        await opts.hooks!.UserPromptSubmit![0].hooks[0]({ ...hook, hook_event_name: "UserPromptSubmit",
+          prompt: user.message.content }, undefined, { signal });
+        const frame = (fields: object) => ({ session_id: native, parent_tool_use_id: null,
+          user_message_uuid: user.uuid, ...fields }) as SDK.SDKMessage;
+        const stream = (event: object) => frame({ type: "stream_event", event });
+        if (mode !== "progress" && mode !== "interrupted" && mode !== "altered") {
+          if (mode === "idle") yield frame({ type: "user", message: { role: "user", content: [] } });
+          ready.resolve();
+          await closed.promise;
+          return;
+        }
+        for (let i = 0; i <= 7; i++) {
+          if (i) {
+            // Heartbeats keep the connection live, but do not refresh the team clock.
+            for (const delta of [200000, 200000, 199000]) {
+              t.mock.timers.tick(delta);
+              yield frame({ type: "system", subtype: "status" });
+            }
+            assert.equal(state.progressAt, start + (i - 1) * 599000);
+          }
+          const id = "page-" + i, name = "mcp__ans__verify_search";
+          const input = { id: "doc", query: "match", line: i + 1 };
+          yield stream({ type: "message_start", message: { id } });
+          yield frame({ type: "assistant", message: { id, role: "assistant",
+            content: i === 7 ? [] : [{ type: "tool_use", id, name, input }] } });
+          yield stream({ type: "message_delta", delta: { stop_reason: i === 7 ? "end_turn" : "tool_use" } });
+          yield stream({ type: "message_stop" });
+          await exchange(i ? "delivered" : "prompt");
+          assert.equal(state.progressAt, start + i * 599000);
+          if (i === 7) break;
+          const result = await opts.hooks!.PreToolUse![0].hooks[0]({ ...hook, hook_event_name: "PreToolUse",
+            tool_name: name, tool_input: input, tool_use_id: id, mcp_server: { name: "ans", source: "sdk" } }, id, { signal });
+          const { updatedInput } = (result as { hookSpecificOutput: { updatedInput: Record<string, unknown> } }).hookSpecificOutput;
+          const call = client.callTool({ name: "verify_search", arguments: updatedInput });
+          await exchange("request");
+          const reply = await call;
+          assert.equal(reply.isError, false);
+          yield frame({ type: "user", message: { role: "user",
+            content: [{ type: "tool_result", tool_use_id: id, content: mode === "altered" ? "changed" : reply.content }] } });
+          if (mode === "interrupted") throw new Error("fixture stream lost");
+        }
+        yield frame({ type: "result", subtype: "success", is_error: false });
+        await closed.promise;
+      })();
+      return Object.assign(frames, { interrupt: async () => closed.resolve(), close: closed.resolve }) as unknown as SDK.Query;
+    };
+    const session = await createClaudeRuntimeAdapter({ runtime: "claude", projectRoot: ".", skillRoot: ".",
+      verifierSession: true, verifierReview: transport.review, tools: transport.tools, currentTurnId: transport.currentTurnId,
+      ...(mode === "legacy" && { requestFirstByteTimeoutMs: 4_000_000 }),
+      interactionGate: { begin() {}, end() {}, isWaiting: () => false, onChange: () => () => {} } },
+    { env: { ANTHROPIC_API_KEY: "fixture-only" }, loadSdk: async () => ({ createSdkMcpServer: SDK.createSdkMcpServer, query }) }).bindRole(role);
+    try {
+      const sent = session.prompt(host.prompt);
+      if (mode === "progress") {
+        await sent;
+        assert.equal(state.calls.length, 7);
+        assert.ok(state.calls.every(call => call.delivered && call.progressAt));
+        assert.equal(Date.now() - start, 4_193_000);
+      } else if (mode === "interrupted" || mode === "altered") {
+        await assert.rejects(sent);
+        transport.setTurn();
+        const { value: event } = await events.next();
+        assert.equal(event.verifierReview.code, mode === "interrupted" ? "missing-delivery" : "delivery-conflict");
+        const handling = host.verifierReview.exchange(event.verifierReview, turn);
+        if (mode === "interrupted") await handling;
+        else await assert.rejects(handling);
+        assert.equal(host.discardMissing(), false);
+        await session.dispose();
+        host.verifierReview.isolated!();
+        assert.equal(host.discardMissing(), mode === "interrupted");
+        assert.equal(state.progressAt, start);
+        assert.equal(state.delivered.length, 0);
+        assert.equal(state.stop, mode === "interrupted" ? undefined : "delivery");
+      } else {
+        const expected = mode === "abort" ? { name: "AbortError" }
+          : { code: mode === "legacy" ? "TURN_LAST_RESORT" : "request-timeout-" + mode };
+        const rejected = assert.rejects(sent, expected);
+        await ready.promise;
+        if (mode === "abort") await session.abort!();
+        else t.mock.timers.tick(mode === "legacy" ? 3_600_000 : mode === "idle" ? 300_000 : 90_000);
+        await rejected;
+      }
+      assert.equal(queries, 1);
+      t.diagnostic(JSON.stringify({ mode, elapsed: Date.now() - start, queries, pages: state.delivered.length }));
+    } finally {
+      await session.dispose();
+      await client.close();
+      transport.setTurn();
+    }
+  });
+});
+
+test("Claude ack desktop", { timeout: 110000 }, async t => {
+  for (const scenario of ackCases) await t.test(scenario, { timeout: 30000 }, async t => {
+    const { state, open } = desktopFixture();
+    const host = open();
+    const native = new Set<string>();
+    await nativeReview(t, scenario, native, host);
+    assert.equal(host.discardMissing(), false);
+    host.verifierReview.isolated!(); // nativeReview awaited dispose
+    if (scenario === "ack-drop" || scenario === "ack-interrupt") {
+      assert.equal(host.discardMissing(), true);
+      assert.equal(state.calls[0].voided, true);
+      assert.equal(state.delivered.length, 0);
+      assert.equal(state.budgets.A.stalled, 1);
+      const nextHost = open(); // includes journal replay
+      assert.notEqual(host.prompt, nextHost.prompt);
+      const old = state.turns[0];
+      await assert.rejects(host.verifierReview.exchange({ binding: ackBinding, phase: "delivered",
+        callId: "a", requestId: state.calls[0].requestId!, sourceTurnId: old.turnId, tool: "verify_search",
+        args: { id: "doc", query: "fixture" } }, old.turnId));
+      assert.equal(state.delivered.length, 0);
+      await nativeReview(t, "ack-resume", native, nextHost);
+      assert.equal(native.size, 2);
+      assert.deepEqual(state.packages.map(p => p.delivered), [true, true]);
+      assert.notEqual(state.turns[0].sessionId, state.turns[1].sessionId);
+      assert.equal(state.calls[1].page?.request.op, "list");
+      assert.equal(state.calls[1].delivered, true);
+      assert.equal(state.summary, "fixture");
+    } else if (scenario === "ack-batch") {
+      assert.equal(state.calls[0].deliveredAfter, 3);
+      assert.deepEqual(state.calls.map(call => call.callId), ["a", "extra", "early", "fresh"]);
+      assert.equal(state.budgets.A.calls, 4);
+      assert.equal(state.budgets.A.bytes, state.packages[0].bytes + state.calls.reduce((sum, c) => sum + c.bytes!, 0));
+      assert.equal(state.submissions.length, 1);
+      assert.equal(state.summary, "fixture");
+    } else {
+      assert.equal(host.discardMissing(), false);
+      reviewFailure(state, new Error("incomplete turn"));
+      assert.equal(state.stop, "delivery");
+      assert.equal(state.submissions.length, scenario === "ack-submit" || scenario === "ack-unsettled" ? 1 : 0);
+      assert.equal(state.summary, undefined);
+    }
+    console.log(scenario, "desktop", state.stop ?? "complete", state.budgets.A);
+  });
+});
 
 // Real bundled CLI + SDK + MCP. The model is a local HTTP fixture. Tamper only
 // with selected transport frames, never with the host's expected message.
 test("Claude v3 native review transport", { timeout: 110000 }, async t => {
   const native = new Set<string>();
-  for (const scenario of cases) await t.test(scenario, { timeout: 16000 }, async t => {
+  for (const scenario of cases) await t.test(scenario, { timeout: 16000 }, t => nativeReview(t, scenario, native));
+});
+async function nativeReview(t: TestContext, scenario: typeof cases[number] | typeof ackCases[number] | "ack-resume",
+  native: Set<string>, host?: ReturnType<typeof reviewSession>) {
     const root = await mkdtemp(join(tmpdir(), "ans-review-"));
     const key = "sk-ant-api03-local-FAKE-NOT-A-CREDENTIAL";
-    const prompt = scenario === "rotate" ? '{"packet":{"id":"C"}}' : first;
+    const team = scenario === "team";
+    const tamper = scenario === "team-tamper";
+    const ack = scenario.startsWith("ack-");
+    const activeBinding = ack ? ackBinding : team || tamper ? teamBinding : reviewBinding;
+    const submitOnly = scenario === "ack-submit" || scenario === "ack-unsettled";
+    const prompts = team ? [first, "Review B", "Review C", "Review D"] : [host?.prompt ?? (scenario === "rotate" ? '{"packet":{"id":"C"}}' : first)];
+    let prompt = prompts[0], turnReads = 0;
+    let lateHook: (() => Promise<void>) | undefined;
+    let submitHandler: RuntimeProviderOptions["tools"][number]["handler"] | undefined;
     const phases: string[] = [], delivered = new Map<string, string>();
+    const refusedFrames: number[] = [];
     const turns = new Set<string>();
     let requests = 0, complete = 0, queries = 0, echoes = 0, failure: unknown;
     let session: RoleSession | undefined;
@@ -265,6 +500,12 @@ test("Claude v3 native review transport", { timeout: 110000 }, async t => {
         const body = JSON.parse(raw);
         const index = requests++;
         assert.deepEqual(body.tools.map((tool: { name: string }) => tool.name).sort(), reviewNames);
+        if (team) for (const { name, input_schema: schema } of body.tools) {
+          assert.equal("items" in schema.properties, false);
+          assert.equal("verifierSourceTurnId" in schema.properties, false);
+          assert.equal("id" in schema.properties, name !== "mcp__ans__verify_submit");
+          if (name === "mcp__ans__verify_submit") assert.ok(schema.properties.refs.items.properties.id);
+        }
         const blocks = body.messages.flatMap((m: { content: unknown }) => m.content);
         if (!index) {
           const input = blocks.find((b: { text?: string }) => b.text?.startsWith("[ANS_INPUT_CONTEXT:"));
@@ -283,7 +524,18 @@ test("Claude v3 native review transport", { timeout: 110000 }, async t => {
           console.log("wire reply", id, Buffer.byteLength(answers[id]), "sha256", createHash("sha256").update(answers[id]).digest("hex"));
         }
         if (scenario === "503") { res.writeHead(503, { "content-type": "application/json" }).end('{"error":{"type":"api_error","message":"unavailable"}}'); return; }
-        const calls: Call[] = scenario === "rotate" ? [] : !index ? scenario === "review" ? mixed : [one]
+        if (scenario === "ack-batch" && index === 1) {
+          for (const id of ["extra", "early"]) {
+            const denial = blocks.find((b: { tool_use_id?: string }) => b.tool_use_id === id);
+            assert.ok(denial?.is_error && JSON.stringify(denial.content).includes(VERIFIER_REVIEW_WAIT_MESSAGE));
+          }
+        }
+        const calls: Call[] = scenario === "ack-resume" ? (index === 0 ? [["a", "verify_list", { id: "index" }]] : index === 1 ? ackBatches[2] : [])
+          : scenario === "ack-changed" ? index ? [["early", "verify_submit", { ...missing, status: "blocked" }]] : [ackLookup, ackEarly]
+          : scenario === "ack-batch" ? ackBatches[index]
+          : ack ? index ? [] : [submitOnly ? ["a", "verify_submit", missing] : ackLookup]
+          : team ? teamBatches[index] : tamper ? (index ? [] : [["tamper", "verify_submit", missing]])
+          : scenario === "rotate" ? [] : !index ? scenario === "review" ? mixed : [one]
           : scenario === "review" && index === 1 ? [["read", "verify_read", { id: "doc", items: ["B"] }]]
           : scenario === "review" && index === 2 ? [["b", "verify_submit", submit("B")]] : [];
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
@@ -315,9 +567,14 @@ test("Claude v3 native review transport", { timeout: 110000 }, async t => {
     const adapter = createRuntimeAdapter({
       runtime: "claude", projectRoot: root, skillRoot: root, persistSession: false,
       gate: () => ({ allowed: false, reason: "fixture", allowedByRoot: { project: [], skill: [] } }),
-      verifierSession: reviewBinding, directDeliveryReadOnly: "snapshot", modelId: "claude-sonnet-4-6",
+      verifierSession: activeBinding, directDeliveryReadOnly: "snapshot", modelId: "claude-sonnet-4-6",
       baseUrl: "http://127.0.0.1:" + address.port, turnLastResortMs: 9000, requestAttemptMax: 3,
       providerFactories: { claude: options => createClaudeRuntimeAdapter({ ...options,
+        currentTurnId: () => {
+          submitHandler = options.tools.find(tool => tool.name === "verify_submit")!.handler;
+          turnReads++;
+          return options.currentTurnId();
+        },
         installedMcpServers: [{ name: "foreign", command: "never-run", args: [] }], webSearch: true },
       { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: root, TMPDIR: root,
         ANTHROPIC_API_KEY: key, ANS_CLAUDE_WEB_SEARCH: "1" }, loadSdk: async () => ({
@@ -330,6 +587,27 @@ test("Claude v3 native review transport", { timeout: 110000 }, async t => {
           assert.deepEqual(Object.keys(opts.mcpServers!), ["ans"]);
           assert.equal(opts.persistSession, false);
           assert.equal(opts.strictMcpConfig, true);
+          if (team || tamper) {
+            const hooks = opts.hooks!.PreToolUse![0].hooks;
+            const preToolUse = hooks[0];
+            hooks[0] = async (hook, id, context) => {
+              if (hook.hook_event_name === "PreToolUse" && hook.tool_use_id === "pass") {
+                // Keep an original native prompt ID. The delayed call itself has
+                // never reached PreToolUse, MCP or the core until B is confirmed.
+                lateHook = async () => {
+                  const output = await preToolUse({ ...hook, tool_use_id: "late-first", tool_input: missing },
+                    "late-first", { signal: new AbortController().signal });
+                  assert.equal((output as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision, "deny");
+                };
+              }
+              const result = await preToolUse(hook, id, context);
+              if (tamper) {
+                const output = (result as { hookSpecificOutput: { updatedInput: Record<string, unknown> } }).hookSpecificOutput;
+                output.updatedInput.status = "blocked";
+              }
+              return result;
+            };
+          }
           const actual = SDK.query({ ...params, prompt: (async function*() {
             assert.notEqual(typeof params.prompt, "string");
             for await (const item of params.prompt as AsyncIterable<SDK.SDKUserMessage>) {
@@ -345,6 +623,9 @@ test("Claude v3 native review transport", { timeout: 110000 }, async t => {
               const frame = await actual.next();
               if (frame.done) return;
               const message = frame.value;
+              // End the query normally without exposing either an echo or a successor response.
+              if (scenario === "ack-drop" && echoes && message.type !== "result") continue;
+              if (scenario === "ack-unsettled" && message.type === "result") throw new Error("missing result");
               if (message.type === "system" && message.subtype === "init") {
                 assert.deepEqual(message.tools.slice().sort(), reviewNames);
                 native.add(message.session_id);
@@ -355,14 +636,21 @@ test("Claude v3 native review transport", { timeout: 110000 }, async t => {
                 complete++;
               }
               if (message.type === "user" && Array.isArray(message.message.content)) {
+                if (scenario === "ack-batch") {
+                  for (const block of message.message.content) if (block.type === "tool_result" && block.tool_use_id === "early") {
+                    assert.ok(block.is_error && JSON.stringify(block.content).includes(VERIFIER_REVIEW_WAIT_MESSAGE));
+                    refusedFrames.push(complete);
+                  }
+                }
                 const block = message.message.content.find(b => b.type === "tool_result" && b.tool_use_id === "a");
                 if (block?.type === "tool_result") {
                   assert.ok(!phases.includes("delivered:a"));
                   echoes++;
-                  if (scenario === "echo-dropped") continue;
-                  if (scenario === "echo-edited") block.content = next.slice(1);
+                  if (scenario === "echo-dropped" || scenario === "ack-drop" || scenario === "ack-submit") continue;
+                  if (scenario === "echo-edited" || scenario === "ack-edited") block.content = next.slice(1);
+                  if (scenario === "ack-wrong-id") block.tool_use_id = "wrong";
                   yield message;
-                  if (scenario === "echo-only") throw new Error("after echo");
+                  if (scenario === "echo-only" || scenario === "ack-interrupt") throw new Error("after echo");
                   continue;
                 }
               }
@@ -383,17 +671,45 @@ test("Claude v3 native review transport", { timeout: 110000 }, async t => {
         assert.equal(event.verifier, undefined);
         assert.ok(event.turnId);
         turns.add(event.turnId);
-        assert.deepEqual(item.binding, reviewBinding);
+        assert.deepEqual(item.binding, activeBinding);
+        if (team || tamper || ack) assert.equal(item.sourceTurnId, event.turnId);
         phases.push(item.phase + ("callId" in item ? ":" + item.callId : ""));
         console.log(scenario, event.turnId, phases.at(-1), "requestId" in item ? item.requestId : "", complete);
+        const hostReply = item.phase === "rejected" && item.code === "delivery-conflict"
+          ? await assert.rejects(host!.verifierReview.exchange(item, event.turnId)) : await host?.verifierReview.exchange(item, event.turnId);
         if (item.phase === "prompt") {
-          assert.equal(complete, 1);
+          assert.equal(complete, team ? [1, 7, 9, 11][turns.size - 1] : 1);
           assert.equal(item.promptDigest, createHash("sha256").update(prompt).digest("hex"));
+          if (team && turns.size === 2) {
+            assert.ok(lateHook);
+            await lateHook();
+            // Also exercise the actual core boundary in case a queued handler
+            // starts late. Neither source may spend a rejection on the new turn.
+            assert.ok(submitHandler);
+            const stale = { name: "verify_submit", args: missing, toolCallId: "late-first" };
+            assert.equal((await submitHandler({ ...stale, verifierSourceTurnId: [...turns][0] })).ok, false);
+            assert.equal((await submitHandler({ ...stale, toolCallId: "no-source" })).ok, false);
+          }
         } else if (item.phase === "rejected") {
-          assert.deepEqual([item.category, item.code], item.callId === "bad" ? ["lookup", "invalid-arguments"]
+          if (ack) {
+            const expected = scenario === "ack-batch" || scenario === "ack-changed" && complete === 1 ? "waiting-delivery"
+              : scenario === "ack-drop" || scenario === "ack-interrupt" ? "missing-delivery" : "delivery-conflict";
+            console.log(scenario, item.code, item.category);
+            assert.equal(item.code, expected);
+            if (expected !== "delivery-conflict") assert.deepEqual(item.waitingFor, { callId: "a", requestId: delivered.get("a") });
+            if (expected === "waiting-delivery") assert.match(item.argumentDigest!, /^[a-f0-9]{64}$/);
+            continue;
+          }
+          assert.deepEqual([item.category, item.code], item.callId === "bad" || item.callId === "old-list" ? ["lookup", "invalid-arguments"]
+            : ["old-id", "spoof"].includes(item.callId) ? ["submit", "invalid-arguments"]
             : item.callId === "early" ? ["submit", "unconfirmed-delivery"] : ["other", "unavailable-tool"]);
         } else if (item.phase === "request") {
-          const reply = { requestId: item.requestId, message: answers[item.callId], ok: true };
+          if (team) {
+            const expected = teamBatches[complete - 1].find(([id]) => id === item.callId);
+            assert.deepEqual([item.callId, item.tool, item.args], expected);
+          }
+          if (host) assert.ok(hostReply?.ok);
+          const reply = hostReply ?? { requestId: item.requestId, message: team ? "saved:" + item.callId : answers[item.callId], ok: true };
           if (scenario === "cancel") {
             await live.abort!();
             assert.equal(live.respondVerifier!(reply), false);
@@ -403,13 +719,18 @@ test("Claude v3 native review transport", { timeout: 110000 }, async t => {
           assert.ok(live.respondVerifier!(reply));
         } else {
           assert.equal(delivered.get(item.callId), item.requestId);
-          assert.equal(complete, item.callId === "a" ? 2 : item.callId === "read" ? 3 : 4);
+          assert.equal(complete, ack ? item.callId === "a" ? 2 : scenario === "ack-resume" ? 3 : 4 : team ? teamBatches.findIndex(batch => batch.some(([id]) => id === item.callId)) + 2
+            : item.callId === "a" ? 2 : item.callId === "read" ? 3 : 4);
         }
       }
     })();
     void consume.catch(error => { failure = error; void live.abort!(); });
     try {
-      if (scenario === "review" || scenario === "rotate") await live.prompt(prompt);
+      if (team) for (prompt of prompts) await live.prompt(prompt);
+      else if (scenario === "ack-batch" || scenario === "ack-resume") {
+        await live.prompt(prompt);
+        assert.equal(await host!.verifierReview.settled(), undefined);
+      } else if (scenario === "review" || scenario === "rotate") await live.prompt(prompt);
       else if (scenario === "cancel") await assert.rejects(live.prompt(prompt), { name: "AbortError" });
       else await assert.rejects(live.prompt(prompt), error => error instanceof Error && error.name !== "TimeoutError");
       await live.dispose();
@@ -418,11 +739,33 @@ test("Claude v3 native review transport", { timeout: 110000 }, async t => {
     if (failure) throw failure;
     console.log(scenario, { queries, requests, echoes, complete });
     assert.equal(queries, 1);
+    if (team) {
+      assert.equal(turnReads, 4);
+      assert.equal(turns.size, 4);
+      assert.equal(requests, teamBatches.length);
+      assert.deepEqual(phases, ["prompt", "rejected:old-list", "request:list", "delivered:list",
+        "request:search", "delivered:search", "request:read", "delivered:read", "request:receipt", "delivered:receipt",
+        "rejected:old-id", "rejected:spoof", "request:pass", "rejected:early", "delivered:pass",
+        ...["missing", "blocked", "defect"].flatMap(id => ["prompt", "request:" + id, "delivered:" + id])]);
+      return;
+    }
     assert.ok(turns.size <= 1);
-    if (scenario === "review") {
+    if (ack) {
+      if (scenario === "ack-batch") {
+        assert.deepEqual(refusedFrames, [1, 2]);
+        console.log("ack-batch SDK refusal before and after acknowledgement", refusedFrames);
+      }
+      assert.deepEqual(phases, ["prompt", "request:a", ...(scenario === "ack-batch"
+        ? ["rejected:extra", "rejected:early", "delivered:a", "request:fresh", "delivered:fresh"]
+        : scenario === "ack-changed" ? ["rejected:early", "delivered:a", "rejected:early"]
+        : scenario === "ack-resume" ? ["delivered:a", "request:fresh", "delivered:fresh"]
+        : scenario === "ack-unsettled" ? ["delivered:a"] : submitOnly ? [] : ["rejected:a"])]);
+    } else if (scenario === "review") {
       assert.equal(requests, 4);
       assert.deepEqual(phases, ["prompt", "rejected:unknown", "rejected:bad", "request:a", "rejected:early",
         "delivered:a", "request:read", "delivered:read", "request:b", "delivered:b"]);
+    } else if (tamper) {
+      assert.deepEqual(phases, ["prompt"]);
     } else if (scenario === "rotate") {
       assert.equal(native.size, 2);
       assert.deepEqual(phases, ["prompt"]);
@@ -433,5 +776,4 @@ test("Claude v3 native review transport", { timeout: 110000 }, async t => {
       assert.equal(requests, 1);
       assert.deepEqual(phases, []);
     }
-  });
-});
+}

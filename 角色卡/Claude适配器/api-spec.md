@@ -1,5 +1,11 @@
 # Claude 适配器实现报告
 
+**[按组进展计时](docs/change/2026-12-22-review-receipts.md)** 仅 verifierSession 为 true 且 verifierReview 的 rule、ackRule、receiptRule 分别为 3、1、1 时，整轮不设固定上限，主机核对已签收进展。下文一小时上限适用于其他会话。首字节、流空闲、离线窗口、构造时限及取消均不变。
+
+**[补查签收](docs/change/2026-12-22-review-ack.md)** 当 verifierReview.ackRule 为 1 时，reject 的第五参数为原始助手调用参数，不带适配器令牌。通过 rejectionMessage 取等待反馈，重放时重新核对原参。原文、调用或会话身份明确错配才报 conflict。缺回显与断流不合成签收或成功收轮。是否能作废和补查由运行时及桌面主机核准。
+
+**[分组验收 v3](docs/change/2026-12-22-review-team.md)** 仅 verifierReview.rule 为 3 时，使用核心提供的五项自动绑定工具。四查询省略 items，提交省略顶层 id。交给 handler 的 verifierSourceTurnId 位于参数对象 args 之外，来自 PreToolUse 原生提示对应的 coreTurnId。一次性上下文、已核调用号或参数不匹配时不执行。签收和本地拒绝仍用原轮号。回执号仅供内部交付确认。
+
 **[直交验收 v3](docs/feature/direct-role-capabilities.md)** 核心同时传 verifierSession、verifierReview 和五项工具。UserPromptSubmit 去掉本轮传输标记后保留完整用户消息，响应流按 UUID、原生会话和消息号关联，成功结束后才调 confirmPrompt。下一份响应确认先前成功回显的原文，再处理当前调用。按助手块顺序调用 reject 报告本地拒绝，单批至多执行一次有效调用。
 
 **[直交验收 v2](docs/change/2026-12-16-verifier-session.md)** 只允许内置 verifier 在 `verifierSession: true` 下使用核心提供的七项工具。SDK 初始化目录需匹配且 ans 服务已连接。该模式使用 PreToolUse 的原始 tool_use_id。仅同一活动轮次、同一会话、未取消的成功 user.tool_result 可凭单段文本调用 confirmVerifierDelivery，原文一致时核心发出交付事件。私有应答标识不透传。原生会话中断后不另开查询接续上一轮。

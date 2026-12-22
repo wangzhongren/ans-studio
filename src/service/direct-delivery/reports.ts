@@ -7,7 +7,7 @@ import type { ProjectDependencyReceipt } from '../../model/runtime.ts';
 import { DEFAULT_EVIDENCE_COLLECTOR, type DurableExecutionContract, type DurableExecutionContractAcceptance } from '../../model/durable-workflow.ts';
 import { executionContractPathIssue, isExecutionContractId, isReservedExecutionContractWorkerId, parseExecutionContract,
   type ExecutionContractPathUse, type ExecutionContractValidationContext } from '../durable-workflow/execution-contract.ts';
-import { receiptDigest, reviewSummary, sourceWorkerJob } from './job-state.ts';
+import { receiptDigest, reviewProgressValid, reviewState, reviewSummary, sourceWorkerJob, teamReceipts } from './job-state.ts';
 
 export class DirectReportError extends Error {}
 
@@ -91,7 +91,8 @@ function diagnosePlan(raw: Record<string, unknown>, context: ExecutionContractVa
     if (!isExecutionContractId(value)) add(field, `收到 ${shown(value)}。需用 2–64 位小写字母、数字、连字符，首尾为字母或数字。`);
   };
 
-  fields(raw, '', ['schemaVersion', 'objectives', 'outOfScope', 'roles', 'workItems', 'acceptance']);
+  fields(raw, '', ['schemaVersion', 'objectives', 'outOfScope', 'roles', 'workItems', 'acceptance',
+    ...(context.mode === 'direct-delivery' ? ['reviewTeams'] : [])]);
   if (raw.schemaVersion !== 1) add('schemaVersion', `只允许整数 1，收到 ${shown(raw.schemaVersion)}。`);
   for (const key of ['objectives', 'outOfScope']) {
     const seen = new Set<string>();
@@ -179,16 +180,21 @@ function diagnosePlan(raw: Record<string, unknown>, context: ExecutionContractVa
 }
 
 export function readPlan(text: string, pathAllowed: ExecutionContractValidationContext['pathAllowed'], shellAvailable: boolean,
-  selfTestProfile?: DirectSelfTestProfile) {
+  selfTestProfile?: DirectSelfTestProfile, planning?: 'initial' | 'revised') {
   let raw: Record<string, unknown>;
   try { raw = reportObject(text); }
   catch (error) { if (error instanceof DirectReportError) throw new DirectPlanError([{ field: '$', message: error.message }]); throw error; }
-  const context = { pathAllowed, capabilities: supportedCapabilities(shellAvailable) };
+  const context: ExecutionContractValidationContext = { pathAllowed, capabilities: supportedCapabilities(shellAvailable),
+    ...(planning && { mode: 'direct-delivery' }) };
   const issues = diagnosePlan(raw, context, shellAvailable, selfTestProfile);
   if (issues.length) throw new DirectPlanError(issues);
   const acceptance = (raw.acceptance as Record<string, unknown>[]).map(({ scope, ...fields }) => ({
     ...fields, stage: scope === 'self-test' ? 'A11' : 'A12b',
   }));
+  if (planning === 'initial' && !Object.hasOwn(raw, 'reviewTeams')) {
+    raw.reviewTeams = [{ id: 'review-all', duty: '独立核验全部验收项',
+      criterionIds: (raw.acceptance as { id: string }[]).map(item => item.id) }];
+  }
   const parsed = parseExecutionContract({ ...raw, acceptance }, context);
   if (!parsed.ok) throw new DirectPlanError(parsed.issues.map(issue => ({ field: issue.field.replace(/\.stage\b/g, '.scope'),
     message: issue.message.replaceAll('A11', '模块自测').replaceAll('A12b', '独立验收') })));
@@ -196,7 +202,7 @@ export function readPlan(text: string, pathAllowed: ExecutionContractValidationC
 }
 
 export function readChangeReview(text: string, pathAllowed: ExecutionContractValidationContext['pathAllowed'], shellAvailable: boolean,
-  selfTestProfile?: DirectSelfTestProfile): DirectChangeReview {
+  selfTestProfile?: DirectSelfTestProfile, planning?: 'revised'): DirectChangeReview {
   const raw = reportObject(text);
   const shortText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0 && value.length <= 6000;
   if ((raw.kind === 'answer' || raw.kind === 'clarify') && shortText(raw.text)
@@ -204,7 +210,7 @@ export function readChangeReview(text: string, pathAllowed: ExecutionContractVal
   if (raw.kind === 'change' && shortText(raw.summary) && isObject(raw.contract) && Array.isArray(raw.affectedItemIds)
     && raw.affectedItemIds.length <= 128 && raw.affectedItemIds.every(isExecutionContractId)
     && Object.keys(raw).every(key => ['kind', 'summary', 'contract', 'affectedItemIds'].includes(key))) {
-    const draft = readPlan(JSON.stringify(raw.contract), pathAllowed, shellAvailable, selfTestProfile);
+    const draft = readPlan(JSON.stringify(raw.contract), pathAllowed, shellAvailable, selfTestProfile, planning);
     return { kind: 'change', summary: raw.summary.trim(), draft, affectedItemIds: [...new Set(raw.affectedItemIds)] };
   }
   throw new DirectPlanError([{ field: 'kind', message: '请返回 answer/clarify + text，或 change + summary、contract 与 affectedItemIds。' }]);
@@ -319,6 +325,8 @@ export function workerEvidence(text: string, value: DirectDelivery, job: DirectJ
 type Evidence = { id: string; detail: string; output?: { stdout: string; stdoutTruncated: boolean }; execution?: DirectExecutionEvidence };
 export type DirectCriterionProof = {
   version?: 2 | 3;
+  receiptRule?: 1;
+  observations?: DirectExecutionEvidence[];
   hints?: DirectWorkerEvidence[];
   joint?: boolean;
   criterionId: string;
@@ -342,7 +350,7 @@ function pathsFor(row: DurableExecutionContractAcceptance, jobList: readonly Dir
   return [...new Set(files)];
 }
 
-function criterionDependencyPaths(value: DirectDelivery, row: DurableExecutionContractAcceptance, paths: readonly string[]): string[] {
+function criterionDependencyPaths(value: DirectDelivery, row: Pick<DurableExecutionContractAcceptance, 'workItemId'>, paths: readonly string[]): string[] {
   const items = value.contract?.value.workItems ?? [];
   const byId = new Map(items.map(item => [item.id, item]));
   const sources = items.filter(item => item.id === row.workItemId
@@ -442,7 +450,7 @@ function exactLaunch(test: DirectSelfTest) {
     || !/[/\\]/.test(program) && testProgram(program) === testProgram(launch.executable));
 }
 
-function boundExecution(value: DirectDelivery, job: DirectJob, test: DirectSelfTest) {
+function boundExecution(value: DirectDelivery, job: DirectJob, test: DirectSelfTest, includeFailures = false) {
   const binding = job.binding;
   const itemId = (test as DirectSelfTest & { workItemId?: string }).workItemId;
   if (!binding || !isAbsolute(binding.workspaceRoot) || receiptDigest(binding) !== receiptDigest(job.workerReceipt!.binding)
@@ -450,10 +458,12 @@ function boundExecution(value: DirectDelivery, job: DirectJob, test: DirectSelfT
     || !job.itemId || itemId !== undefined && itemId !== job.itemId || job.turnId !== test.turnId
     || !value.integrated?.itemIds.includes(job.itemId)
     || job.tests?.filter(other => other.turnId === test.turnId && other.toolCallId === test.toolCallId).length !== 1
-    || !exactLaunch(test)) return false;
+    || !includeFailures && !exactLaunch(test)) return false;
   const assignment = value.jobs.slice(0, value.jobs.indexOf(job)).findLast(row => row.kind === 'assignment'
     && row.revisionId === job.revisionId && row.contractDigest === job.contractDigest && row.itemIds?.includes(job.itemId!));
   if (assignment?.status !== 'done' || assignment.baseId !== job.baseId || !!assignment.evidenceOnly !== !!job.evidenceOnly) return false;
+  if (includeFailures && job.evidenceOnly && (!assignment.testPaths?.length
+    || receiptDigest(assignment.testPaths) !== receiptDigest(job.testPaths ?? []))) return false;
   if (job.evidenceOnly) return !job.workerReceipt!.changes.length && !job.writes?.length
     && job.baseId === value.integrated.snapshot.id;
   return value.jobs.some(row => row.kind === 'integration' && row.status === 'done'
@@ -523,6 +533,103 @@ function directEntry(test: DirectSelfTest, file: string) {
   if (executable === 'node' && args[0] === '--test') return args.slice(1).some(arg => testPath(arg) === file);
   if (['npm', 'pnpm', 'yarn'].includes(executable)) return ['run', 'test', 'run-script'].includes(args[0] ?? '');
   return !!args[0] && !args[0].startsWith('-') && testPath(args[0]) === file;
+}
+
+/** Match the issuer's authority separately from the consumer's required inputs.
+ * Earlier protocol versions keep their original single-owner material set. */
+function collectCandidateReceipts(value: DirectDelivery, check: DirectCriterionProof, candidate: DirectFileSnapshot,
+  jobs: readonly DirectJob[], observed: ReadonlyMap<string, DirectCandidateEvidence>, original: ReadonlyMap<string, string>,
+  required: readonly string[], authors: ReadonlyMap<string, Set<string>>, consumer?: string, joint?: DirectJointDeclaration,
+  jointChecks?: JointChecks) {
+  const contract = value.contract!.value;
+  const attempts: { proof: Evidence; run: DirectExecutionEvidence; source: DirectJob }[] = [];
+  const seen = new Set<string>();
+  const retests = new Set<string>();
+  for (const job of jobs) {
+    const item = contract.workItems.find(row => row.id === job.itemId && row.roleId === job.role);
+    const role = contract.roles.find(row => row.id === job.role);
+    const binding = job.workerReceipt!.binding;
+    if (!item || !role || value.jobs.filter(other => other.id === job.id).length !== 1) continue;
+    const permitted = (path: string) => authors.get(item.id)?.has(path)
+      && [role.writePaths, item.paths].every(paths => paths.some(scope => covers(scope, path)))
+      && (!job.evidenceOnly || job.testPaths?.includes(path))
+      && (binding.paths.some(scope => covers(scope, path)) || job.testPaths?.includes(path));
+    for (const test of job.tests ?? []) {
+      if (test.profile !== 'worker-test/v1' || !boundExecution(value, job, test, true)
+        || !test.reviewedBy?.trim() || !test.process?.started || !test.process.transport
+        || !test.writeAuditPassed || test.strictAudit?.status !== 'passed' || !/^[a-f0-9]{64}$/.test(test.strictAudit.digest)
+        || joint && !test.joint || test.joint && !jointChecks?.verified.has(test)) continue;
+      const discovery = discoveryTarget(test);
+      const listed = test.commandEvidence?.entries ?? [{ path: test.inputPath, sha256: test.inputSha256 }];
+      const derivedEntry = !test.joint && !listed.length && test.inputPath === '' && test.inputSha256 === '' && discovery;
+      const entries = derivedEntry ? [derivedEntry.entry] : listed;
+      if (!entries.length || new Set(entries.map(entry => entry.path)).size !== entries.length
+        || !entries.every(entry => permitted(entry.path) && entry.sha256 === original.get(entry.path))
+        || !derivedEntry && (entries[0]?.path !== test.inputPath || entries[0]?.sha256 !== test.inputSha256)) continue;
+      const dependencies = criterionDependencyPaths(value, { workItemId: item.id }, []);
+      const inputs = [...required, ...candidate.files.filter(row => dependencies.some(path => covers(path, row.path))).map(row => row.path)];
+      for (const { path: file, sha256 } of entries) {
+        // An ordinary item can cite a verified joint run. Its issuer's declaration
+        // still controls the entry and the complete staged input manifest.
+        const origin = joint ?? (test.joint && jointChecks?.declarations.find(rule =>
+          rule.workItemId === item.id && rule.entry === file && test.joint!.criterionIds.includes(rule.criterionId)));
+        if (test.joint && (!origin || origin.entry !== file || origin.workItemId !== item.id
+          || !joint && test.joint.sources.some(source => source.status !== 'delivered'))) continue;
+        if (consumer === item.id) retests.add(file);
+        const script = observed.get(file);
+        if (!script?.text?.trim() || textDigest(script.text) !== sha256 || script.size !== Buffer.byteLength(script.text)
+          || !workerTestInputsMatch(test, original, inputs, origin, derivedEntry ? file : undefined)) continue;
+        let derived: DirectExecutionEvidence['derived'];
+        if (discovery) {
+          if (entries.length !== 1 || discovery.entry.path !== file || discovery.entry.sha256 !== sha256
+            || !standardUnittest(test) || /\b(?:load_tests|TestLoader|TestSuite|defaultTestLoader|setattr|exec|eval|discover)\b/.test(script.text)) continue;
+          if (derivedEntry) {
+            if (!discovery.verbose || test.inputs?.length !== original.size) continue;
+            derived = namedResults(test, script);
+          }
+        } else if (!directEntry(test, file)) continue;
+        const identity = [job.id, test.turnId, test.toolCallId, file, receiptDigest(test)];
+        const key = receiptDigest(identity);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const passed = exactLaunch(test) && (!derivedEntry || !!derived);
+        const run: DirectExecutionEvidence = { jobId: job.id, roleId: job.role, itemId: item.id,
+          turnId: test.turnId, toolCallId: test.toolCallId, entry: file, receiptDigest: receiptDigest(test),
+          inputPaths: test.inputs!.map(row => row.path), status: passed ? 'passed' : 'failed',
+          stdoutDigest: textDigest(test.output?.stdout ?? ''), stderrDigest: textDigest(test.output?.stderr ?? ''),
+          ...(derived && { derived }) };
+        const proof: Evidence = { id: receiptDigest([candidate.id, check.criterionId, ...identity]), execution: run,
+          detail: item.id + ' · ' + job.role + ' · ' + file + ' · SHA-256 ' + sha256 };
+        if (joint && passed) {
+          proof.detail += ' · joint/v1 ' + test.joint!.digest;
+          proof.output = { stdout: test.output!.stdout, stdoutTruncated: false };
+        }
+        if (derived) proof.detail += ' · unittest discover · stderr 1–' + derived.end;
+        // Only a dispatched retest of this issuer's entry replaces a prior observation.
+        // A new job, matching basename or another command in the same job is insufficient.
+        if (passed && job.testPaths?.includes(file)) for (const old of attempts) {
+          if (old.source !== job && old.run.itemId === item.id && old.run.roleId === job.role && old.run.entry === file)
+            old.run.status = 'superseded';
+        }
+        attempts.push({ proof, run, source: job });
+      }
+    }
+  }
+  check.observations = [];
+  for (const { proof, run } of attempts) {
+    if (run.status === 'passed') {
+      check.proofs.push(proof);
+      if (consumer === run.itemId) retests.delete(run.entry);
+    } else {
+      check.observations.push(run);
+      if (consumer && run.status === 'failed') check.missing.push('执行结果仍有冲突：' + run.itemId + ' · ' + run.entry);
+    }
+  }
+  if (consumer) {
+    for (const run of check.observations) if (run.status === 'failed' && run.itemId === consumer) retests.add(run.entry);
+    check.retestPaths = [...retests];
+    if (!check.proofs.length) check.missing.push('缺少覆盖当前验收项及依赖的有效执行回执。');
+  }
 }
 
 function collectSessionProofs(value: DirectDelivery, check: DirectCriterionProof, candidate: DirectFileSnapshot, jobs: readonly DirectJob[],
@@ -726,7 +833,9 @@ export function candidateDependencyInstalls(value: DirectDelivery, candidate: Di
 }
 
 export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnapshot, checked: readonly DirectCandidateEvidence[],
-  mode?: 'verified-file-port-readback', jointChecks?: JointChecks, version?: 2 | 3): DirectCriterionProof[] {
+  mode?: 'verified-file-port-readback', jointChecks?: JointChecks, version?: 2 | 3, receiptRule?: 1): DirectCriterionProof[] {
+  if (receiptRule !== undefined && (version !== 3 || receiptRule !== 1))
+    throw new DirectReportError('Receipt version mismatch');
   if (version !== undefined && (version === 3) !== (value.verificationVersion === 3))
     throw new DirectReportError('Verification version mismatch');
   const original = new Map(candidate.files.map(file => [file.path, file.sha256]));
@@ -790,6 +899,7 @@ export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnap
     }))];
     const check: DirectCriterionProof = { criterionId: row.id, proofs: [], missing: [], retestPaths: [], paths };
     if (version) check.version = version;
+    if (receiptRule) check.receiptRule = receiptRule;
     const scope = [...declaredPaths, ...criterionDependencyPaths(value, row, declaredPaths)];
     const relevantFiles = candidate.files.filter(file => !scope.length || scope.some(path => covers(path, file.path)))
       .map(file => [file.path, file.sha256]).sort(([a], [b]) => a!.localeCompare(b!));
@@ -803,7 +913,10 @@ export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnap
         check.proofs.map(proof => proof.output ? JSON.stringify([proof.detail, proof.output]) : proof.detail).sort(),
         [...check.missing].sort(), [...check.retestPaths].sort(),
         ...(workerTest ? [value.selfTestProfile] : []),
-        ...(version ? [version, check.proofs.map(proof => proof.execution)] : [])]);
+        ...(version ? [version, check.proofs.map(proof => proof.execution)] : []),
+        ...(receiptRule ? [receiptRule, check.observations, [...new Set([...(check.paths ?? []),
+          ...check.proofs.flatMap(proof => proof.execution?.inputPaths ?? [])])].map(path => [path, observed.get(path)?.textOmission,
+          observed.get(path)?.text !== undefined]), candidateDependencyInstalls(value, candidate)] : [])]);
       return check;
     };
     if (workerTest) {
@@ -830,7 +943,9 @@ export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnap
         }
         return finish();
       }
-      if (version) collectSessionProofs(value, check, candidate, jobs.filter(job => job.itemId === item?.id && job.role === item?.roleId),
+      if (receiptRule) collectCandidateReceipts(value, check, candidate, jobs, observed, original, requiredFiles,
+        authors, item?.id, joint, jointChecks);
+      else if (version) collectSessionProofs(value, check, candidate, jobs.filter(job => job.itemId === item?.id && job.role === item?.roleId),
         observed, original, declaredPaths, requiredFiles, authors.get(item?.id ?? '') ?? new Set(), joint, jointChecks?.verified);
       else collectWorkerTestProof(check, candidate, jobs.filter(job => job.itemId === item?.id && job.role === item?.roleId),
         observed, original, declaredPaths, requiredFiles, authors.get(item?.id ?? '') ?? new Set(), joint, jointChecks?.verified);
@@ -857,6 +972,11 @@ export function candidateProofs(value: DirectDelivery, candidate: DirectFileSnap
           detail: `${file} · node --check 退出 0 · SHA-256 ${receipt.inputSha256}` });
       }
       return finish();
+    }
+    if (receiptRule && paths.length && value.selfTestProfile === 'worker-test/v1'
+      && receiptDigest(value.integrated?.snapshot ?? null) === receiptDigest(candidate)) {
+      collectCandidateReceipts(value, check, candidate, jobs, observed, original, relevantFiles.map(([file]) => file!),
+        authors, undefined, undefined, jointChecks);
     }
     if (!paths.length) check.missing.push('候选中没有可核对的工作项文件。');
     for (const file of paths) {
@@ -890,6 +1010,9 @@ export function reusableVerificationRows(value: DirectDelivery, checks: readonly
   const byId = new Map(saved.rows.map(row => [row.id, row]));
   return checks.flatMap(check => {
     const row = byId.get(check.criterionId);
+    const owners = value.contract?.value.reviewTeams;
+    if (owners && !saved.session?.teams?.some(team => team.criterionIds.includes(check.criterionId)
+      && owners.some(owner => owner.id === team.id && owner.criterionIds.includes(check.criterionId)))) return [];
     if (value.verificationVersion === 3 && check.version !== 3) return [];
     if (check.version && (check.joint || saved.session?.version !== check.version
       || !saved.session.submissions.some(entry => entry.status === 'pass' && entry.id === check.criterionId
@@ -991,6 +1114,16 @@ export function verificationReport(text: string, candidate: string, checks: read
   const rows = inContractOrder();
   if (issues.length) throw new DirectVerificationReportError(issues, rows);
   return { candidate, summary, rows };
+}
+
+export function reviewTeamReport(value: DirectDelivery, job: DirectJob, report: DirectVerification): DirectVerification {
+  const state = reviewState(job);
+  if (state?.rule !== 3 || !state.summary || state.stop || state.pending.length || !reviewProgressValid(value, job)
+    || report.candidate !== job.baseId || report.summary !== state.summary || report.session?.version !== 3
+    || receiptDigest(report.rows) !== receiptDigest(state.rows)
+    || receiptDigest(report.session.submissions) !== receiptDigest(state.submissions))
+    throw new DirectReportError('Incomplete or inconsistent team review');
+  return { ...report, session: { ...report.session, teams: teamReceipts(state) } };
 }
 
 /** This accepts application-resolved references only. The file port reopens the cited

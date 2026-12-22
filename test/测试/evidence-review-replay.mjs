@@ -11,6 +11,7 @@ import { SharedContracts } from '../../app/desktop/shared-contract.ts';
 import { openDirectDeliveryWorkerSession } from '../../src/pipeline/orchestration/run-role.ts';
 import { createDemoRuntimeAdapter } from '../../src/provider/runtime/tools.ts';
 import { createDirectDeliveryLedger } from '../../src/provider/direct-delivery/public.ts';
+import { enqueue } from '../../src/pipeline/orchestration/direct-delivery.ts';
 
 const sha = text => createHash('sha256').update(text).digest('hex');
 const entry = 'exercise.cjs';
@@ -86,7 +87,7 @@ function bind(root, upstream, consumer) {
 
 async function worker(input, sample, trace) {
   const wave = trace.workers.length;
-  const repair = trace.scenario === 'mixed';
+  const repair = trace.scenario === 'mixed' || trace.repair;
   const broken = repair && wave === 0;
   const retest = repair && wave === 2;
   trace.workers.push({ role: input.roleId, paths: input.worker.paths });
@@ -98,7 +99,7 @@ async function worker(input, sample, trace) {
   const files = broken ? { ...sample.files, 'rate.cjs': 'module.exports = x => x * 2' } : sample.files;
   const calls = Object.entries(files).filter(([path]) => !retest && input.worker.paths.includes(path)).map(([path, content]) =>
     ({ name: 'write_file', args: { path, content }, toolCallId: randomUUID() }));
-  if (!repair || broken || retest) calls.push({ name: 'run_shell', args: { command }, toolCallId: randomUUID() });
+  if (!trace.inspection && (!repair || broken || retest)) calls.push({ name: 'run_shell', args: { command }, toolCallId: randomUUID() });
   const session = await openDirectDeliveryWorkerSession({ roleId: input.roleId, project: input.project, runtime: 'demo',
     scope: input.worker, shellOperatorChannel: input.shellOperatorChannel, onSelfTest: async facts => {
       assert.equal(facts.cwd, input.worker.root);
@@ -120,11 +121,13 @@ async function worker(input, sample, trace) {
   return JSON.stringify({ summary: 'Completed assigned debit work.', evidence });
 }
 
-function judge(packet, sample) {
-  const { scope, ...fields } = sample.plan.acceptance[packet.progress.saved];
+export function judge(packet, sample, ids = sample.evidence.map(row => row.id)) {
+  const position = sample.evidence.findIndex(row => row.id === packet.id);
+  assert.equal(ids[packet.progress.saved], packet.id);
+  const { scope, ...fields } = sample.plan.acceptance[position];
   assert.deepEqual(packet.criterion, { ...fields, stage: scope === 'self-test' ? 'A11' : 'A12b' });
-  assert.equal(packet.progress.total, sample.evidence.length);
-  const row = sample.evidence[packet.progress.saved];
+  assert.equal(packet.progress.total, ids.length);
+  const row = sample.evidence[position];
   const results = packet.excerpts.filter(e => e.use === 'result');
   assert.equal(results.length, row.runs.length);
   for (const [index, run] of row.runs.entries()) {
@@ -149,7 +152,7 @@ function judge(packet, sample) {
     : 'The executable imports strict assertions from node:assert/strict.' };
 }
 
-async function correctLookup(exchange, binding, turnId, packet, args, duplicate) {
+async function correctLookup(exchange, binding, turnId, packet, args, duplicate, stalled) {
   assert.ok(packet.gaps.includes('file') && packet.gaps.includes('run'));
   assert.ok(packet.hints.some(text => text.includes('PRIVATE_INJECTION')));
   assert.deepEqual(packet.files.map(f => f.path), [entry]);
@@ -164,10 +167,17 @@ async function correctLookup(exchange, binding, turnId, packet, args, duplicate)
   }
   const items = [packet.id];
   await tool('verify_read', { id, items: ['AC-1'] }, false);
+  assert.equal(stalled(), 1);
   const hit = await tool('verify_search', { id, items, query: 'node:assert' }, true);
   assert.ok(hit.ref);
+  assert.equal(stalled(), 0);
   await tool('verify_submit', { ...args, refs: [{ id: hit.ref, use: 'evidence' }] }, false);
+  assert.equal(stalled(), 1);
   if (duplicate) {
+    for (const count of [2, 3]) {
+      await tool('verify_read', { id, items }, true);
+      assert.equal(stalled(), count);
+    }
     await tool('verify_read', { id, items }, true);
     assert.fail('A duplicate page must not reset the consecutive counter');
   }
@@ -176,7 +186,7 @@ async function correctLookup(exchange, binding, turnId, packet, args, duplicate)
   args.refs = [{ id: page.ref, use: 'evidence' }];
 }
 
-async function review(input, sample, trace, read) {
+async function review(input, sample, trace, read, progress) {
   const turnId = randomUUID();
   const start = performance.now();
   input.onStart({ turnId, runtime: input.runtime, roleId: input.roleId });
@@ -191,11 +201,15 @@ async function review(input, sample, trace, read) {
     const before = performance.now();
     await exchange(send, turnId);
     const received = performance.now();
-    const invalid = scenario === 'mixed' && trace.workers.length === 1;
+    if (progress?.explore && packet.id === 'AC-1') {
+      await progress.explore({ input, packet, turnId, read, trace });
+    }
+    const invalid = (scenario === 'mixed' || progress?.repair) && trace.workers.length === 1;
     const lookup = ['correction', 'duplicate'].includes(scenario) && packet.id === 'AC-2';
     const args = lookup ? { id: packet.id, status: 'pass', refs: [], detail: 'Line one imports node:assert/strict.' }
       : invalid ? brokenFinding(packet) : judge(packet, sample);
-    if (lookup) await correctLookup(exchange, binding, turnId, packet, args, scenario === 'duplicate');
+    if (lookup) await correctLookup(exchange, binding, turnId, packet, args, scenario === 'duplicate',
+      () => read().jobs.at(-1).exploration.budgets[packet.id].stalled);
     if (packet.id === 'AC-2') {
       if (scenario === 'blocked') Object.assign(args, { status: 'blocked',
         detail: 'Two incompatible accounting bases in PRIVATE_BODY. Choose one before approving the export.' });
@@ -230,16 +244,21 @@ async function review(input, sample, trace, read) {
     if (packet.id === 'AC-1' && scenario === 'retry') {
       assert.deepEqual(await exchange({ ...request, phase: 'request' }, turnId), reply);
     }
-    const progress = read().jobs.findLast(job => job.kind === 'verification').exploration;
-    const pack = progress.packages.find(p => p.id === packet.id && p.attempt === binding.attempt);
+    const journal = read().jobs.findLast(job => job.kind === 'verification').exploration;
+    const pack = journal.packages.find(p => p.id === packet.id && p.attempt === binding.attempt);
     assert.equal(pack.bytes, Buffer.byteLength(message));
     assert.equal(pack.digest, sha(message));
     assert.equal(pack.turnId, turnId);
     assert.ok(pack.delivered && pack.bytes <= 48 * 1024);
-    assert.deepEqual(progress.submissions.at(-1).refs, args.refs);
-    const budget = progress.budgets[packet.id];
-    assert.equal(budget.calls, binding.attempt === 2 ? 3 : lookup ? 5 : 1);
-    assert.equal(budget.lookups, binding.attempt === 2 ? 1 : lookup ? 3 : 0);
+    assert.deepEqual(journal.submissions.at(-1).refs, args.refs);
+    const budget = journal.budgets[packet.id];
+    if (progress?.explore) {
+      const first = packet.id === 'AC-1';
+      assert.deepEqual([budget.calls, budget.lookups, budget.stalled], first ? [15, 13, 0] : [1, 0, 0]);
+    } else {
+      assert.equal(budget.calls, binding.attempt === 2 ? 3 : lookup ? 5 : 1);
+      assert.equal(budget.lookups, binding.attempt === 2 ? 1 : lookup ? 3 : 0);
+    }
     assert.ok(budget.bytes <= 96 * 1024);
     trace.items.push({ ...pack, budget, refs: args.refs, receiptMs: round(received - before),
       judgmentMs: round(judged - received), recheckAndSaveMs: round(saved - judged) });
@@ -298,7 +317,7 @@ async function checkCard(host, ports, scope, issue, trace) {
   assert.equal(replies.filter(row => row.ok).length, 1, JSON.stringify(replies));
 }
 
-function brokenFinding(packet) {
+export function brokenFinding(packet) {
   if (packet.id === 'AC-3') {
     assert.match(packet.excerpts[0].text, /x \* 2/);
     return { id: packet.id, status: 'defect', refs: packet.refs, repairPaths: ['rate.cjs'],
@@ -308,13 +327,13 @@ function brokenFinding(packet) {
   return { id: packet.id, status: 'missing', refs: [], detail: 'Missing passing exercise.cjs receipt after assertion failure.' };
 }
 
-export async function exercise(t, scenario) {
+export async function exercise(t, scenario, progress) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'qr-')));
   const root = join(dir, 'profile');
   const upstream = join(dir, 'source');
   const consumer = join(dir, 'consumer');
   await Promise.all([root, upstream, consumer].map(path => mkdir(path)));
-  const joint = ['joint', 'revoked'].includes(scenario) && bind(root, upstream, consumer);
+  const joint = (progress?.joint || ['joint', 'revoked'].includes(scenario)) && bind(root, upstream, consumer);
   const identity = directDeliveryWorkspace(consumer).identity;
   const scope = { target: identity, client: 'fixture', projects: new Map([[identity, 'project']]),
     roots: new Map([[identity, consumer]]), grants: new Map([[identity, 'scope']]) };
@@ -325,14 +344,16 @@ export async function exercise(t, scenario) {
     files: createDirectFilePort(root, { windowsLocalAppData: dir }), runRole: async input => {
       try {
         const { sample, trace, read } = active;
-        if (input.worker) return await worker(input, sample, trace);
-        if (input.roleId === 'verifier') return await review(input, sample, trace, read);
+        if (input.worker) return await (progress?.worker ?? worker)(input, sample, trace);
+        if (input.verifierReview?.binding.rule === 3) return await progress.review({ input, sample, trace, read });
+        if (input.roleId === 'verifier') return await review(input, sample, trace, read, progress);
         input.onStart({ runtime: input.runtime, roleId: input.roleId, turnId: randomUUID() });
-        if (input.roleId === 'chief') return JSON.stringify(sample.plan);
+        if (input.roleId === 'chief') return progress?.plan ? await progress.plan(input, sample, trace) : JSON.stringify(sample.plan);
         assert.equal(input.roleId, 'convener');
+        if (progress?.assign) return progress.assign(input);
         return JSON.stringify({ assignments: [{ itemId: workItemId, instructions: 'Run the approved test.' }] });
       } catch (error) {
-        if (!input.verifierReview || error instanceof assert.AssertionError || !stops[scenario]) failure = error;
+        if (!input.verifierReview || error instanceof assert.AssertionError || !(stops[scenario] || progress?.expectedStop?.(error))) failure = error;
         throw error;
       }
     } });
@@ -340,17 +361,21 @@ export async function exercise(t, scenario) {
   t.after(async () => { await host.close(); ledger.close(); await rm(dir, { recursive: true, force: true, maxRetries: 5 }); });
   let remote;
   for (const projectRoot of joint ? [upstream, consumer] : [consumer]) {
-    const sample = inputs(['nineteen', 'rotation'].includes(scenario) ? 18 : scenario === 'mixed' ? 2 : 1, remote);
+    const repair = scenario === 'mixed' || progress?.repair;
+    const sample = inputs(progress?.count ?? (progress?.explore ? 26 : ['nineteen', 'rotation'].includes(scenario) ? 18 : repair ? 2 : 1), remote);
+    if (progress?.explore) sample.files[entry] += '\n// DashCooldown\n// TryStartDash';
     if (scenario === 'rotation') sample.files['rate.cjs'] += ' // ' + '核'.repeat(1700);
-    if (scenario === 'mixed') {
+    if (repair) {
       Object.assign(sample.plan.acceptance.at(-1), { behavior: 'Verify exported rate multiplier is three.', paths: ['rate.cjs'] });
       sample.evidence[2] = { id: 'AC-3', detail: 'Review multiplier', files: [file('rate.cjs', 'evidence', 1)], runs: [] };
     }
-    const trace = { scenario, source: projectRoot === upstream, workers: [], approvals: [], executions: [], starts: [], items: [] };
+    progress?.prepare?.(sample);
+    const trace = { scenario, repair, source: projectRoot === upstream, workers: [], approvals: [], executions: [], starts: [], items: [] };
     const read = () => ledger.latest(projectRoot);
     active = { sample, trace, read };
     const ports = { project: { projectRoot, skillRoot: projectRoot, roles: {} },
       shellOperatorChannel: async (prompt, metadata) => {
+        if (progress?.approveCommand) return progress.approveCommand(prompt, metadata, trace);
         assert.equal(prompt.command, command);
         assert.equal(prompt.cwd, metadata.directWorkerRoot);
         const script = prompt.approvalContext.scripts.find(row => row.path === entry);
@@ -366,7 +391,7 @@ export async function exercise(t, scenario) {
         const result = await host.read(projectRoot);
         assert.ok(result.ok, result.message);
         if (match(result.value)) return result.value;
-        if (result.value.approval) {
+        if (result.value.approval && !progress?.ignore?.(result.value.approval)) {
           const snapshot = () => {
             const state = read();
             return { candidate: state.integrated?.snapshot.id, approval: state.approval?.kind,
@@ -381,12 +406,33 @@ export async function exercise(t, scenario) {
       } while (Date.now() < until);
       assert.fail('Host did not settle');
     }
-    const start = await host.start({ projectRoot, runtime: 'demo', requestId: randomUUID(),
+    const requestId = randomUUID();
+    if (!progress?.newOrder) {
+      // Seed only the old, unsigned planning record. The host still runs every role and writes all evidence.
+      const prior = { id: 'direct-' + randomUUID(), requestId, projectRoot, identity: directDeliveryWorkspace(projectRoot).identity,
+        runtime: 'demo', inputs: [{ id: requestId, text: sample.objective }], jobs: [], activity: [], decisions: [],
+        verificationVersion: 3, selfTestProfile: 'worker-test/v1' };
+      enqueue(prior, 'planning', '规划', '起草执行契约');
+      if (joint) {
+        const store = new SharedContracts(root);
+        try { store.reserve(prior.identity, requestId, joint.scope(prior.identity)); }
+        finally { store.close(); }
+      }
+      ledger.create(projectRoot, requestId, prior);
+    }
+    const start = await host.start({ projectRoot, runtime: 'demo', requestId,
       requirement: sample.objective }, ports);
     assert.ok(start.ok, start.message);
+    if (await progress?.beforeContract?.({ t, read, scope, trace, ports, projectRoot, host })) return;
     const approve = view => host.decide(projectRoot, view.id, view.approval.id, 'approve', '', ports);
-    assert.ok((await approve(await waitFor(view => view.approval?.kind === 'contract'))).ok);
-    if (scenario === 'mixed') {
+    const contract = await waitFor(view => view.approval?.kind === 'contract');
+    progress?.configure?.(ports, trace, { ledger, projectRoot });
+    assert.ok((await approve(contract)).ok);
+    if (progress) {
+      const context = { t, read, scope, ledger, projectRoot, ports, waitFor, trace, sample, joint,
+        current: () => host, reopen: () => { host = open(); } };
+      if (await progress.check(context)) return;
+    } else if (scenario === 'mixed') {
       const issue = await waitFor(view => view.approval?.kind === 'issue');
       assert.deepEqual(issue.verification.rows.map(row => row.status), ['missing', 'missing', 'defect']);
       trace.findings = issue.verification.rows.map(({ id, status, repairPaths, retestPaths }) => ({ id, status, repairPaths, retestPaths }));
@@ -403,7 +449,7 @@ export async function exercise(t, scenario) {
       trace.stop = stop;
       trace.stoppedBudget = progress.budgets['AC-2'];
       if (scenario === 'budget') assert.deepEqual([trace.stoppedBudget.calls, trace.stoppedBudget.lookups, trace.stoppedBudget.stalled], [4, 4, 4]);
-      if (scenario === 'duplicate') assert.deepEqual([trace.stoppedBudget.calls, trace.stoppedBudget.lookups, trace.stoppedBudget.stalled], [4, 3, 4]);
+      if (scenario === 'duplicate') assert.deepEqual([trace.stoppedBudget.calls, trace.stoppedBudget.lookups, trace.stoppedBudget.stalled], [6, 5, 4]);
       await host.close();
       host = open();
       assert.ok((await host.resume(ports)).ok);
@@ -419,15 +465,19 @@ export async function exercise(t, scenario) {
     const current = read();
     assert.equal(current.verificationVersion, 3);
     const job = current.jobs.findLast(job => job.kind === 'verification');
-    trace.elapsedMs = Date.now() - (job.reviewDeadline - 600000);
+    if (job.receiptRule === 1) {
+      assert.equal(job.reviewDeadline, 0);
+      assert.equal(job.exploration.receiptRule, 1);
+      trace.elapsedMs = Date.now() - Math.min(...job.exploration.teams.map(team => team.startedAt));
+    } else trace.elapsedMs = Date.now() - (job.reviewDeadline - 600000);
     trace.settlementAndPollMs = Date.now() - trace.finished;
     assert.ok(trace.elapsedMs >= 0 && trace.elapsedMs <= 600000);
-    assert.equal(job.exploration.attempt, scenario === 'retry' ? 2 : 1);
+    assert.equal(job.exploration.attempt, progress?.migrate ? 1 : scenario === 'retry' || progress?.explore ? 2 : 1);
     assert.equal(current.verification.session.version, 3);
-    const count = scenario === 'mixed' ? 2 : 1;
-    assert.equal(trace.approvals.length, count);
-    assert.equal(trace.executions.length, count);
-    assert.equal(trace.items.length, sample.evidence.length * count);
+    const count = repair ? 2 : 1;
+    assert.equal(trace.approvals.length, trace.inspection ? 0 : count);
+    assert.equal(trace.executions.length, trace.inspection ? 0 : count);
+    assert.equal(trace.items.length, sample.evidence.length * count - (progress?.expectedReuse ?? 0));
     if (scenario === 'rotation') {
       assert.ok(trace.starts.length >= 2);
       for (const { turnId } of trace.starts.slice(0, -1)) {
@@ -437,7 +487,10 @@ export async function exercise(t, scenario) {
       }
       assert.equal(job.exploration.deadline, job.reviewDeadline);
     }
-    if (scenario === 'mixed') {
+    if (trace.inspection) {
+      assert.deepEqual(trace.workers.slice(1), [{ role: 'maker', paths: ['rate.cjs'] }]);
+      assert.equal(current.jobs.filter(job => job.kind === 'worker' && job.evidenceOnly).length, 0);
+    } else if (repair) {
       assert.deepEqual(trace.workers.slice(1), [{ role: 'maker', paths: ['rate.cjs'] }, { role: 'maker', paths: [entry] }]);
       assert.equal(current.jobs.filter(job => job.kind === 'worker' && job.evidenceOnly).length, 1);
     }
@@ -449,7 +502,8 @@ export async function exercise(t, scenario) {
     assert.equal(current.verification.rows.length, sample.evidence.length);
     const maker = current.jobs.find(job => job.kind === 'worker');
     assert.ok(maker.workerReceipt && current.integrated.itemIds.includes(workItemId));
-    assert.equal(maker.tests[0].toolCallId, trace.executions[0].toolCallId);
+    if (trace.inspection) assert.equal(maker.tests?.length ?? 0, 0);
+    else assert.equal(maker.tests[0].toolCallId, trace.executions[0].toolCallId);
     if (remote) assert.equal(maker.tests[0].joint.sources[0].status, 'delivered');
     if (remote && scenario === 'revoked') {
       assert.ok(joint.revoke());

@@ -12,10 +12,11 @@
 | 单文件 | `app/main.ts` | Electron 主进程入口：建窗与窗口生命周期、IPC 注册、诊断与恢复接线 |
 | 单文件 | `app/preload.cjs` | 受限 IPC 桥（contextBridge 白名单） |
 | 目录 | `app/desktop/` | 桌面 Interface（主进程侧纯逻辑）：会话、项目装配、历史、交互、引擎配置、图片、批推与诊断 |
-| 单文件 | `src/model/direct-delivery.ts` | 直交 Model 唯一主属，维护受托决策来源及审计活动类型。连续会话方案 P1.1 另限 v2 进度、依据、报告与续验类型。验收读取补充方案 P1.1 另限一次性续验及旧尝试保留类型。编号纠正方案 P1.0 另限编号错误单次续验与历史保留类型。证据包方案 P1.1 另限新普通及联合直交单 v3 的工单和作业版本、定位、包引用与签收、逐项判断、进度预算、停因、重试和报告类型 |
-| 单文件 | `src/service/direct-delivery/public.ts` | 直交 Service 公开入口，维护受托决策校验、原子结算与来源审计。连续会话方案 P1.1 另限验收进度、重放、续验及写回校验。验收读取补充方案 P1.1 另限续验资格、封存轨迹与决定入队的原子校验。编号纠正方案 P1.0 另限编号错误单次续验资格、封存轨迹和决定入队的原子校验。证据包方案 P1.1 另限新普通及联合直交单 v3 的新单定版、回交与核证公开操作、进度与重放、卡片和决定校验、受限重试原子入队、结算与写回校验 |
-| 单文件 | `src/service/direct-delivery/reports.ts` | 核对同属主脚本来源与本工作项实际执行，以及真实联合测试的完整输入。连续会话方案 P1.1 另限普通与联合逐项证明、回执派生、结果与复用校验。证据包方案 P1.1 另限新普通及联合直交单 v3 的Worker 定位解析与归属、普通和联合逐项证明与回执匹配、引用和结果校验、复用与汇总 |
-| 单文件 | `src/service/direct-delivery/job-state.ts` | 仅限连续会话方案 P1.1 的正式报告摘要、v2 识别及旧摘要兼容。验收读取补充方案 P1.1 另限按需识别一次性续验记录，防止报告降级并兼容旧摘要。编号纠正方案 P1.0 另限新旧续验链的兼容校验和报告防降级。证据包方案 P1.1 另限新普通及联合直交单 v3 的作业版本绑定、进度和报告互核、发布摘要、旧版兼容与拒绝降级 |
+| 单文件 | `src/model/direct-delivery.ts` | 直交 Model 唯一主属，维护受托决策来源及审计活动类型。连续会话方案 P1.1 另限 v2 进度、依据、报告与续验类型。验收读取补充方案 P1.1 另限一次性续验及旧尝试保留类型。编号纠正方案 P1.0 另限编号错误单次续验与历史保留类型。证据包方案 P1.1 另限新普通及联合直交单 v3 的工单和作业版本、定位、包引用与签收、逐项判断、进度预算、停因、重试和报告类型。逐项验收进展方案 P1.1 另限普通及联合 v3 旧预算停单的受限续验，新旧进展规则标识、旧尝试封存及续验记录类型。专项规划与分组验收方案 P1.1 另限规划分支、验收分组、轮次与版本、旧新作业关系类型。查询失联后继续验收方案 P1.2 另限新旧签收规则、等待与拒绝关联、作废与同项反复补查、累计输入记账、迁移目标二次尝试和封存类型。跨工作项回执与按进展验收方案 P1.1 另限回执来源和覆盖、证据版本、组进展与事件、原卡封存决定与新作业关联类型 |
+| 单文件 | `src/service/direct-delivery/public.ts` | 直交 Service 公开入口，维护受托决策校验、原子结算与来源审计。连续会话方案 P1.1 另限验收进度、重放、续验及写回校验。验收读取补充方案 P1.1 另限续验资格、封存轨迹与决定入队的原子校验。编号纠正方案 P1.0 另限编号错误单次续验资格、封存轨迹和决定入队的原子校验。证据包方案 P1.1 另限新普通及联合直交单 v3 的新单定版、回交与核证公开操作、进度与重放、卡片和决定校验、受限重试原子入队、结算与写回校验。逐项验收进展方案 P1.1 另限普通及联合 v3 旧预算停单的受限续验，旧卡无 retry 时独立核验资格，重放后校验决定、原子入队及再认领复核。专项规划与分组验收方案 P1.1 另限定版与投影、分支记账、组增量串行合并、原卡资格核验与原子封存入队、重启认领、结算及写回复核。查询失联后继续验收方案 P1.2 另限核新签收规则、累计输入只记账、原卡特例、原子决定封存入队、认领恢复、组增量、结算与写回时复核关联和授权。跨工作项回执与按进展验收方案 P1.1 另限进展认领、保存和恢复，原卡资格、原子决定封存关联入队、授权及结算写回复核 |
+| 单文件 | `src/service/direct-delivery/midrun-change.ts` | 仅限专项规划与分组验收方案 P1.1 的正式重订时的验收分组展示、修订影响与复用范围判定 |
+| 单文件 | `src/service/direct-delivery/reports.ts` | 核对同属主脚本来源与本工作项实际执行，以及真实联合测试的完整输入。连续会话方案 P1.1 另限普通与联合逐项证明、回执派生、结果与复用校验。证据包方案 P1.1 另限新普通及联合直交单 v3 的Worker 定位解析与归属、普通和联合逐项证明与回执匹配、引用和结果校验、复用与汇总。专项规划与分组验收方案 P1.1 另限首次规划的分组归一、正式重订的显式分组校验、分工展示、逐项证明、分组归属、复用及唯一报告。跨工作项回执与按进展验收方案 P1.1 另限按出具方核跨项正式回执和覆盖、冲突与替代、证明指纹、复用及普通与联合报告校验 |
+| 单文件 | `src/service/direct-delivery/job-state.ts` | 仅限连续会话方案 P1.1 的正式报告摘要、v2 识别及旧摘要兼容。验收读取补充方案 P1.1 另限按需识别一次性续验记录，防止报告降级并兼容旧摘要。编号纠正方案 P1.0 另限新旧续验链的兼容校验和报告防降级。证据包方案 P1.1 另限新普通及联合直交单 v3 的作业版本绑定、进度和报告互核、发布摘要、旧版兼容与拒绝降级。逐项验收进展方案 P1.1 另限普通及联合 v3 旧预算停单的受限续验，按尝试核对旧账与新进度、跨次绑定及防降级。专项规划与分组验收方案 P1.1 另限逐组核对进度、重放、报告与发布摘要，防止删损记录后降级。查询失联后继续验收方案 P1.2 另限按作业、组、项、会话与尝试核签收顺序、累计输入及进展、作废和多次重发、续验链、报告摘要与防降级。跨工作项回执与按进展验收方案 P1.1 另限版本识别、进展时间及事件、组账重放、续验关联、报告及发布摘要校验与防降级 |
 | 单文件 | `src/model/project-document.ts` | B 专属 Model 唯一主属：版本、文档引用、可信导入类型、请求/结果与错误类型；不含 IO |
 | 单文件 | `src/pipeline/project-document/read-project-document.ts` | B Pipeline 公开入口：编排文档 reader 创建、scope 更新、读取与关闭 |
 | 单文件 | `src/service/project-document/abstract/document-reader.ts` | B Service 抽象：受限文档服务接口与 Provider 所需读取条件 |
@@ -49,7 +50,7 @@
 | 单文件 | `test/桌面应用/e2e/main.mjs` | 桌面端到端总自检台（真实 Electron） |
 | 单文件 | `test/桌面应用/multi-runtime.test.ts` | 多引擎会话隔离、路由、设置及恢复契约测试 |
 | 单文件 | `test/桌面应用/project-document.test.ts` | B 专属测试：服务/Provider 预算、编码、句柄竞态、grant/scope 与引用失效 |
-| 单文件 | `test/桌面应用/acceptance-dispatch.test.ts` | 主进程侧测试——自动验收证据门、触发面与持久化去重（interface/governance-advance） |
+| 单文件 | `test/桌面应用/acceptance-dispatch.test.ts` | 主进程侧测试——自动验收证据门、触发面与持久化去重（interface/governance-advance）。跨工作项回执与按进展验收方案 P1.1 另限跨项证据包、调用链、签收引用、权限隔离与旧版重放夹具及反例 |
 | 单文件 | `test/桌面应用/runtime-resolution.test.ts` | 主进程侧测试——自动派发/冷启动引擎解析优先级、per-project 持久化与「无法确定时不派发」 |
 | 单文件 | `test/桌面应用/task-restart.test.ts` | 主进程侧测试——任务/报告/未决申请重启恢复（`request.orphaned`/`approval.expired`；结果只通知、任务回投，不自动执行原动作） |
 | 单文件 | `test/桌面应用/star-routing.test.ts` | 主进程侧测试——星形派发/汇报路由：幕僚→任意角色、任意→幕僚；角色间无工作派发/汇报、运营无 dispatch |
@@ -70,7 +71,7 @@
 | 单文件 | `test/桌面应用/run-pin.test.ts` | 主进程侧测试：run 冻结——draft→pin 同 runId、pin 前 handoff 拒绝、pin 后只读 pinned、mid-run 新版本不激活与并发 pin，含 pin/run-change 负例（session/interface） |
 | 单文件 | `test/桌面应用/run-change.test.ts` | 主进程侧测试：run-change 复用 decision 卡三路径（continue-frozen/stop-and-restart/stop）与 approve/reject/cancel 映射（customer-input/session） |
 | 单文件 | `test/桌面应用/rejection-copy.test.ts` | 主进程侧测试：拒绝三段式文案——code/missing/action/owner/docs/retryable、客户卡只人话、系统行折叠技术 code（session/interface/customer-input/operator-channel） |
-| 单文件 | `test/桌面应用/acceptance-evidence.test.ts` | 主进程侧测试：验收证据自洽——AcceptanceFact/P0 派生、sidecar 重算、evidence_check、mismatch 负例（AC-28）与未校验标识（interface/session/customer-input） |
+| 单文件 | `test/桌面应用/acceptance-evidence.test.ts` | 主进程侧测试：验收证据自洽——AcceptanceFact/P0 派生、sidecar 重算、evidence_check、mismatch 负例（AC-28）与未校验标识（interface/session/customer-input）。另限查询失联后继续验收方案 P1.2 的分组签收证据自洽测试夹具与混版拒绝反例。跨工作项回执与按进展验收方案 P1.1 另限分组进展、回执与续验封印的新旧版证据自洽夹具及反例 |
 | 单文件 | `test/桌面应用/turn-lease.test.ts` | 主进程侧测试：turn lease——origin 不覆盖、settled 按 turnId 兜底清 busy、补 delivery.end/failed、stop 强制复位投递 origin/busy/activeDeliveries 与空闲-busy 楔死自愈（P0，session） |
 | 单文件 | `test/桌面应用/queue-visibility.test.ts` | 主进程侧测试：队列可见性——ageMs/headKind/blockedReason/activeTurnId、drain/age/depth 与 role-state 队列字段（P0，session/interface） |
 | 单文件 | `test/桌面应用/abort-unwedge.test.ts` | 主进程侧测试：手动停止强制解开 target-busy 楔死——abort 复位 origin/busy/activeDeliveries、队列排空且不重复投递（P0，session/interface） |

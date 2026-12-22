@@ -124,6 +124,11 @@ function reviewStatus(value: DirectDelivery) {
   const state = reviewOf(audit);
   const pending = state?.pending ?? value.contract?.value.acceptance.map(row => row.id) ?? [];
   return { review: { saved: state?.rows.length ?? 0, remaining: pending.length,
+    ...(state?.teams && (state.teams.length > 1 || state.receiptRule) && { teams: state.teams.map(team => ({
+      id: publicText(team.binding.teamId!, 64), saved: team.rows.length, remaining: team.pending.length,
+      ...(team.progressAt !== undefined && { progressAt: team.progressAt }),
+      ...(team.pending[0] && { current: publicText(team.pending[0], 160) }), ...(team.stop && { stop: team.stop }),
+    })) }),
     ...(pending[0] && { current: publicText(pending[0], 160) }),
     ...(audit.status === 'attention' && { stop: state?.stop ?? 'stale' }) } };
 }

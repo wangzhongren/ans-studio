@@ -1,4 +1,4 @@
-import type { InteractionGate, SessionEvent, RuntimeNativeLifecycleFacts } from "../../model/runtime.ts";
+import type { InteractionGate, SessionEvent, RuntimeNativeLifecycleFacts, VerifierReviewTransport } from "../../model/runtime.ts";
 
 /** Infrastructure is constructed in Provider; these are adapter-private wire shapes. */
 export interface CodexRpcConnection {
@@ -67,7 +67,10 @@ export function eventQueue() {
 }
 
 /** Counts active work only; customer and shell review waits pause the deadline. */
-export function pausedDeadline(gate: InteractionGate, milliseconds: number, expired: () => void): () => void {
+export function pausedDeadline(gate: InteractionGate, milliseconds: number, expired: () => void,
+  verifierSession?: boolean, review?: VerifierReviewTransport): () => void {
+  // The desktop host times this protocol by confirmed group progress, independently of request failure or abort.
+  if (verifierSession === true && review?.rule === 3 && review.ackRule === 1 && review.receiptRule === 1) return () => {};
   if (!Number.isFinite(milliseconds) || milliseconds <= 0) return () => {};
   let remaining = milliseconds;
   let started = 0;

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { CircleCheck, RefreshCw } from "lucide-react";
 import { approvalLabels, jobLabels, latestDecisionSource } from "@/chat/direct-delivery-labels";
 import { DelegationNotice } from "@/chat/DelegationNotice";
+import { PlanningContractDetails } from "@/chat/PlanningDeliveryReply";
 import { mcpWorkbenchScope, useChatStore } from "@/chat/chat-store";
 import { useT } from "@/i18n";
 import {
@@ -145,6 +146,10 @@ export function DirectDeliveryPanel({ projectRoot }: { projectRoot: string }) {
     return role;
   };
 
+  // After a revision the conversation keeps the original contract in its original turn.
+  const revisedContract = delivery?.chatInitialPlanning !== undefined && delivery.planning?.status === "complete"
+    && approval?.kind !== "change" ? delivery.planning.contract : undefined;
+
   return (
     <section className="direct-delivery" aria-label={t("ui.directDelivery.title")}>
       <div className="tc-tools">
@@ -166,6 +171,9 @@ export function DirectDeliveryPanel({ projectRoot }: { projectRoot: string }) {
             <summary>{t("ui.directDelivery.requirement")}</summary>
             <p className="direct-delivery-body">{delivery.requirement}</p>
           </details>
+          {revisedContract?.reviewTeams?.length ? (
+            <PlanningContractDetails key={revisedContract.digest} contract={revisedContract} />
+          ) : null}
           {delivery.summary && !delivery.receipt ? <p className="direct-delivery-body" role="status">{delivery.summary}</p> : null}
           {delivery.change?.publicationHeld ? <p className="direct-delivery-body" data-publication-held>
             {t("ui.directDelivery.change.publicationHeld")}

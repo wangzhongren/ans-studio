@@ -1,5 +1,11 @@
 # 运行时核心工作备忘录
 
+2026-12-22 · R · [进展计时](docs/change/2026-12-22-review-receipts.md)。仅完整十二字段绑定启用 receiptRule 1，保留请求检测与宿主取消。[32 项自测](../../release-output/review-receipts-1222-check/R/04-tests.txt)通过，三端另验。
+
+2026-12-22 · R · [签收规则 1](docs/change/2026-12-22-review-ack.md)。同批拒绝须关联正等签收的成功查询。同号同参只回原反馈。明确冲突停轮，缺回显先核隔离再由宿主作废。[受控自测](../../release-output/review-ack-1222-check/R/02-tests.txt)通过，跨端联调另验。
+
+2026-12-22 · R · [规则 3](docs/change/2026-12-22-review-team.md)。适配器在原生请求处留存核心轮次。工具处理器用 verifierSourceTurnId 核本轮，宿主用事件 sourceTurnId 核归属。缺源或旧源不发新轮事件。旧 V3 七字段原样保留。[隔离自测](../../release-output/review-team-1222-check/R/05-tests.txt)通过，实际三端和宿主另验。
+
 2026-12-21 · R · [逐项验收 v3](docs/change/2026-12-21-evidence-review.md)。三端按真实传输确认完整用户消息，再处理本轮调用。仅在途清空后收下一次请求。本地拒绝与实际送达经独立 verifierReview 事件通知宿主，旧单仍走 verifier。[核心自测](../../release-output/evidence-review-1221-check/R/05-tests.txt)通过，真实传输与预算由接入方另验。
 
 2026-12-16 · R · [直交独立验收 v2](docs/change/2026-12-16-verifier-session.md)。Provider 自持内存队列和逐次答复标识。只消费顶层 verifier 事件，requestId 不替代原生 callId。已答复的工具必须另核实际送达，普通展示事件没有确认权。隔离自测见 [R](../../release-output/verifier-session-1216-check/R/)，真实适配器、宿主及原单另验。

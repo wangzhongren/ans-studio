@@ -12,7 +12,9 @@ export type ExploreSeen = { request: ExploreRequest; digest: string; bytes: numb
 export type ExploreBatch = { data: unknown[]; issued: string[]; seen: ExploreSeen[] };
 export type Entry = {
   kind: 'file' | 'shared' | 'diff' | 'receipt'; id?: string; path?: string; size: number; sha256: string;
-  readable: boolean; source: string; items?: string[]; entry?: string; stdoutTruncated?: boolean;
+  readable: boolean; source: string;
+  issuer?: { itemId: string; roleId: string; jobId: string; turnId: string; toolCallId: string; status: 'passed' | 'failed' | 'superseded' };
+  channels?: { stdout: string; stderr: string }; items?: string[]; entry?: string; stdoutTruncated?: boolean;
 };
 export type Document = { entry: Entry; text: string; proof?: string; stdout?: string };
 type Fragment = { op: ExploreRequest['op']; id: string; items: string[]; offset: number;

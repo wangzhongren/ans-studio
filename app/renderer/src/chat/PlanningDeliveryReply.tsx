@@ -61,7 +61,7 @@ export function PlanningDeliveryReply({ deliveryId, planning, stale, animateRece
   );
 }
 
-function PlanningContractDetails({ contract }: { contract: NonNullable<DirectDeliveryPlanningView["contract"]> }) {
+export function PlanningContractDetails({ contract }: { contract: NonNullable<DirectDeliveryPlanningView["contract"]> }) {
   const t = useT();
   return (
     <details className="planning-contract-details" data-planning-contract={contract.digest}>
@@ -76,6 +76,17 @@ function PlanningContractDetails({ contract }: { contract: NonNullable<DirectDel
           <li key={id}><code>{id}</code> · {t("shared.common.role")} <code>{roleId}</code></li>
         ))}</ul>
       </section>
+      {contract.reviewTeams?.length ? (
+        <section className="planning-contract-section" data-planning-review-teams>
+          <h3>{t("ui.directDelivery.acceptance")}</h3>
+          <ul>{contract.reviewTeams.map(({ id, duty, criterionIds }) => (
+            <li key={id} data-review-team={id}>
+              <code>{id}</code> · {duty}
+              <div>{t("ui.directDelivery.planning.acceptanceCriteria")} · <code>{criterionIds.join(" · ")}</code></div>
+            </li>
+          ))}</ul>
+        </section>
+      ) : null}
       <section className="planning-contract-section" data-planning-criteria>
         <h3>{t("ui.directDelivery.planning.acceptanceCriteria")}</h3>
         <ul>{contract.acceptance.map(({ id, behavior }) => <li key={id}><code>{id}</code> · {behavior}</li>)}</ul>

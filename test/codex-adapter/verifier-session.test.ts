@@ -3,9 +3,14 @@ import { createHash } from "node:crypto";
 import { createServer, type ServerResponse } from "node:http";
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { setImmediate as nextFrame } from "node:timers/promises";
 import test from "node:test";
 import { VERIFIER_TOOL_NAMES, VERIFIER_REVIEW_TOOL_NAMES, VERIFIER_REVIEW_REJECTION_MESSAGE, type VerifierReviewEvent, type VerifierSessionEvent } from "../../src/model/runtime.ts";
-import { createCodexRuntimeAdapter } from "../../src/provider/codex/session.ts";
+import { createCodexRuntimeAdapter, type CodexMcpModules, type CodexEngineFactory } from "../../src/provider/codex/session.ts";
+import { createRuntimeAdapter } from "../../src/service/runtime/session.ts";
+import { VERIFIER_REVIEW_WAIT_MESSAGE } from "../../src/model/runtime.ts";
+import { reviewSession, reviewFailure, type Review } from "../../app/desktop/direct-delivery-session-review.ts";
+import type { SessionEvidence } from "../../app/desktop/direct-delivery-session-evidence.ts";
 import { createVerifierTransport } from "../../src/provider/runtime/tools.ts";
 import { harness, options, role, start, tick, until } from "./fixtures.ts";
 
@@ -128,10 +133,32 @@ const sequence = [
   { name: "ans_verify_finish", args: { summary: "all checked" }, result: "finished" },
 ];
 
-async function fixture(version: 2 | 3 = 2) {
+function verifierEngine(engines: ReturnType<typeof harness>): CodexEngineFactory {
+  return async params => {
+    const engine = await engines.factory(params);
+    const request = engine.request.bind(engine);
+    engine.request = async (method, args) => {
+      const response = await request(method, args);
+      if (method === "config/read") {
+        const { config } = response as { config: { features: Record<string, boolean> } };
+        for (const flag of params.configOverrides) {
+          const match = /^features\.(\w+)=false$/.exec(flag);
+          if (match) config.features[match[1]!] = false;
+        }
+      }
+      return response;
+    };
+    return engine;
+  };
+}
+
+async function fixture(version: 2 | 3 = 2, rule?: 3) {
   const engines = harness();
   // The test replaces the app host only. Use the real Provider mailbox and SDK MCP transport.
-  const core = await createVerifierTransport({ ...binding, version }, "codex");
+  const identity = rule === 3
+    ? { ...binding, version: 3 as const, rule, teamId: "integration", contractDigest: "contract" }
+    : { ...binding, version };
+  const core = await createVerifierTransport(identity, "codex");
   const events: VerifierSessionEvent[] = [];
   const review: VerifierReviewEvent[] = [];
   const pump = (async () => {
@@ -139,10 +166,11 @@ async function fixture(version: 2 | 3 = 2) {
       if (event.verifierReview) {
         const entry = event.verifierReview;
         assert.equal(event.turnId, core.currentTurnId());
-        assert.deepEqual(entry.binding, { ...binding, version: 3 });
+        assert.deepEqual(entry.binding, identity);
+        assert.equal(entry.sourceTurnId, rule === 3 ? event.turnId : undefined);
         review.push(entry);
         if (entry.phase === "request") {
-          const message = entry.tool === "verify_read" ? "read B" : entry.args.id === "A" ? packetB : "complete";
+          const message = entry.tool === "verify_read" ? "read B" : "id" in entry.args && entry.args.id === "A" ? packetB : "complete";
           assert.ok(core.respond({ requestId: entry.requestId, ok: true, message }));
         }
         continue;
@@ -161,22 +189,7 @@ async function fixture(version: 2 | 3 = 2) {
     verifierSession: true, verifierReview: core.review, tools: core.tools, currentTurnId: core.currentTurnId, webSearch: true,
     installedMcpServers: [{ name: "foreign", command: "never-run", args: [] }],
     turnLastResortMs: 30_000,
-    async engineFactory(params) {
-      const engine = await engines.factory(params);
-      const request = engine.request.bind(engine);
-      engine.request = async (method, args) => {
-        const response = await request(method, args);
-        if (method === "config/read") {
-          const { config } = response as { config: { features: Record<string, boolean> } };
-          for (const flag of params.configOverrides) {
-            const match = /^features\.(\w+)=false$/.exec(flag);
-            if (match) config.features[match[1]!] = false;
-          }
-        }
-        return response;
-      };
-      return engine;
-    },
+    engineFactory: verifierEngine(engines),
   });
   return { input, engines, turn, events, review, expect: core.expectPrompt, async close() { core.setTurn(); core.queue.close(); await pump; } };
 }
@@ -377,6 +390,387 @@ test("v3 rejects mixed tool versions and absent private binding", async () => {
 });
 
 const echo = (text: string) => ({ type: "userMessage", content: [{ type: "text", text }] });
+
+// Dispatch the adapter's private handlers directly. No client process or external server.
+async function localBridge(): Promise<CodexMcpModules> {
+  type Client = InstanceType<CodexMcpModules["Client"]>;
+  const handlers = new Map<unknown, (request: { params?: Record<string, unknown> }) => unknown>();
+  class Peer { async connect() {} async close() {} }
+  return {
+    ListToolsRequestSchema: "list", CallToolRequestSchema: "call",
+    InMemoryTransport: { createLinkedPair: () => [{}, {}] },
+    Server: class extends Peer {
+      setRequestHandler(key: unknown, handler: (request: { params?: Record<string, unknown> }) => unknown) {
+        handlers.set(key, handler);
+      }
+    },
+    Client: class extends Peer {
+      listTools() { return handlers.get("list")!({}) as ReturnType<Client["listTools"]>; }
+      callTool(params: Record<string, unknown>) { return handlers.get("call")!({ params }) as ReturnType<Client["callTool"]>; }
+    },
+  };
+}
+
+const ackBinding = { ...binding, version: 3 as const, rule: 3 as const, ackRule: 1 as const,
+  teamId: "integration", contractDigest: "contract" };
+const receiptBinding = { ...ackBinding, receiptRule: 1 as const };
+function desktopHost(receipts = false) {
+  const state: Review = { version: 3, rule: 3, ackRule: 1, binding: receipts ? receiptBinding : ackBinding, locale: "zh-CN",
+    fingerprint: "fixture", deadline: Date.now() + 600000, seal: "", attempt: 1, pending: ["A"],
+    ...(receipts && { receiptRule: 1, deadline: 0, startedAt: Date.now(), progressAt: Date.now() }),
+    turns: [], calls: [], packages: [], submissions: [], delivered: [], rows: [],
+    budgets: { A: { bytes: 0, calls: 0, stalled: 0, lookups: 0 } } };
+  // Frozen materials and storage are local fixtures. The host owns identity, accounting and recovery.
+  const evidence = {
+    items: [{ id: "A" }],
+    packageFor: (id: string, _binding: unknown, _saved: number, ref: string) => ({ packet: { id, ref }, pages: [] }),
+    prepare: ({ tool, args }: { tool: string; args: { line?: number } }, _pages: unknown, ref: string) => ({
+      page: { request: { op: tool.slice(7), ...args }, ref },
+      message: JSON.stringify(tool === "verify_list" ? { entries: [{ id: "doc" }] }
+        : { text: "match", hits: [{ line: args.line ?? 1, offset: 0 }] }),
+    }),
+    replay() {}, submit: (args: object) => args,
+    report: (submissions: object[]) => ({ rows: submissions, session: { submissions }, summary: "fixture" }),
+  } as unknown as SessionEvidence;
+  return { state, open: () => reviewSession(state, evidence, async () => evidence, () => {}) };
+}
+
+const search = { id: "a", name: "verify_search", args: { id: "doc", query: "fixture" } };
+const list = { id: "extra", name: "verify_list", args: { id: "index" } };
+const early = { id: "early", name: "verify_submit", args: { status: "missing", detail: "No evidence", refs: [] } };
+const fresh = { ...early, id: "fresh" };
+const scenarios = ["batch", "changed", "edited", "wrong-id", "wrong-token", "drop", "disconnect", "submit", "unsettled", "unsigned"] as const;
+type AckScenario = typeof scenarios[number] | "resume" | "progress";
+async function runAck(wireApi: "chat" | "responses", scenario: AckScenario, host: ReturnType<typeof reviewSession>,
+  advancePage?: () => void) {
+  const engines = harness();
+  const submitOnly = scenario === "submit" || scenario === "unsettled";
+  const conflict = ["changed", "edited", "wrong-id", "wrong-token"].includes(scenario);
+  const batches = scenario === "batch" ? [[search, list, early], [early], [fresh]]
+    : scenario === "progress" ? [...Array.from({ length: 7 }, (_, i) =>
+      [{ ...search, id: "page-" + i, args: { ...search.args, line: i + 1 } }]), [fresh]]
+    : scenario === "resume" ? [[{ ...list, id: search.id }], [fresh]]
+    : scenario === "changed" ? [[search, early], [{ ...early, args: { ...early.args, status: "blocked" } }]]
+    : scenario === "unsettled" ? [[fresh], [list]] : [[submitOnly ? fresh : search]];
+  const feedback: string[] = [];
+  const phases: string[] = [];
+  let round = 0;
+  const chatFetch: typeof fetch = async (_url, init) => {
+    const sent = JSON.parse(String(init!.body)).messages;
+    if (round && sent.at(-1).tool_call_id.startsWith("page-")) advancePage?.();
+    if (scenario === "unsigned" || round && (scenario === "disconnect" || scenario === "submit")
+      || round === 2 && scenario === "unsettled") throw new Error("fixture disconnected");
+    if (round && scenario === "drop")
+      return Response.json({ choices: [{ finish_reason: "stop", message: { role: "assistant" } }] });
+    if (round) for (const row of sent.slice(-batches[round - 1]!.length)) {
+      if (row.role === "tool" && ["early", "extra"].includes(row.tool_call_id)) feedback.push(row.content);
+    }
+    const batch = batches[round++];
+    if (!batch) return Response.json({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: null } }] });
+    const tool_calls = batch.map(call => ({ type: "function", id: call.id,
+      function: { name: "ans_" + call.name, arguments: JSON.stringify(call.args) } }));
+    return Response.json({ choices: [{ finish_reason: "tool_calls", message: { role: "assistant", tool_calls } }] });
+  };
+  const adapter = createRuntimeAdapter({
+    runtime: "codex", projectRoot: ".", skillRoot: ".", persistSession: false, modelId: "fixture-model",
+    gate: () => ({ allowed: false, reason: "fixture", allowedByRoot: { project: [], skill: [] } }),
+    verifierSession: host.verifierReview.binding, directDeliveryReadOnly: "snapshot",
+    ...(scenario !== "progress" && { turnLastResortMs: 7000 }),
+    providerFactories: { codex: config => createCodexRuntimeAdapter({
+      ...config, wireApi, chatFetch, engineFactory: verifierEngine(engines), mcpLoader: localBridge,
+      env: { CODEX_API_KEY: "fixture-only" },
+      // Chat has no separate echo frame. Corrupt the receipt before it reaches the real mailbox.
+      tools: scenario !== "wrong-token" && wireApi === "responses" ? config.tools : config.tools.map(tool => ({ ...tool,
+        confirmVerifierDelivery: (token, id, text) => tool.confirmVerifierDelivery!(scenario === "wrong-token" ? "unknown" : token,
+          scenario === "wrong-id" ? "other" : id, scenario === "edited" ? text + "!" : text),
+      })),
+    }) },
+  });
+  const live = await adapter.bindRole(verifier);
+  let outcome: unknown;
+  const consume = (async () => {
+    for await (const event of live.events()) {
+      if (event.kind === "settled") outcome = (event.detail as { outcome: string }).outcome;
+      const entry = event.verifierReview;
+      if (!entry) continue;
+      assert.ok(event.turnId);
+      assert.equal(entry.sourceTurnId, event.turnId);
+      const reply = host.verifierReview.exchange(entry, event.turnId);
+      phases.push(entry.phase === "rejected" ? entry.code : entry.phase);
+      if (entry.phase === "rejected" && entry.code === "delivery-conflict") {
+        await assert.rejects(reply);
+        continue;
+      }
+      const result = await reply;
+      if (entry.phase === "request") {
+        assert.ok(result?.ok);
+        assert.equal(result.requestId, entry.requestId);
+        assert.ok(live.respondVerifier!(result));
+      }
+    }
+  })();
+  void consume.catch(() => live.abort!());
+  try {
+    const completion = live.prompt(host.prompt, { onTurnStarted: ({ turnId }) => host.started(turnId) });
+    if (wireApi === "responses") {
+      const engine = engines.engine;
+      void completion.catch(() => {});
+      if (advancePage) {
+        await nextFrame();
+        assert.equal(engine.turns, 1);
+      } else await until(() => engine.turns > 0);
+      const disconnect = () => engine.event("ans/transportClosed", {});
+      if (scenario === "unsigned") disconnect();
+      else {
+        engine.event("item/completed", echo(host.prompt));
+        for (const batch of batches) {
+          for (const call of batch) {
+            const reply = await engine.call(call.name, call.args, { callId: call.id });
+            if (["early", "extra"].includes(call.id)) feedback.push((reply.contentItems as { text: string }[])[0]!.text);
+            if (scenario === "drop") continue;
+            engine.event("item/completed", { type: "dynamicToolCall", id: scenario === "wrong-id" ? "other" : call.id,
+              tool: "ans_" + call.name, status: reply.success ? "completed" : "failed", ...reply,
+              ...(scenario === "edited" && { contentItems: [{ type: "inputText", text: "changed" }] }) });
+          }
+          engine.event("thread/tokenUsage/updated", {});
+          if (batch[0]!.id.startsWith("page-")) advancePage?.();
+        }
+        await nextFrame();
+        if (["disconnect", "submit", "unsettled"].includes(scenario)) disconnect();
+        else { engine.message("done"); engine.finish(); }
+      }
+    }
+    if (scenario === "batch" || scenario === "resume" || scenario === "changed" || scenario === "progress") await completion;
+    else await assert.rejects(completion, error => error instanceof Error && error.name !== "TimeoutError");
+  } finally { await live.dispose(); await consume; }
+  if (scenario === "batch" || scenario === "resume" || scenario === "progress") {
+    assert.equal(outcome, "completed");
+    await host.verifierReview.settled();
+  } else if (scenario !== "changed") assert.notEqual(outcome, "completed");
+  if (scenario === "batch") {
+    assert.deepEqual(phases, ["prompt", "request", "waiting-delivery", "waiting-delivery", "delivered", "request", "delivered"]);
+    assert.deepEqual(feedback, Array(3).fill(VERIFIER_REVIEW_WAIT_MESSAGE));
+  } else if (conflict) {
+    assert.ok(phases.includes("delivery-conflict"));
+    assert.ok(!phases.includes("missing-delivery"));
+  } else if (scenario === "drop" || scenario === "disconnect") assert.deepEqual(phases, ["prompt", "request", "missing-delivery"]);
+  else if (scenario === "unsigned") assert.deepEqual(phases, []);
+  else if (submitOnly) assert.deepEqual(phases, scenario === "submit" ? ["prompt", "request"] : ["prompt", "request", "delivered"]);
+  console.log(JSON.stringify({ wireApi, scenario, outcome, phases }));
+}
+
+for (const wireApi of ["chat", "responses"] as const) {
+  test("Codex receipt clock " + wireApi + " progresses for 4193 seconds in one turn", async t => {
+    const start = Date.now();
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
+    const { state, open } = desktopHost(true);
+    await runAck(wireApi, "progress", open(), () => {
+      assert.equal(state.progressAt, Date.now());
+      t.mock.timers.tick(599_000);
+      assert.equal(Date.now() - state.progressAt!, 599_000);
+    });
+    assert.equal(state.turns.length, 1);
+    assert.ok(state.turns[0].closed);
+    assert.equal(state.summary, "fixture");
+    assert.equal(state.calls.length, 8);
+    assert.ok(state.calls.every(call => call.delivered));
+    const elapsed = state.calls.map(call => call.progressAt! - start);
+    assert.deepEqual(elapsed, [1, 2, 3, 4, 5, 6, 7, 7].map(i => i * 599_000));
+    t.diagnostic(JSON.stringify({ wireApi, elapsed, pages: 7, submissions: state.submissions.length }));
+  });
+
+  for (const mode of ["legacy", "abort"] as const) test("Codex receipt clock " + wireApi + " " + mode, async t => {
+    const engines = harness();
+    const core = await createVerifierTransport(mode === "legacy" ? ackBinding : receiptBinding, "codex");
+    core.setTurn("clock", new AbortController().signal);
+    core.expectPrompt("clock", packetA);
+    const ready = Promise.withResolvers<void>();
+    const session = await createCodexRuntimeAdapter(options(".", engines, {
+      wireApi, verifierSession: true, verifierReview: core.review, tools: core.tools, currentTurnId: core.currentTurnId,
+      engineFactory: verifierEngine(engines), mcpLoader: localBridge,
+      async chatFetch(_url, init) {
+        ready.resolve();
+        await new Promise<void>(resolve => init!.signal!.addEventListener("abort", () => resolve(), { once: true }));
+        throw new Error("fixture aborted");
+      },
+    })).bindRole(verifier);
+    try {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+      const sent = session.prompt(packetA);
+      const checked = mode === "legacy" ? assert.rejects(sent, /最后兜底/) : sent;
+      if (wireApi === "chat") await ready.promise;
+      else { await nextFrame(); assert.equal(engines.engine.turns, 1); }
+      t.mock.timers.tick(3_600_000);
+      if (mode === "abort") await session.abort!();
+      await checked;
+      const settled = [];
+      for await (const event of session.events()) {
+        if (event.kind === "settled") { settled.push((event.detail as { outcome: string }).outcome); break; }
+      }
+      assert.deepEqual(settled, [mode === "legacy" ? "timed_out" : "aborted"]);
+    } finally { await session.dispose(); core.setTurn(); core.queue.close(); }
+  });
+
+  for (const receipts of [false, true]) test("Codex " + (receipts ? "receipt" : "ack") + " desktop " + wireApi, { timeout: 60000 }, async t => {
+    for (const scenario of scenarios) await t.test(scenario, async () => {
+      const { state, open } = desktopHost(receipts);
+      const host = open();
+      await runAck(wireApi, scenario, host);
+      assert.equal(host.discardMissing(), false);
+      host.verifierReview.isolated!();
+      if (scenario === "drop" || scenario === "disconnect") {
+        assert.ok(host.discardMissing());
+        assert.ok(state.calls[0].voided && state.turns[0].isolated);
+        assert.equal(state.budgets.A.stalled, 1);
+        assert.equal(state.delivered.length, 0);
+        const next = open();
+        assert.notEqual(next.prompt, host.prompt);
+        const old = state.turns[0].turnId;
+        await assert.rejects(host.verifierReview.exchange({ binding: receipts ? receiptBinding : ackBinding, phase: "delivered",
+          callId: search.id, requestId: state.calls[0].requestId!, sourceTurnId: old, tool: "verify_search", args: search.args }, old));
+        await runAck(wireApi, "resume", next);
+        assert.notEqual(state.turns[0].sessionId, state.turns[1].sessionId);
+        assert.deepEqual(state.packages.map(pack => pack.delivered), [true, true]);
+        assert.equal(state.calls[1].page?.request.op, "list");
+        assert.equal(state.calls[1].delivered, true);
+        assert.equal(state.summary, "fixture");
+      } else if (scenario === "batch") {
+        assert.equal(state.calls[0].deliveredAfter, 3);
+        assert.deepEqual(state.calls.map(call => call.callId), ["a", "extra", "early", "fresh"]);
+        assert.equal(state.budgets.A.calls, 4);
+        assert.equal(state.budgets.A.bytes, state.packages[0].bytes + state.calls.reduce((sum, c) => sum + c.bytes!, 0));
+        assert.equal(state.submissions.length, 1);
+        assert.equal(state.summary, "fixture");
+      } else {
+        assert.equal(host.discardMissing(), false);
+        reviewFailure(state, new Error("incomplete turn"));
+        assert.equal(state.stop, "delivery");
+        assert.equal(state.submissions.length, ["submit", "unsettled"].includes(scenario) ? 1 : 0);
+        assert.equal(state.summary, undefined);
+      }
+    });
+  });
+}
+const lookups = [
+  { name: "verify_list", args: { id: "index", offset: 0 } },
+  { name: "verify_search", args: { id: "doc", query: "assert", line: 1 } },
+  { name: "verify_read", args: { id: "doc", line: 1, end: 2, offset: 3 } },
+  { name: "verify_receipt", args: { id: "receipt", channel: "stderr", offset: 0 } },
+];
+
+for (const wireApi of ["chat", "responses"] as const) {
+  test("rule 3 " + wireApi + " binds five tools and receipts to the original request across turns", { timeout: 15_000 }, async t => {
+    const { input, engines, turn, expect, review, close } = await fixture(3, 3);
+    const submitTool = input.tools.find(tool => tool.name === "verify_submit")!;
+    const late = { name: submitTool.name, id: "late", args: { status: "missing", detail: "old", refs: [] } };
+    let delayed: Parameters<typeof submitTool.handler>[0] | undefined;
+    const tools = input.tools.map(tool => tool !== submitTool ? tool : {
+      ...tool, async handler(call: Parameters<typeof tool.handler>[0]) {
+        // Hold this invocation outside the real mailbox until the next prompt was acknowledged.
+        if (call.toolCallId === late.id) {
+          delayed = call;
+          return { ok: false, message: VERIFIER_REVIEW_REJECTION_MESSAGE };
+        }
+        if (call.toolCallId === "blocked") {
+          await tick();
+          assert.equal(review.at(-1)?.phase, "prompt");
+          assert.equal(review.at(-1)?.sourceTurnId, "origin-blocked");
+          assert.ok(delayed);
+          assert.equal(delayed.verifierSourceTurnId, "origin-pass");
+          // Keep cancellation from masking a provenance failure.
+          for (const verifierSourceTurnId of [delayed.verifierSourceTurnId, undefined]) {
+            assert.equal((await tool.handler({ ...delayed, signal: undefined, verifierSourceTurnId })).ok, false);
+          }
+        }
+        return tool.handler(call);
+      },
+    });
+    type Call = { name: string; id: string; args: Record<string, unknown> };
+    let batches: Call[][] = [];
+    let source: string | undefined;
+    let sourceReads = 0;
+    const checkTools = (entries: { name: string; inputSchema: object }[]) => {
+      assert.deepEqual(entries, tools.map(tool => ({ name: "ans_" + tool.name, inputSchema: tool.inputSchema })));
+      assert.deepEqual(tools.map(tool => tool.name), VERIFIER_REVIEW_TOOL_NAMES);
+      for (const tool of tools) {
+        assert.equal(tool.inputSchema.additionalProperties, false);
+        assert.ok(!Object.hasOwn(tool.inputSchema.properties as object, tool === tools.at(-1) ? "id" : "items"));
+      }
+    };
+    const session = await createCodexRuntimeAdapter({ ...input, wireApi, tools,
+      currentTurnId() { sourceReads++; return source; },
+      async chatFetch(_url, init) {
+        const body = JSON.parse(String(init!.body));
+        checkTools(body.tools.map(({ function: fn }: { function: { name: string; parameters: object } }) =>
+          ({ name: fn.name, inputSchema: fn.parameters })));
+        assert.doesNotMatch(String(init!.body), /verifierReplyId|ansCallToken/);
+        const batch = batches.shift();
+        if (!batch) return Response.json({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: null } }] });
+        const tool_calls = batch.map(call => ({ type: "function", id: call.id,
+          function: { name: "ans_" + call.name, arguments: JSON.stringify(call.args) } }));
+        return Response.json({ choices: [{ finish_reason: "tool_calls", message: { role: "assistant", tool_calls } }] });
+      },
+    }).bindRole(verifier);
+    try {
+      await assert.rejects(session.prompt(packetA), /requires a source turn/);
+      assert.equal(review.length, 0);
+      let oldNative: string | undefined;
+      for (const status of ["pass", "blocked", "missing", "defect"]) {
+        source = "origin-" + status;
+        const prompt = "packet " + status;
+        turn(source);
+        expect(source, prompt);
+        const answer = { name: submitTool.name, id: status, args: { status, detail: "checked",
+          refs: ["missing", "blocked"].includes(status) ? [] : [{ id: "rA", use: "evidence" }] } };
+        const queries = lookups.map(item => ({ ...item, id: item.name }));
+        const accepted = status === "pass" ? [...queries, answer] : [answer];
+        batches = status === "pass" ? [
+          [{ ...queries[0]!, id: "items", args: { id: "index", items: [] } },
+            { ...answer, id: "number", args: { ...answer.args, id: "A" } },
+            { ...answer, id: "spoof", args: { ...answer.args, verifierSourceTurnId: "other" } }],
+          ...queries.map(item => [item]),
+          [answer, { ...late, id: "early" }, late],
+        ] : [[answer]];
+        sourceReads = 0;
+        if (wireApi === "chat") await session.prompt(prompt);
+        else {
+          const engine = engines.engine;
+          const { completion, nativeTurnId } = await start(session, engine, prompt);
+          const declared = engine.requests.find(row => row.method === "thread/start")!.params.dynamicTools as { name: string; inputSchema: object }[];
+          checkTools(declared.map(({ name, inputSchema }) => ({ name, inputSchema })));
+          engine.event("item/completed", echo(prompt));
+          for (const batch of batches) {
+            for (const call of batch) {
+              const reply = await engine.call(call.name, call.args, { callId: call.id });
+              assert.equal(reply.success, accepted.some(item => item.id === call.id));
+              engine.event("item/completed", { type: "dynamicToolCall", id: call.id, tool: "ans_" + call.name,
+                status: reply.success ? "completed" : "failed", ...reply });
+            }
+            engine.event("thread/tokenUsage/updated", {});
+          }
+          engine.message("done");
+          if (oldNative) assert.equal((await engine.call(late.name, late.args, { turnId: oldNative, callId: "old" })).success, false);
+          oldNative = nativeTurnId;
+          engine.finish();
+          await completion;
+        }
+        await tick();
+        assert.equal(sourceReads, 1);
+        const trace = review.filter(event => event.sourceTurnId === source);
+        assert.equal(trace[0]?.phase, "prompt");
+        assert.deepEqual(trace.flatMap(event => event.phase === "rejected" ? [[event.callId, event.code]] : []),
+          status === "pass" ? [["items", "invalid-arguments"], ["number", "invalid-arguments"],
+            ["spoof", "invalid-arguments"], ["early", "unconfirmed-delivery"]] : []);
+        assert.deepEqual(trace.flatMap(event => "tool" in event ? [[event.phase, event.callId, event.tool, event.args]] : []),
+          accepted.flatMap(call => ["request", "delivered"].map(phase => [phase, call.id, call.name, call.args])));
+        for (const event of trace) if (event.phase === "delivered")
+          assert.deepEqual({ ...event, phase: "request" }, trace.find(e => e.phase === "request" && e.callId === event.callId));
+        t.diagnostic(JSON.stringify({ wireApi, source, status, accepted: accepted.map(call => call.name), externalModels: 0 }));
+      }
+    } finally { await session.dispose(); await close(); }
+  });
+}
+
 const batch = [
   { id: "unknown", name: "shell", args: { value: "hidden-input" } },
   { id: "bad", name: "verify_read", args: ["hidden-input"] },

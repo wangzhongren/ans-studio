@@ -1,12 +1,42 @@
 # 运行时核心公开接口（ANS-RUNTIME-V2 revision 1 / C1）
 
-## 新直交验收会话 v3
+## 按组进展计时
+
+仅新版 V3 绑定同时含 `rule: 3`、`ackRule: 1` 和 `receiptRule: 1` 时，核心及三端通过 `verifierReview.receiptRule` 区分本规则，跳过固定整轮兜底。请求断线检测、调用来源、签收和宿主取消仍有效。桌面按组账的实际进展负责 600 秒无进展窗口。旧协议保留原整轮时限。
+
+## 分组验收的签收规则 1
+
+仅在下述规则 3 绑定上追加 `ackRule: 1`。各端据 `options.verifierReview?.ackRule === 1` 接入。保持五个工具和原签收方式。每轮的调用号独立。
+
+- 适配器对同批额外调用使用 `review.reject(turnId, callId, name, "unconfirmed-delivery", args)`，args 是未经私有字段扩充的原参。使用 `review.rejectionMessage?.(turnId, callId) ?? VERIFIER_REVIEW_REJECTION_MESSAGE` 反馈。经处理器拒绝的调用已自带反馈。
+- `phase: "rejected"` 的 `waiting-delivery` 携带首笔成功待签查询的 `waitingFor: {requestId, callId}` 和后笔 `argumentDigest`。摘要是工具名和原参组成的数组按对象键排序后 JSON 文本的 UTF-8 SHA-256 小写十六进制值。首次计入 VERIFIER_REVIEW_WAIT_MESSAGE。同轮同号同参重放只返原拒绝。
+- 观察到回显身份或内容明确冲突时调用 `review.conflict?.(turnId, callId)`，核心发 `delivery-conflict`，立即停轮。回显缺失不调用此方法。已答只读查询缺签且本轮没有执行提交或确认冲突，清轮时核心发 `missing-delivery`，关联同一 waitingFor。两种信号均无新增模型反馈。宿主仍须核实会话隔离并先行登记作废。
+
+## 分组直交验收 v3 规则 3
+
+宿主传 [VerifierBoundSessionBinding](../../src/model/runtime.ts)，在七字段 v3 身份上同时提供 `rule: 3`、`teamId` 和 `contractDigest`。每组每次尝试独立会话。运行时检查结构，宿主核实实际组、契约、冻结候选和权限。七字段旧单继续走原规则。
+
+1. 四个查询只收材料定位，目录用 `{"id":"index"}`，其余传本项已发的材料 id 和查询、范围或通道。提交保留 status、detail、refs 和适用的 repairPaths，引用仍含 id、use 和可选位置。四查带 items、提交带顶层 id 或多传字段均拒绝。见 `VerifierBoundReviewToolArgs`。
+2. 三端用 `options.verifierReview?.rule === 3` 区分新协议。原生请求发起时保存核心轮次，校验响应、工具调用和回执都属于该请求。处理器收到的 `verifierSourceTurnId` 来自这份记录。不可从模型参数或迟到回调时的活动轮次推定。签收和本地拒绝也只传原轮次。
+
+```ts
+// 在适配器核实原生来源后传送，旧版保持原调用。
+await tool.handler({
+  name, args, toolCallId, signal,
+  ...(options.verifierReview?.rule === 3 && { verifierSourceTurnId: originalCoreTurnId }),
+});
+```
+
+3. `VerifierReviewEvent` 包含 `VerifierBoundReviewEvent` 和 `VerifierLegacyReviewEvent`。规则 3 的每种事件都带 sourceTurnId，宿主核对它与外层 turnId、本组待处理的轮次一致，并核实本包签收后再补项号。缺源或过期调用只向调用方返回失败，不发布新轮事件。
+4. 成功提交的回执确认后，核心拒绝同轮新调用。已有调用号可以再交宿主核同轮同参重放。收轮后下次提示使用新的轮次和包。请求号和确认均不能跨轮、跨组复用。示例及反例见[受控夹具](../../test/runtime-core/verifier-session.test.ts)。
+
+## 直交验收会话 v3 共用约定
 
 仅绑定版本为 3 的内置 verifier 无持久化 snapshot 使用此约定。原有六个身份字段及 respondVerifier 保持一致。只安装 [VERIFIER_REVIEW_TOOL_NAMES](../../src/model/runtime.ts) 中的四个补查和 verify_submit。提交允许 blocked，此时 detail 说明冲突、依据及待决事项，仍需 refs 数组。
 
 - 适配器使用 `RuntimeProviderOptions.verifierReview`。每次 prompt 在核实本轮用户消息确已送入会话且收到对应的模型响应后，处理其调用前，用完整实发消息调用一次 `confirmPrompt(turnId, actualText)`。成功产生 `SessionEvent.verifierReview` 的 prompt 事件，含绑定和完整用户消息的 UTF-8 SHA-256 小写十六进制摘要。轮次取顶层 turnId，宿主关联本轮原项及包。开启轮次、提示回显和未经核实的助手文本均不能触发确认。
 - request 和 delivered 沿用原回执流程，在 verifierReview 字段传递。适配器须以实际结果调用 confirmVerifierDelivery。只要前一调用尚未应答或成功内容尚未确认，下一调用在核心本地拒绝。签收失败或缺失时停止本轮，不接受迟到结果。
-- 适配器能识别且未进入处理器的拒绝，逐次调用 `reject(turnId, callId, toolName, code)`。已进入处理器的由核心负责。rejected 事件仅含绑定、调用号、lookup／submit／other 分类和错误码。用 `VERIFIER_REVIEW_REJECTION_MESSAGE` 作本地反馈供宿主计字节。由宿主按调用号去重、核预算和执行中止。无原生编号的本地拒绝在核心生成独立编号，不作为有效请求。
+- 适配器能识别且未进入处理器的拒绝，逐次调用 `reject(turnId, callId, toolName, code)`。已进入处理器的由核心负责。rejected 事件携带绑定、调用号、lookup／submit／other 分类和错误码，规则 3 另带源轮次，不回显原参。用 `VERIFIER_REVIEW_REJECTION_MESSAGE` 作本地反馈供宿主计字节。由宿主按调用号去重、核预算和执行中止。无原生编号的本地拒绝在核心生成独立编号，不作为有效请求。
 
 ## 直交验收会话 v2
 

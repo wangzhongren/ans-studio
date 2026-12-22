@@ -2,6 +2,7 @@ import type { DirectDelivery, DirectJointDeclaration } from '../../src/model/dir
 import type { ProjectDependencyReceipt, VerifierReference, VerifierToolArgs } from '../../src/model/runtime.ts';
 import { receiptDigest, type DirectCriterionProof } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import type { Entry } from './direct-delivery-explore-evidence-pages.ts';
+import { compiledJointDetail, compiledReceipt, localCompiledJoint, type CompiledJointReview } from './direct-delivery-receipt-chain.ts';
 import { fileDigest } from './direct-delivery-file-store.ts';
 import messages from './direct-delivery-explore-host.json' with { type: 'json' };
 import copy from './direct-delivery-joint-flow.json' with { type: 'json' };
@@ -43,20 +44,25 @@ export function sessionReceipts(value: DirectDelivery, checks: DirectCriterionPr
     const id = check.criterionId;
     const rule = value.contract!.value.acceptance.find(row => row.id === id)!;
     const behavior = value.selfTestProfile === 'worker-test/v1' && behavioral(rule);
-    if (behavior && rule.capability !== 'module-shell') attachRuns(rule, check, checks.filter(other =>
+    if (check.receiptRule && behavior && (!check.proofs.some(p => p.execution)
+      || check.observations?.some(row => row.status === 'failed')) && !check.missing.length)
+      check.missing.push('Missing or conflicting execution evidence for this behavior.');
+    if (!check.receiptRule && behavior && rule.capability !== 'module-shell') attachRuns(rule, check, checks.filter(other =>
       value.contract!.value.acceptance.some(row => row.id === other.criterionId && row.capability === 'module-shell')));
     const ids = new Set<string>();
-    function collect(source: string, text: string, entry?: string, stderr?: string, sha256 = fileDigest(text)) {
-      const prior = receipts.get(sha256);
+    function collect(source: string, text: string, entry?: string, stderr?: string, sha256 = fileDigest(text),
+      issuer?: Meta['issuer'], channels?: Meta['channels']) {
+      const key = issuer ? receiptDigest([issuer, entry, sha256]) : sha256;
+      const prior = receipts.get(key);
       if (prior) {
         if (!prior.entry.items!.includes(id)) prior.entry.items!.push(id);
       } else {
-        receipts.set(sha256, { entry: { kind: 'receipt', items: [id], source, entry, sha256,
+        receipts.set(key, { entry: { ...(issuer && { issuer, channels }), kind: 'receipt', items: [id], source, entry, sha256,
           size: Buffer.byteLength(text) + Buffer.byteLength(stderr ?? '') }, text, stderr });
       }
-      ids.add(sha256);
+      ids.add(key);
     }
-    for (const { detail, execution } of check.proofs) {
+    for (const { detail, execution } of [...check.proofs, ...check.observations?.map(execution => ({ detail: '', execution })) ?? []]) {
       if (!execution) {
         if (detail.includes(' · Verified ')) collect('dependency', detail);
         else if (detail.includes(' · node --check ')) collect('syntax', detail);
@@ -66,6 +72,24 @@ export function sessionReceipts(value: DirectDelivery, checks: DirectCriterionPr
       const job = value.jobs.find(job => job.id === execution.jobId);
       const matches = job?.tests?.filter(t => t.turnId === execution.turnId && t.toolCallId === execution.toolCallId);
       const test = matches?.[0];
+      if (check.receiptRule) {
+        const { itemId, roleId, jobId, turnId, toolCallId, status, entry, receiptDigest: digest, stdoutDigest, stderrDigest } = execution;
+        ensure(itemId && roleId && status && job?.itemId === itemId && job.role === roleId
+          && matches?.length === 1 && test && receiptDigest(test) === digest,
+        'Wrong execution issuer.');
+        const issuer = { itemId, roleId, jobId, turnId, toolCallId, status };
+        const channels = { stdout: stdoutDigest, stderr: stderrDigest };
+        if (status !== 'passed' && (!test.output || test.output.stdoutTruncated || test.output.stderrTruncated)) {
+          collect('observation', JSON.stringify({ issuer, channels, incomplete: true }), entry, undefined, digest, issuer, channels);
+          continue;
+        }
+        ensure(test.output && !test.output.stdoutTruncated && !test.output.stderrTruncated
+          && fileDigest(test.output.stdout) === stdoutDigest && fileDigest(test.output.stderr) === stderrDigest,
+        'Incomplete or mismatched execution receipt.');
+        scripts.add(entry);
+        collect('execution', test.output.stdout, entry, test.output.stderr, digest, issuer, channels);
+        continue;
+      }
       ensure(matches?.length === 1 && test?.output && receiptDigest(test) === execution.receiptDigest
         && !test.output.stdoutTruncated && !test.output.stderrTruncated
         && fileDigest(test.output.stdout) === execution.stdoutDigest && fileDigest(test.output.stderr) === execution.stderrDigest,
@@ -237,6 +261,11 @@ export function citationPaths(value: DirectDelivery, check: DirectCriterionProof
   const rule = value.contract!.value.acceptance.find(row => row.id === check.criterionId)!;
   const paths = new Set([...check.paths ?? [], ...joint?.modules.map(row => row.path) ?? []]);
   const runs = check.proofs.flatMap(proof => proof.execution ?? []);
+  if (check.receiptRule) {
+    if (behavioral(rule) && (!joint || localCompiledJoint(joint))) for (const run of [...runs, ...check.observations ?? []])
+      for (const path of run.inputPaths ?? []) paths.add(path);
+    return paths;
+  }
   if (behavioral(rule) && rule.capability !== 'module-shell') {
     for (const { jobId } of runs) {
       const job = value.jobs.find(j => j.id === jobId);
@@ -248,7 +277,8 @@ export function citationPaths(value: DirectDelivery, check: DirectCriterionProof
 }
 
 export function validateCitations(value: DirectDelivery, check: DirectCriterionProof, args: VerifierToolArgs['verify_submit'],
-  cites: Citation[], rules: DirectJointDeclaration[], files: Map<string, string>, scripts: Set<string>) {
+  cites: Citation[], rules: DirectJointDeclaration[], files: Map<string, string>, scripts: Set<string>,
+  compiled?: Map<string, CompiledJointReview>) {
   const rule = value.contract!.value.acceptance.find(row => row.id === args.id)!;
   const joint = rules.find(row => row.criterionId === args.id);
   const paths = citationPaths(value, check, joint, files);
@@ -260,6 +290,34 @@ export function validateCitations(value: DirectDelivery, check: DirectCriterionP
     ensure(args.status !== 'defect' || body.length || cites.some(c => c.entry.kind === 'receipt'),
       'Cite actual file or receipt evidence of the defect.');
     return args.detail;
+  }
+  if (check.receiptRule && (behavioral(rule) || joint) && value.selfTestProfile === 'worker-test/v1') {
+    ensure(!check.observations?.some(row => row.status === 'failed'), 'Resolve conflicting executions before passing.');
+    const results = cites.filter(c => c.use === 'result');
+    const entry = results[0]?.entry;
+    const run = runs.find(row => row.receiptDigest === entry?.sha256 && row.entry === entry.entry && row.jobId === entry.issuer?.jobId);
+    ensure(entry?.issuer?.status === 'passed' && run?.status === 'passed' && files.has(run.entry)
+      && results.every(c => c.entry === entry && (!stdout(rule) || c.channel === 'stdout'))
+      && body.every(c => files.has(c.entry.path!) && (run.inputPaths?.includes(c.entry.path!)
+        || joint?.modules.some(module => module.projectId && module.path === c.entry.path))),
+    'Cite authorized inputs and output of the same successful execution.');
+    if (!joint && rule.capability === 'module-shell') ensure(body.some(c => c.use === 'implementation'
+      && check.paths?.includes(c.entry.path!)), 'Cite the implementation under review.');
+  }
+  if (check.receiptRule && joint && localCompiledJoint(joint)) {
+    const entry = cites.find(c => c.use === 'result')?.entry;
+    const proof = check.proofs.find(p => p.execution && p.execution.receiptDigest === entry?.sha256
+      && p.execution.jobId === entry.issuer?.jobId && p.execution.entry === joint.entry);
+    const run = proof?.execution;
+    const launch = run && value.jobs.find(job => job.id === run.jobId)?.tests?.find(test =>
+      test.turnId === run.turnId && test.toolCallId === run.toolCallId && receiptDigest(test) === run.receiptDigest);
+    ensure(proof && launch && launch.joint?.criterionIds.includes(joint.criterionId) && launch.joint.sources.length === 0
+      && launch.output?.stdout === proof.output?.stdout, 'Check the approved local joint execution.');
+    const context = { proofId: proof.id, argv: launch.argv, cites };
+    const detail = compiledJointDetail(joint, files, check, context);
+    ensure(detail, 'Cite each module in order. Trace each implementation and invocation to a measured assertion and its complete same-run stdout line.');
+    compiled?.set(joint.criterionId, context);
+    return detail;
   }
   if (joint) return jointDetails(joint, cites, files, scripts);
   if (!behavioral(rule) || value.selfTestProfile !== 'worker-test/v1') {
@@ -281,6 +339,17 @@ export function validateCitations(value: DirectDelivery, check: DirectCriterionP
     && c.entry === results[0]!.entry && runs.some(run => run.receiptDigest === c.entry.sha256)),
   'Cite business implementation, effective entry assertion and matching execution result.');
   const script = files.get(results[0]!.entry.entry!);
+  if (check.receiptRule && script && results[0]!.entry.entry!.endsWith('.py')
+    && assertions.some(c => c.entry.path?.endsWith('.cs'))) {
+    const run = runs.find(row => row.jobId === results[0]!.entry.issuer?.jobId && row.receiptDigest === results[0]!.entry.sha256
+      && row.entry === results[0]!.entry.entry)!;
+    const targets = rule.capability === 'module-shell' ? impl.filter(c => check.paths?.includes(c.entry.path!)) : impl;
+    const launch = value.jobs.find(job => job.id === run.jobId)?.tests?.find(test =>
+      test.turnId === run.turnId && test.toolCallId === run.toolCallId && receiptDigest(test) === run.receiptDigest);
+    ensure(launch && compiledReceipt(script, run, files, args.id, cites, targets, launch.argv),
+      'Check the generated entry, real receiver, assertion and full result line with matching input and source hashes.');
+    return args.detail;
+  }
   ensure(script && assertions.every(c => c.entry.path === results[0]!.entry.entry)
     && assertions.some(c => statement(c, script).split('\n').some(validAssertion)),
   'Cite an effective assertion in the executed entry. Imports, comments and constants do not qualify.');

@@ -66,10 +66,17 @@ export interface ToolCall {
 }
 
 /** Host-bound identity. Never part of model-supplied tool arguments. */
-export type VerifierSessionBinding = {
+type VerifierAttempt = {
   version: 2 | 3; projectId: string; taskId: string; revisionId: string | null;
   candidateId: string; jobId: string; attempt: number;
 };
+export type VerifierBoundSessionBinding = VerifierAttempt & {
+  version: 3; rule: 3; teamId: string; contractDigest: string; ackRule?: 1;
+  /** Requires ackRule 1. The host watches verified progress for this team. */
+  receiptRule?: 1;
+};
+export type VerifierSessionBinding = VerifierBoundSessionBinding |
+  (VerifierAttempt & { rule?: never; teamId?: never; contractDigest?: never; ackRule?: never; receiptRule?: never });
 export const VERIFIER_TOOL_NAMES = Object.freeze([
   "verify_list", "verify_search", "verify_read", "verify_receipt", "verify_progress", "verify_submit", "verify_finish",
 ] as const);
@@ -107,19 +114,42 @@ export type VerifierReviewToolArgs = Pick<VerifierToolArgs, Exclude<VerifierRevi
     status: VerifierToolArgs["verify_submit"]["status"] | "blocked";
   };
 };
+/** Only the host may attach criterion IDs after checking this turn's signed package. */
+export type VerifierBoundReviewToolArgs = {
+  [K in VerifierReviewToolName]: K extends "verify_submit"
+    ? Omit<VerifierReviewToolArgs[K], "id">
+    : Omit<VerifierReviewToolArgs[K], "items"> & (K extends "verify_list" ? { id: "index" } : unknown);
+};
 export const VERIFIER_REVIEW_REJECTION_MESSAGE = "Rejected. Use one declared tool for the current criterion.";
-export type VerifierReviewRejectionCode = "invalid-arguments" | "invalid-call" | "unavailable-tool" | "unconfirmed-delivery";
-export type VerifierReviewEvent = { binding: VerifierSessionBinding } & (
+export const VERIFIER_REVIEW_WAIT_MESSAGE = "Wait for the pending lookup to return. Then call one tool at a time with a new call ID.";
+export type VerifierReviewRejectionCode = "invalid-arguments" | "invalid-call" | "unavailable-tool" | "unconfirmed-delivery"
+  | "waiting-delivery" | "missing-delivery" | "delivery-conflict";
+export type VerifierReviewWaitingFor = { requestId: string; callId: string };
+type VerifierReviewPayload<Args extends Record<VerifierReviewToolName, unknown>> =
   | { phase: "prompt"; promptDigest: string }
-  | { phase: "rejected"; callId: string; category: "lookup" | "submit" | "other"; code: VerifierReviewRejectionCode }
+  | { phase: "rejected"; callId: string; category: "lookup" | "submit" | "other"; code: VerifierReviewRejectionCode;
+      waitingFor?: VerifierReviewWaitingFor; argumentDigest?: string }
   | ({ phase: "request" | "delivered"; requestId: string; callId: string } &
-    { [K in VerifierReviewToolName]: { tool: K; args: VerifierReviewToolArgs[K] } }[VerifierReviewToolName])
-);
+    { [K in VerifierReviewToolName]: { tool: K; args: Args[K] } }[VerifierReviewToolName]);
+export type VerifierLegacyReviewEvent = { binding: VerifierSessionBinding; sourceTurnId?: never }
+  & VerifierReviewPayload<VerifierReviewToolArgs>;
+export type VerifierBoundReviewEvent = { binding: VerifierBoundSessionBinding; sourceTurnId: string }
+  & VerifierReviewPayload<VerifierBoundReviewToolArgs>;
+export type VerifierReviewEvent = VerifierLegacyReviewEvent | VerifierBoundReviewEvent;
 /** Trusted adapter only. Confirm the complete sent user message against a successful model response
  * before dispatching any of its tools. A local echo or turn start is insufficient. */
 export interface VerifierReviewTransport {
+  /** Rule 3 requires a trusted native origin on every tool invocation, including replays. */
+  readonly rule?: 3;
+  readonly ackRule?: 1;
+  /** Only this review protocol replaces the fixed whole-turn timer with host progress supervision. */
+  readonly receiptRule?: 1;
   confirmPrompt(turnId: string, actualText: string): boolean;
-  reject(turnId: string, callId: string, toolName: string, code: VerifierReviewRejectionCode): boolean;
+  /** With ackRule 1 pass the original native tool arguments, excluding private correlation metadata. */
+  reject(turnId: string, callId: string, toolName: string, code: VerifierReviewRejectionCode, args?: unknown): boolean;
+  rejectionMessage?(turnId: string, callId: string): string | undefined;
+  /** Positive evidence of mismatched identity or content only. A missing echo is not a conflict. */
+  conflict?(turnId: string, callId?: string): boolean;
 }
 
 export interface SessionEvent {
@@ -4424,6 +4454,8 @@ export interface InteractionGate {
 
 export interface ToolExecutionCall extends ToolCall {
   toolCallId?: string;
+  /** Adapter-private. Capture the core turn with the original native request, never at handler execution. */
+  verifierSourceTurnId?: string;
   signal?: AbortSignal;
 }
 export interface ToolResult {
@@ -5027,7 +5059,7 @@ export interface RuntimeProviderOptions {
   /**
    * **整轮最后兜底**（毫秒）：唯一自动整轮上限，到点才中止。缺省 **1 小时**
    * （`DEFAULT_TURN_LAST_RESORT_MS`＝3600000），固定、不暴露 env；本字段供测试/宿主注入小值。
-   * 按有效运行时间计（确认卡挂起期间暂停）。
+   * 按有效运行时间计（确认卡挂起期间暂停）。新验收 receiptRule 1 由宿主按组进展计时，不启用此整轮上限。
    */
   turnLastResortMs?: number;
   constructTimeoutMs?: number;

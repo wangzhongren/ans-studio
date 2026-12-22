@@ -260,6 +260,8 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
   const judgeMode = options.judgeMode === true;
   const verifier = options.verifierSession === true;
   const review = options.verifierReview;
+  const boundReview = review?.rule === 3;
+  const progressTimed = verifier && boundReview && review.ackRule === 1 && review.receiptRule === 1;
   const isolated = judgeMode || verifier;
   const verifierNames = new Set<string>(review ? VERIFIER_REVIEW_TOOL_NAMES : VERIFIER_TOOL_NAMES);
   const assertIsolatedToolSet = (role?: ResolvedRole) => {
@@ -302,8 +304,9 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
   if (options.toolDisplayMode === "required-v1" && (typeof options.projectToolEvent !== "function" || typeof options.registerToolDisplayProfile !== "function")) {
     throw new Error("Claude required-v1 工具展示缺少 projector/register 能力");
   }
-  // One hour by default; tests/hosts may inject a smaller value. Never read from promptTimeoutMs.
-  const turnLastResortMs = options.turnLastResortMs ?? DEFAULT_TURN_LAST_RESORT_MS;
+  // Only the host can verify progress. Keep abort and per-request deadlines live
+  // even when this adapter has no fixed deadline for the entire prompt.
+  const turnLastResortMs = progressTimed ? undefined : options.turnLastResortMs ?? DEFAULT_TURN_LAST_RESORT_MS;
   // P1（2026-10-30）请求级时限：首字节 90s / 流空闲 300s（默认值单一来源 runtime-core/request-timeout.ts；
   // 测试/宿主可注入小值）。与 1h 最后兜底并存：请求超时终态 failed + errorCode，1h 仍是 timed_out。
   const requestFirstByteTimeoutMs = options.requestFirstByteTimeoutMs ?? DEFAULT_REQUEST_FIRST_BYTE_TIMEOUT_MS;
@@ -768,6 +771,13 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
             const signal = AbortSignal.any([controller.signal, ...(callTurn && context ? [callTurn.controller.signal, context.signal] : []), extra.signal]);
             const toolCallId = verifier && context ? context.toolUseId : `${callTurn?.id ?? "idle"}:${context?.toolUseId ?? randomUUID()}`;
             const { [CALL_CONTEXT_ARG]: _privateContext, ...publicArgs } = inputArgs;
+            // The one-use token points to the original PreToolUse prompt, independent
+            // of the core's active turn when this MCP request eventually runs.
+            const verifierSourceTurnId = boundReview ? callTurn?.coreTurnId : undefined;
+            if (boundReview && (!verifierSourceTurnId || !callTurn?.review?.matchesClaim(toolCallId, publicArgs))) {
+              if (context?.turn === active && context?.turn.coreTurnId) review?.conflict?.(context.turn.coreTurnId, toolCallId);
+              return { content: [{ type: "text" as const, text: VERIFIER_REVIEW_REJECTION_MESSAGE }], isError: true };
+            }
             current.observedTools.set(toolCallId, { id: toolCallId, name: tool.name, ...(callTurn?.coreTurnId ? { turnId: callTurn.coreTurnId } : {}) });
             const run = current.toolTail.then(async () => {
               if (!callTurn || callTurn !== active || signal.aborted || current.closed) return { content: [{ type: "text" as const, text: "原始工具请求上下文无效或已结束，工具未执行" }], isError: true };
@@ -782,7 +792,8 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
                 pauseRequestTimer(callTurn);
                 let result: Awaited<ReturnType<typeof tool.handler>>;
                 try {
-                  result = await tool.handler({ name: tool.name, args: publicArgs, signal, toolCallId });
+                  result = await tool.handler({ name: tool.name, args: publicArgs, signal, toolCallId,
+                    ...(verifierSourceTurnId && { verifierSourceTurnId }) });
                 } finally {
                   callTurn.review?.finishCall();
                   resumeRequestTimer(callTurn);
@@ -883,7 +894,8 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
               && (!_toolUseID || _toolUseID === hook.tool_use_id) && !originalTurn?.verifierReplies?.has(hook.tool_use_id));
             const validHook = !!(nativeMatch && names.has(hook.tool_name) && (!isolated || isolatedToolNames.has(hook.tool_name.slice("mcp__ans__".length))) && hook.mcp_server?.name === "ans" && hook.mcp_server.source === "sdk" && originalTurn && originalTurn === active && !originalTurn.controller.signal.aborted && !original!.signal.aborted && !controller.signal.aborted && !hookOptions.signal.aborted && hook.tool_input && typeof hook.tool_input === "object" && !Array.isArray(hook.tool_input));
             if (review && !await originalTurn?.review?.claim(hook.tool_use_id, hook.tool_name, hook.tool_input, validHook)) {
-              return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: VERIFIER_REVIEW_REJECTION_MESSAGE } };
+              const reason = originalTurn?.coreTurnId && review.rejectionMessage?.(originalTurn.coreTurnId, hook.tool_use_id);
+              return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason ?? VERIFIER_REVIEW_REJECTION_MESSAGE } };
             }
             if (validHook && originalTurn && !originalTurn.controller.signal.aborted && !controller.signal.aborted && !hookOptions.signal.aborted) {
               originalTurn.replayUnsafe = true;
@@ -1247,11 +1259,13 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
                 });
                 deadline.start();
                 try {
-                  await waitForTurn(attemptDone.then(() => current.toolTail), turn.controller.signal, turnLastResortMs, options.interactionGate);
+                  await waitForTurn(attemptDone.then(() => current.toolTail), turn.controller.signal, turnLastResortMs ?? 0, options.interactionGate);
                 } catch (error) {
                   // waitForTurn's own deadline is the only untagged TimeoutError here; tag it so
                   // the error/terminal text names the last resort (inspect deadlines never abort).
-                  throw isTurnLastResortError(error) ? error : error instanceof Error && error.name === "TimeoutError" ? turnLastResortError(turnLastResortMs) : error;
+                  if (turnLastResortMs !== undefined && error instanceof Error && error.name === "TimeoutError"
+                    && !isTurnLastResortError(error)) throw turnLastResortError(turnLastResortMs);
+                  throw error;
                 }
                 stopRequestDeadline();
                 if (turn.controller.signal.aborted) throw abortError();
@@ -1281,7 +1295,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
                 const delayMs = retryDelayFor(requestAttempt);
                 const elapsedAtDecision = Math.max(0, Date.now() - promptStartedAt);
                 const budgetCoversDelay = requestRetryBudgetMs - elapsedAtDecision > delayMs;
-                const lastResortCoversDelay = turnLastResortMs - elapsedAtDecision > delayMs;
+                const lastResortCoversDelay = turnLastResortMs === undefined || turnLastResortMs - elapsedAtDecision > delayMs;
                 const mayRetry = retryableFailure && replaySafe && online && !turn.controller.signal.aborted && !disposed
                   && teardownError === undefined && !isReasoningRejection(lastFailureText)
                   && requestAttempt < requestAttemptMax && budgetCoversDelay && lastResortCoversDelay;
@@ -1296,7 +1310,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
                   if (networkGate !== undefined && !networkGate.isOnline()) throw error;
                   // 退避后复核总预算/1h 护栏（防御定时器超时/时钟推进）：不足即按耗尽处理，不启动 attempt。
                   const elapsedAfterDelay = Math.max(0, Date.now() - promptStartedAt);
-                  if (requestRetryBudgetMs - elapsedAfterDelay <= 0 || turnLastResortMs - elapsedAfterDelay <= 0) {
+                  if (requestRetryBudgetMs - elapsedAfterDelay <= 0 || turnLastResortMs !== undefined && turnLastResortMs - elapsedAfterDelay <= 0) {
                     retryExhausted = true;
                     throw error;
                   }

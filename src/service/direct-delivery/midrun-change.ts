@@ -107,7 +107,8 @@ export function compareChangeScope(previous: DurableExecutionContract, next: Dur
   if (declared.some(id => !itemIds.has(id))) throw new DirectPlanError([{ field: 'affectedItemIds', message: '必须引用原契约或拟修订契约的工作项 ID。' }]);
   const affected = new Set(declared);
   const objectiveChange = !equals(sorted(previous.objectives), sorted(next.objectives)) || !equals(sorted(previous.outOfScope), sorted(next.outOfScope));
-  let requiresApproval = objectiveChange;
+  const teamChange = !equals(previous.reviewTeams, next.reviewTeams);
+  let requiresApproval = objectiveChange || teamChange;
   if (objectiveChange && !declared.length) for (const id of itemIds) affected.add(id);
 
   const roleIds = new Set([...previous.roles, ...next.roles].map(role => role.id));
@@ -144,7 +145,7 @@ export function compareChangeScope(previous: DurableExecutionContract, next: Dur
     for (const item of related.length ? related : itemIds) affected.add(item);
   }
   for (const pending of affected) for (const item of allItems) if (item.dependsOn.includes(pending)) affected.add(item.id);
-  if (!affected.size) throw new DirectPlanError([{ field: 'affectedItemIds', message: '实施修订须明确至少一项实际返工。若只是询问，请直接回复。' }]);
+  if (!affected.size && !teamChange) throw new DirectPlanError([{ field: 'affectedItemIds', message: '实施修订须明确至少一项实际返工。若只是询问，请直接回复。' }]);
   return { requiresApproval, affectedItemIds: [...affected].sort() };
 }
 
@@ -163,6 +164,7 @@ function makeChangeApproval(value: DirectDelivery, change: DirectChange): Direct
     ...contract.objectives, '范围之外', ...contract.outOfScope,
     '修订后的角色与写域', ...contract.roles.map(role => `${role.id} · ${role.duty} · ${role.writePaths.join('、')}`),
     '修订后的验收要求', ...contract.acceptance.map(row => `${row.id} · ${row.behavior}`),
+    ...(contract.reviewTeams ?? []).map(team => `${team.id} · ${team.duty} · ${team.criterionIds.join('、')}`),
     ...previous.acceptance.filter(old => !contract.acceptance.some(item => item.id === old.id)).map(row => `移除验收项 ${row.id} · ${row.behavior}`),
   ].join('\n');
   return { id: receiptDigest([value.id, change.id, change.parentDigest, proposal.digest, proposal.affectedItemIds]), kind: 'change',
@@ -187,6 +189,8 @@ export function settleChangeReview(value: DirectDelivery, job: DirectJob, review
     return;
   }
   if (review.kind !== 'change') throw new Error('规划没有给出可处理结果。');
+  if (value.reviewRule === 3 && !review.draft.contract.reviewTeams?.length)
+    throw new DirectPlanError([{ field: 'reviewTeams', message: '修订契约须明确验收分组。' }]);
   const scope = compareChangeScope(value.contract!.value, review.draft.contract, review.affectedItemIds);
   applyRosterChanges(value.approvedRoleRoster?.roles ?? value.contract!.value.roles, review.draft.contract.roles);
   change.proposal = { ...review.draft, ...scope, summary: review.summary };
