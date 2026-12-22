@@ -1,5 +1,13 @@
 # Pi 公开接口（ANS-RUNTIME-V2 revision 1 / P1）
 
+## 2026-12-22 查询等待与失联
+
+自动绑定且 `verifierReview.ackRule === 1` 时，Pi 将 SDK 拒绝的原参交给核心 `reject` 核同号重放，返回 `rejectionMessage` 对应的反馈。首笔回显核对本轮实际调用、参数、结果和原文，明确错配报 `conflict`。缺回显和断流不补签。核心发出未确认查询的关联号，由桌面在会话隔离后判断能否重查。Pi 缺少 `agent_settled` 不能报成功。见[变更与自测](docs/change/2026-12-22-review-ack.md)。
+
+## 2026-12-22 直交验收会话 V3 自动绑定
+
+`verifierReview.rule === 3` 时，四查询不传 items，提交不传顶层 id。Pi 在收到正常响应并确认本轮消息后记录工具名、调用号及请求原轮次。仅通过 `ToolExecutionCall.verifierSourceTurnId` 传递来源。SDK 提前拒绝也使用该来源。每个原生会话独立记录，跨轮重号、未知来源和工具名不符均不能归为当前调用。保留原有签收接口，旧 V3 和 V2 如下。见[变更及证据](docs/change/2026-12-22-review-team.md)。
+
 ## 2026-12-21 直交验收专用会话 v3
 
 已绑定的内置 verifier 由[运行时核心](../运行时核心/api-spec.md)注入 `verifierSession: true`、`verifierReview` 和五个顺序工具。Pi 复核工具集合、角色、内存会话与当前轮次，收到正常模型响应后用实际 HTTP 请求中的完整用户消息调用 `confirmPrompt`。后续包及补查结果继续按原调用号和内容确认。SDK 在进入处理器前拒绝的调用逐次经 `reject` 回交，错误反馈使用 Model 固定文案。交付不明停止，禁用 SDK 自动重试和压缩重放。见[当前流程](docs/feature/direct-role-capabilities.md)及[变更和证据](docs/change/2026-12-21-evidence-review.md)。

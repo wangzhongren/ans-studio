@@ -18,8 +18,12 @@ export function createClaudeReviewTurn(transport: VerifierReviewTransport, turnI
   let following: Call[] = [];
   let pending: { id: string; text: string; confirm(): boolean; echoed?: boolean } | undefined;
   const fail = (): never => { throw new Error("Claude verifier delivery unconfirmed"); };
+  function conflict(id = pending?.id): never {
+    transport.conflict?.(turnId, id);
+    return fail();
+  }
   const reject = (call: Call, code: VerifierReviewRejectionCode) => {
-    if (!transport.reject(turnId, call.id, call.name.replace(/^mcp__ans__/, ""), code)) fail();
+    if (!transport.reject(turnId, call.id, call.name.replace(/^mcp__ans__/, ""), code, call.input)) fail();
   };
   function finishCall() {
     allowed = undefined;
@@ -29,7 +33,8 @@ export function createClaudeReviewTurn(transport: VerifierReviewTransport, turnI
   }
   function complete(calls: Call[]) {
     if (!confirmed) {
-      if (!prompt || !transport.confirmPrompt(turnId, prompt)) fail();
+      if (!prompt) return fail();
+      if (!transport.confirmPrompt(turnId, prompt)) conflict();
       confirmed = true;
       prompt = undefined;
     } else if (pending) {
@@ -40,7 +45,10 @@ export function createClaudeReviewTurn(transport: VerifierReviewTransport, turnI
     // the CLI may drop before PreToolUse or MCP validation. Preserve order.
     for (const call of calls) {
       const valid = validators.get(call.name);
-      if (allowed) following.push(call);
+      // Recheck the original argument digest even if the CLI suppresses duplicate
+      // tool IDs before PreToolUse. The core reuses the original refusal.
+      if (transport.rejectionMessage?.(turnId, call.id)) reject(call, "unconfirmed-delivery");
+      else if (allowed) following.push(call);
       else if (!call.id?.trim()) reject(call, "invalid-call");
       else if (!valid) reject(call, "unavailable-tool");
       else if (!valid(call.input)) reject(call, "invalid-arguments");
@@ -58,9 +66,16 @@ export function createClaudeReviewTurn(transport: VerifierReviewTransport, turnI
         claimed = true;
         return true;
       }
+      if (transport.ackRule === 1) {
+        transport.conflict?.(turnId, id);
+        return false;
+      }
       reject(allowed, "invalid-call");
       finishCall();
       return false;
+    },
+    matchesClaim(id: string, input: unknown) {
+      return claimed && allowed?.id === id && isDeepStrictEqual(input, allowed.input);
     },
     finishCall,
     reply(id: string, text: string, confirm: () => boolean) { pending = { id, text, confirm }; },
@@ -69,13 +84,14 @@ export function createClaudeReviewTurn(transport: VerifierReviewTransport, turnI
       if (frame.type === "stream_event" || frame.type === "assistant") {
         if (!session || frame.session_id !== session || frame.parent_tool_use_id !== null
           || frame.user_message_uuid && frame.user_message_uuid !== uuid
-          || frame.user_message_uuids && (frame.user_message_uuids.length !== 1 || frame.user_message_uuids[0] !== uuid)) fail();
+          || frame.user_message_uuids && (frame.user_message_uuids.length !== 1 || frame.user_message_uuids[0] !== uuid)) conflict();
       }
       if (frame.type === "stream_event") {
         const event = frame.event;
         if (event.type === "message_start") {
           const id = event.message.id;
-          if (stream || !id || seen.has(id) || allowed || pending && !pending.echoed
+          if (seen.has(id)) conflict();
+          if (stream || !id || allowed || pending && !pending.echoed
             || !confirmed && frame.user_message_uuid !== uuid) fail();
           if (confirmed) ready = Promise.withResolvers<void>();
           seen.add(id);
@@ -90,22 +106,29 @@ export function createClaudeReviewTurn(transport: VerifierReviewTransport, turnI
           stream = undefined;
         }
       } else if (frame.type === "assistant") {
-        if (frame.error || frame.aborted || frame.agent_id || frame.resume_reason || frame.supersedes
-          || !stream || frame.message.id !== stream.id || frame.message.role !== "assistant") return fail();
+        if (frame.agent_id || stream && frame.message.id !== stream.id) conflict();
+        if (frame.error || frame.aborted || frame.resume_reason || frame.supersedes
+          || !stream || frame.message.role !== "assistant") return fail();
         for (const block of frame.message.content) if (block.type === "tool_use") stream.calls.push(block);
       } else if (frame.type === "user" && pending && Array.isArray(frame.message.content)) {
         for (const block of frame.message.content) {
-          if (block.type !== "tool_result" || block.tool_use_id !== pending.id) continue;
+          if (block.type !== "tool_result") continue;
+          if (block.tool_use_id !== pending.id) {
+            // The CLI echoes denials from the same batch alongside the one accepted result.
+            if (transport.ackRule === 1 && (!block.is_error || !transport.rejectionMessage?.(turnId, block.tool_use_id))) conflict();
+            continue;
+          }
           const value = block.content;
           const text = typeof value === "string" ? value : value?.length === 1 && value[0].type === "text" ? value[0].text : undefined;
           if (pending.echoed || block.is_error || pending.text !== text || frame.message.role !== "user"
             || frame.session_id !== session || frame.parent_tool_use_id !== null || frame.isSynthetic
-            || "isReplay" in frame && frame.isReplay || "agent_id" in frame && frame.agent_id) fail();
+            || "isReplay" in frame && frame.isReplay || "agent_id" in frame && frame.agent_id) conflict();
           pending.echoed = true;
         }
-      } else if (frame.type === "result" && (!confirmed || stream || allowed || pending || frame.session_id !== session
-        || frame.user_message_uuid !== uuid)) fail();
-      else if (frame.type === "system" && frame.subtype === "api_retry") fail();
+      } else if (frame.type === "result") {
+        if (frame.session_id !== session || frame.user_message_uuid && frame.user_message_uuid !== uuid) conflict();
+        if (!confirmed || stream || allowed || pending || frame.user_message_uuid !== uuid) fail();
+      } else if (frame.type === "system" && frame.subtype === "api_retry") fail();
     },
   };
 }

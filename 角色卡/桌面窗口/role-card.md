@@ -16,6 +16,16 @@
 
 必读[证据包方案 P1.1](../../docs/planning/2026-12-21-evidence-review.md)和[指派 E1.0](../../docs/scheduling/2026-12-21-evidence-review.md)。仅新建的普通和联合直交单启用 v3，包括旧项目的新单。旧单补充、恢复及待写回均沿用原版。V 在 `src/model/direct-delivery.ts` 定义工单和作业版本、定位、包引用与签收、逐项判断、进度预算、停因、重试及报告类型。经编排接收回交和核证请求，在 `public.ts` 定版、校验进度与重放、卡片与决定、结算与写回，受限重试须原子入队。在 `reports.ts` 解析 Worker 定位与归属，逐项匹配普通及联合证明和回执，校验引用与结果后复用、汇总。在 `job-state.ts` 绑定版本，互核进度与报告，维护发布摘要，兼容旧版并拒绝降级。
 
+必读[逐项验收进展方案 P1.1](../../docs/planning/2026-12-21-review-progress.md)和[指派 J1.0](../../docs/scheduling/2026-12-21-review-progress.md)。仅普通及联合 v3 原单因旧次数预算停下时，V 可按方案核验同作业第二次尝试的资格。在 `src/model/direct-delivery.ts` 定义新旧进展规则标识、旧尝试封存及续验记录类型。在 `public.ts` 对无 retry 的旧卡独立核验资格，接收 S 的重放结果后校验决定并原子入队，再认领时复核。在 `job-state.ts` 按各次规则核对旧账与新进度，校验跨次绑定并防止降级。查询不派工，旧授权和引用不继承，其他版本与重试规则不变。
+
+必读[专项规划与分组验收方案 P1.1](../../docs/planning/2026-12-22-review-team.md)和[指派 T1.0](../../docs/scheduling/2026-12-22-review-team.md)。V 在 `src/model/direct-delivery.ts` 定义规划分支、验收分组、轮次与版本、旧新作业关系类型，在 `job-state.ts` 逐组核对进度、重放、报告与发布摘要，拒绝删损降级。B 在 `reports.ts` 仅对首次未签的简单单组规划补齐省略的分组，正式重订须显式给出分组。展示分工，核对逐项证明、分组归属及复用条件，汇总唯一报告。在 `src/service/direct-delivery/midrun-change.ts` 展示重订分工并核对修订影响与复用范围。L 在 `public.ts` 负责定版与投影、分支记账和分组增量串行合并。原卡查询不派工，按方案复核资格后原子封存旧账并关联一次新作业入队，重启认领、结算和写回时复核。验收组无写权，原审批链不变。
+
+必读[查询失联后继续验收方案 P1.2](../../docs/planning/2026-12-22-review-ack.md)和[指派 T1.1](../../docs/scheduling/2026-12-22-review-ack.md)。V 在 `src/model/direct-delivery.ts` 定义新旧签收规则、等待与拒绝关联、作废与同项反复补查、累计输入记账、迁移目标二次尝试和封存类型。在 `job-state.ts` 按作业、组、项、会话和尝试核对签收顺序、累计输入与进展、作废与多次重发、续验链和报告摘要，防止降级。L 在 `public.ts` 核验新签收规则与原卡特例，累计输入只记账。校验决定后原子封存并入队，在认领恢复、组增量、结算和写回时复核关联与授权。原卡只续一次，同项补查沿用同一尝试。
+
+按[T1.1 增量 1](../../docs/scheduling/2026-12-22-review-ack-nodes.md)，V 仅在 `test/桌面应用/acceptance-evidence.test.ts` 补充分组签收证据自洽测试夹具与混版拒绝反例。新作业按签收规则构造分组账与绑定，保留旧版样本和原有断言。
+
+必读[跨工作项回执与按进展验收方案 P1.1](../../docs/planning/2026-12-22-review-receipts.md)和[指派 T1.0](../../docs/scheduling/2026-12-22-review-receipts.md)。V 在 `src/model/direct-delivery.ts` 定义回执来源与覆盖、证据版本、组进展与事件、原卡封存决定和新作业关联类型。在 `job-state.ts` 识别版本，核对进展时间与事件、组账重放、续验关联、报告和发布摘要，防止降级。B 在 `reports.ts` 按出具方核验跨项正式回执及覆盖，核对冲突和替代关系、证明指纹、复用及普通和联合报告。L 在 `public.ts` 负责进展认领、保存与恢复，核准原卡资格与决定后原子封存并关联一个新作业入队，在结算和写回时复核授权与关联。V 在 `test/桌面应用/acceptance-evidence.test.ts` 核对分组进展、回执与续验封印的新旧版证据自洽性。F 在 `test/桌面应用/acceptance-dispatch.test.ts` 核对跨项证据包、调用链、签收引用、权限隔离和旧版重放。两项测试仅补夹具和反例，保留原有断言。
+
 维护桌面原生窗口与验收浏览器移除回归测试，写入范围仅增补 `test/桌面应用/durable-acceptance-browser.test.ts` 单文件。
 
 同时维护**B 受限项目文档读取**专属能力：本角色是 `src/model/project-document.ts` 的唯一主属，负责边界逐文件列出的 B Pipeline、Service 与 Provider。该职责限 B/r2 的已列文档只读链路，不授权整个 `src/`、各层目录或 `common/`，不承接其他角色的运行时、编排或写门禁能力。

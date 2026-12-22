@@ -1,5 +1,15 @@
 # 桌面窗口 变更记录
 
+- 2026-12-22　依据[客户确认](../../docs/communication/2026-12-22-review-receipts.md)、[跨工作项回执与按进展验收方案 P1.1](../../docs/planning/2026-12-22-review-receipts.md)和[指派 T1.0](../../docs/scheduling/2026-12-22-review-receipts.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅追加直交 Model、`job-state.ts`、`reports.ts`、`public.ts` 的回执与进展类型、重放、证明校验及原卡复核用途，补充 `acceptance-evidence.test.ts`、`acceptance-dispatch.test.ts` 的对应夹具与反例。原用途、路径和归属不变。
+
+- 2026-12-22　依据[客户确认](../../docs/communication/2026-12-22-review-ack.md)和[T1.1 增量 1](../../docs/scheduling/2026-12-22-review-ack-nodes.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅为 `test/桌面应用/acceptance-evidence.test.ts` 追加分组签收证据自洽测试夹具与混版拒绝反例用途。原断言、路径与归属不变。
+
+- 2026-12-22　依据[客户确认](../../docs/communication/2026-12-22-review-ack.md)、[查询失联后继续验收方案 P1.2](../../docs/planning/2026-12-22-review-ack.md)和[指派 T1.1](../../docs/scheduling/2026-12-22-review-ack.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅为直交 Model、`job-state.ts` 和 `public.ts` 追加签收与补查类型、逐次核账与报告防降级、原卡二次尝试及写回复核等用途。路径、归属、工具及正式操作权限不变。
+
+- 2026-12-22　依据[客户确认](../../docs/communication/2026-12-22-review-team.md)、[专项规划与分组验收方案 P1.1](../../docs/planning/2026-12-22-review-team.md)和[指派 T1.0](../../docs/scheduling/2026-12-22-review-team.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。补登 `src/service/direct-delivery/midrun-change.ts`，仅限正式重订的分组展示、影响与复用范围。为直交 Model、`job-state.ts`、`reports.ts` 和 `public.ts` 分别追加分支与分组类型、逐组核账、分工与证明核验、分支记账与原单续验等用途。保留原有授权，不扩目录、工具或正式操作权。
+
+- 2026-12-21　依据[客户确认](../../docs/communication/2026-12-21-review-progress.md)、[逐项验收进展方案 P1.1](../../docs/planning/2026-12-21-review-progress.md)和[指派 J1.0](../../docs/scheduling/2026-12-21-review-progress.md)，人事同步角色卡、[第 1 节](boundary.md)与 YAML。仅为普通及联合 v3 旧预算停单的受限续验，补充直交 Model 的规则标识和封存记录类型、`public.ts` 的资格与决定校验、原子入队和再认领复核、`job-state.ts` 的分次核账、跨次绑定与防降级。路径、归属及其他权限不变。
+
 - 2026-12-21　依据[客户确认](../../docs/communication/2026-12-21-evidence-review.md)、[证据包方案 P1.1](../../docs/planning/2026-12-21-evidence-review.md)和[指派 E1.0](../../docs/scheduling/2026-12-21-evidence-review.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅为新普通及联合直交单 v3 补充直交 Model 类型、`public.ts` 定版与核证结算、`reports.ts` 定位与逐项回执校验、`job-state.ts` 版本绑定和发布摘要等用途。原用途和旧单规则保留，未增删路径或改变归属。
 
 - 2026-12-21　依据[开发指令](../../docs/communication/2026-12-21-verifier-id.md)、[编号纠正方案 P1.0](../../docs/planning/2026-12-21-verifier-id.md)和[指派 V1.0](../../docs/scheduling/2026-12-21-verifier-id.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅为搜索编号错误的单次续验，在原直交 Model、`public.ts` 和 `job-state.ts` 分别补充记录与历史保留类型、资格和封存轨迹及决定入队的原子校验、新旧续验链兼容与报告防降级。原用途保留，路径及审批权不变。

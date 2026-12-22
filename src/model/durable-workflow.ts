@@ -1359,6 +1359,13 @@ export interface DurableExecutionContractAcceptance {
   readonly paths?: readonly string[];
 }
 
+/** A direct-delivery review assignment grants no Worker identity or write access. */
+export interface DurableExecutionContractReviewTeam {
+  readonly id: string;
+  readonly duty: string;
+  readonly criterionIds: readonly string[];
+}
+
 /** Planner's business artifact. Project, delivery, approval and generation belong to the application. */
 export interface DurableExecutionContract {
   readonly schemaVersion: 1;
@@ -1367,6 +1374,8 @@ export interface DurableExecutionContract {
   readonly roles: readonly DurableExecutionContractRole[];
   readonly workItems: readonly DurableExecutionContractWorkItem[];
   readonly acceptance: readonly DurableExecutionContractAcceptance[];
+  /** Required only for new grouped direct-delivery contracts. */
+  readonly reviewTeams?: readonly DurableExecutionContractReviewTeam[];
 }
 
 export interface DurableExecutionContractRoleDocument extends DurableEvidenceRef {

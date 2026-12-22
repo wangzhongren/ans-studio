@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { isVerifierSessionBinding } from "../../src/common/runtime-core/verifier-session.ts";
+import { createRequestDeadline, createRequestTimeoutFailure } from "../../src/common/runtime-core/request-timeout.ts";
 import { VERIFIER_TOOL_NAMES, type VerifierSessionBinding, type VerifierSessionEvent } from "../../src/model/runtime.ts";
 import { createVerifierTransport } from "../../src/provider/runtime/tools.ts";
 import { createRuntimeAdapter, type RuntimeSessionOptions } from "../../src/service/runtime/session.ts";
-import { VERIFIER_REVIEW_REJECTION_MESSAGE, VERIFIER_REVIEW_TOOL_NAMES,
-  type RuntimeProviderFactory, type SessionEvent, type VerifierReviewEvent } from "../../src/model/runtime.ts";
+import { VERIFIER_REVIEW_REJECTION_MESSAGE, VERIFIER_REVIEW_TOOL_NAMES, VERIFIER_REVIEW_WAIT_MESSAGE,
+  type RuntimeProviderFactory, type SessionEvent, type VerifierReviewEvent, type VerifierBoundSessionBinding,
+  type VerifierBoundReviewToolArgs, type ToolExecutionCall } from "../../src/model/runtime.ts";
 import { createEventQueue } from "../../src/common/runtime-core/event-queue.ts";
 import { deny, neutralProjectRoot, registerControlledDisplayProfile, role } from "./fixtures.ts";
 
@@ -14,7 +16,262 @@ const binding: VerifierSessionBinding = {
   version: 2, projectId: "project", taskId: "task", revisionId: null, candidateId: "candidate", jobId: "job", attempt: 1,
 };
 const reviewBinding: VerifierSessionBinding = { ...binding, version: 3 };
+const teamBinding: VerifierBoundSessionBinding = {
+  ...reviewBinding, version: 3, rule: 3, teamId: "integration", contractDigest: "fixture-contract",
+};
+const ackBinding: VerifierBoundSessionBinding = { ...teamBinding, ackRule: 1 };
+const receiptBinding: VerifierBoundSessionBinding = { ...ackBinding, receiptRule: 1 };
 const blocked = { id: "AC-1", status: "blocked", detail: "A contradicts B. Decide which applies.", refs: [] };
+
+test("Rule 3 requires all three extra identity fields and leaves the old V3 schema intact", async () => {
+  assert.ok(isVerifierSessionBinding(teamBinding));
+  for (const patch of [{ version: 2 }, { rule: 2 }, { rule: undefined }, { contractDigest: " " },
+    { teamId: "" }, { item: "AC-1" }, { contractDigest: undefined }]) {
+    assert.equal(isVerifierSessionBinding({ ...teamBinding, ...patch }), false);
+  }
+  for (const key of ["rule", "teamId", "contractDigest"])
+    assert.equal(isVerifierSessionBinding(Object.fromEntries(Object.entries(teamBinding).filter(([k]) => k !== key))), false);
+  const legacy = await createVerifierTransport(reviewBinding, "pi");
+  assert.equal(legacy.review?.rule, undefined);
+  for (const tool of legacy.tools)
+    assert.ok((tool.inputSchema.required as string[]).includes(tool.name === "verify_submit" ? "id" : "items"));
+  legacy.queue.close();
+});
+
+const boundArgs: VerifierBoundReviewToolArgs = {
+  verify_list: { id: "index", offset: 0 },
+  verify_search: { id: "doc", query: "assert", line: 1 },
+  verify_read: { id: "doc", line: 1, end: 2, offset: 3 },
+  verify_receipt: { id: "receipt", channel: "stderr", offset: 0 },
+  verify_submit: { status: "defect", detail: "Expected 1 but got 2.", repairPaths: ["src/report.ts"],
+    refs: [{ id: "page", use: "result", line: 1, length: 2 }] },
+};
+
+async function waitingLookup() {
+  const box = await createVerifierTransport(ackBinding, "claude");
+  const controller = new AbortController();
+  const review = box.review!;
+  assert.equal(review.ackRule, 1);
+  const events = box.queue.stream[Symbol.asyncIterator]();
+  const next = async () => (await events.next()).value.verifierReview;
+  box.setTurn("turn", controller.signal);
+  box.expectPrompt("turn", "packet");
+  assert.ok(review.confirmPrompt("turn", "packet"));
+  assert.equal((await next()).phase, "prompt");
+  const search = box.tools[1]!, submit = box.tools[4]!;
+  const args = boundArgs.verify_search;
+  const pending = search.handler({ name: search.name, toolCallId: "first", verifierSourceTurnId: "turn", args });
+  const request = await next();
+  assert.equal(request.phase, "request");
+  const waitingFor = { requestId: request.requestId, callId: request.callId };
+  assert.ok(box.respond({ ok: true, requestId: request.requestId, message: "original result" }));
+  const reply = await pending;
+  assert.equal(reply.verifierReplyId, waitingFor.requestId);
+  const confirm = (callId = "first", feedback = reply.message) =>
+    search.confirmVerifierDelivery!(reply.verifierReplyId!, callId, feedback);
+  const close = async () => {
+    box.setTurn();
+    box.queue.close();
+    assert.equal((await events.next()).done, true);
+  };
+  return { box, controller, submit, review, next, confirm, close, waitingFor };
+}
+
+test("Ack rule requires an exact eleven-field identity and preserves prior bindings", async () => {
+  for (const old of [binding, reviewBinding, teamBinding]) {
+    assert.ok(isVerifierSessionBinding(old));
+    const box = await createVerifierTransport(old, "codex");
+    assert.equal(box.review?.ackRule, undefined);
+    assert.equal(box.review?.conflict, undefined);
+    box.queue.close();
+  }
+  assert.ok(isVerifierSessionBinding(ackBinding));
+  for (const invalid of [{ ...binding, ackRule: 1 }, { ...reviewBinding, ackRule: 1 },
+    { ...ackBinding, ackRule: undefined }, { ...ackBinding, ackRule: 2 }, { ...ackBinding, sessionId: "injected" },
+    { ...ackBinding, teamId: "" }, { ...ackBinding, contractDigest: undefined }])
+    assert.equal(isVerifierSessionBinding(invalid), false);
+});
+
+test("Ack rule ties handler and adapter rejections to the first result and replays both without new events",
+  { timeout: 5000 }, async t => {
+    const { box, submit, review, next, confirm, close, waitingFor } = await waitingLookup();
+    const args = { detail: "fixture", refs: [], status: "missing" };
+    const call = { name: submit.name, args, toolCallId: "pre", verifierSourceTurnId: "turn" };
+    assert.ok(review.reject("turn", "pre", submit.name, "unconfirmed-delivery", args));
+    assert.equal(review.rejectionMessage!("turn", "pre"), VERIFIER_REVIEW_WAIT_MESSAGE);
+    const denied = await next();
+    assert.deepEqual(denied, { binding: ackBinding, phase: "rejected", sourceTurnId: "turn", category: "submit",
+      code: "waiting-delivery", waitingFor, callId: "pre",
+      argumentDigest: createHash("sha256").update(JSON.stringify([submit.name, args])).digest("hex") });
+    const lookup = box.tools[2]!;
+    const read = { name: lookup.name, toolCallId: "batch", args: boundArgs.verify_read, verifierSourceTurnId: "turn" };
+    const wait = { ok: false, message: VERIFIER_REVIEW_WAIT_MESSAGE };
+    assert.deepEqual(await lookup.handler(read), wait);
+    const another = await next();
+    assert.equal(another.category, "lookup");
+    assert.equal(another.code, "waiting-delivery");
+    assert.deepEqual(another.waitingFor, waitingFor);
+    assert.equal("args" in another, false);
+    assert.ok(confirm());
+    const delivered = await next();
+    assert.equal(delivered.phase, "delivered");
+    assert.equal(delivered.requestId, waitingFor.requestId);
+    assert.deepEqual(await submit.handler({ ...call, args: { status: args.status, detail: args.detail, refs: [] } }), wait);
+    assert.deepEqual(await lookup.handler(read), wait);
+    assert.ok(review.reject("turn", "batch", read.name, "unconfirmed-delivery", read.args));
+    assert.equal(review.rejectionMessage!("turn", "batch"), wait.message);
+    assert.equal(review.rejectionMessage!("other", "batch"), undefined);
+    const saved = submit.handler({ ...call, toolCallId: "fresh" });
+    const request = await next();
+    assert.equal(request.callId, "fresh");
+    assert.ok(box.respond({ requestId: request.requestId, ok: true, message: "saved" }));
+    assert.ok(submit.confirmVerifierDelivery!((await saved).verifierReplyId!, "fresh", "saved"));
+    assert.equal((await next()).phase, "delivered");
+    await close();
+    t.diagnostic(JSON.stringify({ denied, another, delivered: delivered.phase, nextCall: request.callId }));
+  });
+
+test("Ack rule marks only the pending read when clearing a turn, even after underlying abort",
+  { timeout: 5000 }, async () => {
+    for (const abort of [false, true]) {
+      const { box, controller, review, next, confirm, close, waitingFor } = await waitingLookup();
+      if (abort) controller.abort();
+      box.setTurn("next", new AbortController().signal);
+      assert.deepEqual(await next(), { binding: ackBinding, sourceTurnId: "turn", phase: "rejected", callId: "first",
+        category: "lookup", code: "missing-delivery", waitingFor });
+      assert.equal(confirm(), false);
+      assert.equal(review.conflict!("turn", "first"), false);
+      assert.equal(review.reject("turn", "old", "verify_submit", "unconfirmed-delivery", {}), false);
+      await close();
+    }
+  });
+
+test("Ack rule fails closed on mismatched ID, text, arguments, missing original input or adapter conflict",
+  { timeout: 5000 }, async () => {
+    for (const mode of ["id", "text", "changed", "old-id", "missing-input", "adapter"]) {
+      const { review, next, submit, confirm, close } = await waitingLookup();
+      if (mode === "id") assert.equal(confirm("wrong"), false);
+      if (mode === "text") assert.equal(confirm("first", "wrong"), false);
+      if (mode === "changed") {
+        const call = { name: submit.name, toolCallId: "pre", args: boundArgs.verify_submit, verifierSourceTurnId: "turn" };
+        assert.equal((await submit.handler(call)).message, VERIFIER_REVIEW_WAIT_MESSAGE);
+        assert.equal((await next()).code, "waiting-delivery");
+        assert.ok(confirm());
+        assert.equal((await next()).phase, "delivered");
+        assert.equal((await submit.handler({ ...call, args: { ...call.args, detail: "changed" } })).ok, false);
+      }
+      if (mode === "old-id") assert.equal(review.reject("turn", "first", submit.name, "unconfirmed-delivery", {}), false);
+      if (mode === "missing-input") assert.equal(review.reject("turn", "follow", submit.name, "unconfirmed-delivery"), false);
+      if (mode === "adapter") assert.ok(review.conflict!("turn", "first"));
+      assert.equal((await next()).code, "delivery-conflict", mode);
+      assert.equal(confirm(), false);
+      await close();
+    }
+  });
+
+test("Rule 3 validates all five model schemas and forwards only material and reference IDs", { timeout: 5000 }, async t => {
+  const box = await createVerifierTransport(teamBinding, "pi");
+  const events = box.queue.stream[Symbol.asyncIterator]();
+  const turn = "origin";
+  box.setTurn(turn, new AbortController().signal);
+  box.expectPrompt(turn, "packet");
+  assert.equal(box.review?.rule, 3);
+  assert.ok(box.review.confirmPrompt(turn, "packet"));
+  assert.equal((await events.next()).value.verifierReview.sourceTurnId, turn);
+  assert.deepEqual(box.tools.map(tool => tool.name), VERIFIER_REVIEW_TOOL_NAMES);
+  for (const tool of box.tools) {
+    const name = tool.name as keyof VerifierBoundReviewToolArgs;
+    const args = boundArgs[name];
+    const call = { name, args, toolCallId: name, verifierSourceTurnId: turn };
+    const schema = tool.inputSchema;
+    const denied = name === "verify_submit" ? "id" : "items";
+    assert.equal(schema.additionalProperties, false);
+    assert.equal(Object.hasOwn(schema.properties as object, denied), false);
+    assert.doesNotMatch(tool.description, /items|criterion IDs/);
+    const invalid = name === "verify_submit" ? [{ id: "AC-1" }, { refs: [{ id: "r", use: "call", extra: 1 }] }]
+      : [{ items: [] }, { items: ["AC-1"] }, ...(name === "verify_list" ? [{ id: "AC-1" }] : [])];
+    for (const patch of [...invalid, { verifierSourceTurnId: turn }, { extra: true }]) {
+      assert.equal((await tool.handler({ ...call, args: { ...args, ...patch } })).ok, false);
+      const rejected = (await events.next()).value.verifierReview;
+      assert.equal(rejected.sourceTurnId, turn);
+      assert.equal(rejected.code, "invalid-arguments");
+      assert.equal("args" in rejected, false);
+    }
+    const result = tool.handler(call);
+    const request = (await events.next()).value.verifierReview;
+    assert.deepEqual(request, { sourceTurnId: turn, phase: "request", binding: teamBinding, tool: name,
+      args, callId: name, requestId: request.requestId });
+    assert.ok(box.respond({ requestId: request.requestId, ok: true, message: "reply" }));
+    assert.ok(tool.confirmVerifierDelivery!((await result).verifierReplyId!, name, "reply"));
+    assert.deepEqual((await events.next()).value.verifierReview, { ...request, phase: "delivered" });
+    t.diagnostic(JSON.stringify({ name, args, required: schema.required, denied }));
+  }
+  box.queue.close();
+});
+
+test("Rule 3 separates concurrent teams, including equal native call IDs and swapped acknowledgements",
+  { timeout: 5000 }, async () => {
+    const teams = await Promise.all(["docs", "ui"].map(async teamId => {
+      const box = await createVerifierTransport({ ...teamBinding, teamId }, "codex");
+      const events = box.queue.stream[Symbol.asyncIterator]();
+      const turn = teamId + "-turn";
+      box.setTurn(turn, new AbortController().signal);
+      box.expectPrompt(turn, teamId);
+      assert.ok(box.review!.confirmPrompt(turn, teamId));
+      assert.equal((await events.next()).value.verifierReview.binding.teamId, teamId);
+      const submit = box.tools[4]!;
+      const call = { name: submit.name, toolCallId: "same", verifierSourceTurnId: turn, args: boundArgs.verify_submit };
+      const result = submit.handler(call);
+      const request = (await events.next()).value.verifierReview;
+      return { box, events, submit, call, result, request };
+    }));
+    for (const [index, team] of teams.entries()) {
+      const other = teams[1 - index];
+      assert.equal((await team.submit.handler(other.call)).ok, false);
+      const reply = { ok: true, requestId: team.request.requestId, message: "answer" };
+      assert.equal(other.box.respond(reply), false);
+      assert.ok(team.box.respond(reply));
+      const id = (await team.result).verifierReplyId!;
+      assert.equal(other.submit.confirmVerifierDelivery!(id, "same", "answer"), false);
+      assert.ok(team.submit.confirmVerifierDelivery!(id, "same", "answer"));
+      assert.deepEqual((await team.events.next()).value.verifierReview, { ...team.request, phase: "delivered" });
+      team.box.queue.close();
+      assert.equal((await team.events.next()).done, true);
+    }
+  });
+
+test("Rule 3 lets the host validate same-turn replays but never transfers a pending reply to a new turn",
+  { timeout: 5000 }, async () => {
+    const box = await createVerifierTransport(teamBinding, "pi");
+    const events = box.queue.stream[Symbol.asyncIterator]();
+    const submit = box.tools[4]!;
+    const call = { name: submit.name, toolCallId: "reused", args: boundArgs.verify_submit, verifierSourceTurnId: "A" };
+    const start = async (id: string) => {
+      box.setTurn(id, new AbortController().signal);
+      box.expectPrompt(id, "prompt " + id);
+      assert.ok(box.review!.confirmPrompt(id, "prompt " + id));
+      assert.equal((await events.next()).value.verifierReview.phase, "prompt");
+    };
+    const send = async () => {
+      const pending = submit.handler(call);
+      const request = (await events.next()).value.verifierReview;
+      assert.equal(request.callId, call.toolCallId);
+      assert.equal(request.sourceTurnId, "A");
+      assert.ok(box.respond({ requestId: request.requestId, ok: true, message: "received" }));
+      return (await pending).verifierReplyId!;
+    };
+    await start("A");
+    const first = await send();
+    assert.ok(submit.confirmVerifierDelivery!(first, call.toolCallId, "received"));
+    assert.equal((await events.next()).value.verifierReview.phase, "delivered");
+    const replay = await send();
+    assert.notEqual(first, replay);
+    await start("B");
+    assert.equal(submit.confirmVerifierDelivery!(replay, call.toolCallId, "received"), false);
+    assert.equal((await submit.handler(call)).ok, false);
+    box.queue.close();
+    assert.equal((await events.next()).done, true);
+  });
 
 test("Model and Provider v3 isolate one criterion and reject unknown bindings", async () => {
   assert.deepEqual(VERIFIER_REVIEW_TOOL_NAMES, ["verify_list", "verify_search", "verify_read", "verify_receipt", "verify_submit"]);
@@ -154,6 +411,257 @@ const optionsFor = (root: string): RuntimeSessionOptions => ({
   runtime: "claude", projectRoot: root, skillRoot: root, gate: deny, directDeliveryReadOnly: "snapshot",
   verifierSession: { ...binding }, persistSession: false,
 });
+
+test("Receipt supervision requires the complete versioned binding; mixed or augmented bindings fail before startup", () => {
+  assert.ok(isVerifierSessionBinding(receiptBinding));
+  for (const invalid of [
+    { ...binding, receiptRule: 1 }, { ...reviewBinding, receiptRule: 1 }, { ...teamBinding, receiptRule: 1 },
+    { ...receiptBinding, receiptRule: undefined }, { ...receiptBinding, receiptRule: "1" },
+    { ...receiptBinding, receiptRule: 2 }, { ...receiptBinding, ackRule: undefined },
+    { ...receiptBinding, rule: 2 }, { ...receiptBinding, extra: true },
+  ]) {
+    assert.equal(isVerifierSessionBinding(invalid), false);
+    assert.throws(() => createRuntimeAdapter({ ...optionsFor("unused"), verifierSession: invalid as VerifierSessionBinding }),
+      /isolated snapshot/);
+  }
+});
+
+test("Receipt supervision keeps one real core turn open past one hour through seven confirmed material pages",
+  { timeout: 5000 }, async t => {
+    const { root, cleanup } = await neutralProjectRoot();
+    t.after(cleanup);
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    for (const runtime of ["pi", "codex", "claude"] as const) {
+      const native = createEventQueue<SessionEvent>();
+      const started = Date.now();
+      const factory: RuntimeProviderFactory = options => {
+        registerControlledDisplayProfile(options);
+        assert.equal(options.verifierSession, true);
+        assert.equal(options.verifierReview?.rule, 3);
+        assert.equal(options.verifierReview?.ackRule, 1);
+        assert.equal(options.verifierReview?.receiptRule, 1);
+        assert.equal(options.turnLastResortMs, 3_600_000);
+        const review = options.verifierReview;
+        return { composeContext: async () => ({ systemPrompt: "" }), async bindRole() {
+          return { events: () => native.stream, async dispose() { native.close(); }, async prompt(text) {
+            const turnId = options.currentTurnId()!;
+            assert.ok(review.confirmPrompt(turnId, text));
+            const read = options.tools[2]!;
+            for (let line = 1; line <= 7; line++) {
+              t.mock.timers.tick(599_000);
+              const toolCallId = "read-" + line;
+              const result = await read.handler({ name: read.name, args: { id: "doc", line }, toolCallId,
+                verifierSourceTurnId: turnId });
+              assert.equal(result.message, toolCallId);
+              assert.ok(read.confirmVerifierDelivery!(result.verifierReplyId!, toolCallId, result.message));
+            }
+            native.push({ kind: "settled", turnId, summary: "done", detail: { outcome: "completed" } });
+          } };
+        } };
+      };
+      const session = await createRuntimeAdapter({ ...optionsFor(root), runtime, verifierSession: receiptBinding,
+        providerFactories: { [runtime]: factory } }).bindRole(verifier);
+      const delivered: string[] = [];
+      const sent = session.prompt("packet");
+      const consume = (async () => {
+        let source: string | undefined;
+        for await (const event of session.events()) {
+          const value = event.verifierReview;
+          if (value) {
+            source ??= value.sourceTurnId;
+            assert.ok(source);
+            assert.equal(source, event.turnId);
+            assert.equal(value.sourceTurnId, source);
+            assert.deepEqual(value.binding, receiptBinding);
+            if (value.phase === "request")
+              assert.ok(session.respondVerifier!({ requestId: value.requestId, ok: true, message: value.callId }));
+            if (value.phase === "delivered") delivered.push(value.callId);
+          }
+          if (event.kind === "settled") {
+            assert.equal((event.detail as { outcome: string }).outcome, "completed");
+            break;
+          }
+        }
+      })();
+      try { await Promise.all([sent, consume]); } finally { await session.dispose(); }
+      assert.deepEqual(delivered, Array.from({ length: 7 }, (_, index) => "read-" + (index + 1)));
+      assert.equal(Date.now() - started, 4_193_000);
+      t.diagnostic(JSON.stringify({ controlled: runtime, elapsedMs: Date.now() - started, delivered }));
+    }
+  });
+
+test("Old V2 and V3 keep the one-hour limit; receipt supervision still responds to host cancellation and request loss",
+  { timeout: 5000 }, async t => {
+    const { root, cleanup } = await neutralProjectRoot();
+    t.after(cleanup);
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const legacy: Record<string, VerifierSessionBinding> = { v2: binding, v3: reviewBinding, bound: teamBinding, ack: ackBinding };
+    for (const mode of ["v2", "v3", "bound", "ack", "cancel", "first-byte", "idle"] as const) {
+      const selected = legacy[mode] ?? receiptBinding;
+      const native = createEventQueue<SessionEvent>();
+      const ready = Promise.withResolvers<void>(), hang = Promise.withResolvers<void>();
+      const factory: RuntimeProviderFactory = options => {
+        registerControlledDisplayProfile(options);
+        assert.equal(options.verifierReview?.receiptRule, selected.receiptRule);
+        return { composeContext: async () => ({ systemPrompt: "" }), async bindRole() {
+          return { events: () => native.stream, async dispose() { native.close(); }, async abort() { hang.resolve(); },
+            async prompt() {
+              if (mode === "first-byte" || mode === "idle") {
+                const deadline = createRequestDeadline({ firstByteTimeoutMs: options.requestFirstByteTimeoutMs!,
+                  idleTimeoutMs: options.requestIdleTimeoutMs!, onTimeout(kind, limit, elapsed) {
+                    hang.reject(createRequestTimeoutFailure(kind, limit, elapsed, 1, false));
+                  } });
+                deadline.start();
+                if (mode === "idle") deadline.activity();
+              }
+              ready.resolve();
+              return hang.promise;
+            } };
+        } };
+      };
+      const session = await createRuntimeAdapter({ ...optionsFor(root), verifierSession: selected,
+        requestFirstByteTimeoutMs: 100, requestIdleTimeoutMs: 200, providerFactories: { claude: factory } }).bindRole(verifier);
+      const sent = session.prompt("packet");
+      const outcome = (async () => {
+        for await (const event of session.events()) if (event.kind === "settled")
+          return event.detail as { outcome: string; errorCode?: string };
+      })();
+      await ready.promise;
+      if (mode === "cancel") await session.abort!();
+      else t.mock.timers.tick(mode === "idle" ? 200 : mode === "first-byte" ? 100 : 3_600_000);
+      await assert.rejects(sent, mode === "cancel" ? /中止/ : mode in legacy ? /最后兜底/ : /请求/);
+      const result = await outcome;
+      assert.equal(result?.outcome, mode === "cancel" ? "aborted" : mode in legacy ? "timed_out" : "failed");
+      if (mode === "first-byte" || mode === "idle") assert.equal(result?.errorCode, "request-timeout-" + mode);
+      await session.dispose();
+      t.diagnostic(JSON.stringify({ mode, result }));
+    }
+  });
+
+for (const verifierSession of [ackBinding, receiptBinding])
+test((verifierSession.receiptRule ? "Receipt" : "Ack") + " service distinguishes read loss on settled or broken stream from submit loss with or without echo",
+  { timeout: 5000 }, async t => {
+    const { root, cleanup } = await neutralProjectRoot();
+    t.after(cleanup);
+    for (const mode of ["read-ended", "read-stream", "read-aborted", "submit-stream", "submit-confirmed-stream"]) {
+      const native = createEventQueue<SessionEvent>();
+      const factory: RuntimeProviderFactory = options => {
+        registerControlledDisplayProfile(options);
+        return { composeContext: async () => ({ systemPrompt: "" }), async bindRole() {
+          return { events: () => native.stream, async dispose() { native.close(); }, async prompt(text) {
+            const turnId = options.currentTurnId()!;
+            assert.ok(options.verifierReview!.confirmPrompt(turnId, text));
+            const query = mode.startsWith("read");
+            const tool = options.tools[query ? 0 : 4]!;
+            const result = await tool.handler({ name: tool.name, toolCallId: "one", verifierSourceTurnId: turnId,
+              args: query ? boundArgs.verify_list : boundArgs.verify_submit });
+            if (mode === "submit-confirmed-stream")
+              assert.ok(tool.confirmVerifierDelivery!(result.verifierReplyId!, "one", result.message));
+            if (mode === "read-ended") native.push({ kind: "settled", turnId, summary: "end", detail: { outcome: "completed" } });
+            else if (mode === "read-aborted") throw new Error("fixture disconnect");
+            else native.close();
+          } };
+        } };
+      };
+      const session = await createRuntimeAdapter({ ...optionsFor(root), verifierSession,
+        providerFactories: { claude: factory } }).bindRole(verifier);
+      const trace: string[] = [];
+      const consume = (async () => {
+        for await (const event of session.events()) {
+          const value = event.verifierReview;
+          if (value) {
+            trace.push(value.phase === "rejected" ? value.code : value.phase);
+            if (value.phase === "request")
+              assert.ok(session.respondVerifier!({ requestId: value.requestId, ok: true, message: "fixture reply" }));
+          }
+          if (event.kind === "settled") {
+            trace.push((event.detail as { outcome: string }).outcome);
+            break;
+          }
+        }
+      })();
+      const sent = session.prompt("packet");
+      if (mode === "read-aborted") await assert.rejects(sent, /fixture disconnect/);
+      else await sent;
+      await consume;
+      await session.dispose();
+      assert.deepEqual(trace, ["prompt", "request", ...(mode.startsWith("read") ? ["missing-delivery"]
+        : mode === "submit-confirmed-stream" ? ["delivered"] : []), mode === "read-ended" ? "completed" : "failed"]);
+      t.diagnostic(JSON.stringify({ mode, trace }));
+    }
+  });
+
+test("Rule 3 reused Service session refuses unseen old missing/blocked calls after next prompt confirmation",
+  { timeout: 5000 }, async t => {
+    const { root, cleanup } = await neutralProjectRoot();
+    t.after(cleanup);
+    const native = createEventQueue<SessionEvent>();
+    const delayed: ToolExecutionCall[] = [];
+    const turns: string[] = [];
+    const statuses = ["pass", "missing", "blocked", "defect"];
+    const factory: RuntimeProviderFactory = options => {
+      registerControlledDisplayProfile(options);
+      assert.equal(options.verifierReview?.rule, 3);
+      const review = options.verifierReview;
+      const submit = options.tools[4]!;
+      return { composeContext: async () => ({ systemPrompt: "" }), async bindRole() {
+        return { events: () => native.stream, async dispose() { native.close(); }, async prompt(text) {
+          const originalCoreTurnId = options.currentTurnId()!;
+          const index = turns.push(originalCoreTurnId) - 1;
+          const makeCall = (status: string, toolCallId: string): ToolExecutionCall => ({
+            name: submit.name, verifierSourceTurnId: originalCoreTurnId, toolCallId,
+            args: { status, detail: "fixture decision", refs: status === "pass" || status === "defect"
+              ? [{ id: "page", use: "result" }] : [] },
+          });
+          const call = makeCall(statuses[index], "call-" + index);
+          assert.equal((await submit.handler({ ...call, toolCallId: "before" })).ok, false);
+          assert.ok(review.confirmPrompt(originalCoreTurnId, text));
+          if (index === 0) delayed.push(makeCall("missing", "late-A"), makeCall("blocked", "late-B"));
+          if (index === 1) {
+            for (const old of delayed) {
+              assert.equal((await submit.handler(old)).ok, false);
+              assert.equal(review.reject(old.verifierSourceTurnId!, old.toolCallId!, old.name, "invalid-call"), false);
+            }
+            assert.equal((await submit.handler({ ...call, verifierSourceTurnId: undefined })).ok, false);
+          }
+          const result = await submit.handler(call);
+          assert.equal((await submit.handler(makeCall("missing", "pre-submit"))).ok, false);
+          assert.ok(submit.confirmVerifierDelivery!(result.verifierReplyId!, call.toolCallId!, result.message));
+          assert.equal((await submit.handler(makeCall("blocked", "same-batch"))).ok, false);
+          native.push({ kind: "settled", turnId: originalCoreTurnId, summary: "done", detail: { outcome: "completed" } });
+        } };
+      } };
+    };
+    const session = await createRuntimeAdapter({ ...optionsFor(root), verifierSession: teamBinding,
+      providerFactories: { claude: factory } }).bindRole(verifier);
+    t.after(() => session.dispose());
+    const trace: string[] = [];
+    const consume = (async () => {
+      for await (const event of session.events()) {
+        const value = event.verifierReview;
+        if (value) {
+          assert.equal(value.sourceTurnId, event.turnId);
+          assert.equal(value.sourceTurnId, turns.at(-1));
+          assert.deepEqual(value.binding, teamBinding);
+          if (value.phase === "request") {
+            assert.equal(value.tool, "verify_submit");
+            assert.equal("id" in value.args, false);
+            assert.equal(value.args.status, statuses[turns.length - 1]);
+            assert.ok(session.respondVerifier!({ requestId: value.requestId, ok: true, message: "saved" }));
+          }
+          trace.push(value.phase === "rejected" ? value.callId : value.phase);
+        } else if (event.kind === "settled") {
+          trace.push("settled");
+          if (turns.length === statuses.length) break;
+        }
+      }
+    })();
+    for (const status of statuses) await session.prompt("packet " + status);
+    await consume;
+    assert.equal(new Set(turns).size, statuses.length);
+    assert.deepEqual(trace, statuses.flatMap(() => ["before", "prompt", "request", "pre-submit", "delivered", "settled"]));
+    t.diagnostic(JSON.stringify({ statuses, delayedCallsRefused: delayed.map(call => call.toolCallId), trace }));
+  });
 
 test("Service v3 orders prompt, local denials, requests and delivered results without leaking arguments", { timeout: 5000 }, async t => {
   const { root, cleanup } = await neutralProjectRoot();

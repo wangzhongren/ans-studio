@@ -1,5 +1,11 @@
 # Claude适配器工作备忘录
 
+2026-12-22 [A3 进展计时](docs/change/2026-12-22-review-receipts.md)。测试入口 Claude receipt clock。仅完整启用新版的验收组解除单轮兜底。waitForTurn 使用 0 仍响应取消，重试判断须同时核对退避前后。SDK 查询受控，内存注册，未连服务。
+
+2026-12-22 [A3 补查签收](docs/change/2026-12-22-review-ack.md)。核预交同号重放要看 SDK 的两次用户消息及主机账本，HTTP 历史可能只有一份。隔离测试入口为 Claude ack desktop。材料与存储为夹具，未访问正式服务。
+
+2026-12-22 [A3 分组验收](docs/change/2026-12-22-review-team.md)。原生 prompt_id 经 UserPromptSubmit 关联核心轮次，MCP 回调只用一次性上下文。四轮复用同一查询，签收后首见的旧无引用判断被拒，旧版换会话场景保持原顺序。随包 CLI 对接本机受控 HTTP，未测在线模型。
+
 2026-12-21 [A3 逐项签收](docs/change/2026-12-21-evidence-review.md)。PreToolUse 早于 message_stop，故障时先 interrupt 后 close。隔离复测 144/144，受控 HTTP 模型，未访问真实服务。
 
 2026-12-16 A3 [直交验收 v2](docs/change/2026-12-16-verifier-session.md)。回环确认 SDK user.tool_result 单段原文可核实，下一次请求中 CLI 可能追加换行，空正文可能多请求一次。测试需隔离用户目录，Windows 临时目录清理须容纳 CLI 退出时间。原生回环与核心套件 140/140，未连接真实模型。

@@ -12,8 +12,14 @@ entries:
     path: src/pipeline/orchestration/run-role.ts
     purpose: 普通角色会话的编排
   - kind: file
+    path: src/model/durable-workflow.ts
+    purpose: 仅限专项规划与分组验收方案 P1.1 的直交专用的 reviewTeams 验收分组类型，保留非直交格式
+  - kind: file
+    path: src/service/durable-workflow/execution-contract.ts
+    purpose: 仅限专项规划与分组验收方案 P1.1 的直交专用的 reviewTeams 受控解析、验收项唯一归组校验与契约摘要，保留非直交格式和历史摘要
+  - kind: file
     path: src/pipeline/orchestration/direct-delivery.ts
-    purpose: 仅限连续会话方案 P1.1 的直交验收 Pipeline 公开操作和 Service 交接。证据包方案 P1.1 另限新普通及联合直交单 v3 的Worker 回交、逐项核证、进度与结算的 Pipeline 公开操作及 Service 交接
+    purpose: 仅限连续会话方案 P1.1 的直交验收 Pipeline 公开操作和 Service 交接。证据包方案 P1.1 另限新普通及联合直交单 v3 的Worker 回交、逐项核证、进度与结算的 Pipeline 公开操作及 Service 交接。专项规划与分组验收方案 P1.1 另限通过 Service 公开入口交接规划、分组进度、核证、汇总和旧单新作业，保留审批链。跨工作项回执与按进展验收方案 P1.1 另限经 Service 公开入口交接回执、进展、恢复与原卡新作业，保持审批链
   - kind: file
     path: src/pipeline/orchestration/govern-session.ts
     purpose: 治理 bootstrap 会话的编排

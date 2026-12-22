@@ -1,19 +1,20 @@
 import type { DirectSessionSubmission } from '../../src/model/direct-delivery.ts';
 import type { VerifierReference, VerifierReviewEvent, VerifierReviewToolArgs, VerifierSessionBinding,
   VerifierSessionEvent, VerifierToolArgs } from '../../src/model/runtime.ts';
-import { receiptDigest, reusableVerificationRows, sessionVerificationReport } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { DirectDeliveryService, receiptDigest, reusableVerificationRows, sessionVerificationReport } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { frozenEvidence } from './direct-delivery-explore-evidence.ts';
 import { evidencePackage } from './direct-delivery-evidence-package.ts';
 import { evidencePages, rejectRead, type Entry, type ExploreRequest, type Document } from './direct-delivery-explore-evidence-pages.ts';
 import { fileDigest, portableFilePath, stable } from './direct-delivery-file-store.ts';
 import { checkJointReport, jointText } from './direct-delivery-joint-flow.ts';
 import { citationPaths, sessionReceipts, validateCitations, type Citation } from './direct-delivery-session-receipts.ts';
+import type { CompiledJointReview } from './direct-delivery-receipt-chain.ts';
 import { candidateProofs } from './direct-delivery-verification.ts';
 
 export { evidenceDiagnostic } from './direct-delivery-explore-evidence-pages.ts';
 
 type Channel = VerifierToolArgs['verify_receipt']['channel'];
-type Request = { request: ExploreRequest; channel?: Channel; callId: string; binding: string;
+type Request = { bound?: true; sessionId?: string; turnId?: string; request: ExploreRequest; channel?: Channel; callId: string; binding: string;
   excerpt?: { use: VerifierReference['use']; limit: number; module?: string } };
 export type SessionPage = Request & {
   ref: string; digest: string; line?: number; end?: number; offset: number; sha256?: string;
@@ -61,29 +62,30 @@ function locate(part: Fragment, ref: VerifierReference) {
 
 // The host persists the prepared page separately. Only delivered pages enter
 // this replay log. Directory grants and references are reconstructed in order.
-export async function sessionEvidence(...[value, inputs, files, bundle, active, currentProofs = true]:
-  [...Parameters<typeof frozenEvidence>, boolean?]) {
+export async function sessionEvidence(...[value, inputs, files, bundle, active, currentProofs = true, receiptRule]:
+  [...Parameters<typeof frozenEvidence>, boolean?, 1?]) {
   const { candidate, dependencyInstalls, shared, baselineComparison } = inputs;
   const { checked, proofFiles, readable, current, rules, scripts } = await frozenEvidence(value, inputs, files, bundle, active);
   requireEvidence(receiptDigest(candidate) === receiptDigest(value.integrated!.snapshot)
     && new Set(checked.map(f => f.path)).size === checked.length
     && checked.every(f => f.text === undefined || readable.has(f.path)));
   const version = value.verificationVersion ?? 2;
-  const proofs = inputs.withArtifacts(candidateProofs(value, candidate, proofFiles, 'verified-file-port-readback', undefined, version));
   const jointGap = !currentProofs ? jointText().stale
     : bundle?.sources.some(source => source.status !== 'delivered') ? jointText().preview : undefined;
+  const proofs = inputs.withArtifacts(candidateProofs(value, candidate, proofFiles, 'verified-file-port-readback',
+    undefined, version, receiptRule, !jointGap));
   if (jointGap) for (const rule of rules) {
     const check = proofs.find(p => p.criterionId === rule.criterionId)!;
     check.missing.unshift(jointGap);
     check.retestPaths = [rule.entry];
     check.fingerprint = receiptDigest([check.fingerprint, jointGap, rule.entry]);
   }
-  const scope = receiptDigest([version, value.identity, value.id, value.revisionId, value.contract!.digest]);
+  const scope = receiptDigest([version, ...(receiptRule ? [receiptRule] : []), value.identity, value.id, value.revisionId, value.contract!.digest]);
   const entries: Entry[] = [];
   const docs = new Map<string, Document>();
   const errors = new Map<string, Document>();
   function add(meta: Omit<Entry, 'id' | 'readable'>, text?: string, stderr?: string) {
-    const id = text === undefined ? undefined : receiptDigest([scope, meta.kind, meta.path, meta.source, meta.sha256]).slice(0, 24);
+    const id = text === undefined ? undefined : receiptDigest([scope, meta.kind, meta.path, meta.source, meta.sha256, ...(meta.issuer ? [meta.issuer, meta.entry] : [])]).slice(0, 24);
     const entry = { ...meta, readable: text !== undefined, id };
     entries.push(entry);
     if (id && text !== undefined) {
@@ -120,9 +122,32 @@ export async function sessionEvidence(...[value, inputs, files, bundle, active, 
     }
     return scoped.get(id)!;
   }
-  function render({ request, channel, callId, binding, excerpt }: Request, issued: Set<string>): Page {
+  // Long path lists and proof gaps remain available through the existing
+  // index and read tools. This is criterion metadata, never source evidence.
+  const extended = new Map<string, Entry[]>();
+  function inventory(ids: string[], sessionId?: string) {
+    const allowed = forItem(ids);
+    if (!sessionId) return allowed;
+    const id = ids[0]!;
+    if (!extended.has(id)) {
+      const criterion = value.contract!.value.acceptance.find(rule => rule.id === id)!;
+      const missing = items.find(row => row.id === id)!.missing;
+      const joint = rules.find(rule => rule.criterionId === id);
+      const text = JSON.stringify({ criterion, joint, missing });
+      const size = Buffer.byteLength(text);
+      if (size <= 32 * 1024) return allowed;
+      const sha256 = fileDigest(text);
+      const key = receiptDigest([scope, 'criterion', id, sha256]).slice(0, 24);
+      requireEvidence(!docs.has(key));
+      const entry: Entry = { kind: 'shared', source: 'criterion', items: [id], id: key, sha256, size, readable: true };
+      docs.set(key, { entry, text });
+      extended.set(id, [entry, ...allowed]);
+    }
+    return extended.get(id)!;
+  }
+  function render({ bound, sessionId, turnId, request, channel, callId, binding, excerpt }: Request, issued: Set<string>): Page {
     const { id, op } = request;
-    const allowed = forItem(request.items);
+    const allowed = inventory(request.items, sessionId);
     if (version === 3 && op !== 'list' && !allowed.some(entry => entry.id === id)) rejectRead('id');
     if (excerpt) requireEvidence(version === 3 && (op === 'read' || op === 'receipt')
       && Number.isSafeInteger(excerpt.limit) && excerpt.limit > 0 && excerpt.limit <= 40 * 1024);
@@ -136,36 +161,56 @@ export async function sessionEvidence(...[value, inputs, files, bundle, active, 
     const doc = (channel === 'stderr' ? errors : docs).get(id);
     const { line, end, offset, next } = fragment;
     const sha256 = channel ? fileDigest(doc!.text) : fragment.sha256;
-    const ref = receiptDigest([scope, binding, callId, channel, request, fragment, sha256, ...excerpt ? [excerpt] : []]).slice(0, 24);
+    const ref = receiptDigest([scope, binding, callId, ...(turnId ? [turnId] : []), channel, request, fragment, sha256, ...excerpt ? [excerpt] : []]).slice(0, 24);
     const message = JSON.stringify({ ...fragment, source: doc?.entry.source ?? 'index', channel, sha256, ref,
-      truncated: !!next, next: next && { ...next, op: undefined, channel },
+      truncated: !!next, next: bound ? cursor(next, channel) : next && { ...next, op: undefined, channel },
       ...(version === 3 && channel ? { originalTruncated: false } : {}) });
     if (Buffer.byteLength(message) > 48 * 1024) rejectRead('budget', { min: 0, max: 48 * 1024 });
     const digest = receiptDigest([id, op, channel, line, end, offset, sha256, fragment.entries, fragment.hits, fragment.text]);
-    return { page: { request, channel, callId, binding, line, end, offset, sha256, ref, digest, ...(excerpt && { excerpt }) }, fragment, message };
+    return { page: { ...(bound && { bound }), ...(sessionId && { sessionId }), ...(turnId && { turnId }), request, channel, callId, binding, line, end, offset, sha256, ref, digest, ...(excerpt && { excerpt }) }, fragment, message };
   }
   function matches(binding: VerifierSessionBinding) {
-    return binding.version === version && binding.projectId === value.identity && binding.taskId === value.id
+    return binding.version === version && binding.receiptRule === receiptRule && binding.projectId === value.identity && binding.taskId === value.id
       && binding.candidateId === candidate.id && binding.revisionId === (value.revisionId ?? null);
   }
-  function packageFor(id: string, binding: VerifierSessionBinding, saved: number) {
+  function authorizedTeam(binding: VerifierSessionBinding, id: string) {
+    if (binding.rule !== 3) return;
+    const job = value.jobs.find(row => row.id === binding.jobId);
+    requireEvidence(job?.reviewRule === 3 && job.receiptRule === receiptRule && binding.contractDigest === value.contract?.digest);
+    const team = DirectDeliveryService.reviewTeams(value, job).find(row => row.id === binding.teamId);
+    requireEvidence(team?.criterionIds.includes(id));
+    return team;
+  }
+  function cursor(next: ExploreRequest | undefined, channel?: Channel) {
+    if (!next) return;
+    const { op, items, ...args } = next;
+    return channel ? { ...args, channel } : args;
+  }
+  type Cursor<B> = B extends { rule: 3 } ? Omit<ExploreRequest, 'op' | 'items'> & { channel?: Channel } : ExploreRequest;
+  function grantDigest(binding: VerifierSessionBinding, sessionId?: string) {
+    requireEvidence(binding.ackRule ? !!sessionId?.trim() : sessionId === undefined);
+    return receiptDigest(stable(sessionId ? [binding, sessionId] : binding));
+  }
+  function packageFor<B extends VerifierSessionBinding>(id: string, binding: B, saved: number, sessionId?: string) {
     valid();
     requireEvidence(version === 3 && matches(binding) && !!binding.jobId && [1, 2].includes(binding.attempt)
       && Number.isSafeInteger(saved) && saved >= 0 && saved < items.length);
-    const allowed = forItem([id]);
-    const result = evidencePackage(value, items.find(row => row.id === id)!, proofs.find(row => row.criterionId === id)!,
+    const digest = grantDigest(binding, sessionId);
+    const team = authorizedTeam(binding, id);
+    const allowed = inventory([id], sessionId);
+    const result = evidencePackage<SessionPage, Cursor<B>>(value, items.find(row => row.id === id)!, proofs.find(row => row.criterionId === id)!,
       rules.find(rule => rule.criterionId === id), saved, allowed, docs, errors, scripts,
       ({ entry, use, module, channel, line, end, offset }, limit, index) => {
         const request: ExploreRequest = { op: channel ? 'receipt' : 'read', items: [id], id: entry.id!, line, end, offset };
-        const { page, fragment } = render({ request, channel, callId: 'package-' + index,
-          binding: receiptDigest(stable(binding)), excerpt: { use, limit, module } }, new Set([request.id]));
+        const { page, fragment } = render({ ...(team && { bound: true }), sessionId, request, channel, callId: 'package-' + index,
+          binding: digest, excerpt: { use, limit, module } }, new Set([request.id]));
         const text = fragment.text!;
         return { page, excerpt: { id: request.id, ref: page.ref, use, module, path: entry.path ?? entry.entry,
-          source: entry.source, sha256: page.sha256!, channel, originalTruncated: channel && false,
+          source: entry.source, ...(entry.issuer && { issuer: entry.issuer }), sha256: page.sha256!, channel, originalTruncated: channel && false,
           line: page.line!, end: page.end!, offset: page.offset, text,
           omitted: page.line !== 1 || !!offset || text.length !== (channel === 'stderr' ? errors : docs).get(request.id)!.text.length,
-          next: fragment.next } };
-      });
+          next: (team ? cursor(fragment.next, channel) : fragment.next) as Cursor<B> | undefined } };
+      }, team);
     valid();
     return result;
   }
@@ -192,7 +237,7 @@ export async function sessionEvidence(...[value, inputs, files, bundle, active, 
     }
     return cache = { key, parts, issued };
   }
-  function prepare(event: VerifierSessionEvent | VerifierReviewEvent, delivered: SessionPage[]) {
+  function prepare(event: VerifierSessionEvent | VerifierReviewEvent, delivered: SessionPage[], sessionId?: string, turnId?: string) {
     const { issued } = replayLog(delivered);
     requireEvidence(event.phase === 'request');
     const { binding, callId, tool } = event;
@@ -201,9 +246,10 @@ export async function sessionEvidence(...[value, inputs, files, bundle, active, 
     const { channel, ...args } = structuredClone(event.args) as VerifierToolArgs['verify_receipt'];
     const request = JSON.parse(stable({ ...args, op: tool.slice(7) })) as ExploreRequest;
     try {
-      const digest = receiptDigest(stable(binding));
+      const team = authorizedTeam(binding, request.items[0]!);
+      const digest = grantDigest(binding, sessionId);
       const grants = issued.get(grantKey(request, digest)) ?? new Set<string>();
-      const { page, message } = render({ request, callId, binding: digest, channel }, grants);
+      const { page, message } = render({ ...(team && { bound: true }), sessionId, turnId: sessionId && turnId, request, callId, binding: digest, channel }, grants);
       return { page, message };
     } finally {
       // Recheck before returning a diagnostic, just as for a successful page.
@@ -237,7 +283,8 @@ export async function sessionEvidence(...[value, inputs, files, bundle, active, 
     return choices;
   }
 
-  function resolve(args: Submission, pages: SessionPage[], saved = false, jointQuotes?: Map<string, string>): DirectSessionSubmission {
+  function resolve(args: Submission, pages: SessionPage[], saved = false, jointQuotes?: Map<string, string>,
+    compiled?: Map<string, CompiledJointReview>): DirectSessionSubmission {
     const { parts } = replayLog(pages);
     const citations = args.refs.map((ref): Citation => {
       const result = parts.get(ref.id);
@@ -259,12 +306,13 @@ export async function sessionEvidence(...[value, inputs, files, bundle, active, 
       }
       requireEvidence(fragment.op === 'read' || fragment.op === 'receipt');
       const doc = docs.get(fragment.id)!;
+      requireEvidence(doc.entry.source !== 'criterion');
       requireEvidence(!doc.entry.items || doc.entry.items.includes(args.id), 'Wrong receipt. Read the receipt for this criterion.');
       return { use: ref.use, entry: doc.entry, channel: page.channel, ...locate(fragment, ref) };
     });
     const check = proofs.find(p => p.criterionId === args.id);
     requireEvidence(check, 'Unknown criterion. Check progress.');
-    const verified = validateCitations(value, check, args, citations, rules, readable, scripts);
+    const verified = validateCitations(value, check, args, citations, rules, readable, scripts, compiled);
     // Keep the verifier's explanation in v3. Rebuild joint quotes from the
     // authenticated pages for the original joint check on every replay.
     const detail = version === 3 ? args.detail : verified;
@@ -275,15 +323,16 @@ export async function sessionEvidence(...[value, inputs, files, bundle, active, 
   }
   function report(rows: DirectSessionSubmission[], pages: SessionPage[], summary: string, partial = false) {
     const jointQuotes = new Map<string, string>();
+    const compiled = new Map<string, CompiledJointReview>();
     const replayed = rows.map(({ basisDigest, ...args }) => {
-      const row = resolve(args, pages, true, jointQuotes);
+      const row = resolve(args, pages, true, jointQuotes, compiled);
       requireEvidence(row.basisDigest === basisDigest && args.detail === row.detail);
       return row;
     });
     const result = sessionVerificationReport(value, proofs, replayed, summary, partial);
     const reviewed = jointQuotes.size ? structuredClone(result) : result;
     for (const row of reviewed.rows) row.detail = jointQuotes.get(row.id) ?? row.detail;
-    checkJointReport(reviewed, rules, checked, proofs, bundle?.sources ?? [], currentProofs);
+    checkJointReport(reviewed, rules, checked, proofs, bundle?.sources ?? [], currentProofs, compiled.size ? compiled : undefined);
     if (jointGap) for (const row of result.rows) {
       if (row.status === 'missing' && rules.some(rule => row.id === rule.criterionId) && !row.detail.startsWith(jointGap))
         row.detail = jointGap + '\n' + row.detail;
@@ -320,6 +369,6 @@ export async function sessionEvidence(...[value, inputs, files, bundle, active, 
     return { rows, delivered: [...carried.values()] };
   }
   valid();
-  return { items, entries, checked, proofs, fingerprint, packageFor, prepare, suggestions, submit, blocked, report, reuse,
+  return { items, entries, checked, proofs, fingerprint, receiptRule, packageFor, prepare, suggestions, submit, blocked, report, reuse,
     replay(delivered: SessionPage[]) { replayLog(delivered); } };
 }

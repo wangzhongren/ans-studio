@@ -1,5 +1,9 @@
 # 桌面UI API 规格（渲染侧契约）
 
+## 直交契约的验收分组（2026-12-22）
+
+`DirectDeliveryPlanningView.contract.reviewTeams?` 只读展示 `id`、`duty` 和 `criterionIds`。契约详情下的 `[data-planning-review-teams]` 包含各组 `[data-review-team]`，无组时省略整节。任务面板展示修订生效的分组契约，待批按原卡详情展示。未新增 IPC。见[变更记录](docs/change/2026-12-22-review-team.md)。
+
 > 实现报告。源码在 `app/renderer/src/`，归「桌面UI」角色。主进程侧 IPC 通道表与完整导出清单以桌面窗口 api-spec 为准；本页在 Phase 5B 收尾按新渲染器现状重建（顶部「最终口径」为现行契约，后半为历史实现记录）。
 
 ## 独立设置与工作台授权（2026-12-16）

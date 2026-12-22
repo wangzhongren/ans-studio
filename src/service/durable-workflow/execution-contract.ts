@@ -2,12 +2,15 @@ import { stringify as stringifyYaml } from 'yaml';
 import { normalizeAcId } from '../../common/编排/evidence-check.ts';
 import { DEFAULT_EVIDENCE_COLLECTOR } from '../../model/durable-workflow.ts';
 import type { DurableExecutionContract, DurableExecutionContractAcceptance, DurableExecutionContractDerivation,
-  DurableExecutionContractRole, DurableExecutionContractWorkItem, DurableVerificationCapabilitySnapshot } from '../../model/durable-workflow.ts';
+  DurableExecutionContractReviewTeam, DurableExecutionContractRole, DurableExecutionContractWorkItem,
+  DurableVerificationCapabilitySnapshot } from '../../model/durable-workflow.ts';
 import { digest, stableJson } from '../../provider/durable-workflow/public.ts';
 
 export type ExecutionContractPathUse = 'production-write' | 'evidence-write' | 'candidate-file' | 'build-artifact';
 
 export interface ExecutionContractValidationContext {
+  /** Trusted host choice after initial plan normalization. Legacy and shared contracts omit this. */
+  readonly mode?: 'direct-delivery';
   readonly capabilities: DurableVerificationCapabilitySnapshot;
   /** Consult the application's current project path and ownership observations. */
   readonly pathAllowed: (path: string, use: ExecutionContractPathUse) => boolean;
@@ -237,12 +240,44 @@ function readAcceptance(raw: readonly unknown[], workItems: readonly DurableExec
   return { ok: true, acceptance };
 }
 
+function readReviewTeams(raw: unknown, roles: readonly DurableExecutionContractRole[], acceptance: readonly Acceptance[],
+  context: ExecutionContractValidationContext): Invalid | { ok: true; teams: DurableExecutionContractReviewTeam[] } {
+  if (!list(raw, 4)) return invalid('shape', 'reviewTeams', '直交契约须明确列出 1 至 4 个验收组。');
+  const criteria = new Set(acceptance.map(row => row.id));
+  if (criteria.size !== acceptance.length) return invalid('conflict', 'acceptance', '直交验收编号必须唯一。');
+  const assigned = new Set<string>();
+  const teams: DurableExecutionContractReviewTeam[] = [];
+  for (const [index, row] of raw.entries()) {
+    const field = 'reviewTeams[' + index + ']';
+    if (!record(row) || !fields(row, ['id', 'duty', 'criterionIds']) || !stableId(row.id) || !literal(row.duty, 1024))
+      return invalid('shape', field, '验收组仅填写稳定 ID、职责和验收编号列表。');
+    const id = row.id;
+    if (isReservedExecutionContractWorkerId(id) || id === DEFAULT_EVIDENCE_COLLECTOR || context.reservedRoleIds?.has(id)
+      || roles.some(role => role.id === id))
+      return invalid('permission', field + '.id', '验收组不可使用实施、取证或保留角色编号。');
+    if (teams.some(team => team.id === id)) return invalid('conflict', field + '.id', '验收组编号必须唯一。');
+    if (!literalList(row.criterionIds, 96, 24))
+      return invalid('shape', field + '.criterionIds', '每组须列出不重复的验收编号，不能为空。');
+    for (const criterion of row.criterionIds) {
+      if (!criteria.has(criterion)) return invalid('dependency', field + '.criterionIds', '验收编号未在契约中声明。');
+      if (assigned.has(criterion)) return invalid('conflict', field + '.criterionIds', '同一验收编号只能交给一个组。');
+      assigned.add(criterion);
+    }
+    teams.push({ id, duty: row.duty, criterionIds: [...row.criterionIds] });
+  }
+  if (assigned.size !== criteria.size) return invalid('dependency', 'reviewTeams', '全部验收项（含自测）都须分配验收组。');
+  return { ok: true, teams };
+}
+
 export function parseExecutionContract(input: unknown, context: ExecutionContractValidationContext): ExecutionContractParseResult {
   const authority = record(input) && ['approval', 'decision', 'projectRoot', 'instanceId', 'generation', 'requirement', 'originalRequirement']
     .find(key => Object.hasOwn(input, key));
   if (authority) return invalid('permission', authority, '实例、原文、代次和批准由宿主绑定。');
-  if (!record(input) || !fields(input, ['schemaVersion', 'objectives', 'outOfScope', 'roles', 'workItems', 'acceptance']) || input.schemaVersion !== 1)
+  const direct = context.mode === 'direct-delivery';
+  if (!record(input) || !fields(input, ['schemaVersion', 'objectives', 'outOfScope', 'roles', 'workItems', 'acceptance'],
+    direct ? ['reviewTeams'] : []) || input.schemaVersion !== 1)
     return invalid('shape', 'schemaVersion', '仅接收 schemaVersion 1 与声明的业务字段。实例、原文和批准由宿主绑定。');
+  if (direct && !Object.hasOwn(input, 'reviewTeams')) return invalid('shape', 'reviewTeams', '直交契约须提供验收分组。');
   if (!literalList(input.objectives, 32, 2048)) return invalid('shape', 'objectives', '须填写明确的目标。');
   if (!literalList(input.outOfScope, 32, 2048, true)) return invalid('shape', 'outOfScope', '须明确声明不在范围内的项，可为空数组。');
   if (!list(input.roles, 32)) return invalid('shape', 'roles', '须填写 Worker 列表。');
@@ -254,8 +289,10 @@ export function parseExecutionContract(input: unknown, context: ExecutionContrac
   if (!items.ok) return items;
   const acceptance = readAcceptance(input.acceptance, items.workItems, roles.roles, context);
   if (!acceptance.ok) return acceptance;
+  const review = direct ? readReviewTeams(input.reviewTeams, roles.roles, acceptance.acceptance, context) : undefined;
+  if (review && !review.ok) return review;
   const contract: DurableExecutionContract = { schemaVersion: 1, objectives: [...input.objectives], outOfScope: [...input.outOfScope],
-    roles: roles.roles, workItems: items.workItems, acceptance: acceptance.acceptance };
+    roles: roles.roles, workItems: items.workItems, acceptance: acceptance.acceptance, ...(review ? { reviewTeams: review.teams } : {}) };
   return { ok: true, contract, sha256: digest(stableJson(contract)) };
 }
 

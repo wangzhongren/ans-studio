@@ -1,5 +1,11 @@
 # Codex适配器实现报告
 
+2026-12-22 · [按验收组进展计时](docs/change/2026-12-22-review-receipts.md)。仅 `verifierSession === true` 且 `verifierReview` 同时含 `rule: 3`、`ackRule: 1`、`receiptRule: 1` 时，Responses 和 Chat 不启动下述单轮兜底。组内连续无进展由宿主计时，原生中断、请求错误和取消路径保持有效。
+
+2026-12-22 · [查询签收](docs/change/2026-12-22-review-ack.md)。`verifierReview.ackRule === 1` 要求自动绑定以及 `conflict`、`rejectionMessage` 回调。两端本地拒绝向核心传工具原参，反馈按轮次和调用号取回。明确的回显或回执错配报告冲突。缺确认保留未签收状态，宿主核实隔离及补查资格。
+
+2026-12-22 · [按来源轮次绑定](docs/change/2026-12-22-review-team.md)。仅 `verifierReview.rule === 3` 时，开轮须有非空核心轮号。两端在 `ToolExecutionCall.verifierSourceTurnId` 传发起请求时的轮号。该字段位于工具参数之外。四查询不收 items，提交不收顶层 id，材料与引用保留 id。签收、拒绝及旧版协议沿用原入口。
+
 2026-12-21 · [按项签收](docs/change/2026-12-21-evidence-review.md)。新单在 `verifierSession: true` 上增加 `verifierReview` 和五个 `VERIFIER_REVIEW_TOOL_NAMES` 工具。每轮经 `confirmPrompt(turnId, actualText)` 确认传输，局部拒绝经 `reject(turnId, callId, toolName, code)` 上报。成功结果沿用私有回执，下一次模型响应前不确认。无此通道的旧单沿用下述七工具。
 
 2026-12-16 · [直交验收专用会话](docs/feature/direct-role-capabilities.md)。仅当核心传入 `verifierSession: true`，内置 verifier 才可使用 Model 声明的七个工具。要求注入工具带 `confirmVerifierDelivery`，成功返回的 `verifierReplyId` 仅留在适配器内存中。动态端与 Chat 都保留原始调用号。配置或传输核对失败不确认交付。

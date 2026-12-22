@@ -239,9 +239,10 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
     const args = review && !call.function.arguments.trim() ? undefined : parseArguments(call.function.arguments);
     if (!tool || args === undefined) {
       if (review) {
-        if (!review.reject(turnId, call.id, name || proxyName, !tool ? "unavailable-tool" : "invalid-arguments"))
+        if (!review.reject(turnId, call.id, name || proxyName, !tool ? "unavailable-tool" : "invalid-arguments",
+            args ?? call.function.arguments))
           throw new Error("Codex chat verifier rejection could not be recorded");
-        return VERIFIER_REVIEW_REJECTION_MESSAGE;
+        return review.rejectionMessage?.(turnId, call.id) ?? VERIFIER_REVIEW_REJECTION_MESSAGE;
       }
       const message = !tool ? "ANS refused an unregistered tool" : "ANS refused non-object tool arguments";
       emitTool(turnId, { toolName: name || proxyName, toolCallId: call.id, input: { rule: "none", args: {} }, phase: "result", origin: "handler-result" }, "denied", message, { toolName: name, name, toolCallId: call.id, ok: false });
@@ -253,7 +254,8 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
     let displayError: RuntimeToolErrorFactsV1 | undefined;
     activeTools.set(call.id, { id: call.id, name, turnId });
     try {
-      result = await tool.handler({ name, args, toolCallId: call.id, signal });
+      result = await tool.handler({ name, args, toolCallId: call.id, signal,
+        ...(review?.rule === 3 && { verifierSourceTurnId: turnId }) });
     } catch (error) {
       displayError = error instanceof Error ? { message: error.message } : {};
       result = { ok: false, message: redact(error) };
@@ -268,8 +270,10 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
     emitTool(turnId, source, deliveredOk ? "accepted" : "denied", modelMessage, { toolName: name, name, toolCallId: call.id, ok: deliveredOk });
     const text = redact(modelMessage);
     if (options.verifierSession && result.ok) {
-      if (!result.verifierReplyId || !deliveredOk || mapping.images.length || text !== result.message)
+      if (!result.verifierReplyId || !deliveredOk || mapping.images.length || text !== result.message) {
+        review?.conflict?.(turnId, call.id);
         throw new Error("Codex chat verifier result cannot be sent unchanged");
+      }
       pending.push({ tool, replyId: result.verifierReplyId, callId: call.id, message: text, index: messages.length });
     }
     if (mapping.images.length === 0) return text;
@@ -340,8 +344,9 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
       let resolveSettled!: () => void;
       const settled = new Promise<void>(resolve => { resolveSettled = resolve; });
       const turnState = { controller, settled };
-      active = turnState;
       coreTurnId = options.currentTurnId?.();
+      if (review?.rule === 3 && !coreTurnId?.trim()) throw new Error("Codex chat verifier requires a source turn");
+      active = turnState;
       const turnId = coreTurnId ?? randomUUID();
       promptState = "running"; settledAt = undefined;
       promptCount += 1;
@@ -356,7 +361,7 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
         state.failure = `Codex chat 本轮运行超过最后兜底（${options.turnLastResortMs}ms），已中止以免无限挂起。`;
         state.outcome = "timed_out";
         controller.abort();
-      });
+      }, options.verifierSession, review);
       try {
         messages.push(userMessage(text, promptOptions?.images));
         const maxRounds = options.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS;
@@ -370,7 +375,8 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
           catch (error) {
             // No sound tool-result mapping exists for a malformed or duplicate
             // call ID. Reject every visible call in the unusable batch.
-            if (review && Array.isArray(message.tool_calls)) {
+            if (review?.ackRule === 1) review.conflict?.(turnId);
+            else if (review && Array.isArray(message.tool_calls)) {
               for (const call of message.tool_calls) {
                 const name = typeof call?.function?.name === "string" ? call.function.name : "";
                 review.reject(turnId, call?.id, name.replace(/^ans_/, ""), "invalid-call");
@@ -388,11 +394,15 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
           for (const reply of pending) {
             if (sent) {
               const actual = sent[reply.index];
-              if (actual?.role !== "tool" || actual.tool_call_id !== reply.callId || actual.content !== reply.message)
+              if (actual?.role !== "tool" || actual.tool_call_id !== reply.callId || actual.content !== reply.message) {
+                if (actual) review?.conflict?.(turnId, reply.callId);
                 throw new Error("Codex chat verifier result changed");
+              }
             }
-            if (controller.signal.aborted || !reply.tool.confirmVerifierDelivery?.(reply.replyId, reply.callId, reply.message))
+            if (controller.signal.aborted || !reply.tool.confirmVerifierDelivery?.(reply.replyId, reply.callId, reply.message)) {
+              if (!controller.signal.aborted) review?.conflict?.(turnId, reply.callId);
               throw new Error("Codex chat verifier delivery could not be confirmed");
+            }
           }
           pending.length = 0;
           const contentText = typeof message.content === "string" ? message.content : "";

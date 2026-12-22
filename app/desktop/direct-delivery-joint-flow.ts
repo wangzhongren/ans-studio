@@ -1,6 +1,7 @@
-import type { DirectCandidateEvidence, DirectDelivery, DirectJointDeclaration, DirectJointSource, DirectVerification } from '../../src/model/direct-delivery.ts';
+import type { DirectCandidateEvidence, DirectDelivery, DirectExecutionEvidence, DirectJointDeclaration, DirectJointSource, DirectVerification } from '../../src/model/direct-delivery.ts';
 import { DirectPlanError, deriveExecutionContract, receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { jointDeclarations, jointProofSources } from './direct-delivery-joint-proof.ts';
+import { replayCompiledJoint, type CompiledJointReview } from './direct-delivery-receipt-chain.ts';
 import { assertRequiredArtifacts } from './direct-delivery-verification.ts';
 import type { createJointSources } from './direct-delivery-joint-source.ts';
 import { mainLocale } from './i18n.ts';
@@ -83,14 +84,20 @@ function citations(detail: string, rule: DirectJointDeclaration, files: readonly
 }
 
 export function checkJointReport(report: DirectVerification, rules: DirectJointDeclaration[], files: readonly DirectCandidateEvidence[],
-  checks: readonly { criterionId: string; proofs: readonly { id: string; output?: { stdout: string } }[] }[], sources: readonly DirectJointSource[],
-  currentProofs: boolean) {
+  checks: readonly { criterionId: string; receiptRule?: 1;
+    proofs: readonly { id: string; output?: { stdout: string }; execution?: DirectExecutionEvidence }[] }[],
+  sources: readonly DirectJointSource[], currentProofs: boolean, compiled?: ReadonlyMap<string, CompiledJointReview>) {
   for (const rule of rules) {
     const row = report.rows.find(row => row.id === rule.criterionId);
     if (!row || row.status !== 'pass') continue;
-    const outputs = checks.find(check => check.criterionId === row.id)?.proofs.flatMap(proof => proof.output?.stdout ?? []) ?? [];
+    const check = checks.find(item => item.criterionId === row.id);
+    const context = compiled?.get(row.id);
+    // Never fall back to text matching after a compiled execution fails replay.
+    const verified = currentProofs && check && (context
+      ? replayCompiledJoint(rule, files, row.detail, check, context)
+      : citations(row.detail, rule, files, check.proofs.flatMap(proof => proof.output?.stdout ?? [])));
     const reason = !currentProofs ? jointText().stale
-      : !citations(row.detail, rule, files, outputs) ? jointText().missing
+      : !verified ? jointText().missing
       : sources.some(source => source.status !== 'delivered') ? jointText().preview : undefined;
     if (!reason) continue;
     row.status = 'missing';

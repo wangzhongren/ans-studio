@@ -50,11 +50,15 @@ export function entryProof(candidate: DirectFileSnapshot, criterion: string, job
 }
 
 /** Keep the actual author and execution records on their original work items. */
-export function candidateProofs(...[value, candidate, checked, mode, , version]: Parameters<typeof serviceProofs>) {
+export function candidateProofs(...[value, candidate, checked, mode, , version, receiptRule, currentJoint = true]:
+  [...Parameters<typeof serviceProofs>, boolean?]) {
   const joint = jointExecutionChecks(value);
+  // A joint execution is not a current witness for any item once its
+  // sources have expired. Keep its declaration for the missing-proof row.
+  if (receiptRule && !currentJoint) joint?.verified.clear();
   // Sessions verify provenance and superseded attempts in Service, including old
   // discovery receipts with no explicit inputPath. Do not pre-filter that history.
-  if (version === 2 || version === 3) return serviceProofs(value, candidate, checked, mode, joint, version);
+  if (version === 2 || version === 3) return serviceProofs(value, candidate, checked, mode, joint, version, receiptRule);
   if (value.selfTestProfile !== 'worker-test/v1') return serviceProofs(value, candidate, checked, mode);
   const jobs = value.jobs.map(job => {
     if (!job.tests?.length) return job;
@@ -104,6 +108,8 @@ export function candidateProofs(...[value, candidate, checked, mode, , version]:
 export function candidateCommandArtifactReceipts(value: DirectDelivery) {
   const candidate = value.integrated?.snapshot;
   if (!candidate || !value.jobs.some(job => job.tests?.some(test => test.commandEvidence?.artifacts?.length))) return [];
+  // This is the issuer's artifact authorization, independent of which
+  // verifier can cite the command or how a review encodes its proof ID.
   const checks = candidateProofs(value, candidate, candidate.files);
   const ids = new Set(checks.flatMap(check => check.proofs.map(row => row.id)));
   return value.jobs.flatMap(job => (job.tests ?? []).flatMap(test => {
@@ -187,7 +193,52 @@ export function attachCommandArtifactEvidence(value: DirectDelivery, proofs: Ret
   });
 }
 
-export function assertRequiredArtifacts(value: DirectDelivery): void {
+// Approval checks are synchronous. Rebind the sealed execution IDs to
+// their issuer here. Publication additionally supplies the fully reopened
+// checks, including derived entries, after replaying every citation.
+function receiptChecks(value: DirectDelivery, candidate: DirectFileSnapshot, reopened?: ReturnType<typeof candidateProofs>) {
+  const report = value.verification!;
+  const rules = value.contract!.value.acceptance;
+  const joint = jointExecutionChecks(value);
+  const invalid = (): never => { throw new Error(mainT('main.directDelivery.independentVerificationMissingEvidence')); };
+  if (verificationFormat(value) !== 'v3' || reopened && reopened.length !== rules.length) invalid();
+  for (const [index, rule] of rules.entries()) {
+    const row = report.rows[index]!;
+    const check = reopened?.[index];
+    if (reopened && (check?.criterionId !== rule.id || check.receiptRule !== 1 || check.version !== 3
+      || check.fingerprint !== value.verificationEvidence!.fingerprints[rule.id]
+      || row.status === 'pass' && (check.missing.length || !check.proofs.length
+        || stable(check.proofs.map(proof => proof.id)) !== stable(row.evidence)))) invalid();
+  }
+  if (reopened) return reopened;
+  return rules.filter(rule => rule.capability === 'module-shell').map(rule => {
+    const row = report.rows.find(row => row.id === rule.id)!;
+    const declaration = joint?.declarations.find(record => record.criterionId === rule.id);
+    const proofs: { id: string; detail: string }[] = [];
+    for (const job of value.jobs) {
+      if (job.kind !== 'worker' || job.status !== 'done' || !job.workerReceipt || !job.itemId
+        || !value.integrated!.itemIds.includes(job.itemId)) continue;
+      for (const test of job.tests ?? []) {
+        if (test.joint && !joint?.verified.has(test) || declaration && !test.joint?.criterionIds.includes(rule.id)) continue;
+        const entries = test.commandEvidence?.entries ?? [{ path: test.inputPath }];
+        // An old unittest discovery can lack an explicit entry. Check
+        // only the sealed ID of its single target, never grant new access.
+        const discovery = !entries.length && !test.inputPath && !test.inputSha256
+          && test.argv.slice(1, 4).join(' ') === '-m unittest discover' && test.argv.includes('-v');
+        const paths = discovery ? test.inputs?.filter(input => /(?:^|\/)test\w*\.py$/.test(input.path)) ?? [] : entries;
+        if (discovery && paths.length !== 1) continue;
+        for (const { path } of paths) {
+          if (declaration && path !== declaration.entry) continue;
+          const id = receiptDigest([candidate.id, rule.id, job.id, test.turnId, test.toolCallId, path, receiptDigest(test)]);
+          if (row.evidence?.includes(id)) proofs.push({ id, detail: path });
+        }
+      }
+    }
+    return { criterionId: rule.id, proofs, missing: [] as string[] };
+  });
+}
+
+export function assertRequiredArtifacts(value: DirectDelivery, reopened?: ReturnType<typeof candidateProofs>): void {
   const receipts = candidateCommandArtifactReceipts(value);
   const verified = publishedCandidateArtifacts(value);
   const candidate = value.integrated?.snapshot;
@@ -195,8 +246,10 @@ export function assertRequiredArtifacts(value: DirectDelivery): void {
   // submissions. Legacy proof IDs cannot represent a derived entry.
   if (value.verification?.session && verificationFormat(value) !== (value.verificationVersion === 3 ? 'v3' : 'v2'))
     throw new Error(mainT('main.directDelivery.independentVerificationMissingEvidence'));
+  const audit = value.jobs.findLast(job => job.kind === 'verification' && job.revisionId === value.revisionId
+    && job.baseId === candidate?.id && job.contractDigest === value.contract?.digest);
   const checks = value.selfTestProfile === 'worker-test/v1' && candidate
-    ? candidateProofs(value, candidate, candidate.files) : [];
+    ? audit?.receiptRule ? receiptChecks(value, candidate, reopened) : candidateProofs(value, candidate, candidate.files) : [];
   for (const joint of value.contract ? jointDeclarations(value.contract.value) : []) {
     const check = checks.find(item => item.criterionId === joint.criterionId);
     const row = value.verification?.rows.find(item => item.id === joint.criterionId);
@@ -212,7 +265,7 @@ export function assertRequiredArtifacts(value: DirectDelivery): void {
     const rule = value.contract!.value.acceptance.find(row => row.id === check.criterionId)!;
     if (rule.capability !== 'module-shell') continue;
     const row = value.verification?.rows.find(row => row.id === rule.id);
-    if (value.verification?.session && row?.status === 'pass' && !check.proofs.length) {
+    if (!audit?.receiptRule && value.verification?.session && row?.status === 'pass' && !check.proofs.length) {
       const submission = value.verification.session.submissions.find(item => item.id === rule.id);
       if (row.evidence?.length && submission?.refs.some(ref => ref.use === 'result')) continue;
     }
@@ -259,7 +312,8 @@ export function baselineReverificationScope(value: DirectDelivery, job: DirectJo
   if (rules.length !== pendingIds.size || rules.some(rule => rule.capability !== 'module-inspection'
     || rule.source !== 'candidate-file' || packageRequirement(rule).length)) return;
 
-  const checks = candidateProofs(value, candidate, candidate.files).filter(check => pendingIds.has(check.criterionId));
+  const checks = (job.receiptRule ? candidateProofs(value, candidate, candidate.files, undefined, undefined, 3, job.receiptRule)
+    : candidateProofs(value, candidate, candidate.files)).filter(check => pendingIds.has(check.criterionId));
   if (checks.some(check => check.missing.length || !check.proofs.length)) return;
   const paths = [...new Set(checks.flatMap(check => check.paths ?? []))];
   const recoveries = value.jobs.filter(row => row.verificationRecovery && row.baseId === candidate.id

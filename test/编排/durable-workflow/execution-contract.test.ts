@@ -81,6 +81,67 @@ test('execution contract derives exact file/directory grants in both real bounda
   assert.notEqual(deriveExecutionContract(changed.contract).roles[0]?.documents[0]?.sha256, generated.roles[0]?.documents[0]?.sha256);
 });
 
+const direct: ExecutionContractValidationContext = { ...context, mode: 'direct-delivery' };
+const team = (id: string, ...criterionIds: string[]) => ({ id, duty: '核对报表。', criterionIds });
+
+test('only the host opts into required review teams, preserving the original six-field digest', () => {
+  const original = fixture();
+  const legacy = parseExecutionContract(original, context);
+  assert.ok(legacy.ok);
+  assert.equal(legacy.sha256, 'ae446870b28ab752159fd20e0310eeb42a4137ef2f2d41f2e189612559b42bd9');
+  assert.deepEqual(legacy.contract, original);
+  const grouped = { ...original, reviewTeams: [team('review-all', 'AC-1', 'AC-2')] };
+  rejected(grouped, 'shape', 'schemaVersion');
+  rejected({ ...grouped, mode: 'direct-delivery' }, 'shape', 'schemaVersion');
+  rejected(original, 'shape', 'reviewTeams', direct);
+  const result = parseExecutionContract(grouped, direct);
+  assert.ok(result.ok);
+  assert.equal(result.sha256, digest(stableJson(grouped)));
+  assert.notEqual(result.sha256, legacy.sha256);
+  assert.deepEqual(deriveExecutionContract(result.contract), { ...deriveExecutionContract(legacy.contract), contractSha256: result.sha256 });
+  grouped.reviewTeams[0]!.criterionIds.reverse();
+  assert.deepEqual(result.contract.reviewTeams?.[0]?.criterionIds, ['AC-1', 'AC-2']);
+  const reordered = parseExecutionContract(grouped, direct);
+  assert.ok(reordered.ok);
+  assert.notEqual(reordered.sha256, result.sha256);
+});
+
+test('one to four independent teams cover self-tests and integration criteria exactly once', () => {
+  const draft = fixture();
+  draft.acceptance.push(...['AC-3', 'AC-4'].map(id => ({ ...draft.acceptance[1]!, id })));
+  const ids = draft.acceptance.map(row => row.id);
+  for (const count of [1, 2, 3, 4]) {
+    const reviewTeams = Array.from({ length: count }, (_, i) => team('review-' + i, ...ids.filter((_, j) => j % count === i)));
+    const result = parseExecutionContract({ ...draft, reviewTeams }, direct);
+    assert.ok(result.ok);
+    assert.deepEqual(result.contract.reviewTeams, reviewTeams);
+    assert.equal(deriveExecutionContract(result.contract).contractSha256, result.sha256);
+  }
+});
+
+test('direct review rejects unknown, duplicate, omitted or ambiguous assignments and any extra authority', () => {
+  const first = team('review-core', 'AC-1'), second = team('review-format', 'AC-2');
+  const deny = (reviewTeams: unknown, code: ExecutionContractIssue['code'], field: string) =>
+    rejected({ ...fixture(), reviewTeams }, code, field, direct);
+  for (const value of [null, undefined, {}, [], Array(5).fill(first)]) deny(value, 'shape', 'reviewTeams');
+  for (const row of [null, { ...first, duty: ' ' }, { ...first, duty: 'a'.repeat(1025) }, { ...first, id: 'BAD' },
+    { ...first, writePaths: [] }, { ...first, permissions: ['write'] }, { ...first, roleId: 'report-core' }])
+    deny([row, second], 'shape', 'reviewTeams[0]');
+  for (const id of ['chief', 'convener', 'verifier', 'acceptance-evidence-collector', 'reserved-worker', 'report-core'])
+    deny([{ ...first, id }, second], 'permission', 'reviewTeams[0].id');
+  deny([first, { ...second, id: first.id }], 'conflict', 'reviewTeams[1].id');
+  for (const criterionIds of [null, [], [1], ['AC-1', 'AC-1']])
+    deny([{ ...first, criterionIds }, second], 'shape', 'reviewTeams[0].criterionIds');
+  deny([first, team('review-all', 'AC-1', 'AC-2')], 'conflict', 'reviewTeams[1].criterionIds');
+  deny([first, team('review-all', 'AC-3')], 'dependency', 'reviewTeams[1].criterionIds');
+  deny([first], 'dependency', 'reviewTeams');
+  deny([second], 'dependency', 'reviewTeams');
+  const ambiguous = fixture();
+  ambiguous.acceptance[1]!.id = 'AC-1';
+  assert.ok(parseExecutionContract(ambiguous, context).ok);
+  rejected({ ...ambiguous, reviewTeams: [first] }, 'conflict', 'acceptance', direct);
+});
+
 test('execution contract denies reserved roles, forged authority and unowned work', () => {
   rejected({ ...fixture(), schemaVersion: 2 }, 'shape', 'schemaVersion');
   rejected({ ...fixture(), approval: { source: 'customer' } }, 'permission', 'approval');

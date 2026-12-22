@@ -1,12 +1,41 @@
 # 桌面窗口 API 规格
 
-## 新普通与联合直交单 v3
+## 回执和进展（V3，reviewRule=3，ackRule=1，receiptRule=1）
+
+[实施记录](docs/change/2026-12-22-review-receipts.md) · [主机](../../app/desktop/direct-delivery.ts) · [分组执行](../../app/desktop/direct-delivery-review-teams.ts)。本节覆盖新版作业的材料、计时与原卡决定。旧作业沿用对应版本。
+
+- candidateProofs 与 sessionEvidence 第七参按作业传 receiptRule。执行记录保留出具工作项、角色、真实执行标识、输入和两通道摘要。仅合格证据进 proofs，失败及替代历史留 observations。获权读取的材料和可重测入口分别核准。
+- checkJointReport 第七参为可选的 ReadonlyMap<string, CompiledJointReview>。按验收项查找本次从已签收引用还原的命令、证明编号和原文位置。存在上下文时只用 replayCompiledJoint 验证，失配保留缺证。无上下文按原有联合引用规则核验。授权时效和来源送达状态仍独立核对。上下文不持久化，不能由模型提供。
+- reviewDeadline、聚合 deadline 取 0，各组 startedAt、progressAt 为毫秒时间。签收新增覆盖或采纳判断时保存进展事件，按最近进展独立计算 600 秒。主机合并取消、失权和组中止信号。桌面列最近进展，授权查询 review.teams 即使只有一组也列 progressAt 和停因。
+- verifierReceiptCandidate 先筛选旧期限卡。主机按原版重放迁移来源及超时作业，核新版材料。retry 绑定旧聚合 seal、授权摘要和新版 evidence.fingerprint。verifierReceiptRetry 记录原作业、唯一新作业和历史摘要，双向关联 receiptReplacementId、receiptSourceId。认领、恢复、结算、审批与写回复核，不补签、不改旧费用。
+
+## 查询签收（V3，reviewRule=3，ackRule=1）
+
+[实施记录](docs/change/2026-12-22-review-ack.md) · [主机](../../app/desktop/direct-delivery.ts) · [签收和重放](../../app/desktop/direct-delivery-session-review.ts)。沿用现有四项查询和提交工具。新开的自动绑定作业及下述续验第二次尝试采用本节。无此规则的历史尝试继续使用原提示、限额和回放规则。
+
+- 同轮等待查询签收时，另一个调用号收到 waiting-delivery，保留首笔请求关联。重放同号同参只返回原结果，不重复记账。核对实际回显后才可引用。提交须先存后答、确认签收且收轮。
+- 仅当包已签收、唯一失联的是有结果的只读查询、未执行提交且原会话已隔离时，才将 missing-delivery 对应查询作废。持久化后在本组本项换会话重领包。新会话重新签收才有引用权限。重启不补签。
+- 包限 40 KiB，单条限 48 KiB，可分页取材。累计输入照实保存，96 KiB 仅用于项间轮换。每次独立拒绝、作废或无新覆盖的查询均计无进展。新覆盖或有效提交清零。连续四次无进展停组。换会话保留计数、位置及本次认领起 600 秒期限。
+- 对旧迁移目标首次在首项因只读查询缺签收停办的原卡，verifierAckCandidate 先筛选。主机用 replayBindingConflict 核迁移前两次，用 verifyReview 核首次组账和实物。沿用审批入口，只有只读预核通过才推荐 retry。决定时复核授权摘要、双向关联、原印章，在同一事务封存首次尝试并入队。关联作业第二次认领重新计时，继承本作业输入、调用和位置。不得第三次认领新尝试。结算和写回复核版本、授权、材料和正式报告。
+
+## 专项规划与分组验收（V3，reviewRule=3）
+
+[变更记录](docs/change/2026-12-22-review-team.md) · [规划](../../app/desktop/direct-delivery-planning.ts) · [验收](../../app/desktop/direct-delivery-review-teams.ts)。沿用桌面原入口、项目授权和 MCP 决定接口。以下为内部会话与账本协议。
+
+- 主规划可交最终契约或一次性 `{specialists:[{id,question}]}`，2–4 项。只读专项回交三个非空字符串 advice、basis、openQuestions。应用在 planningRound 以输入摘要、绝对时限和分支列表封存，记录实际 turnId、起止与缺口。重启只采纳可复核的已完成建议，未明在途标记中断。留末三分之一时限给整合。作业 response 仅存主规划的最终回交。
+- 新契约 reviewTeams 每组含 id、duty、criterionIds。仅首次未签简单规划缺省时归一为 review-all。专项整合与正式重订强制显式分组。1–4 组覆盖全部验收项，每项只归一组。组不进实施名册。
+- 验收作业 rule=3 的会话绑定增加契约摘要、组号，所有事件校验来源轮次。四查询省 items，提交省顶层 id，保留材料 id 和 refs 中的 id。签收后由应用绑定本组当前项。先保存、确认交付并收轮，再交下一项。并发会话共用 600 秒，未启用 ackRule 的旧尝试每项 96 KiB，每条 48 KiB，连续四次无进展停本组。
+- 以各组上次印章串行合并。MCP 的 review 保留总数和当前项，多组时另列 teams。重放最新作业的全部组后才生成正式报告，session.teams 列组号、原始印章、验收项和复用项。整组复用无需开会话。按原审批重放报告与实物后写回。
+- 旧版第二次首笔 verify_list 的 index 加空 items 冲突，且首项零判断、四拒停办时，按两次原规则核验失败记录与实物。原卡仅在核验通过时推荐 retry。决定原子登记 verifierBindingRetry、原作业 reviewReplacementId、新作业 reviewSourceId，封存授权摘要。认领与写回复核授权、历史关联和原件，新作业仅一次独立单组尝试。
+
+## 旧普通与联合直交单 v3
 
 [实施记录](docs/change/2026-12-21-evidence-review.md) · [主机](../../app/desktop/direct-delivery.ts) · [会话和重放](../../app/desktop/direct-delivery-session-review.ts)
 
 - 沿用工单和作业，版本均为 3。Worker 回交保留 summary，按验收编号给出 evidence。每项含 id、detail、files、runs。文件给 use、path、line、end，联合调用另标 module。运行给 entry、channel、text。线索缺失或无效时按原件取证，定位本身没有读取权限。
 - 仅绑定当前项的验收会话能使用 verify_submit、verify_list、verify_read、verify_search 和 verify_receipt。首问交第一包，通过传输签收激活引用。先存已判项，再随工具结果交下一包。通过、缺陷、缺证齐项后由服务汇总，blocked 只在原卡待决。验收员无需再交总结。
-- 单次最多 48 KiB，每项总计 96 KiB，至多 4 次补查。连续 4 次无进展或累计 12 次调用及空轮仍未完成时停止。会话累计至少 96 KiB 后才在项间换会话。绝对期限从认领起 600 秒，重启不延长。只为明确安全的运行时故障开放一次显式 retry，原子记入决定并入队。新尝试重核已存项并保留计数。
+- [逐项进展](docs/change/2026-12-21-review-progress.md)用 rule=2 标记。按当前项签收记录核对新增目录项、命中位置、非空原文和回执覆盖。有效提交清零。保留调用账，取消补查和调用次数上限，连续 4 次无进展停下。包上限 40 KiB，单次消息 48 KiB，每项总计 96 KiB。会话累计至少 96 KiB 后在项间换会话。每次认领起 600 秒，重启不延长。
+- 无 rule 的 v3 记录按旧提示和旧计数重放。仅首次旧预算误停且满足资格的原卡可在核验后显示 retry，查询不改写卡片。决定、旧记录和重算预算绑定并原子入队。第二次认领再核，继承已判项、累计用量和重算后的连续数。旧未决材料只判重，首包重新签收，不能沿用旧引用。保留原安全运行时重试路径，两条路径均无第三次尝试。
 - 桌面原卡展示进度和停因。MCP 状态增加 review，列 saved、remaining、current 和 stop，隐藏材料正文及路径。已授权的决定查询可在异步复核后刷新查看可用重试项。提交时重核权限、开关、推荐、卡和实物。混版进度仅提示问题，不改历史账本。原版工单仍按下文执行。
 
 ## 直交连续验收 v2

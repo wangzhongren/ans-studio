@@ -8,6 +8,15 @@ import { mainLocale } from './i18n.ts';
 
 export function recoveryText() { return text[mainLocale()]; }
 
+export function legacyReviewFailure(job: DirectJob) {
+  return Object.values(text).some(copy => copy.reviewStop.budget === job.detail);
+}
+
+export function legacyBindingFailure(job: DirectJob) {
+  return Object.values(text).some(copy => copy.reviewStop.budget === job.failures?.[0]?.detail)
+    && Object.values(text).some(copy => copy.stalledReview === job.failures?.[1]?.detail);
+}
+
 export function contentKey(value: DirectDelivery) {
   const files = value.integrated?.snapshot.files.map(file => [file.path, file.size, file.sha256] as const)
     .sort(([left], [right]) => left.localeCompare(right));

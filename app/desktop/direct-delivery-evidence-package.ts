@@ -9,10 +9,10 @@ type Selection = {
   entry: Entry; use: Use; module?: string; channel?: Channel;
   line?: number; end?: number; offset?: number;
 };
-type Excerpt = {
+type Excerpt<Next> = {
   id: string; ref: string; use: Use; module?: string; path?: string; source: string; sha256: string;
   line: number; end: number; offset: number; text: string; channel?: Channel;
-  originalTruncated?: boolean; omitted: boolean; next?: ExploreRequest;
+  originalTruncated?: boolean; omitted: boolean; next?: Next;
 };
 type Item = { id: string; behavior: boolean; channel?: string; missing: string[] };
 const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -20,10 +20,11 @@ const maxBytes = 40 * 1024;
 
 // Every locator is resolved through an already authorized in-memory document.
 // Worker prose and ranges never become the text of an excerpt.
-export function evidencePackage<Page>(value: DirectDelivery, item: Item, check: DirectCriterionProof,
+export function evidencePackage<Page, Next = ExploreRequest>(value: DirectDelivery, item: Item, check: DirectCriterionProof,
   joint: DirectJointDeclaration | undefined, saved: number, entries: Entry[], docs: Map<string, Document>,
   errors: Map<string, Document>, scripts: Set<string>,
-  render: (part: Selection, limit: number, index: number) => { page: Page; excerpt: Excerpt }) {
+  render: (part: Selection, limit: number, index: number) => { page: Page; excerpt: Excerpt<Next> },
+  team?: { id: string; duty: string; criterionIds: readonly string[] }) {
   const id = item.id;
   const criteria = value.contract!.value.acceptance;
   const criterion = criteria.find(row => row.id === id)!;
@@ -55,7 +56,7 @@ export function evidencePackage<Page>(value: DirectDelivery, item: Item, check: 
   const selected = matches.length ? matches : runs;
   function output(module?: string) {
     for (const run of selected) {
-      const entry = receipts.find(e => e.sha256 === run.receiptDigest && e.entry === run.entry);
+      const entry = receipts.find(e => e.sha256 === run.receiptDigest && e.entry === run.entry && (!check.receiptRule || e.issuer?.jobId === run.jobId));
       if (!entry?.id) continue;
       const stdout = docs.get(entry.id)!.text;
       const stderr = errors.get(entry.id)!.text;
@@ -95,7 +96,7 @@ export function evidencePackage<Page>(value: DirectDelivery, item: Item, check: 
   } else if (item.behavior) {
     const implementation = locations.filter(row => row.use === 'implementation' && !scripts.has(row.path));
     const targets = implementation.length ? implementation.map(row => row.path)
-      : files.filter(row => !scripts.has(row.path!)).map(row => row.path!);
+      : files.filter(row => !scripts.has(row.path!) && (!check.receiptRule || check.paths?.includes(row.path!))).map(row => row.path!);
     for (const path of new Set(targets)) file(path, 'implementation');
     const scriptsInScope = selected.length ? selected.map(run => run.entry)
       : files.flatMap(entry => scripts.has(entry.path!) ? [entry.path!] : []);
@@ -103,6 +104,8 @@ export function evidencePackage<Page>(value: DirectDelivery, item: Item, check: 
       if (locations.some(row => row.path === path && row.use === 'call')) file(path, 'call');
       file(path, 'assertion');
     }
+    if (check.receiptRule) for (const { path, use } of locations)
+      if ((use === 'assertion' || use === 'call') && !scriptsInScope.includes(path)) file(path, use);
     output();
   } else {
     for (const { path } of files) file(path!, locations.find(row => row.path === path)?.use ?? 'evidence');
@@ -111,18 +114,23 @@ export function evidencePackage<Page>(value: DirectDelivery, item: Item, check: 
     plans.push({ entry, use: 'evidence', channel: 'stdout' });
 
   const pages: Page[] = [];
-  const excerpts: Excerpt[] = [];
+  const excerpts: Excerpt<Next>[] = [];
   const refs: VerifierReference[] = [];
+  const details = entries.find(row => row.kind === 'shared' && row.source === 'criterion');
   const packet = {
-    id, criterion, progress: { saved, total: criteria.length }, index: 'index',
-    conditions: { behavioral: item.behavior, channel: item.channel, joint, missing: item.missing },
-    hints: hints.map(row => row.detail), gaps: [...gaps], omitted: false,
+    id, criterion: details ? { ...criterion, paths: undefined } : criterion,
+    ...(details && { details: { source: details.source, id: details.id, size: details.size } }),
+    progress: { saved, total: team?.criterionIds.length ?? criteria.length }, index: 'index',
+    ...(team && { team: { id: team.id, duty: team.duty } }),
+    conditions: { behavioral: item.behavior, channel: item.channel, joint: details ? undefined : joint, missing: details && item.missing.length ? ['details'] : item.missing },
+    hints: hints.map(row => row.detail), gaps: [...gaps], omitted: !!details,
     files: files.map(({ path, size, sha256, source, readable }) => ({ path, size, sha256, source, readable })),
     runs, excerpts, refs,
+    ...(check.receiptRule && { observations: [...check.observations ?? []] }),
   };
   // Keep headroom for the host's own prompt or tool envelope. Requirements
   // stay whole. Trim optional summaries before cutting into source material.
-  for (const rows of [packet.hints, packet.files, packet.runs]) {
+  for (const rows of [packet.hints, packet.files, packet.runs, ...packet.observations ? [packet.observations] : []]) {
     if (size(packet) <= maxBytes / 3) break;
     if (rows.length) { rows.length = 0; packet.omitted = true; }
   }

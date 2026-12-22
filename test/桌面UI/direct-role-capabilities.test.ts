@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer } from "vite";
 import { decisionDelegationSnapshot, governanceJudgeResultView, judgeToggleView } from "../../app/renderer/src/chat/judge.ts";
 import type { DirectActionSource } from "../../src/model/trunk.ts";
 
@@ -76,4 +80,54 @@ test("唯一勾选位于规划顶部；仅规划输入可以创建或补充交�
   assert.match(send, /useUiStore.getState\(\).selectedRoleId !== "chief"/);
   assert.match(composer, /id="btn-halt"/);
   assert.match(composer, /id="auto-approve-toggle"/);
+});
+
+test("中英文契约分列实施与验收，修订不改原版，旧记录不补组", async (context) => {
+  const root = fileURLToPath(new URL("../../app/renderer/", import.meta.url));
+  const server = await createServer({
+    root, configFile: false, envDir: false, resolve: { alias: { "@": root + "src" } },
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  context.after(() => server.close());
+  const { PlanningDeliveryReply } = await server.ssrLoadModule("/src/chat/PlanningDeliveryReply.tsx");
+  const { DirectDeliveryPanel } = await server.ssrLoadModule("/src/chat/DirectDeliveryPanel.tsx");
+  const { useLocaleStore } = await server.ssrLoadModule("/src/i18n/index.ts");
+  const { useChatStore } = await server.ssrLoadModule("/src/chat/chat-store.ts");
+  const legacy = {
+    digest: "original", objectives: ["release"], workItems: [{ id: "W1", roleId: "dev", dependsOn: [] }],
+    acceptance: [{ id: "AC-1", behavior: "read" }, { id: "AC-2", behavior: "write" }, { id: "AC-3", behavior: "connect" }],
+  };
+  const grouped = { ...legacy, digest: "grouped", reviewTeams: [
+    { id: "module", duty: "audit <input>", criterionIds: ["AC-1", "AC-2"] },
+    { id: "integration", duty: "end to end", criterionIds: ["AC-3"] },
+  ] };
+  const revised = { ...legacy, digest: "revised", reviewTeams: [
+    { id: "review-all", duty: "all checks", criterionIds: ["AC-1", "AC-2", "AC-3"] },
+  ] };
+  const reply = (contract: typeof legacy, status: string, historical = false) => renderToStaticMarkup(
+    createElement(PlanningDeliveryReply, { deliveryId: "demo", planning: { contract, status, correctionCount: 0 },
+      historical, planningActive: false, stale: false, animateReceipt: false }));
+  const delivery = { id: "demo", requirement: "release", jobs: [],
+    chatInitialPlanning: { status: "complete", contract: grouped }, planning: { status: "complete", contract: revised } };
+  useChatStore.setState({ mcpWorkbench: { snapshot: { projectRoot: "sample", delivery } } });
+  for (const [locale, title, criteria] of [["zh-CN", "验收", "验收标准"], ["en-US", "Acceptance", "Acceptance criteria"]]) {
+    // Server rendering reads the initial store snapshot, not local storage.
+    context.mock.method(useLocaleStore, "getInitialState", () => ({ ...useLocaleStore.getState(), locale }));
+    for (const html of [reply(grouped, "awaiting-approval"), reply(grouped, "complete"), reply(grouped, "complete", true)]) {
+      assert.match(html, /W1<\/code>[^<]+<code>dev<\/code>/);
+      assert.ok(html.includes(`<h3>${title}</h3>`));
+      assert.ok(html.includes(`<code>module</code> · audit &lt;input&gt;<div>${criteria} · <code>AC-1 · AC-2</code>`));
+      assert.ok(html.includes(`<code>integration</code> · end to end<div>${criteria} · <code>AC-3</code>`));
+      assert.doesNotMatch(html, /<button|<input|review-all/);
+    }
+    const panel = renderToStaticMarkup(createElement(DirectDeliveryPanel, { projectRoot: "sample" }));
+    assert.match(panel, /data-planning-contract="revised"/);
+    assert.match(panel, /review-all<\/code> · all checks.*AC-1 · AC-2 · AC-3/);
+    assert.doesNotMatch(panel, /data-review-team="module"/);
+    const prior = reply(legacy, "complete", true);
+    assert.match(prior, /data-planning-contract="original"/);
+    assert.match(prior, /AC-3<\/code> · connect/);
+    assert.doesNotMatch(prior, /data-planning-review-teams|review-all/);
+  }
 });

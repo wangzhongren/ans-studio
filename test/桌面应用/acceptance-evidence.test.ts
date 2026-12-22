@@ -2601,6 +2601,78 @@ function reviewFixture() {
   return { ...fixture, proofs };
 }
 
+test("receipts B • cross-item evidence follows the issuer and required bytes, with no owner hint", () => {
+  const { order, worker, checked, snapshot, observation } = reviewFixture();
+  const source = "number.py", entry = "test/test_number.py";
+  const plan = order.contract!.value;
+  const implementation = { id: "implementation", roleId: "author", paths: [source], dependsOn: [] };
+  const candidate = { ...plan, roles: [{ id: "author", duty: "implement", writePaths: [source] },
+    { ...plan.roles[0]!, writePaths: [entry] }], workItems: [implementation,
+      { ...plan.workItems[0]!, paths: [entry], dependsOn: [implementation.id] }],
+    acceptance: [{ ...plan.acceptance[0]!, workItemId: implementation.id }, plan.acceptance[1]!, plan.acceptance[3]!] };
+  order.contract = { ...order.contract!, value: candidate, digest: deriveExecutionContract(candidate).contractSha256 };
+  for (const job of order.jobs) job.contractDigest = order.contract.digest;
+  order.integrated!.itemIds.push(implementation.id);
+  worker.binding!.paths = [entry];
+  worker.workerReceipt!.binding.paths = [entry];
+  worker.workerReceipt!.changes = worker.workerReceipt!.changes.filter(change => change.path === entry);
+  worker.writes = worker.writes!.filter(write => write.path === entry);
+  const current = () => sessionChecks(order, snapshot, checked, "verified-file-port-readback", undefined, 3, 1);
+  const stale = { ...observation, toolCallId: "older",
+    inputs: observation.inputs!.map(row => row.path === entry ? { ...row, sha256: frozenDigest("stale") } : row) };
+  worker.tests = [stale, observation];
+  assert.equal(sessionChecks(order, snapshot, checked, "verified-file-port-readback", undefined, 3)[0]!.proofs.length, 0);
+  const checks = current();
+  const proof = checks[0]!;
+  assert.deepEqual(proof.paths, [source]);
+  assert.deepEqual(proof.missing, []);
+  assert.deepEqual(proof.retestPaths, []);
+  assert.equal(proof.proofs.length, 1);
+  const run = proof.proofs[0]!.execution!;
+  assert.equal(run.itemId, worker.itemId);
+  assert.equal(run.roleId, worker.role);
+  assert.equal(run.receiptDigest, receiptDigest(observation));
+  assert.deepEqual(run.inputPaths, [source, entry]);
+  assert.ok(checks.every(check => check.proofs.some(row => row.execution?.receiptDigest === run.receiptDigest)));
+  const second = { ...observation, toolCallId: "another" };
+  worker.tests.push(second);
+  assert.equal(current()[0]!.proofs.length, 2);
+  second.outcome = { exitCode: 1 };
+  const conflict = current()[0]!;
+  assert.equal(conflict.observations?.[0]?.status, "failed");
+  assert.ok(conflict.missing.length);
+  assert.notEqual(conflict.fingerprint, proof.fingerprint);
+  for (const corrupt of [{ roleId: "author" }, { reviewedBy: "" }, { cwd: order.projectRoot },
+    { turnId: "other" }, { inputs: observation.inputs!.slice(1) }, { argv: ["python", "forged.py"] }]) {
+    worker.tests = [{ ...observation, ...corrupt }];
+    assert.equal(current()[0]!.proofs.length, 0);
+  }
+
+  const declaration = { criterionId: "AC-2", workItemId: worker.itemId!, entry, modules: [{ path: source }] };
+  const jointPlan = { ...candidate, objectives: [objective(declaration)] };
+  order.contract = { ...order.contract, value: jointPlan, digest: deriveExecutionContract(jointPlan).contractSha256 };
+  for (const job of order.jobs) job.contractDigest = order.contract.digest;
+  const script = observation.inputs![1]!;
+  const issued = { ...observation, inputPath: entry, inputSha256: script.sha256, commandEvidence: { entries: [script] },
+    output: { ...observation.output!, stdout: "double(3) = 6" } };
+  const signed = bindJointTest(order, worker, issued, []);
+  const collect = (rule?: 1) => verification.candidateProofs(order, snapshot, checked, "verified-file-port-readback", undefined, 3, rule);
+  worker.tests = [signed];
+  assert.deepEqual(signed.joint?.criterionIds, ["AC-2"]);
+  assert.equal(collect()[0]!.proofs.length, 0);
+  const jointChecks = collect(1);
+  assert.ok(jointChecks.every(check => check.proofs.some(p => p.execution?.receiptDigest === receiptDigest(signed))));
+  assert.equal(jointChecks[0]!.joint, undefined);
+  assert.equal(jointChecks[1]!.joint, true);
+  assert.equal(jointChecks[1]!.proofs[0]!.output?.stdout, issued.output.stdout);
+  worker.tests = [{ ...signed, joint: { ...signed.joint!, digest: frozenDigest("invalid") } }];
+  assert.ok(collect(1).every(check => !check.proofs.some(p => p.execution)));
+  worker.tests = [bindJointTest(order, worker, { ...issued, inputs: [script] }, [])];
+  assert.ok(collect(1).every(check => !check.proofs.some(p => p.execution)));
+  worker.tests = [issued];
+  assert.equal(collect(1)[1]!.proofs.length, 0);
+});
+
 test("V3 handback keeps valid siblings, binds named output and never treats hints as proof", () => {
   const { order, worker, observation, proofs } = reviewFixture();
   const run = { entry: "test/test_number.py", channel: "stderr", text: "test_double (test_number.Suite.test_double) ... ok", proofId: "invented" };
@@ -2761,8 +2833,18 @@ test("V3 only a signed safe interruption may queue one retry on the same job and
   assert.equal(created.jobs[0]!.verificationVersion, 3);
   assert.throws(() => first.modify(created, value => { delete value.verificationVersion; }));
   assert.throws(() => first.modify(created, value => { delete value.jobs[0]!.verificationVersion; }));
+  assert.equal(created.reviewRule, 3);
+  assert.throws(() => first.modify(created, value => { delete value.reviewRule; }));
+  assert.throws(() => first.modify(created, value => { delete value.jobs[0]!.reviewRule; }));
+  // Exercise the original count-limited journal on a pre-existing V3 order.
+  first.close(created, "canceled");
   const fixture = reviewFixture();
-  const queued = first.modify(created, value => {
+  const ledger = createDirectDeliveryLedger(root);
+  const legacy: DirectDelivery = { ...created, requestId: "legacy", id: "direct-" + randomUUID(), jobs: [] };
+  delete legacy.reviewRule;
+  enqueue(legacy, "planning", "planner", "origin");
+  try { ledger.create(project, legacy.requestId, legacy); } finally { ledger.close(); }
+  const queued = first.modify(legacy, value => {
     value.contract = fixture.order.contract;
     value.base = fixture.order.base;
     value.integrated = fixture.order.integrated;
@@ -2837,4 +2919,65 @@ test("V3 only a signed safe interruption may queue one retry on the same job and
   assert.ok(!DirectDeliveryService.verifierReviewRetry(failed, failed.jobs.at(-1)!));
   assert.throws(() => first.decide(failed, failed.approval!.id, "retry", "", "customer", fallback, undefined, again.seal));
   assert.equal(first.current(project)!.decisions.length, 1);
+});
+
+test("T1.0 V • merge only the current group, reject stale updates, verify the aggregate and original signatures", () => {
+  const { order, snapshot } = reviewFixture();
+  order.reviewRule = 3;
+  order.jobs = [];
+  const original = order.contract!.value;
+  const ids = original.acceptance.map(row => row.id);
+  const groups = [0, 1].map(i => ({ id: "group-" + i, duty: "check " + i, criterionIds: ids.filter((_, j) => j % 2 === i) }));
+  const value = { ...original, reviewTeams: groups };
+  order.contract = { value, digest: deriveExecutionContract(value).contractSha256, decisionId: "contract" };
+  const job = enqueue(order, "verification", "verifier", "check", { baseId: snapshot.id });
+  Object.assign(job, { status: "active", lease: "active", attempt: 1, reviewDeadline: 0 });
+  const legacyProgress = groups.map(team => {
+    const state = startReview(order, job);
+    state.rule = 3;
+    state.pending = team.criterionIds;
+    state.binding = { ...state.binding, version: 3, rule: 3, teamId: team.id, contractDigest: job.contractDigest! };
+    return sealReview(state);
+  });
+  const merge = (row: DirectReviewProgress, seal?: string) => DirectDeliveryService.mergeReviewTeam(order, job, row, seal);
+  assert.equal(job.ackRule, 1);
+  assert.throws(() => merge(legacyProgress[1]!));
+  const ackProgress = legacyProgress.map(legacy => {
+    assert.equal(legacy.binding.rule, 3);
+    const budgets = Object.fromEntries(legacy.pending.map(id => [id, { bytes: 0, calls: 0, lookups: 0, stalled: 0 }]));
+    return sealReview(Object.assign(structuredClone(legacy), { ackRule: job.ackRule,
+      binding: { ...legacy.binding, ackRule: job.ackRule }, turns: [], calls: [], budgets }));
+  });
+  assert.equal(job.receiptRule, 1);
+  assert.throws(() => merge(ackProgress[1]!));
+  const progress = ackProgress.map((row, i) => {
+    assert.equal(row.binding.rule, 3);
+    const startedAt = Date.now() - i * 1000;
+    return sealReview({ ...row, receiptRule: job.receiptRule, startedAt, progressAt: startedAt,
+      binding: { ...row.binding, receiptRule: job.receiptRule } });
+  });
+  assert.throws(() => merge(sealReview({ ...progress[1]!, binding: legacyProgress[1]!.binding })));
+  const right = progress[1]!, left = progress[0]!;
+  const partial = merge(right);
+  assert.deepEqual(partial.pending, ids);
+  assert.equal(partial.summary, undefined);
+  assert.throws(() => merge(right));
+  assert.throws(() => merge(sealReview({ ...left, pending: right.pending })));
+  assert.deepEqual(merge(left).teams, progress);
+  assert.throws(() => merge(sealReview({ ...right, startedAt: left.startedAt, progressAt: left.progressAt }), right.seal));
+  assert.throws(() => merge(sealReview({ ...right, progressAt: left.progressAt }), right.seal));
+  assert.throws(() => merge(sealReview({ ...right, stop: "timeout" }), right.seal));
+  const stop = sealReview({ ...right, stop: "runtime", safeToRetry: true });
+  assert.throws(() => merge(stop, "lost"));
+  assert.equal(merge(stop, right.seal).safeToRetry, undefined);
+  const aggregate = merge(sealReview({ ...left, stop: "runtime", safeToRetry: true }), left.seal);
+  assert.equal(aggregate.safeToRetry, true);
+  assert.equal(aggregate.stop, "runtime");
+  assert.ok(reviewProgressValid(order, job));
+  aggregate.teams![1]!.pending.pop();
+  sealReview(aggregate);
+  assert.ok(!reviewProgressValid(order, job));
+  delete job.reviewRule;
+  delete order.reviewRule;
+  assert.ok(!reviewProgressValid(order, job));
 });

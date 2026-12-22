@@ -3,7 +3,7 @@ id: ui-contract-surface
 type: feature
 title: 渲染层测试契约面清单（最终，Phase 5B 收尾）
 created: "2026-10-21"
-updated: "2026-10-21"
+updated: "2026-12-22"
 timezone: Asia/Shanghai
 status: implemented（Phase 5B 收尾：生产入口唯一 `app/renderer/dist/index.html`，经 renderer-entry 解析；旧渲染器/vendor 已删除；四个 e2e 与四个冒烟默认已翻转；packaged smoke 已完成）
 related: [ui-platform-round, ui-platform-round-review, ui-platform-nova, ui-platform-phase3b-cards-composer, ui-platform-phase5a-scope]
@@ -32,6 +32,24 @@ events:
 ---
 
 # 渲染层测试契约面清单（最终，Phase 5B 收尾）
+
+## 直交契约中的开发与验收分工
+
+在规划回复展开执行契约，可以对照每张实施工单的负责人、独立验收组的职责及各组要核对的标准。例如在验收组下面找到 AC-1，再到验收标准中核对该项行为。查看详情不会发起批准。
+
+```mermaid
+flowchart TD
+    A[规划回复] --> B{主机已给契约吗}
+    B -->|否| C[保留当前进度或问题提示]
+    B -->|是| D[展开执行契约查看工单与标准]
+    D --> E{契约有验收组吗}
+    E -->|有| F[按组查看编号、职责和对应标准编号]
+    E -->|无| G[保留旧版内容]
+    D --> H[提出修订]
+    H --> I[在原审批卡核对修订内容]
+    I -->|未生效| J[继续保留原契约]
+    I -->|分组契约生效| K[对话保留初版，在任务面板查看新版]
+```
 
 产品提案（revision 2）§五 A5、§六 Phase 2 与 PM 评审 §1.1 M2 要求：在切换渲染器之前，把现有 e2e/单测**实际依赖**的契约面写成清单，新渲染器提供同名 `window.__ansRenderer` 驱动，各套件可切换目标，Phase 3/5 用同一套件**逐 check 名对照**。本文是 Phase 2 的产出，也是 Phase 3/4/5 的实现与验收输入。
 
@@ -664,3 +682,7 @@ summary strong
 svg
 table
 ```
+
+## 演变历史
+
+2026-12-22 [展示验收分组](../change/2026-12-22-review-team.md)。中英文组件自测覆盖新版和旧版，未操作实机。

@@ -3286,7 +3286,8 @@ test("a revision can be delegated while its original worker is still active", as
       acceptance: [{ id: "AC-1", behavior: oldBehavior, scope: "verification", capability: "module-inspection",
         source: "candidate-file", evidence: ["file"], paths: ["score.js"] }],
     };
-    const newPlan = { ...oldPlan, acceptance: [{ ...oldPlan.acceptance[0], behavior: newBehavior }] };
+    const newPlan = { ...oldPlan, acceptance: [{ ...oldPlan.acceptance[0], behavior: newBehavior }],
+      reviewTeams: [{ id: "review-all", duty: "Independently check the exported score", criterionIds: ["AC-1"] }] };
     const releaseWorker = Promise.withResolvers<void>();
     const releaseVerification = Promise.withResolvers<void>();
     const delegations: Parameters<NonNullable<DirectDeliveryProjectPorts["decide"]>>[0][] = [];

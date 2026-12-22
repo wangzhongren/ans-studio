@@ -269,7 +269,8 @@ test('adding, expanding, and transferring project roles require a new approval, 
       workItems: roles.map((role, index) => ({ id: 'item-' + index, roleId: role.id, dependsOn: [], paths: role.writePaths })),
       acceptance: [{ id: 'AC-1', behavior: 'Check the changed candidate.', scope: 'verification',
         capability: 'module-inspection', source: 'candidate-file', evidence: ['file'], paths: [roles[0]!.writePaths[0]] }],
-    }), () => true, false);
+      reviewTeams: [{ id: 'review-candidate', duty: 'Inspect the changed file', criterionIds: ['AC-1'] }],
+    }), () => true, false, value.selfTestProfile, 'initial');
     return service.modify(value, current => settlePlanningContract(current, draft, current.jobs[0]!.id));
   };
   const firstRoles = [{ id: 'worker-alpha', duty: 'Implement alpha', writePaths: ['a.js', 'helper.js'] },

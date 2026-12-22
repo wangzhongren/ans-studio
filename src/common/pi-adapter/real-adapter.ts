@@ -395,6 +395,7 @@ interface PiCallFacts {
 interface PiToolEventContext {
   verifierReplies?: PiVerifierReply[];
   verifierReview?: VerifierReviewTransport;
+  verifierSources?: PiVerifierSources;
   currentTurnId?: () => string | undefined;
   diagnostics?: DiagnosticLog;
   projectToolEvent?: RuntimeToolEventProjector;
@@ -403,6 +404,14 @@ interface PiToolEventContext {
   roleId?: string;
   /** F-3-a：成功 submit_report（`!isError`）时回调，附当时的 turnId——「本轮已交报告」记账（防重复催交）。 */
   noteReportSubmitted?: (turnId: string | undefined) => void;
+}
+// A delayed SDK callback can first run during another prompt. Never reassign
+// a native ID across turns of this session, even if the SDK repeats it.
+type PiVerifierSources = Map<string, { tool: string; turnId: string } | null>;
+function toolTurnId(context: PiToolEventContext | undefined, callId: string, tool: string) {
+  if (context?.verifierReview?.rule !== 3) return context?.currentTurnId?.();
+  const source = context.verifierSources?.get(callId);
+  return source?.tool === tool ? source.turnId : undefined;
 }
 // Only display-eligible argument keys may be retained across the SDK hook boundary.
 function displayInput(rule: ToolDisplayInputRuleV1 | undefined, args: unknown): RuntimeToolInputFactsV1 {
@@ -508,14 +517,15 @@ export function toPiTool(tool: Pick<GovernedTool, "name" | "handler"> & Partial<
       signal?: AbortSignal,
     ): Promise<{ content: PiToolResultContent[]; details: unknown; isError: boolean }> {
       const record = (args !== null && typeof args === "object" ? args : {}) as Record<string, unknown>;
-      const turnId = context?.currentTurnId?.();
+      const turnId = toolTurnId(context, toolCallId, tool.name);
       const path = context?.verifierReview ? undefined : extractCallPath(record);
       const began = Date.now();
       const facts = context?.callFacts?.get(toolCallId);
       context?.diagnostics?.record("tool.start", { turnId, toolCallId, toolName: tool.name, path });
       let result: Awaited<ReturnType<GovernedTool["handler"]>>;
       try {
-        result = await tool.handler({ name: tool.name, args: record, toolCallId, signal });
+        result = await tool.handler({ name: tool.name, args: record, toolCallId, signal,
+          ...(context?.verifierReview?.rule === 3 && { verifierSourceTurnId: turnId }) });
       } catch (error) {
         if (facts && error instanceof Error) facts.error = { message: error.message };
         context?.diagnostics?.error("tool.result", error, { turnId, toolCallId, toolName: tool.name, path, ok: false, durationMs: Date.now() - began });
@@ -539,6 +549,7 @@ export function toPiTool(tool: Pick<GovernedTool, "name" | "handler"> & Partial<
       if (!isError && result.verifierReplyId && tool.confirmVerifierDelivery && !signal?.aborted) {
         context?.verifierReplies?.push({
           tool: tool.name, toolCallId, text, signal,
+          ...(context?.verifierReview?.ackRule === 1 && { args: structuredClone(record) }),
           replyId: result.verifierReplyId, confirm: tool.confirmVerifierDelivery,
         });
       }
@@ -707,7 +718,10 @@ export function buildGovernanceExtension(
     factory: (pi: ExtensionAPI): void => {
       const calls = new Map<string, { turnId?: string; path?: string }>();
       const facts = context?.callFacts ?? new Map<string, PiCallFacts>();
-      const rejected = new Set<string>();
+      const rejected = new Map<string, string>();
+      // The SDK skips execute on invalid arguments. Retain its raw inputs only
+      // until execution_end for private rejection identity, never in display facts.
+      const reviewArgs = context?.verifierReview?.ackRule === 1 ? new Map<string, unknown>() : undefined;
       const blocked = (event: ToolCallEvent, reason: string, legacy: SessionEvent): void => {
         if (!context?.projectToolEvent) { emit(legacy); return; }
         const call = facts.get(event.toolCallId);
@@ -719,7 +733,7 @@ export function buildGovernanceExtension(
         const input = (event as { input?: unknown }).input;
         const path = extractCallPath(input);
         // SDK execution_start is the sole canonical start (also emitted before blocked calls).
-        const identity = { turnId: context?.currentTurnId?.(), toolCallId: event.toolCallId, phase: "blocked" };
+        const identity = { turnId: toolTurnId(context, event.toolCallId, event.toolName), toolCallId: event.toolCallId, phase: "blocked" };
 
         // —— run_shell：**能力级 kill-switch**（设计 §7.5 第 4 条 / §7.7）——
         // 未 arm → {block:true}；已 arm → 放行（undefined），交 execute 做每调用细审。
@@ -754,7 +768,8 @@ export function buildGovernanceExtension(
 
       // 事件映射：执行开始/结束、消息、结束。
       pi.on("tool_execution_start", (event): void => {
-        const metadata = { turnId: context?.currentTurnId?.(), path: context?.verifierReview ? undefined : extractCallPath(event.args) };
+        reviewArgs?.set(event.toolCallId, structuredClone(event.args));
+        const metadata = { turnId: toolTurnId(context, event.toolCallId, event.toolName), path: context?.verifierReview ? undefined : extractCallPath(event.args) };
         calls.set(event.toolCallId, metadata);
         const call = { turnId: metadata.turnId, input: displayInput(context?.inputRules?.get(event.toolName), event.args) };
         facts.set(event.toolCallId, call);
@@ -773,14 +788,20 @@ export function buildGovernanceExtension(
         const call = facts.get(event.toolCallId);
         facts.delete(event.toolCallId);
         if (context?.verifierReview) {
+          const args = reviewArgs?.get(event.toolCallId);
+          reviewArgs?.delete(event.toolCallId);
           // Unknown tools and schema failures skip both tool_call and execute.
           // The runtime reports its own rejections once execute has run.
-          if (event.isError && metadata?.turnId && !call?.result && !call?.error) {
+          if (event.isError && !call?.result && !call?.error && (metadata?.turnId || context.verifierReview.rule === 3)) {
+            rejected.set(event.toolCallId, VERIFIER_REVIEW_REJECTION_MESSAGE);
+            if (!metadata?.turnId) return;
             let code: VerifierReviewRejectionCode = "invalid-arguments";
             if (sdk.signal?.aborted) code = "unconfirmed-delivery";
             else if (!context.allowedToolNames?.has(event.toolName)) code = "unavailable-tool";
-            context.verifierReview.reject(metadata.turnId, event.toolCallId, event.toolName, code);
-            rejected.add(event.toolCallId);
+            const review = context.verifierReview;
+            review.reject(metadata.turnId, event.toolCallId, event.toolName, code, args);
+            const feedback = review.rejectionMessage?.(metadata.turnId, event.toolCallId);
+            if (feedback) rejected.set(event.toolCallId, feedback);
           }
           return;
         }
@@ -824,12 +845,12 @@ export function buildGovernanceExtension(
           if (started !== undefined) { thinkingMsTotal += Date.now() - started; thinkingMeasured = true; thinkingStartedAt.delete(part.contentIndex); }
         }
       });
-      if (context?.verifierReview) pi.on("turn_end", () => { rejected.clear(); });
+      if (context?.verifierReview) pi.on("turn_end", () => { rejected.clear(); reviewArgs?.clear(); });
       pi.on("message_end", (event) => {
         const message = event.message;
         if (message.role === "toolResult" && rejected.has(message.toolCallId)) {
           // Pi validation errors can contain the complete rejected arguments.
-          return { message: { ...message, content: [{ type: "text", text: VERIFIER_REVIEW_REJECTION_MESSAGE }] } };
+          return { message: { ...message, content: [{ type: "text", text: rejected.get(message.toolCallId)! }] } };
         }
         // 思考事实（契约定形：`{version:1, source:"reasoning", reasoning:{text,status,durationMs?}}`；
         // Service 在投影单点脱敏＋预算并**强制覆盖 summary**——此处 summary 只是无投影路径的如实标签）。
@@ -1018,6 +1039,7 @@ export function extractReasoningFacts(message: unknown): { text: string; status:
 interface PiVerifierReply {
   tool: string;
   toolCallId: string;
+  args?: Record<string, unknown>;
   text: string;
   signal?: AbortSignal;
   replyId: string;
@@ -1037,8 +1059,8 @@ async function verifierPromptSent(request: Request): Promise<string | undefined>
 
 // Check the final serialized Anthropic request. History can repeat IDs, so only
 // the current assistant/user pair can acknowledge a freshly executed tool.
-async function verifierResultsSent(request: Request, replies: PiVerifierReply[]): Promise<PiVerifierReply[]> {
-  type Block = { type?: string; id?: string; name?: string; tool_use_id?: string; is_error?: boolean; content?: unknown };
+async function verifierResultsSent(request: Request, replies: PiVerifierReply[], conflict?: (id: string) => void): Promise<PiVerifierReply[]> {
+  type Block = { type?: string; id?: string; name?: string; input?: unknown; tool_use_id?: string; is_error?: boolean; content?: unknown };
   type Message = { role?: string; content?: Block[] };
   const { messages } = await request.clone().json() as { messages?: Message[] };
   if (!Array.isArray(messages)) return [];
@@ -1046,13 +1068,26 @@ async function verifierResultsSent(request: Request, replies: PiVerifierReply[])
   if (assistant?.role !== "assistant" || user?.role !== "user") return [];
   const calls = assistant.content, results = user.content;
   if (!Array.isArray(calls) || !Array.isArray(results)) return [];
-  return replies.filter(({ tool, toolCallId, text }) => {
+  return replies.filter(({ tool, toolCallId, text, args }) => {
     const uses = calls.filter(block => block.type === "tool_use" && block.id === toolCallId);
     const echoes = results.filter(block => block.type === "tool_result" && block.tool_use_id === toolCallId);
-    if (uses.length !== 1 || uses[0].name !== tool || echoes.length !== 1 || echoes[0].is_error !== false) return false;
-    const content = echoes[0].content;
-    if (typeof content === "string") return content === text;
-    return Array.isArray(content) && content.length === 1 && content[0]?.type === "text" && content[0].text === text;
+    // No echo (including empty SDK content) leaves the lookup unconfirmed.
+    // A different ID, tool, input or nonempty result is positive evidence of conflict.
+    if (conflict && (uses.length > 1 || echoes.length > 1
+      || (!uses.length && calls.some(block => block.type === "tool_use"))
+      || (uses.length && (uses[0].name !== tool || !isDeepStrictEqual(uses[0].input, args)))
+      || results.some(block => block.type === "tool_result"
+        && !calls.some(call => call.type === "tool_use" && call.id === block.tool_use_id)))) {
+      conflict(toolCallId);
+      return false;
+    }
+    if (uses.length !== 1 || uses[0].name !== tool || echoes.length !== 1) return false;
+    const { content, is_error } = echoes[0];
+    const echoed = Array.isArray(content) && content.length === 1 && content[0]?.type === "text" ? content[0].text : content;
+    if (is_error === false && echoed === text) return true;
+    if (is_error === true || (echoed != null && echoed !== "" && !(Array.isArray(echoed) && !echoed.length)))
+      conflict?.(toolCallId);
+    return false;
   });
 }
 
@@ -1060,6 +1095,7 @@ async function verifierResultsSent(request: Request, replies: PiVerifierReply[])
 interface PiReasoningCompatibility {
   confirmedProfile?: string;
   verifierReplies?: PiVerifierReply[];
+  verifierSources?: PiVerifierSources;
   review?: VerifierReviewTransport;
   currentTurnId?: () => string | undefined;
   confirmedTurn?: string;
@@ -1069,6 +1105,7 @@ interface PiReasoningCompatibility {
   };
   notice?: (summary: string, state: string) => void;
   canConfirm?: () => boolean;
+  failDelivery?: () => void;
 }
 
 /** 只识别实际 thinking 字段的明确拒绝；普通故障和模型错误不推断为能力不足。 */
@@ -1133,7 +1170,10 @@ function withReasoningCompatibility(api: ProviderStreams, state: PiReasoningComp
       requestState.sent = undefined;
       requestState.prompt = undefined;
       const prompt = first ? await verifierPromptSent(request) : undefined;
-      const matches = replies?.length ? await verifierResultsSent(request, replies) : [];
+      const turnId = requestState.turnId;
+      const conflict = state.review?.ackRule === 1 && turnId
+        ? (id: string) => state.review?.conflict?.(turnId, id) : undefined;
+      const matches = replies?.length ? await verifierResultsSent(request, replies, conflict) : [];
       const response = await nativeFetch(request);
       if (response.ok && !request.signal.aborted) {
         requestState.sent = matches;
@@ -1180,6 +1220,16 @@ export function buildReasoningExtension(opts: {
         const payload = event.payload as Record<string, unknown> | undefined;
         if (payload === null || typeof payload !== "object") return undefined;
         let changed = false;
+        // Pi's non-strict Anthropic serializer drops top-level schema constraints.
+        // Restore the closed input shape without enabling provider strict mode.
+        if (opts.state.review?.rule === 3 && Array.isArray(payload.tools)) {
+          for (const tool of payload.tools) {
+            if (tool?.input_schema && VERIFIER_REVIEW_TOOL_NAMES.includes(tool.name)) {
+              tool.input_schema.additionalProperties = false;
+              changed = true;
+            }
+          }
+        }
         if (opts.state.confirmedProfile !== undefined && opts.state.confirmedProfile === opts.state.request?.profile && "thinking" in payload) {
           delete payload["thinking"];
           changed = true;
@@ -1213,18 +1263,41 @@ export function buildReasoningExtension(opts: {
         // A successful handler or HTTP status alone is insufficient. The SDK
         // rejects incomplete SSE streams before reporting a normal message_end.
         const review = opts.state.review;
+        const stopDelivery = () => {
+          // SDK abort is cleanup for an unverified message, not a user cancellation.
+          opts.state.failDelivery?.();
+          context.abort();
+        };
         if (review) {
           const turnId = request.turnId;
-          if (!turnId || turnId !== opts.currentTurnId?.()
-            || request.expectedReplies !== (request.sent?.length ?? 0)) return context.abort();
+          if (!turnId || turnId !== opts.currentTurnId?.()) return context.abort();
+          if (request.expectedReplies !== (request.sent?.length ?? 0)) return stopDelivery();
           if (turnId !== opts.state.confirmedTurn) {
-            if (!request.prompt || !review.confirmPrompt(turnId, request.prompt)) return context.abort();
+            if (!request.prompt || !review.confirmPrompt(turnId, request.prompt)) return stopDelivery();
             opts.state.confirmedTurn = turnId;
           }
         }
         for (const reply of request.sent ?? []) {
-          const confirmed = !reply.signal?.aborted && reply.confirm(reply.replyId, reply.toolCallId, reply.text);
-          if (!confirmed && review) return context.abort();
+          if (reply.signal?.aborted) {
+            if (review) return context.abort();
+            continue;
+          }
+          if (!reply.confirm(reply.replyId, reply.toolCallId, reply.text) && review) {
+            if (request.turnId) review.conflict?.(request.turnId, reply.toolCallId);
+            return stopDelivery();
+          }
+        }
+        const sources = opts.state.verifierSources;
+        if (sources && request.turnId && event.message.role === "assistant") {
+          for (const block of event.message.content) {
+            if (block.type !== "toolCall") continue;
+            const prior = sources.get(block.id);
+            if (prior === undefined) sources.set(block.id, { tool: block.name, turnId: request.turnId });
+            else if (prior?.turnId !== request.turnId || prior.tool !== block.name) {
+              sources.set(block.id, null);
+              if (prior?.turnId === request.turnId) review?.conflict?.(request.turnId, block.id);
+            }
+          }
         }
         if (!request.compatible) return;
         if (opts.state.confirmedProfile === request.profile) return;
@@ -1354,6 +1427,7 @@ export function makeRolePrompt(deps: {
   abortTimeoutMs?: number;
   requestAbort?: () => Promise<void>;
   finishOnReturn?: boolean;
+  requireSdkSettled?: boolean;
   /** Core owns the input echo on injected production sessions. Direct helpers retain compatibility. */
   emitPromptInput?: boolean;
   /** F-3-a：截断收尾补发配置；**缺省不传 ⇒ 行为与旧版逐字一致**（见 LengthFollowupOptions）。 */
@@ -1378,8 +1452,7 @@ export function makeRolePrompt(deps: {
     log.stage("prompt 发出");
     try {
       deps.onPromptStart?.();
-      // 主 prompt 只用**最后兜底**（客户裁定 2026-10-17）：`promptMs` 属看护到点检查，**不再**用于
-      // 中止整轮；到检查时限后轮次继续，只有 1 小时兜底（或注入值）才中止。可暂停语义不变。
+      // promptMs 仅用于看护检查。新版验收由桌面按组进展计时，其他会话保留整轮兜底。
       const startCall = (): Promise<void> => (images !== undefined ? session.prompt(text, { images }) : session.prompt(text));
       await withPausableTimeout(startCall(), turnLastResortMs, "本轮最后兜底", gate);
 
@@ -1415,6 +1488,7 @@ export function makeRolePrompt(deps: {
       }
       // The SDK emits settled from finally even when prompt rejects afterwards. Publish only
       // after the promise outcome is known, so consumers cannot receive an early false success.
+      if (deps.requireSdkSettled && !lifecycle.hasSdkSettled()) lifecycle.fail("failed", "PI_MISSING_SETTLED");
       if (deps.finishOnReturn || lifecycle.hasSdkSettled()) lifecycle.finish();
       log.stage("prompt 返回");
     } catch (err) {
@@ -1465,6 +1539,7 @@ export interface RoleSessionDeps {
   abortTimeoutMs?: number;
   /** Native production sessions deduplicate per-turn abort and ignore idle stop. */
   strictLifecycle?: boolean;
+  requireSdkSettled?: boolean;
   emitPromptInput?: boolean;
   /** F-3-a：截断收尾补发配置（缺省不传 ⇒ 逐字旧行为）；形状见 makeRolePrompt deps / LengthFollowupOptions。 */
   lengthFollowup?: LengthFollowupOptions;
@@ -1764,8 +1839,11 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
           opts.constructTimeoutMs ?? readTimeoutMs(process.env, CONSTRUCT_TIMEOUT_ENV, DEFAULT_CONSTRUCT_TIMEOUT_MS);
         const promptMs =
           opts.promptTimeoutMs ?? readTimeoutMs(process.env, PROMPT_TIMEOUT_ENV, DEFAULT_PROMPT_TIMEOUT_MS);
-        // 整轮最后兜底（客户裁定 2026-10-17）：固定 1 小时，可经 `turnLastResortMs` 注入（测试）；不读 env。
-        const turnLastResortMs = opts.turnLastResortMs ?? DEFAULT_TURN_LAST_RESORT_MS;
+        // Only a bound receipt review delegates the turn deadline to the host.
+        // Zero disables the prompt timer in withPausableTimeout, not SDK request timeouts or abort.
+        const progressTimed = verifierMode && opts.verifierReview?.rule === 3
+          && opts.verifierReview.ackRule === 1 && opts.verifierReview.receiptRule === 1;
+        const turnLastResortMs = progressTimed ? 0 : opts.turnLastResortMs ?? DEFAULT_TURN_LAST_RESORT_MS;
         if (opts.toolDisplayMode === "required-v1" && (typeof opts.projectToolEvent !== "function" || typeof opts.registerToolDisplayProfile !== "function")) throw new Error("Pi required-v1 tool display capabilities are missing");
         const profileEnv = { ...process.env };
         const cfg = opts.config ?? resolvePiProviderConfig(opts, profileEnv);
@@ -1778,7 +1856,7 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         const emptySnapshot = opts.webSearch === false && governedTools.length === 0;
         const serverToolConfig = isolated || emptySnapshot ? { enabled: [] } : parseServerToolConfig(profileEnv);
         opts.registerToolDisplayProfile?.({ apiKeyEnvVar: cfg.apiKeyEnvVar, credentials: [...new Set([cfg.apiKeyEnvVar, ...(opts.toolDisplayCredentialEnvNames ?? [])])].map(name => ({ name, value: profileEnv[name] })) });
-        log.trace(`构造单步时限=${constructMs}ms，检查时限=${promptMs}ms，最后兜底=${turnLastResortMs}ms`);
+        log.trace(`构造单步时限=${constructMs}ms，检查时限=${promptMs}ms，最后兜底=${progressTimed ? "按组进展计时" : turnLastResortMs + "ms"}`);
 
         // 直接使用 Service 注入的交互闸（设计 G-1）：等待客户期间暂停整轮最后兜底，
         // 使「卡在这等客户同意」的轮次不被兜底掐断。等待本身**缺省不设限**（见 tools.ts）；
@@ -1802,7 +1880,8 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         diagnostics.record("session.construct.step", { state: "provider" });
         log.stage("构造显式 provider…");
         const verifierReplies: PiVerifierReply[] | undefined = verifierMode ? [] : undefined;
-        const reasoningState: PiReasoningCompatibility = { verifierReplies, review: opts.verifierReview, currentTurnId: opts.currentTurnId };
+        const verifierSources: PiVerifierSources | undefined = opts.verifierReview?.rule === 3 ? new Map() : undefined;
+        const reasoningState: PiReasoningCompatibility = { verifierReplies, verifierSources, review: opts.verifierReview, currentTurnId: opts.currentTurnId };
         const { runtime, model } = await withTimeout(
           (dependencies.buildRuntime ?? buildExplicitRuntime)(cfg, reasoningState),
           constructMs,
@@ -1830,6 +1909,8 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         };
         lifecycle = createTurnLifecycle(emit, diagnostics, opts.currentTurnId);
         reasoningState.canConfirm = () => lifecycle.isActive() && !lifecycle.isInterrupted();
+        if (opts.verifierReview?.ackRule === 1)
+          reasoningState.failDelivery = () => lifecycle.fail("failed", "PI_UNCONFIRMED_DELIVERY");
         reasoningState.notice = (summary, state) => {
           if (!lifecycle.isActive() || lifecycle.isInterrupted()) return;
           emit({ kind: "message", summary, detail: { source: "system", reasonCode: "PI_REASONING", state } });
@@ -1837,7 +1918,7 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         const callFacts = new Map<string, PiCallFacts>();
         // F-3-a：成功 submit_report 的 turnId 记账（「本轮已交报告」判据；同轮 = 同一 turnId）。
         let reportTurnId: string | undefined;
-        const turnContext: PiToolEventContext = { verifierReplies, verifierReview: opts.verifierReview, currentTurnId: lifecycle.currentTurnId, diagnostics, projectToolEvent: opts.projectToolEvent, callFacts, roleId: role.id, inputRules: new Map(governedTools.map(tool => [tool.name, tool.displayInputRule])), noteReportSubmitted: (submittedTurnId) => { if (submittedTurnId !== undefined) reportTurnId = submittedTurnId; } };
+        const turnContext: PiToolEventContext = { verifierReplies, verifierSources, verifierReview: opts.verifierReview, currentTurnId: lifecycle.currentTurnId, diagnostics, projectToolEvent: opts.projectToolEvent, callFacts, roleId: role.id, inputRules: new Map(governedTools.map(tool => [tool.name, tool.displayInputRule])), noteReportSubmitted: (submittedTurnId) => { if (submittedTurnId !== undefined) reportTurnId = submittedTurnId; } };
         // 缺失上下文窗口的可见提示也进入事件流，确保界面/用户看得到（不只留在日志里）。
         if (contextWindowNotice !== undefined) emit({ kind: "message", summary: contextWindowNotice });
         // 服务端工具启用行（一次）：日志 + 聊天流各一条 + 诊断（只落计数与状态，不落工具清单外任何内容）。
@@ -2089,6 +2170,7 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
           && mcpWhitelist.length === configuredMcpNames.length
           && mcpWhitelist.every((name, index) => name === configuredMcpNames[index]);
         const roleSession = makeRoleSession({ session, promptMs, turnLastResortMs, gate: interactionGate, emit, log, queue, unsubscribe: () => { unsubscribe(); callFacts.clear(); }, lifecycle, diagnostics, abortTimeoutMs: 900, strictLifecycle: true, emitPromptInput: false, lengthFollowup, sessionShutdown, onPromptStart,
+          requireSdkSettled: opts.verifierReview?.ackRule === 1,
           ...(applicationSurfaceEligible ? { applicationToolSurface: { appTools: appToolNames, foreignMcpServers: [...mcpWhitelist], nativeBuiltinTools: [] } } : {}),
           nativeObservation: { roleId: role.id, nativeSessionId: sessionSelection.manager.getSessionId(), currentTurnId: opts.currentTurnId, mcpTransports } });
         roleSession.runtime = "pi";

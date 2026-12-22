@@ -1,5 +1,9 @@
 # 编排 变更记录
 
+- 2026-12-22　依据[客户确认](../../docs/communication/2026-12-22-review-receipts.md)、[跨工作项回执与按进展验收方案 P1.1](../../docs/planning/2026-12-22-review-receipts.md)和[指派 T1.0](../../docs/scheduling/2026-12-22-review-receipts.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅追加 `src/pipeline/orchestration/direct-delivery.ts` 经 Service 公开入口交接回执、进展、恢复与原卡新作业的用途，保留审批链。原用途、路径和归属不变。
+
+- 2026-12-22　依据[客户确认](../../docs/communication/2026-12-22-review-team.md)、[专项规划与分组验收方案 P1.1](../../docs/planning/2026-12-22-review-team.md)和[指派 T1.0](../../docs/scheduling/2026-12-22-review-team.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。补登 `src/model/durable-workflow.ts` 和 `src/service/durable-workflow/execution-contract.ts`，仅限直交验收分组类型、解析、唯一归组和摘要。追加 `src/pipeline/orchestration/direct-delivery.ts` 的规划、分组核验、汇总与旧单新作业交接用途。保留原有授权，不扩目录、工具或正式操作权。
+
 - 2026-12-21　依据[客户确认](../../docs/communication/2026-12-21-evidence-review.md)、[证据包方案 P1.1](../../docs/planning/2026-12-21-evidence-review.md)和[指派 E1.0](../../docs/scheduling/2026-12-21-evidence-review.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅为新普通及联合直交单 v3 补充 `src/pipeline/orchestration/direct-delivery.ts` 的 Worker 回交、逐项核证、进度与结算公开操作及 Service 交接。原用途和旧单规则保留，未增删路径或改变归属。
 
 - 2026-12-16　依据[客户确认](../../docs/communication/2026-12-16-verifier-session.md)、[连续会话方案 P1.1](../../docs/planning/2026-12-16-verifier-session.md)和[指派 V1.0](../../docs/scheduling/2026-12-16-verifier-session.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。增列 `src/pipeline/orchestration/direct-delivery.ts`，仅限直交验收 Pipeline 公开操作和 Service 交接。新增用途仅限本方案，未授权目录、账本、权限配置或游戏文件。
