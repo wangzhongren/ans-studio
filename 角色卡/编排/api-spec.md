@@ -1756,3 +1756,11 @@ claude/pi 不读该字段。证据追加于 P1-C 证据文档「Amendment-1」�
 ## 2026-12-21 直交验收 v3
 
 [Pipeline](../../src/pipeline/orchestration/direct-delivery.ts) 经 Service public 提供 `workerReport(text)` 取摘要、`workerEvidence(text, value, job)` 取定位数组、`reviewProgressValid(value, job)` 核进度并返回布尔值。前两项传原始回交，格式错误向主机抛出。进度检查不代替授权和冻结原文重放。治理会话沿用 verifierSession 入参，版本 3 使用 verifierReview 事件。见[变更及验证](docs/change/2026-12-21-evidence-review.md)。
+
+## 2026-12-26 直交两角色契约
+
+[Pipeline](../../src/pipeline/orchestration/direct-delivery.ts) 的 `readPlan` 和 `readChangeReview` 通过服务公开入口接收原文、路径判定、命令能力、自测配置与宿主指定的规划协议。v7 工单两者第五参都传 `'two-roles'`。旧分组单沿用 `'initial'` 或 `'revised'`，更早版本保持缺省。未通过的契约将原错误返回给宿主。
+
+[解析入口](../../src/service/durable-workflow/execution-contract.ts)的宿主参数 `mode: 'direct-two-roles'` 只用于两角色协议。契约必填 `reviewRisk: {payment, access, migration, requested, basis}`，前四项为布尔值，依据为 1 至 2048 字符的单行文字。联合或任一触发时须填 `reviewMode: 'independent'` 与完整分组，否则须填 `reviewMode: 'execution'` 并省略分组。原 grouped 模式 `direct-delivery` 和无模式的六字段契约均不接收上述新字段。
+
+[只读入口](../../src/pipeline/orchestration/run-role.ts)的 `openDirectDeliveryGovernanceSession` 仅允许 convener 携带 `executionReview: true`，不可同时绑定 verifierSession。见[变更记录](docs/change/2026-12-26-two-roles.md)。

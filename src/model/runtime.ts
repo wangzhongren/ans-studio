@@ -74,9 +74,11 @@ export type VerifierBoundSessionBinding = VerifierAttempt & {
   version: 3; rule: 3; teamId: string; contractDigest: string; ackRule?: 1;
   /** Requires ackRule 1. The host watches verified progress for this team. */
   receiptRule?: 1;
+  /** Requires receiptRule 1. Scoped to one attempt, including resumed legacy jobs. */
+  feedbackRule?: 1;
 };
 export type VerifierSessionBinding = VerifierBoundSessionBinding |
-  (VerifierAttempt & { rule?: never; teamId?: never; contractDigest?: never; ackRule?: never; receiptRule?: never });
+  (VerifierAttempt & { rule?: never; teamId?: never; contractDigest?: never; ackRule?: never; receiptRule?: never; feedbackRule?: never });
 export const VERIFIER_TOOL_NAMES = Object.freeze([
   "verify_list", "verify_search", "verify_read", "verify_receipt", "verify_progress", "verify_submit", "verify_finish",
 ] as const);
@@ -125,10 +127,13 @@ export const VERIFIER_REVIEW_WAIT_MESSAGE = "Wait for the pending lookup to retu
 export type VerifierReviewRejectionCode = "invalid-arguments" | "invalid-call" | "unavailable-tool" | "unconfirmed-delivery"
   | "waiting-delivery" | "missing-delivery" | "delivery-conflict";
 export type VerifierReviewWaitingFor = { requestId: string; callId: string };
+/** Safe, model-visible correction. Field paths refer to the original input order. */
+export type VerifierReviewFeedback = { kind: string; field: string; reason: string; action: string };
 type VerifierReviewPayload<Args extends Record<VerifierReviewToolName, unknown>> =
   | { phase: "prompt"; promptDigest: string }
   | { phase: "rejected"; callId: string; category: "lookup" | "submit" | "other"; code: VerifierReviewRejectionCode;
-      waitingFor?: VerifierReviewWaitingFor; argumentDigest?: string }
+      waitingFor?: VerifierReviewWaitingFor; argumentDigest?: string;
+      feedback?: string; feedbackDigest?: string; feedbackBytes?: number }
   | ({ phase: "request" | "delivered"; requestId: string; callId: string } &
     { [K in VerifierReviewToolName]: { tool: K; args: Args[K] } }[VerifierReviewToolName]);
 export type VerifierLegacyReviewEvent = { binding: VerifierSessionBinding; sourceTurnId?: never }
@@ -144,6 +149,7 @@ export interface VerifierReviewTransport {
   readonly ackRule?: 1;
   /** Only this review protocol replaces the fixed whole-turn timer with host progress supervision. */
   readonly receiptRule?: 1;
+  readonly feedbackRule?: 1;
   confirmPrompt(turnId: string, actualText: string): boolean;
   /** With ackRule 1 pass the original native tool arguments, excluding private correlation metadata. */
   reject(turnId: string, callId: string, toolName: string, code: VerifierReviewRejectionCode, args?: unknown): boolean;
@@ -153,6 +159,8 @@ export interface VerifierReviewTransport {
 }
 
 export interface SessionEvent {
+  /** Adapter to Core only. Capture with the original request, never from a later active attempt. */
+  recoveryAttempt?: number;
   /** Live only. A tool's normal accepted/denied display event is never a delivery acknowledgement. */
   verifier?: VerifierSessionEvent;
   verifierReview?: VerifierReviewEvent;
@@ -255,6 +263,13 @@ export interface PromptTurnStartedMetadata {
 }
 
 export interface PromptOptions {
+  /** Host to Core only, scoped to one direct-delivery prompt. */
+  modelRecovery?: RuntimeModelRecovery;
+  /** Core to adapter only. A failed attempt must also publish settled.detail.modelFailure. */
+  recoveryEnabled?: true;
+  recoveryAttempt?: number;
+  /** One native request only. Report a correlated transport failure before cleanup, never a stop receipt. */
+  observeModelFailure?(fact: RuntimeModelFailureObservation): void;
   inputProvenance?:RuntimeInputProvenanceV1;
   inputPresentation?:RuntimeLiveHandbackPresentationV1;
   onDeliveryProgress?:(progress:RuntimeDeliveryProgressV1)=>void;
@@ -4371,6 +4386,73 @@ export type RuntimeContextSource = "in-memory" | "fresh" | "resumed" | "recovere
  * （`REQUEST_TIMEOUT_ERROR_CODES`），避免把「请求没起来」伪装成「整轮到点」。
  */
 export type RuntimeTurnOutcome = "completed" | "failed" | "aborted" | "timed_out";
+
+const modelFailureCategories = ["offline", "connection", "first-byte", "idle", "rate-limit", "busy",
+  "auth", "configuration", "quota", "permanent", "unknown"] as const;
+const modelFailureStops = ["retrying", "recovered", "unsafe", "permanent", "unknown", "deadline",
+  "cancelled", "authorization", "storage"] as const;
+export type RuntimeModelFailureCategory = typeof modelFailureCategories[number];
+export type RuntimeModelFailureStopReason = typeof modelFailureStops[number];
+
+/** Matched failure observed while the native request may still be running. */
+export interface RuntimeModelFailureObservation {
+  version: 1;
+  category: RuntimeModelFailureCategory;
+  status?: number;
+  attempts: number;
+}
+
+/** Per native prompt, after SDK handling and cleanup. No messages, bodies or SDK errors. */
+export interface RuntimeModelFailureEvidence extends RuntimeModelFailureObservation {
+  replaySafe: boolean;
+  stopped: boolean;
+  contextReusable: boolean;
+  retryAfterMs?: number;
+  /** Epoch ms. Include the original timestamp when the SDK has already retried. */
+  firstFailureAt?: number;
+}
+
+/** Safe projection for the host. Associated with the public turnId, including on recovery. */
+export interface RuntimeModelFailure extends Pick<RuntimeModelFailureEvidence, "version" | "category" | "status" | "attempts" | "replaySafe"> {
+  at: number;
+  stopReason: RuntimeModelFailureStopReason;
+}
+
+export interface RuntimeModelRecovery {
+  signal?: AbortSignal;
+  /** Existing shorter absolute deadline in epoch ms, if known. */
+  deadlineAt?: number;
+  /** Current progress deadline in epoch ms. Consult only for backoff and replay admission. */
+  replayBefore?(): number;
+  isCurrent(): boolean | Promise<boolean>;
+  /** Optional synchronous checkpoint before cleanup. Throw if the host cannot save it. */
+  onObservation?(fact: RuntimeModelFailure): void;
+  /** Resolve only after durable acknowledgement. Missing acknowledgement prevents replay. */
+  onFailure?(fact: RuntimeModelFailure): void | Promise<void>;
+}
+
+function validModelFailureBase(value: Partial<RuntimeModelFailureEvidence>): boolean {
+  return value.version === 1 && modelFailureCategories.some(category => value.category === category)
+    && Number.isSafeInteger(value.attempts) && value.attempts! > 0 && typeof value.replaySafe === "boolean"
+    && (!Object.hasOwn(value, "status") || Number.isInteger(value.status) && value.status! >= 100 && value.status! <= 599);
+}
+
+export function isRuntimeModelFailure(value: unknown): value is RuntimeModelFailure {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const fact = value as Partial<RuntimeModelFailure>;
+  return validModelFailureBase(fact) && Number.isSafeInteger(fact.at) && fact.at! > 0
+    && modelFailureStops.some(reason => fact.stopReason === reason)
+    && Object.keys(value).length === 6 + Number(Object.hasOwn(value, "status"))
+    && Object.keys(value).every(key => ["version", "category", "status", "attempts", "replaySafe", "at", "stopReason"].includes(key));
+}
+
+export function isRuntimeModelFailureEvidence(value: unknown): value is RuntimeModelFailureEvidence {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const fact = value as Partial<RuntimeModelFailureEvidence>;
+  return validModelFailureBase(fact) && typeof fact.stopped === "boolean" && typeof fact.contextReusable === "boolean"
+    && (fact.retryAfterMs === undefined || Number.isSafeInteger(fact.retryAfterMs) && fact.retryAfterMs >= 0)
+    && (fact.firstFailureAt === undefined || Number.isSafeInteger(fact.firstFailureAt) && fact.firstFailureAt > 0);
+}
 
 // —————— P1：请求级超时/请求失败的错误码（终态 failed；1h 最后兜底仍 timed_out） ——————
 /** 请求级超时的错误码族（终态 failed；具体种类见 `REQUEST_TIMEOUT_ERROR_CODES`）。 */

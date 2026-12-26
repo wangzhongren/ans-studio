@@ -8,7 +8,7 @@ import { randomUUID, createHash } from "node:crypto";
 import type { ResolvedRole } from "../../model/role.ts";
 import { isChiefDecisionExecutionContext, VERIFIER_TOOL_NAMES, VERIFIER_REVIEW_TOOL_NAMES, VERIFIER_REVIEW_REJECTION_MESSAGE, type VerifierReviewRejectionCode } from "../../model/runtime.ts";
 import type { RuntimeAdapter, RuntimeProviderOptions, RoleSession, SessionEvent, ToolDefinition, ToolResult, RuntimeTurnOutcome, RuntimeToolEventFactsV1, RuntimeToolResultFactsV1, RuntimeToolErrorFactsV1, InstalledMcpServerV1, RuntimeNativeLifecycleFacts, RuntimeActiveToolFact, RuntimeNativeFactoryPreparation, RuntimeNativeFactoryPlanFacts } from "../../model/runtime.ts";
-import { object, deferred, eventQueue, pausedDeadline, bounded, webSearchRow, mcpToolName, mcpToolCallNative, reasoningRejection, observeNativeStop } from "../../common/codex-adapter/protocol.ts";
+import { object, deferred, eventQueue, pausedDeadline, bounded, webSearchRow, mcpToolName, mcpToolCallNative, reasoningRejection, observeNativeStop, transportFailure, type CodexTransportFailure } from "../../common/codex-adapter/protocol.ts";
 import type { CodexRpcConnection, CodexEngineInput, CodexEngineFactory } from "../../common/codex-adapter/protocol.ts";
 import { settings, safetyConfig, safetyOverrides, effectiveConfig, verifyThread, reasoningEffortOverride, chatCompletionsEndpoint, type CodexWireApi } from "../../common/codex-adapter/config.ts";
 import { prepareReasoningCatalog, readInstalledReasoningCatalog, type TemporaryReasoningCatalog } from "../../common/codex-adapter/reasoning-catalog.ts";
@@ -26,6 +26,7 @@ import { DEFAULT_TURN_LAST_RESORT_MS } from "../../common/runtime-core/timeout.t
 // Windows 瞬时句柄占用（`EBUSY`/`EPERM`/`EACCES`）的**有界重试**单一来源（§一.5 不得第二份实现）：
 // 收尾删除 workRoot 时，刚退出的原生进程/在途句柄可能短暂未释放——沿原子写原语同一口径处置。
 import { retryOnTransient } from "../../common/shared/atomic-write.ts";
+import { createDiagnosticLogger } from "../../common/shared/diagnostics.ts";
 // G-4「已安装技能」注入节：渲染单一来源在编排（installed-skills.ts）——本适配器只做「非空则整段拼接」。
 import { renderInstalledSkillsSection } from "../../common/编排/installed-skills.ts";
 // 判断 agent（「替我审批」/「替我决策」）结构性隔离（2026-10-18 双开关评审 §6.2/§十一 P3c）：judge 会话
@@ -366,6 +367,11 @@ async function nativeEngine(input: CodexEngineInput, cliPath?: string): Promise<
 }
 
 interface TurnState {
+  recoveryAttempt?: number;
+  transportFailure?: CodexTransportFailure;
+  firstFailureAt?: number;
+  toolSeen?: boolean;
+  clearRequestTimer?: () => void;
   reviewInput?: string;
   reviewConfirmed?: boolean;
   ansId: string;
@@ -573,6 +579,7 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
       // Resolve authentication, profile registration and child environment from one snapshot.
       const binding = prepared ?? resolveCodexBinding(options);
       const { environmentSnapshot, config, installedServers } = binding;
+      const diagnostics = createDiagnosticLogger({ component: "provider.codex", roleId: role.id });
       // 判断模式强制关闭 server-side web search（忽略 options.webSearch 与 ANS_CODEX_WEB_SEARCH，
       // PM 评审 §6.1/A35：引擎原生工具/网络一律不得进入判断会话）。
       options.registerToolDisplayProfile?.({
@@ -600,6 +607,7 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
         if (prepared && !prepared.isCurrent(role)) throw new Error("Codex prepared configuration is stale");
         return createCodexChatSession({
           role,
+          diagnostics,
           systemPrompt: context.systemPrompt,
           tools: options.tools,
           verifierSession: verifier,
@@ -612,6 +620,8 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
           currentTurnId: options.currentTurnId,
           projectToolEvent: options.projectToolEvent,
           turnLastResortMs: options.turnLastResortMs ?? DEFAULT_TURN_LAST_RESORT_MS,
+          requestFirstByteTimeoutMs: options.requestFirstByteTimeoutMs,
+          requestIdleTimeoutMs: options.requestIdleTimeoutMs,
           fetchImpl: options.chatFetch,
           ...(prepared ? { factoryPlan: prepared.factoryPlan } : {}),
         });
@@ -644,6 +654,7 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
       let disposePromise: Promise<void> | undefined;
       let nativeId = "";
       let lastTurn: TurnState | undefined;
+      let hasHistory = !!storage;
       let settledAt: string | undefined;
       let lifecycleStopping = false;
       const ownedEngines: CodexRpcConnection[] = [];
@@ -673,7 +684,9 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
         return value;
       };
       const emit = (turn: TurnState | undefined, kind: SessionEvent["kind"], summary: string, detail?: unknown) => {
-        queue.push({ runtime: "codex", roleId: role.id, ...(turn ? { turnId: turn.ansId } : {}), kind, summary: config.redact(summary), ...(detail === undefined ? {} : { detail: scrub(detail) }) });
+        queue.push({ runtime: "codex", roleId: role.id, ...(turn ? { turnId: turn.ansId } : {}),
+          ...(turn?.recoveryAttempt && { recoveryAttempt: turn.recoveryAttempt }),
+          kind, summary: config.redact(summary), ...(detail === undefined ? {} : { detail: scrub(detail) }) });
       };
       // 原生越权信号单点处置（既有「command/file 工具」先例；判断模式另把 MCP/网络搜索计入同一处置）。
       const quarantineForbidden = (turn: TurnState, failure: string): void => {
@@ -702,8 +715,10 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
           return;
         }
         try {
-          queue.push(options.projectToolEvent({ ...facts, runtime: "codex", roleId: role.id, turnId: turn.ansId }, config.redact));
+          queue.push({ ...options.projectToolEvent({ ...facts, runtime: "codex", roleId: role.id, turnId: turn.ansId }, config.redact),
+            ...(turn.recoveryAttempt && { recoveryAttempt: turn.recoveryAttempt }) });
         } catch {
+          if (turn.recoveryAttempt) return;
           queue.push({ runtime: "codex", kind: "message", summary: "Tool display projection failed",
             detail: { version: 1, source: "tool-display-diagnostic", code: "PROJECTION_FAILED" } });
         }
@@ -736,8 +751,8 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
         await mkdir(nativeHome, { recursive: true });
         await storage?.validateNativeDirectory?.();
         const provider = `ans_${instanceId.replaceAll("-", "")}`;
-        // Only the host can authorize a new review attempt after a transport failure.
-        const retryPolicy = review ? ",request_max_retries=0,stream_max_retries=0" : "";
+        // Core marks isolated direct sessions before thread construction. Only Core may replay a prompt.
+        const retryPolicy = review || options.projectSkills === false ? ",request_max_retries=0,stream_max_retries=0" : "";
         const providerDefinition = `model_providers.${provider}={name="ANS Codex",base_url=${JSON.stringify(config.baseUrl)},env_key="CODEX_API_KEY",wire_api="responses",requires_openai_auth=false${retryPolicy}}`;
         const environment = { PATH: environmentSnapshot.PATH ?? path.dirname(process.execPath), CODEX_HOME: nativeHome, CODEX_API_KEY: config.key };
         const engineFactory = options.engineFactory ?? ((input: CodexEngineInput) => nativeEngine(input, options.cliPath));
@@ -807,9 +822,10 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
                 ...(review?.rule === 3 && { verifierSourceTurnId: turn.ansId }) });
             }
             catch (error) {
+              if (review?.feedbackRule === 1) throw new Error("Codex verifier handler failed");
               displayError = {};
-              if (error instanceof Error) displayError = { message: error.message };
-              return { ok: false, message: config.redact(error) };
+              if (!turn.recoveryAttempt && error instanceof Error) displayError = { message: error.message };
+              return { ok: false, message: turn.recoveryAttempt ? "Codex tool failed" : config.redact(error) };
             }
             finally { runningTools.delete(callId); }
           };
@@ -868,11 +884,20 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
           if (params.turnId !== expectedTurn || active !== original || original.controller.signal.aborted || original.completed) return denied("ANS refused unknown or stale native turn");
           const proxyName = typeof params.tool === "string" ? params.tool : "";
           const name = proxyName.startsWith("ans_") ? proxyName.slice(4) : "";
+          const stopFeedback = (mismatch: boolean) => {
+            if (active === original && !original.completed && !original.controller.signal.aborted) {
+              if (mismatch) review?.conflict?.(original.ansId, String(params.callId ?? ""));
+              quarantineForbidden(original, "Codex verifier feedback unavailable");
+            }
+            return denied("Codex verifier feedback unavailable");
+          };
           if (review) {
             const id = typeof params.callId === "string" ? params.callId : "";
             const reject = (code: VerifierReviewRejectionCode) => {
               review.reject(original.ansId, id, name || proxyName, code, params.arguments);
-              return denied(review.rejectionMessage?.(original.ansId, id) ?? VERIFIER_REVIEW_REJECTION_MESSAGE);
+              const feedback = review.rejectionMessage?.(original.ansId, id);
+              if (review.feedbackRule === 1 && (!feedback || config.redact(feedback) !== feedback)) return stopFeedback(true);
+              return denied(feedback ?? VERIFIER_REVIEW_REJECTION_MESSAGE);
             };
             if (requestContext?.signal.aborted) return reject("invalid-call");
             observeReviewResponse(original);
@@ -902,6 +927,13 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
             // （0.162.1 只接受 data URL；图片字节绝不经过 redact、绝不落临时文件/远程 URL）。
             // 未知块/非法图片 ⇒ 整个动态响应 fail-closed（success:false + 诚实注记，不部分交付）。
             const mapped = mapCodexDynamicContent(result.content, config.redact, { includeImages: !result.isError });
+            if (review?.feedbackRule === 1 && result.isError) {
+              // Only the original mailbox response can be returned as a correctable rejection.
+              const feedback = review.rejectionMessage?.(original.ansId, callId);
+              const content = mapped.items[0];
+              if (!feedback || mapped.invalid || mapped.items.length !== 1 || content?.type !== "inputText" ||
+                  content.text !== feedback) return stopFeedback(true);
+            }
             if (verifier && !result.isError) {
               const pending = pendingReplies.get(callId);
               const content = mapped.items[0];
@@ -915,12 +947,16 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
             }
             if (mapped.invalid) return { success: false, contentItems: [{ type: "inputText", text: config.redact(CODEX_IMAGE_UNAVAILABLE_NOTE) }] };
             return { success: !result.isError, contentItems: mapped.items };
-          } catch (error) { return denied(error); }
+          } catch (error) { return review?.feedbackRule === 1 ? stopFeedback(false) : denied(original.recoveryAttempt ? "Codex tool failed" : error); }
           finally { calls.delete(token); requestContext?.signal.removeEventListener("abort", cancelledUpstream); }
         };
         // Preserve wire order even if a later local rejection needs no MCP round trip.
         let reviewed = Promise.resolve();
         const serveTool: typeof nativeToolHandler = (...args) => {
+          if (active?.recoveryAttempt) {
+            active.toolSeen = true;
+            active.clearRequestTimer?.();
+          }
           if (!review || args[0] !== "item/tool/call") return nativeToolHandler(...args);
           const turn = active;
           const result = reviewed.then(() => {
@@ -958,7 +994,9 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
         };
         const subscribeNotifications = (connection: CodexRpcConnection): void => {
           unsubscribe = connection.onNotification((method, raw) => {
+            if (engine !== connection) return;
             if (method === "mcpServer/startupStatus/updated") {
+              if (active?.recoveryAttempt) return;
               // 会话级通知（无轮次身份）：白名单 server 启动失败/取消 ⇒ 降级行（去重单点；慢失败路径）。
               try {
                 const status = object(raw ?? {}, "startup status");
@@ -980,7 +1018,18 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
             const ready = turn.ready;
             void ready.promise.then(expected => {
               if (ready !== turn.ready || typeof notifyId !== "string" || notifyId !== expected || active !== turn || turn.completed) return;
-              if (verifier && (turn.controller.signal.aborted || turn.reason) && method !== "turn/completed") return;
+              if (turn.recoveryAttempt && (method === "item/started" || method === "item/completed")) {
+                const item = object(params.item);
+                if (item.type !== "userMessage") {
+                  turn.outputSeen = true;
+                  if (item.type !== "agentMessage" && item.type !== "reasoning") turn.toolSeen = true;
+                }
+              }
+              if (turn.recoveryAttempt && (method.startsWith("item/agentMessage/") || method.startsWith("item/reasoning/")))
+                turn.outputSeen = true;
+              if (turn.recoveryAttempt && turn.outputSeen && !turn.toolSeen && !turn.reason)
+                watchRequest(turn, "idle");
+              if ((turn.recoveryAttempt && turn.controller.signal.aborted || verifier && (turn.controller.signal.aborted || turn.reason)) && method !== "turn/completed") return;
               // One response may contain several tool calls. A usage boundary alone proves
               // nothing, wait for the next model output or a successful native turn end.
               if (verifier && method === "thread/tokenUsage/updated") {
@@ -1094,6 +1143,12 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
                 turn.outputSeen = true;
               } else if (method === "turn/completed") {
                 const completed = object(params.turn);
+                if (turn.recoveryAttempt && Array.isArray(completed.items)) {
+                  for (const item of completed.items) {
+                    if (item?.type !== "userMessage") turn.outputSeen = true;
+                    if (!["userMessage", "agentMessage", "reasoning"].includes(item?.type)) turn.toolSeen = true;
+                  }
+                }
                 const outcome = turn.reason ?? (completed.status === "completed" ? "completed" : completed.status === "interrupted" ? "aborted" : "failed");
                 if (verifier && outcome === "completed") {
                   if (completed.error || (review && (!turn.reviewConfirmed || pendingReplies.size)) ||
@@ -1104,15 +1159,18 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
                   confirmReplies(turn, true);
                 }
                 turn.reason = outcome;
-                if (completed.error) { turn.failureFacts = completed.error; turn.failure = config.redact(object(completed.error).message ?? "Codex turn failed"); }
+                if (completed.error) recordNativeFailure(turn, completed.error);
                 turn.terminal.resolve();
-                turn.terminalSeen = true;
+                turn.terminalSeen = !turn.recoveryAttempt || completed.status === "failed" || completed.status === "interrupted" && turn.controller.signal.aborted
+                  || completed.status === "completed" && outcome === "completed";
                 turn.done.resolve(outcome);
-              } else if (review && method === "error" && params.willRetry === true) {
+              } else if ((review || turn.recoveryAttempt) && method === "error" && params.willRetry === true) {
+                if (turn.recoveryAttempt) recordNativeFailure(turn, params.error);
                 quarantineForbidden(turn, "Codex verifier transport cannot retry automatically");
               } else if (method === "error" && params.willRetry !== true) {
-                turn.reason = "failed"; turn.failureFacts = params.error;
-                turn.failure = config.redact(object(params.error ?? {}).message ?? "Codex turn failed"); turn.done.resolve("failed");
+                turn.reason = "failed";
+                recordNativeFailure(turn, params.error);
+                turn.done.resolve("failed");
               }
             }).catch(error => { turn.failure = config.redact(error); turn.reason = "failed"; turn.done.resolve("failed"); });
           });
@@ -1189,11 +1247,12 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
             const coreTurnId = options.currentTurnId();
             if (review?.rule === 3 && !coreTurnId?.trim()) throw new Error("Codex verifier requires a source turn");
             const turn: TurnState = { ansId: coreTurnId ?? randomUUID(), coreTurnId, rawSettled: deferred<void>(), controller: new AbortController(), ready: deferred<string>(), done: deferred<RuntimeTurnOutcome>(), terminal: deferred<void>(), completed: false, calls: new Set(), searchCalls: 0, outputSeen: false, reasoningStarted: new Map() };
+            if (promptOptions?.recoveryEnabled) turn.recoveryAttempt = promptOptions.recoveryAttempt ?? 1;
             // Abort can resolve ready before turn/start so early tool requests fail closed.
             active = turn;
             lastTurn = turn; settledAt = undefined;
             promptCount += 1;
-            if (!configurationShown) {
+            if (!configurationShown && !turn.recoveryAttempt) {
               configurationShown = true;
               const summary = config.reasoningEffort === "off"
                 ? "Codex 未覆盖思考等级：不表示关闭推理，实际推理强度未验证。"
@@ -1228,10 +1287,16 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
               if (turn.controller.signal.aborted) return;
               let attemptedEffort = confirmedEffort;
               await startNativeTurn(turn, input, attemptedEffort);
+              if (!turn.outputSeen && !turn.reason) watchRequest(turn, "first-byte");
               let outcome = await turn.done.promise;
+              turn.clearRequestTimer?.();
+              if (turn.recoveryAttempt && outcome === "failed" && !turn.terminalSeen && !quarantined) {
+                // An error notice is not a terminal. Accept only the matching turn/completed.
+                await bounded(turn.terminal.promise, 750, "native turn completion");
+              }
               const attempted = new Set<string | undefined>([attemptedEffort]);
               let compatibilityAttempted = false;
-              while (!review && outcome === "failed" && !compatibilityConfirmed && attemptedEffort !== undefined
+              while (!turn.recoveryAttempt && !review && outcome === "failed" && !compatibilityConfirmed && attemptedEffort !== undefined
                   && !turn.outputSeen && !turn.controller.signal.aborted && attempted.size <= 2) {
                 const rejection = reasoningRejection(turn.failureFacts ?? turn.failure);
                 if (!rejection) break;
@@ -1267,15 +1332,40 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
               if (outcome === "failed" || outcome === "timed_out") throw new Error(turn.failure ?? `Codex turn ${outcome}`);
             } catch (error) {
               turn.reason ??= "failed";
-              turn.failure = config.redact(error);
+              turn.failure = turn.recoveryAttempt ? "Codex request failed" : config.redact(error);
               turn.controller.abort();
               turn.ready.resolve("");
               if (turn.reason !== "aborted") throw new Error(turn.failure);
             } finally {
               if (activeReasoningCatalog && !compatibilityConfirmed) restoreOriginalCatalog = true;
-              stopTimer(); turn.completed = true; turn.controller.abort(); turn.ready.resolve("");
+              stopTimer(); turn.clearRequestTimer?.(); turn.completed = true; turn.controller.abort(); turn.ready.resolve("");
+              let modelFailure;
+              if (turn.recoveryAttempt && turn.reason && turn.reason !== "completed") {
+                let stopped = turn.terminalSeen === true && !quarantined && !turn.toolSeen && !turn.reviewConfirmed
+                  && !pendingReplies.size && !calls.size && !nativeTools.size && !runningTools.size && !installedServers.length;
+                // A failed native thread can already contain its input echo. Discard that entire
+                // ephemeral process before advertising a reusable *empty* context to Core.
+                if (!storage) {
+                  unsubscribe?.();
+                  try {
+                    await turn.stopping;
+                    await bounded(engine!.close(), 3000, "native recovery cleanup");
+                    const lifecycle = engine!.inspectLifecycle?.();
+                    if (lifecycle && (lifecycle.transport.state !== "closed" || lifecycle.processCoverage !== "complete" || lifecycle.reasons.length))
+                      stopped = false;
+                  } catch { stopped = false; }
+                }
+                const reusable = stopped && !hasHistory && !turn.outputSeen && !disposed && !!retryPolicy && turn.reason === "failed";
+                restoreOriginalCatalog = reusable;
+                if (!reusable) quarantined = true;
+                modelFailure = { version: 1, attempts: 1, ...(turn.transportFailure ?? { category: "unknown" }),
+                  ...(turn.firstFailureAt && { firstFailureAt: turn.firstFailureAt }),
+                  stopped, contextReusable: reusable, replaySafe: reusable };
+                diagnostics.record("request.recovery", { attempt: turn.recoveryAttempt, mode: modelFailure.category,
+                  count: modelFailure.attempts, replayPlan: reusable ? "safe" : "unsafe" });
+              } else hasHistory = true;
               pendingReplies.clear();
-              emit(turn, "settled", `Codex turn ${turn.reason ?? "completed"}`, { outcome: turn.reason ?? "completed", ...(turn.failure ? { error: turn.failure } : {}), ...(turn.searchCalls ? { searchCalls: turn.searchCalls } : {}) });
+              emit(turn, "settled", `Codex turn ${turn.reason ?? "completed"}`, { outcome: turn.reason ?? "completed", ...(modelFailure ? { modelFailure } : turn.failure ? { error: turn.failure } : {}), ...(turn.searchCalls ? { searchCalls: turn.searchCalls } : {}) });
               if (active === turn) active = undefined;
               settledAt = new Date().toISOString(); turn.rawSettled?.resolve();
             }
@@ -1286,10 +1376,34 @@ function createCodexRuntimeAdapterWithBinding(options: CodexRuntimeAdapterOption
             disposed = true;
             let failure: unknown;
             try { if (active) await stop(active, "aborted"); } catch (error) { failure = error; }
-            try { await cleanup(); } finally { queue.end(); }
+            try { await cleanup(); } catch (error) {
+              throw lastTurn?.recoveryAttempt ? new Error("Codex cleanup failed") : error;
+            } finally { queue.end(); }
             if (failure) throw failure;
           })(); },
         };
+        function recordNativeFailure(turn: TurnState, error: unknown) {
+          if (!turn.recoveryAttempt) {
+            turn.failureFacts = error;
+            turn.failure = config.redact(object(error ?? {}).message ?? "Codex turn failed");
+            return;
+          }
+          turn.firstFailureAt ??= Date.now();
+          const fact = transportFailure(error);
+          if (!turn.transportFailure || turn.transportFailure.category === "unknown") turn.transportFailure = fact;
+          turn.failure = "Codex request failed";
+        }
+        function watchRequest(turn: TurnState, category: "first-byte" | "idle") {
+          if (!turn.recoveryAttempt || turn.toolSeen || turn.controller.signal.aborted) return;
+          turn.clearRequestTimer?.();
+          const ms = category === "first-byte" ? options.requestFirstByteTimeoutMs : options.requestIdleTimeoutMs;
+          turn.clearRequestTimer = pausedDeadline(options.interactionGate, ms ?? 0, () => {
+            if (turn.completed || turn.reason) return;
+            turn.firstFailureAt = Date.now();
+            turn.transportFailure = { category };
+            void stop(turn, "failed").catch(() => { quarantined = true; });
+          });
+        }
         async function stop(turn: TurnState, outcome: RuntimeTurnOutcome): Promise<void> {
           if (turn.completed) return;
           if (turn.stopping) return turn.stopping;

@@ -1,5 +1,23 @@
 {
   "zh-CN": {
+    "executionDefects": "执行验收发现缺陷。",
+    "executionMissing": "执行验收缺少证据，请选择如何继续。",
+    "executionCandidate": "执行核对候选和自测凭据",
+    "executionRevised": "执行核对修订候选和自测凭据",
+    "executionChanged": "执行验收的候选已变化。",
+    "modelStorage": "无法保存模型失败记录。请先核对工单和存储状态。",
+    "legacyFailure": "旧版未记录具体原因。",
+    "failureCause": {
+      "offline": "网络离线", "connection": "连接中断", "first-byte": "等待首字节超时", "idle": "响应流停顿超时",
+      "rate-limit": "服务限流", "busy": "服务繁忙", "auth": "鉴权失败", "configuration": "配置无效",
+      "quota": "可用额度不足", "permanent": "服务拒绝请求", "unknown": "模型故障原因未确定"
+    },
+    "failureNext": {
+      "waiting": "正在原时限内等待重试。", "recovered": "模型请求已恢复，请查看工单进展。",
+      "decision": "可在原卡重新请规划判断，或按授权查询可选动作。",
+      "manual": "请由本人核对当前卡片。", "storage": "无法保存失败记录，请核对存储和工单。",
+      "inspect": "请查看工单当前进展和可用动作。"
+    },
     "workerEvidence": [
       "最后一条只发 JSON。保留实际完成、检测及未完成项的 summary，另按当前验收编号各交一条 evidence。返工或补证仅列所补部分。不为补定位重写文件或重跑命令。无需 Git 或提交 OID。",
       "格式示例 {\"summary\":\"完成情况\",\"evidence\":[{\"id\":\"当前编号\",\"detail\":\"实际做法及缺口\",\"files\":[{\"use\":\"implementation\",\"path\":\"相对路径\",\"line\":1,\"end\":3}],\"runs\":[{\"entry\":\"获批测试入口\",\"channel\":\"stdout\",\"text\":\"具名结果原文短句\"}]}]}",
@@ -10,6 +28,8 @@
     "resumeBinding": "封存原记录，从首项重新验收一次",
     "resumeQuery": "在当前验收作业重新领包，续验一次",
     "resumeReceipt": "保留旧记录，按新依据重新验收",
+    "resumeFeedback": "沿用本次作业，从待验项继续验收",
+    "oldStall": "上次因连续四次无进展暂停，尚未达到静默时限。续验可按提示修正引用。",
     "fixedDeadline": "旧版验收总时限已到，仍有待验项。可在原工单按新依据复核。",
     "silentGroup": "本组连续 600 秒没有新的验收进展",
     "lastProgress": "最近进展 {at}",
@@ -47,6 +67,24 @@
     "previous": "已尝试"
   },
   "en-US": {
+    "executionDefects": "Execution found defects during verification.",
+    "executionMissing": "Execution needs more evidence. Choose how to proceed.",
+    "executionCandidate": "Execution checks the candidate and self-test evidence",
+    "executionRevised": "Execution checks the revised candidate and self-test evidence",
+    "executionChanged": "The candidate under review by Execution has changed.",
+    "modelStorage": "The model failure could not be saved. Check the work order and storage.",
+    "legacyFailure": "The previous version did not record a specific cause.",
+    "failureCause": {
+      "offline": "Network offline", "connection": "Connection interrupted", "first-byte": "First byte timeout", "idle": "Stream idle timeout",
+      "rate-limit": "Rate limit", "busy": "Service busy", "auth": "Authentication failed", "configuration": "Invalid configuration",
+      "quota": "Quota exhausted", "permanent": "Request rejected", "unknown": "Unknown model failure"
+    },
+    "failureNext": {
+      "waiting": "Waiting to retry within the original deadline.", "recovered": "The request recovered. Check the task progress.",
+      "decision": "Ask the planner to reconsider the same card or query authorized actions.",
+      "manual": "Review the current card in person.", "storage": "Failure record not saved. Check storage and the task.",
+      "inspect": "Check current task progress and available actions."
+    },
     "workerEvidence": [
       "End with JSON only. Include a summary of actual work, checks and gaps, plus one evidence entry per assigned criterion. For repairs include only the affected parts. Never rewrite files or rerun tests just to add locators. No Git or commit OID needed.",
       "Example {\"summary\":\"work completed\",\"evidence\":[{\"id\":\"assigned id\",\"detail\":\"actual approach and gaps\",\"files\":[{\"use\":\"implementation\",\"path\":\"relative path\",\"line\":1,\"end\":3}],\"runs\":[{\"entry\":\"approved test entry\",\"channel\":\"stdout\",\"text\":\"short verbatim named result\"}]}]}",
@@ -57,6 +95,8 @@
     "resumeBinding": "Archive the original attempts and restart once from the first criterion",
     "resumeQuery": "Resume this review job once with a fresh packet",
     "resumeReceipt": "Preserve the old record and review with the updated evidence",
+    "resumeFeedback": "Continue pending items on this review job",
+    "oldStall": "The previous attempt stopped after four calls without progress, before the inactivity limit. Resume to correct references with feedback.",
     "fixedDeadline": "The earlier review reached its time limit with items pending. Review them on this task with the updated evidence.",
     "silentGroup": "No new review progress in this group for 600 seconds",
     "lastProgress": "Last progress {at}",

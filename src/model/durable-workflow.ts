@@ -1366,6 +1366,16 @@ export interface DurableExecutionContractReviewTeam {
   readonly criterionIds: readonly string[];
 }
 
+export interface DurableExecutionContractReviewRisk {
+  readonly payment: boolean;
+  readonly access: boolean;
+  readonly migration: boolean;
+  readonly requested: boolean;
+  readonly basis: string;
+}
+
+export type DurableExecutionContractReviewMode = 'execution' | 'independent';
+
 /** Planner's business artifact. Project, delivery, approval and generation belong to the application. */
 export interface DurableExecutionContract {
   readonly schemaVersion: 1;
@@ -1374,7 +1384,10 @@ export interface DurableExecutionContract {
   readonly roles: readonly DurableExecutionContractRole[];
   readonly workItems: readonly DurableExecutionContractWorkItem[];
   readonly acceptance: readonly DurableExecutionContractAcceptance[];
-  /** Required only for new grouped direct-delivery contracts. */
+  /** Both fields are mandatory in the two-role protocol and forbidden on earlier contracts. */
+  readonly reviewRisk?: DurableExecutionContractReviewRisk;
+  readonly reviewMode?: DurableExecutionContractReviewMode;
+  /** Required on grouped legacy orders and independent reviews. Absent on execution reviews. */
   readonly reviewTeams?: readonly DurableExecutionContractReviewTeam[];
 }
 

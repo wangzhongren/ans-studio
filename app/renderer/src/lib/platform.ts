@@ -111,6 +111,7 @@ export interface DirectDeliveryApproval {
   kind: "contract" | "delivery" | "issue" | "change";
   delegation?: {
     reason: "manual" | "not-allowed" | "invalid-format" | "model-error" | "write-failed";
+    retryable?: boolean;
     field?: "json" | "shape" | "id" | "detail" | "handoff" | "handoff.reason" | "handoff.evidence" | "handoff.authority";
     handoff?: { reason: string; evidence: string; authority: string };
   };
@@ -139,6 +140,16 @@ export interface DirectDeliveryActivity {
   role?: string;
 }
 
+export type ReviewMode = "execution" | "independent";
+export type ReviewJudge = "convener" | "verifier";
+export interface ReviewRisk {
+  payment: boolean;
+  access: boolean;
+  migration: boolean;
+  requested: boolean;
+  basis: string;
+}
+
 export interface DirectDeliveryPlanningView {
   jobId?: string;
   status: "queued" | "drafting" | "correcting" | "awaiting-approval" | "complete" | "attention";
@@ -150,10 +161,13 @@ export interface DirectDeliveryPlanningView {
     workItems: readonly { id: string; roleId: string; dependsOn: readonly string[] }[];
     acceptance: readonly { id: string; behavior: string }[];
     reviewTeams?: readonly { id: string; duty: string; criterionIds: readonly string[] }[];
+    reviewRisk?: ReviewRisk;
+    reviewMode?: ReviewMode;
   };
 }
 
 interface DirectDeliveryVerificationView {
+  judge?: ReviewJudge;
   candidate: string;
   summary: string;
   rows: readonly { id: string; behavior: string; status: "pass" | "defect" | "missing"; detail: string; acceptedMissing?: true }[];
@@ -161,6 +175,34 @@ interface DirectDeliveryVerificationView {
 
 export interface DirectDeliveryView {
   id: string;
+  flowVersion?: "two-roles";
+  joint?: boolean;
+  review?: {
+    mode: ReviewMode;
+    risk: ReviewRisk;
+    judge: ReviewJudge;
+    judged: number;
+    total: number;
+    active: boolean;
+    blocked?: string;
+  };
+  // Mirror the IPC projection only. The host model transitively depends on Node.
+  modelFailure?: {
+    version: 1;
+    runtime: RuntimeId | "demo";
+    role: "chief" | "convener" | "worker" | "verifier";
+    stage: "planning" | "assignment" | "worker" | "verification" | "delegation";
+    category: "offline" | "connection" | "first-byte" | "idle" | "rate-limit" | "busy"
+      | "auth" | "configuration" | "quota" | "permanent" | "unknown";
+    status?: number;
+    attempts: number;
+    replaySafe: boolean;
+    at: number;
+    stopReason: "retrying" | "recovered" | "unsafe" | "permanent" | "unknown" | "deadline"
+      | "cancelled" | "authorization" | "storage";
+    next: "waiting" | "recovered" | "decision" | "manual" | "storage" | "inspect";
+    callId: string;
+  };
   requirement: string;
   inputs?: readonly { id: string; text: string }[];
   runtime: RuntimeId;
@@ -179,6 +221,8 @@ export interface DirectDeliveryView {
     affectedItemIds?: readonly string[];
     retainedItemIds?: readonly string[];
     publicationHeld?: boolean;
+    reviewRisk?: ReviewRisk;
+    reviewMode?: ReviewMode;
   };
   jobs: readonly {
     id: string;

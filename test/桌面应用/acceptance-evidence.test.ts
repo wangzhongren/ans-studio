@@ -319,7 +319,7 @@ import type { DirectRoleInput } from "../../app/desktop/direct-delivery-roles.ts
 import { DirectDeliveryService, criterionFingerprints, settlePlanningContract } from "../../src/pipeline/orchestration/direct-delivery.ts";
 import { candidateProofs as sessionChecks, sessionVerificationReport, verificationFormat, reusableVerificationRows }
   from "../../src/pipeline/orchestration/direct-delivery.ts";
-import type { DirectReviewProgress, DirectSessionSubmission } from "../../src/model/direct-delivery.ts";
+import type { DirectExecutionProgress, DirectReviewProgress, DirectSessionSubmission } from "../../src/model/direct-delivery.ts";
 import { createDirectDeliveryLedger } from "../../src/provider/direct-delivery/public.ts";
 import { enqueue, reviewProgressValid, workerEvidence, workerReport } from "../../src/service/direct-delivery/public.ts";
 import * as revisions from "../../app/desktop/direct-delivery-change.ts";
@@ -2601,6 +2601,31 @@ function reviewFixture() {
   return { ...fixture, proofs };
 }
 
+test("feedback B • preserve reference indexes and distinguish missing classes from non-reference failures", () => {
+  const { order, snapshot, checked } = reviewFixture();
+  const proofs = sessionChecks(order, snapshot, checked, "verified-file-port-readback", undefined, 3, 1);
+  const submit = (row: DirectSessionSubmission, feedbackRule?: 1) =>
+    sessionVerificationReport(order, proofs, [row], "checked", true, feedbackRule);
+  const ok = sessionItem("AC-1");
+  const wrong = structuredClone(ok);
+  wrong.refs[1]!.id = "";
+  assert.throws(() => submit(wrong), /invalid references/);
+  const issue = (field: string, reason: RegExp) => (error: unknown) => {
+    assert.ok(error instanceof Error && "issue" in error);
+    const feedback = JSON.parse(error.message);
+    assert.deepEqual(error.issue, feedback);
+    assert.equal(feedback.field, field);
+    assert.match(feedback.reason, reason);
+    assert.match(feedback.action, /新调用号.*new call ID/);
+    return true;
+  };
+  assert.throws(() => submit(wrong, 1), issue("refs[1].id", /signed reference/));
+  assert.throws(() => submit({ ...ok, refs: ok.refs.slice(0, 2) }, 1), issue("refs", /result/));
+  assert.throws(() => submit({ ...ok, detail: "" }, 1), issue("detail", /detail/));
+  assert.throws(() => submit({ ...ok, repairPaths: ["outside"] }, 1), issue("repairPaths", /repair scope/));
+  assert.deepEqual(submit(ok, 1), submit(ok));
+});
+
 test("receipts B • cross-item evidence follows the issuer and required bytes, with no owner hint", () => {
   const { order, worker, checked, snapshot, observation } = reviewFixture();
   const source = "number.py", entry = "test/test_number.py";
@@ -2828,7 +2853,15 @@ test("V3 only a signed safe interruption may queue one retry on the same job and
     second.dispose();
     await fs.rm(root, { recursive: true, force: true });
   });
+  const uuid = randomUUID();
+  const draft: DirectDelivery = { id: "direct-" + uuid.slice(0, 14) + "8" + uuid.slice(15), projectRoot: project,
+    identity: "isolated", runtime: "claude", selfTestProfile: "worker-test/v1", verificationVersion: 3, reviewRule: 3,
+    requestId: "new", inputs: [{ id: "new", text: "review" }], jobs: [], activity: [], decisions: [] };
+  enqueue(draft, "planning", "规划", "起草执行契约");
+  const old = createDirectDeliveryLedger(root);
+  try { old.create(project, draft.requestId, draft); } finally { old.close(); }
   const created = first.start(project, "isolated", "claude", { id: "new", text: "review" });
+  assert.equal(created.flowVersion, undefined);
   assert.equal(created.verificationVersion, 3);
   assert.equal(created.jobs[0]!.verificationVersion, 3);
   assert.throws(() => first.modify(created, value => { delete value.verificationVersion; }));
@@ -2921,6 +2954,154 @@ test("V3 only a signed safe interruption may queue one retry on the same job and
   assert.equal(first.current(project)!.decisions.length, 1);
 });
 
+function routedPlan(trigger?: "payment" | "access" | "migration" | "requested" | "joint") {
+  const original = orderPlan([helm]);
+  const risk = { payment: false, access: false, migration: false, requested: false, basis: "Review module contents" };
+  if (trigger && trigger !== "joint") risk[trigger] = true;
+  const contract: DurableExecutionContract = { ...original, acceptance: [original.acceptance[3]!],
+    ...(trigger === "joint" && { objectives: ["joint/source"] }), reviewRisk: risk, reviewMode: trigger ? "independent" : "execution",
+    ...(trigger && { reviewTeams: [{ id: "check-files", duty: "Read files", criterionIds: ["AC-4"] }] }) };
+  return { contract, digest: deriveExecutionContract(contract).contractSha256 };
+}
+
+function finishPlanning(service: DirectDeliveryService, value: DirectDelivery, plan: ReturnType<typeof routedPlan>) {
+  return service.modify(value, current => {
+    const job = current.jobs.at(-1)!;
+    job.status = "done";
+    settlePlanningContract(current, plan, job.id);
+  });
+}
+
+test("P1.1 V • desktop and external creation, immutable markers, approved team reuse and joint precedence", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vr-"));
+  const service = new DirectDeliveryService(root);
+  t.after(async () => { service.dispose(); await fs.rm(root, { recursive: true, force: true }); });
+  const created = service.start(root, "fixture", "demo", { id: "initial", text: "inspect" });
+  assert.equal(created.flowVersion, "two-roles");
+  assert.match(created.id, /^direct-[a-f0-9]{8}-[a-f0-9]{4}-7/);
+  assert.throws(() => service.modify(created, value => { Reflect.deleteProperty(value, "flowVersion"); }));
+  assert.throws(() => service.modify(created, value => { value.id = "direct-" + randomUUID(); Reflect.deleteProperty(value, "flowVersion"); }));
+  const ordinary = routedPlan();
+  const wrong = { ...ordinary.contract, reviewTeams: routedPlan("access").contract.reviewTeams };
+  assert.throws(() => finishPlanning(service, created, { contract: wrong, digest: deriveExecutionContract(wrong).contractSha256 }));
+  const pending = finishPlanning(service, created, ordinary);
+  assert.equal(service.view(root)?.planning?.contract?.reviewMode, "execution");
+  assert.equal(pending.approval?.kind, "contract");
+  const approved = service.decide(pending, pending.approval!.id, "approve", "", "customer", () => assert.fail());
+  service.close(approved, "canceled");
+  for (const trigger of [undefined, "payment", "access", "migration", "requested", "joint"] as const) {
+    const external = service.startExternal(root, "fixture", "demo", { id: trigger ?? "ordinary", text: "inspect" });
+    assert.ok(external.ok);
+    assert.equal(external.value.flowVersion, "two-roles");
+    const plan = routedPlan(trigger);
+    const result = finishPlanning(service, external.value, plan);
+    const view = service.view(root)!;
+    assert.equal(view.review!.mode, trigger ? "independent" : "execution");
+    assert.equal(view.joint, trigger === "joint");
+    assert.deepEqual(view.review!.risk, plan.contract.reviewRisk);
+    if (trigger === "joint") {
+      assert.equal(result.approval?.kind, "contract");
+      assert.equal(result.contract, undefined);
+    } else {
+      assert.equal(result.approval, undefined);
+      assert.ok(result.contract?.roleReuse);
+      assert.equal(result.jobs.at(-1)!.kind, "baseline");
+      const review = enqueue(structuredClone(result), "verification", "验收", "Check", { baseId: "candidate" });
+      assert.equal(review.role, trigger ? "验收" : "执行");
+      assert.equal(review.executionRule, trigger ? undefined : 1);
+      assert.equal(review.receiptRule, trigger ? 1 : undefined);
+    }
+    service.close(result, "canceled");
+  }
+});
+
+test("P1.1 V • split execution batches, competing update, restart and signed publication replay", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vb-"));
+  let service = new DirectDeliveryService(root);
+  t.after(async () => { service.dispose(); await fs.rm(root, { recursive: true, force: true }); });
+  const pending = finishPlanning(service, service.start(root, "fixture", "demo", { id: "inspect", text: "inspect" }), routedPlan());
+  const approved = service.decide(pending, pending.approval!.id, "approve", "", "customer", () => assert.fail());
+  const candidate = frozenDigest("candidate");
+  const queued = service.modify(approved, current => {
+    const baseline = current.jobs.at(-1)!;
+    baseline.status = "done";
+    current.base = { id: "base", operationId: baseline.id, files: [] };
+    current.integrated = { itemIds: [helm.id], snapshot: { id: candidate, operationId: "integrate", files: [] } };
+    enqueue(current, "verification", "验收", "Inspect", { baseId: candidate });
+  });
+  const claim = (value: DirectDelivery) => service.modify(value, current => {
+    Object.assign(current.jobs.at(-1)!, { status: "active", lease: randomUUID(), attempt: 1 });
+  });
+  const active = claim(queued);
+  for (const key of ["executionRule", "executionSeal", "reviewRule", "verificationVersion"])
+    assert.throws(() => service.modify(active, current => { Reflect.deleteProperty(current.jobs.at(-1)!, key); }));
+  const id = "AC-4";
+  const batch = (line: number) => ({ turnId: "actual-" + line, items: [id], promptDigest: frozenDigest("prompt" + line),
+    responseDigest: frozenDigest("reply" + line), ranges: [{ id: "range-" + line, criterionId: id, path: "helm.js",
+      line, end: line, sha256: frozenDigest("line" + line), use: "implementation" as const, proofId: frozenDigest("evidence") }],
+    notes: [{ id, refs: ["range-" + line], detail: "line " + line }] });
+  const next: Omit<DirectExecutionProgress, "seal"> = { version: 1, fingerprints: { [id]: frozenDigest("input") },
+    batches: [batch(1)], rows: [] };
+  const save = (order: DirectDelivery, seal?: string) => service.modify(order, current => {
+    DirectDeliveryService.saveExecutionProgress(current, current.jobs.at(-1)!, next, seal);
+  });
+  const partial = save(active);
+  assert.throws(() => save(active));
+  assert.throws(() => DirectDeliveryService.executionReport(partial, partial.jobs.at(-1)!));
+  assert.throws(() => service.modify(partial, current => { delete current.jobs.at(-1)!.executionProgress; }));
+  service.dispose();
+  service = new DirectDeliveryService(root);
+  const resumed = claim(service.modify(service.current(root)!, current => {
+    const audit = current.jobs.at(-1)!;
+    audit.status = "queued";
+    delete audit.lease;
+  }));
+  const seal = resumed.jobs.at(-1)!.executionProgress!.seal;
+  next.batches.push(batch(2));
+  next.batches[1]!.notes[0]!.detail = "Both lines";
+  next.rows.push({ id, status: "pass", detail: "Both lines", evidence: [frozenDigest("evidence")] });
+  next.batches[1]!.notes[0]!.refs = ["unsent"];
+  assert.throws(() => save(resumed, seal));
+  next.batches[1]!.notes[0]!.refs = ["range-1", "range-2"];
+  const complete = save(resumed, seal);
+  const signed = service.modify(complete, current => {
+    const job = current.jobs.at(-1)!;
+    const report = DirectDeliveryService.executionReport(current, job);
+    job.status = "done";
+    delete job.lease;
+    const digest = current.contract!.digest;
+    current.verification = report;
+    current.verificationEvidence = { execution: report.execution, rows: report.rows, contractDigest: digest, fingerprints: next.fingerprints };
+    const snapshot = { baselineId: "base", candidateId: candidate, digest: frozenDigest("snapshot"), changes: [] };
+    const reportDigest = deliveryVerificationDigest(report, null);
+    current.publication = { reportDigest, snapshot, digest: directFileDeliveryDigest(current.id, digest, reportDigest, snapshot) };
+    current.approval = { kind: "delivery", id: receiptDigest([current.id, job.id, current.publication.digest]), jobId: job.id,
+      summary: report.summary, options: [{ id: "approve", label: "approve" }] };
+  });
+  assert.equal(verificationFormat(signed), "v3");
+  assert.equal(service.view(root)?.verification?.judge, "convener");
+  assert.equal(service.view(root)?.review?.judged, 1);
+  for (const mutate of [
+    (value: DirectDelivery) => { value.jobs.at(-1)!.executionProgress!.batches[0]!.ranges[0]!.line++; },
+    (value: DirectDelivery) => { value.verification!.session = { version: 3, submissions: [] }; },
+    (value: DirectDelivery) => { delete value.verification!.execution; },
+    (value: DirectDelivery) => { value.verificationEvidence!.fingerprints[id] = frozenDigest("changed"); },
+    (value: DirectDelivery) => { value.publication!.digest = frozenDigest("changed"); },
+    (value: DirectDelivery) => { value.verification!.rows[0]!.detail = "edited"; },
+    (value: DirectDelivery) => { value.jobs.at(-1)!.role = "验收"; },
+  ]) {
+    const copy = structuredClone(signed);
+    mutate(copy);
+    assert.equal(verificationFormat(copy), "invalid");
+  }
+  const approve = () => service.decide(signed, signed.approval!.id, "approve", "", "customer", () => assert.fail(),
+    undefined, signed.publication!.digest);
+  assert.throws(() => service.decide(signed, signed.approval!.id, "approve", "", "customer", () => assert.fail()));
+  assert.equal(approve().jobs.at(-1)?.kind, "delivery");
+  assert.throws(approve);
+  assert.equal(service.current(root)?.jobs.filter(job => job.kind === "delivery").length, 1);
+});
+
 test("T1.0 V • merge only the current group, reject stale updates, verify the aggregate and original signatures", () => {
   const { order, snapshot } = reviewFixture();
   order.reviewRule = 3;
@@ -2950,11 +3131,17 @@ test("T1.0 V • merge only the current group, reject stale updates, verify the 
   });
   assert.equal(job.receiptRule, 1);
   assert.throws(() => merge(ackProgress[1]!));
-  const progress = ackProgress.map((row, i) => {
+  const receiptProgress = ackProgress.map((row, i) => {
     assert.equal(row.binding.rule, 3);
     const startedAt = Date.now() - i * 1000;
     return sealReview({ ...row, receiptRule: job.receiptRule, startedAt, progressAt: startedAt,
       binding: { ...row.binding, receiptRule: job.receiptRule } });
+  });
+  assert.equal(job.feedbackRule, 1);
+  assert.throws(() => merge(receiptProgress[1]!));
+  const progress = receiptProgress.map(row => {
+    assert.equal(row.binding.rule, 3);
+    return sealReview({ ...row, feedbackRule: job.feedbackRule, binding: { ...row.binding, feedbackRule: job.feedbackRule } });
   });
   assert.throws(() => merge(sealReview({ ...progress[1]!, binding: legacyProgress[1]!.binding })));
   const right = progress[1]!, left = progress[0]!;

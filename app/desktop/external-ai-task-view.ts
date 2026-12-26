@@ -4,9 +4,11 @@ import { jointDeclarations, jointProofSources } from './direct-delivery-joint-pr
 import { hasJoint, sourceView } from './direct-delivery-joint-flow.ts';
 import { reviewOf } from './direct-delivery-session-review.ts';
 import { supersededByRepair } from './direct-delivery-repair.ts';
+import { recoveryText } from './direct-delivery-recovery.ts';
+import { checkedFailure, failureExplanation } from './direct-delivery-delegation.ts';
 
 function jointStatus(value: DirectDelivery, view: DirectDeliveryView) {
-  if (!hasJoint(value)) return {};
+  if (!hasJoint(value)) return value.flowVersion ? { joint: !!view.joint } : {};
   try {
     const sources = sourceView(jointProofSources(value));
     const rows = jointDeclarations(value.contract!.value).map(rule => ({
@@ -50,6 +52,10 @@ function publicText(text: string, limit = 240): string {
 
 export type ExternalDecision = { decisionDigest: string; choices: DirectApproval['options'] };
 
+function publicRisk({ payment, access, migration, requested, basis }: NonNullable<DirectDeliveryView['review']>['risk']) {
+  return { payment, access, migration, requested, basis: publicText(basis, 2048) };
+}
+
 function decisionBasis(value: DirectDelivery, approval: DirectApproval) {
   const job = value.jobs.find(row => row.id === approval.jobId);
   const draft = approval.kind === 'contract' ? value.draft : approval.kind === 'change' ? value.change?.proposal : undefined;
@@ -61,6 +67,7 @@ function decisionBasis(value: DirectDelivery, approval: DirectApproval) {
   return {
     ...(contract ? { executionContract: {
       digest: draft?.digest ?? value.contract?.digest,
+      ...(value.flowVersion && contract.reviewRisk && { reviewMode: contract.reviewMode, reviewRisk: publicRisk(contract.reviewRisk) }),
       objectives: contract.objectives.slice(0, 10).map(text => publicText(text)),
       ...contract.objectives.some(text => text.startsWith('joint/')) ? { joint: jointDeclarations(contract) } : {},
       outOfScope: contract.outOfScope.slice(0, 10).map(text => publicText(text)),
@@ -79,16 +86,35 @@ function decisionBasis(value: DirectDelivery, approval: DirectApproval) {
       fileCount: publication.snapshot.changes.length,
       files: publication.snapshot.changes.filter(row => projectFile(row.path)).slice(0, 80)
         .map(({ path, after }) => ({ path: publicText(path), sha256: after })) } } : {}),
-    ...(report ? { verification: { candidateId: report.candidate, passed: report.rows.filter(row => row.status === 'pass').length,
+    ...(report ? { verification: { candidateId: report.candidate,
+      ...(value.flowVersion && { judge: report.execution ? 'convener' : 'verifier' }),
+      passed: report.rows.filter(row => row.status === 'pass').length,
       total: report.rows.length, rows: report.rows.slice(0, 40).map(row => ({ id: publicText(row.id), status: row.status,
         ...(row.status === 'pass' ? {} : { reason: publicText(row.detail) }) })) } } : {}),
   };
 }
 
+function modelStatus(view: DirectDeliveryView) {
+  const card = view.approval as (DirectApproval & { delegation?: { reason: string } }) | undefined;
+  const result: { modelFailure?: DirectDeliveryView['modelFailure']; delegationReason?: string; explanation?: string } = {};
+  const fact = checkedFailure(view.modelFailure);
+  if (fact) {
+    result.modelFailure = fact;
+    result.explanation = failureExplanation(fact);
+  }
+  if (card?.delegation && ['model-error','manual','not-allowed','invalid-format','write-failed'].includes(card.delegation.reason)) {
+    result.delegationReason = card.delegation.reason;
+    if (card.delegation.reason === 'model-error' && fact?.stage !== 'delegation')
+      result.explanation = recoveryText().legacyFailure;
+  }
+  return result;
+}
+
 export function externalAiTaskStatus(value: DirectDelivery, requestId: string, view: DirectDeliveryView, decision?: ExternalDecision) {
   const info = externalAiTaskReceipt(value, requestId);
   if (view.approval?.kind === 'issue' && !view.approval.options.length)
-    return { ...info, status: 'attention' as const, blocker: { code: 'work-order-attention', summary: publicText(view.approval.summary) },
+    return { ...info, ...modelStatus(view), ...(value.flowVersion && { flowVersion: value.flowVersion, joint: !!view.joint }),
+      status: 'attention' as const, blocker: { code: 'work-order-attention', summary: publicText(view.approval.summary) },
       review: { stop: 'stale' }, decision: { source: 'desktop' as const, kind: 'issue' as const, options: [] } };
   const jobs = currentJobs(value);
   const counts = { queued: 0, active: 0, done: 0, attention: 0 };
@@ -98,10 +124,11 @@ export function externalAiTaskStatus(value: DirectDelivery, requestId: string, v
   const needsClarification = value.change?.status === 'clarifying';
   return {
     ...info,
+    ...modelStatus(view),
     ...jointStatus(value, view),
     originalRequestId: value.requestId,
     workOrder: { runtime: value.runtime, phase: value.closed ?? externalAiPhase(value), jobs: counts },
-    ...reviewStatus(value),
+    ...reviewStatus(value, view),
     ...(info.status === 'attention' ? { blocker: {
       code: needsClarification ? 'clarification-required' : reason ?? 'work-order-attention',
       summary: needsClarification ? 'The planner requested clarification in ANS Studio.'
@@ -118,12 +145,20 @@ export function externalAiTaskStatus(value: DirectDelivery, requestId: string, v
   };
 }
 
-function reviewStatus(value: DirectDelivery) {
-  const audit = currentJobs(value).findLast(job => job.kind === 'verification' && job.verificationVersion === 3);
-  if (!audit || supersededByRepair(value, audit)) return {};
+function reviewStatus(value: DirectDelivery, view: DirectDeliveryView) {
+  const version = value.flowVersion ? { flowVersion: value.flowVersion } : {};
+  const info = view.review;
+  const contract = value.contract?.value ?? value.draft?.contract;
+  const review = info && { mode: info.mode, judge: info.judge, risk: publicRisk(info.risk), judged: info.judged,
+    ...(contract && { scope: { digest: value.contract?.digest ?? value.draft?.digest,
+      criteria: contract.acceptance.map(row => publicText(row.id)),
+      items: contract.workItems.map(row => ({ id: publicText(row.id), roleId: publicText(row.roleId) })) } }),
+    total: info.total, active: info.active, ...(info.blocked && { blocked: publicText(info.blocked) }) };
+  const audit = currentJobs(value).findLast(job => job.kind === 'verification' && job.verificationVersion === 3 && !job.executionRule);
+  if (!audit || supersededByRepair(value, audit)) return { ...version, ...(review && { review }) };
   const state = reviewOf(audit);
   const pending = state?.pending ?? value.contract?.value.acceptance.map(row => row.id) ?? [];
-  return { review: { saved: state?.rows.length ?? 0, remaining: pending.length,
+  return { ...version, review: { ...review, saved: state?.rows.length ?? 0, remaining: pending.length,
     ...(state?.teams && (state.teams.length > 1 || state.receiptRule) && { teams: state.teams.map(team => ({
       id: publicText(team.binding.teamId!, 64), saved: team.rows.length, remaining: team.pending.length,
       ...(team.progressAt !== undefined && { progressAt: team.progressAt }),
@@ -169,18 +204,21 @@ export function externalAiTaskResult(value: DirectDelivery, requestId: string, v
   const task = externalAiTaskReceipt(value, requestId);
   const snapshot = value.integrated?.snapshot;
   const publication = value.publication?.snapshot;
-  const verification = view.verification ?? (value.verification && value.verification.candidate === snapshot?.id
+  const verification = view.verification ?? (!value.flowVersion && value.verification && value.verification.candidate === snapshot?.id
     && (!value.verificationEvidence || value.verificationEvidence.contractDigest === value.contract?.digest) ? value.verification : undefined);
   const receipt = value.closed === 'delivered' ? value.receipt : undefined;
   const rows = verification?.rows.map(row => ({ id: row.id, status: row.status,
     ...('acceptedMissing' in row && row.acceptedMissing ? { acceptedMissing: true } : {}) }));
   return {
     ...task,
+    ...(value.flowVersion && reviewStatus(value, view)),
+    ...modelStatus(view),
     ...jointStatus(value, view),
     originalRequestId: value.requestId,
     ...(snapshot ? { candidate: { id: snapshot.id, ...(publication?.candidateId === snapshot.id
       ? { files: publication.changes.map(change => change.path).filter(projectFile) } : {}) } } : {}),
     ...(verification && rows ? { verification: { candidateId: verification.candidate,
+      ...(view.verification?.judge && { judge: view.verification.judge }),
       summary: `${rows.filter(row => row.status === 'pass').length} of ${rows.length} acceptance criteria passed.`, rows } } : {}),
     ...(receipt ? { receipt: { digest: receipt.digest, summary: receipt.summary, files: receipt.files.filter(projectFile) } } : {}),
     selfTests: snapshot ? testReceipts(value, snapshot, receipt ? 'delivered' : 'candidate') : [],

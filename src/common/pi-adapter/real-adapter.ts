@@ -43,7 +43,7 @@ import type {
   RuntimeNativeLifecycleFacts, RuntimeOwnedProcessFact, RuntimeActiveToolFact,
   RuntimeApplicationToolSurfaceFacts,
 } from "../../model/runtime.ts";
-import { selectNativeSessionManager, sessionFileHasForeignToolChangeBlocks } from "./native-session.ts";
+import { checkpointPiSession, selectNativeSessionManager, sessionFileHasForeignToolChangeBlocks } from "./native-session.ts";
 export { sessionFileHasForeignToolChangeBlocks } from "./native-session.ts";
 import { ALL_JUDGE_TOOL_NAMES } from "../runtime-core/governance-judge/tools.ts";
 import { describeTool } from "./tool-compat.ts";
@@ -61,7 +61,7 @@ import {
 import { ANS_SETTINGS_OVERRIDES } from "./settings.ts";
 import { createStageLogger, type StageLogger } from "./logger.ts";
 import { createDiagnosticLogger } from "../shared/diagnostics.ts";
-import { createTurnLifecycle, type TurnLifecycle, type DiagnosticLog } from "./lifecycle.ts";
+import { createTurnLifecycle, piAttempt, type PiAttempt, type TurnLifecycle, type DiagnosticLog } from "./lifecycle.ts";
 import {
   appendServerToolDeclarations,
   createServerToolObserver,
@@ -81,6 +81,7 @@ import {
   PROMPT_TIMEOUT_ENV,
   type InteractionGate,
   isTimeoutError,
+  observePiRequest,
   readOptionalTimeoutMs,
   readTimeoutMs,
   withPausableTimeout,
@@ -516,6 +517,9 @@ export function toPiTool(tool: Pick<GovernedTool, "name" | "handler"> & Partial<
       args: unknown,
       signal?: AbortSignal,
     ): Promise<{ content: PiToolResultContent[]; details: unknown; isError: boolean }> {
+      const attempt = piAttempt.getStore();
+      if (attempt?.closed || attempt?.interrupted) throw new Error("Pi tool request inactive");
+      if (attempt) attempt.interaction = true;
       const record = (args !== null && typeof args === "object" ? args : {}) as Record<string, unknown>;
       const turnId = toolTurnId(context, toolCallId, tool.name);
       const path = context?.verifierReview ? undefined : extractCallPath(record);
@@ -592,6 +596,7 @@ export function wireSettledOnce(
 ): () => void {
   const lifecycle = suppliedLifecycle ?? createTurnLifecycle(emit);
   return session.subscribe((event): void => {
+    if (piAttempt.getStore()?.closed) return;
     // Prompt wrappers own identities. A late SDK agent_start must not reopen a timed-out turn.
     if (event.type === "agent_start" && suppliedLifecycle === undefined) lifecycle.begin();
     if (event.type === "message_end") lifecycle.observe(event.message);
@@ -730,6 +735,9 @@ export function buildGovernanceExtension(
       };
       // 工具调用前的治理拦截点（唯一经文可注册的 tool_call 钩子）。
       pi.on("tool_call", (event: ToolCallEvent): ToolCallEventResult | undefined => {
+        const attempt = piAttempt.getStore();
+        if (attempt?.closed || attempt?.interrupted) return { block: true, reason: "Pi tool request inactive" };
+        if (attempt) attempt.interaction = true;
         const input = (event as { input?: unknown }).input;
         const path = extractCallPath(input);
         // SDK execution_start is the sole canonical start (also emitted before blocked calls).
@@ -848,6 +856,11 @@ export function buildGovernanceExtension(
       if (context?.verifierReview) pi.on("turn_end", () => { rejected.clear(); reviewArgs?.clear(); });
       pi.on("message_end", (event) => {
         const message = event.message;
+        if (piAttempt.getStore() && message.role === "assistant" && ["error", "aborted"].includes(message.stopReason)) {
+          // Do not project partial error text/reasoning or append raw error payloads to Pi history.
+          if (message.content.length) piAttempt.getStore()!.output = true;
+          return { message: { ...message, content: [], errorMessage: "Pi request failed" } };
+        }
         if (message.role === "toolResult" && rejected.has(message.toolCallId)) {
           // Pi validation errors can contain the complete rejected arguments.
           return { message: { ...message, content: [{ type: "text", text: rejected.get(message.toolCallId)! }] } };
@@ -955,7 +968,7 @@ export function buildGovernanceExtension(
         pi.on("before_provider_request", (event): unknown => {
           // 每请求重置配对状态（降级判据 = 本请求含声明 ∧ 该请求以 error 收场 ∧ 错误前缀给出拒绝状态）。
           requestHadDeclarations = false;
-          if (suppressed) return undefined;
+          if (suppressed || piAttempt.getStore()) return undefined;
           const result = appendServerToolDeclarations(event.payload, serverTools.declarations);
           requestHadDeclarations = result.present;
           return result.changed ? result.payload : undefined;
@@ -1163,7 +1176,9 @@ function withReasoningCompatibility(api: ProviderStreams, state: PiReasoningComp
       requestState.expectedReplies = replies?.length;
     }
     state.request = requestState;
-    const nativeFetch = options.fetch ?? globalThis.fetch;
+    const attempt = piAttempt.getStore();
+    const fetcher = options.fetch ?? globalThis.fetch;
+    const nativeFetch = attempt ? (request: Request) => observePiRequest(attempt, fetcher, request) : fetcher;
     const send = async (request: Request): Promise<Response> => {
       const first = state.review && requestState.turnId !== state.confirmedTurn;
       if (!first && !replies?.length) return nativeFetch(request);
@@ -1199,10 +1214,13 @@ function withReasoningCompatibility(api: ProviderStreams, state: PiReasoningComp
       if (original.signal.aborted) return response;
       requestState.compatible = true; // 本 provider 调用只切换一次；失败也不恢复本次已拒字段。
       state.notice?.(REASONING_COMPATIBILITY_ATTEMPT, "compatibility-attempt");
-      void response.body?.cancel().catch(() => {});
+      if (attempt) {
+        await response.body?.cancel();
+        attempt.interaction = true; // compatibility was already tried within this SDK request
+      } else void response.body?.cancel().catch(() => {});
       return send(await withoutThinking());
     };
-    return api[method](model, context, { ...options, fetch });
+    return api[method](model, context, { ...options, fetch, ...(attempt && { maxRetries: 0 }) });
   };
   return { ...api, stream: wrap("stream"), streamSimple: wrap("streamSimple") };
 }
@@ -1255,6 +1273,7 @@ export function buildReasoningExtension(opts: {
         return changed ? payload : undefined;
       });
       pi.on("message_end", (event, context): void => {
+        if (piAttempt.getStore()?.closed) return;
         const message = event.message as { role?: string; stopReason?: string };
         if (message.role !== "assistant") return;
         const request = opts.state.request;
@@ -1443,6 +1462,7 @@ export function makeRolePrompt(deps: {
     if (running) throw new Error("Agent is already processing a prompt. 等待当前轮结束后再发送。");
     lifecycle.begin();
     running = true;
+    const attempt = piAttempt.getStore();
     const images = opts?.images !== undefined && opts.images.length > 0 ? opts.images : undefined;
     if (deps.emitPromptInput !== false) emit({
       kind: "message",
@@ -1471,47 +1491,48 @@ export function makeRolePrompt(deps: {
           await withPausableTimeout(session.prompt(followup.text), followup.timeoutMs ?? promptMs, "prompt", gate);
         } catch (err) {
           const timedOut = isTimeoutError(err);
-          const message = err instanceof Error ? err.message : String(err);
+          const message = attempt ? "Pi request failed" : err instanceof Error ? err.message : String(err);
           // 先**封存**本轮既有 outcome：随后的 abort 清理会引发迟到的 SDK agent_settled(aborted)/中止消息，
           // 封存后它们不得把已完成的轮次改判为 aborted（「补发失败不改变 settled 的 outcome」）。
           lifecycle.seal();
           log.stage(`收尾补发失败：${message}`);
           emit({ kind: "message", summary: `收尾补发失败：${message}`, detail: { turnId: lifecycle.currentTurnId(), source: "length-followup" } });
-          deps.diagnostics?.record(timedOut ? "prompt.length_followup_timeout" : "prompt.length_followup_failed", { turnId: lifecycle.currentTurnId(), errorType: err instanceof Error ? err.name : "Error", errorCode: timedOut ? "PROMPT_TIMEOUT" : "PROMPT_FAILED" });
+          deps.diagnostics?.record(timedOut ? "prompt.length_followup_timeout" : "prompt.length_followup_failed", { turnId: lifecycle.currentTurnId(), errorType: !attempt && err instanceof Error ? err.name : "Error", errorCode: timedOut ? "PROMPT_TIMEOUT" : "PROMPT_FAILED" });
           try {
             await (deps.requestAbort?.() ?? withTimeout(session.abort(), deps.abortTimeoutMs ?? 5000, "abort 清理"));
           } catch (cleanupError) {
             lifecycle.quarantine();
-            deps.diagnostics?.error("prompt.length_followup_cleanup_failed", cleanupError, { turnId: lifecycle.currentTurnId(), errorCode: isTimeoutError(cleanupError) ? "CLEANUP_TIMEOUT" : "CLEANUP_FAILED" });
+            deps.diagnostics?.error("prompt.length_followup_cleanup_failed", attempt ? new Error("Pi cleanup failed") : cleanupError, { turnId: lifecycle.currentTurnId(), errorCode: isTimeoutError(cleanupError) ? "CLEANUP_TIMEOUT" : "CLEANUP_FAILED" });
           }
         }
       }
       // The SDK emits settled from finally even when prompt rejects afterwards. Publish only
       // after the promise outcome is known, so consumers cannot receive an early false success.
-      if (deps.requireSdkSettled && !lifecycle.hasSdkSettled()) lifecycle.fail("failed", "PI_MISSING_SETTLED");
+      if ((attempt || deps.requireSdkSettled) && !lifecycle.hasSdkSettled()) lifecycle.fail("failed", "PI_MISSING_SETTLED");
       if (deps.finishOnReturn || lifecycle.hasSdkSettled()) lifecycle.finish();
       log.stage("prompt 返回");
     } catch (err) {
+      if (attempt) attempt.interrupted = true;
       const timedOut = isTimeoutError(err);
       // 最后兜底与到点检查区分（客户裁定 2026-10-17）：仅 label「本轮最后兜底」才是整轮上限。
       // outcome 仍用既有 timed_out（契约枚举不变），诊断码用 TURN_LAST_RESORT。
       const lastResort = timedOut && (err as { label?: string }).label === "本轮最后兜底";
       lifecycle.fail(timedOut ? "timed_out" : "failed", lastResort ? "TURN_LAST_RESORT" : timedOut ? "PROMPT_TIMEOUT" : "PROMPT_FAILED");
       // SDK error messages may embed an API response. Diagnostics store the error category only.
-      deps.diagnostics?.record(lastResort ? "prompt.turn_last_resort" : timedOut ? "prompt.timeout" : "prompt.failed", { turnId: lifecycle.currentTurnId(), errorType: err instanceof Error ? err.name : "Error", errorCode: lastResort ? "TURN_LAST_RESORT" : timedOut ? "PROMPT_TIMEOUT" : "PROMPT_FAILED" });
-      const message = err instanceof Error ? err.message : String(err);
+      deps.diagnostics?.record(lastResort ? "prompt.turn_last_resort" : timedOut ? "prompt.timeout" : "prompt.failed", { turnId: lifecycle.currentTurnId(), errorType: !attempt && err instanceof Error ? err.name : "Error", errorCode: lastResort ? "TURN_LAST_RESORT" : timedOut ? "PROMPT_TIMEOUT" : "PROMPT_FAILED" });
+      const message = attempt ? "Pi request failed" : err instanceof Error ? err.message : String(err);
       log.stage(lastResort ? `本轮超过最后兜底，已中止：${message}` : `prompt 中止：${message}`);
-      emit({ kind: "message", summary: lastResort ? `本轮超过最后兜底，已中止：${message}` : `pi 适配器中止：${message}` });
+      if (!attempt) emit({ kind: "message", summary: lastResort ? `本轮超过最后兜底，已中止：${message}` : `pi 适配器中止：${message}` });
       // 超时/失败后主动中止底层请求，避免悬挂的流继续占用，然后向上抛出，
       // 以便编排层以非 0 退出（不静默挂起）。
       try {
         await (deps.requestAbort?.() ?? withTimeout(session.abort(), deps.abortTimeoutMs ?? 5000, "abort 清理"));
       } catch (cleanupError) {
         lifecycle.quarantine();
-        deps.diagnostics?.error("prompt.cleanup_failed", cleanupError, { turnId: lifecycle.currentTurnId(), errorCode: isTimeoutError(cleanupError) ? "CLEANUP_TIMEOUT" : "CLEANUP_FAILED" });
+        deps.diagnostics?.error("prompt.cleanup_failed", attempt ? new Error("Pi cleanup failed") : cleanupError, { turnId: lifecycle.currentTurnId(), errorCode: isTimeoutError(cleanupError) ? "CLEANUP_TIMEOUT" : "CLEANUP_FAILED" });
       }
       lifecycle.finish();
-      throw err instanceof Error ? err : new Error(message);
+      throw !attempt && err instanceof Error ? err : new Error(message);
     } finally {
       running = false;
     }
@@ -1522,6 +1543,11 @@ export function makeRolePrompt(deps: {
 
 /** `makeRoleSession` 的依赖（bindRole 组装与测试桩件共用；同 `makeRolePrompt` 的接缝先例）。 */
 export interface RoleSessionDeps {
+  recovery?: {
+    prepare(): { restore(): boolean; reset(): void };
+    firstByteMs: number;
+    idleMs: number;
+  };
   session: PromptCapableSession;
   /** **到点检查**时限（历史名）：只用于截断收尾补发段，**不**用于主 prompt 的 abort。 */
   promptMs: number;
@@ -1634,6 +1660,9 @@ export function makeRoleSession(deps: RoleSessionDeps): RoleSession {
   let stopFailed = false;
   const activeTools = new Map<string, RuntimeActiveToolFact>();
   const unsubscribeNative = observation ? deps.session.subscribe?.(event => {
+    const attempt = piAttempt.getStore();
+    if (attempt?.closed) return;
+    if (attempt && event.type.startsWith("tool_execution_")) attempt.interaction = true;
     if (event.type === "tool_execution_start" && event.toolCallId && event.toolName) {
       activeTools.set(event.toolCallId, { id: event.toolCallId, name: event.toolName, turnId: coreTurnId });
     } else if (event.type === "tool_execution_end" && event.toolCallId) activeTools.delete(event.toolCallId);
@@ -1679,6 +1708,8 @@ export function makeRoleSession(deps: RoleSessionDeps): RoleSession {
     abortWork = { id, promise };
     return promise;
   };
+  const prompt = makeRolePrompt({ ...deps, session: observedSession, lifecycle, requestAbort, finishOnReturn: deps.strictLifecycle });
+  let activeAttempt: PiAttempt | undefined;
   return {
     ...(inspectApplication ? { inspectApplicationToolSurface: inspectApplication } : {}),
     ...(observation ? { nativeLifecycle: {
@@ -1707,12 +1738,34 @@ export function makeRoleSession(deps: RoleSessionDeps): RoleSession {
         }
       },
     } } : {}),
-    prompt: makeRolePrompt({ ...deps, session: observedSession, lifecycle, requestAbort, finishOnReturn: deps.strictLifecycle }),
+    async prompt(text, options) {
+      if (!options?.recoveryEnabled || !deps.recovery) return prompt(text, options);
+      if (activeAttempt || lifecycle.isActive() || stopping || disposed || rawPending || activeTools.size)
+        throw new Error("Pi session unavailable");
+      const checkpoint = deps.recovery.prepare();
+      abortWork = undefined; // retries share the core turn id but not an abort operation
+      const attempt: PiAttempt = {
+        number: options.recoveryAttempt!, requests: 0, pending: 0,
+        firstByteMs: deps.recovery.firstByteMs, idleMs: deps.recovery.idleMs,
+        stopped: () => !rawPending && !activeTools.size && !stopping && !disposed && !stopFailed
+          && deps.session.isStreaming === false && deps.session.isCompacting === false && deps.session.pendingMessageCount === 0,
+        restore: checkpoint.restore,
+      };
+      activeAttempt = attempt;
+      try { await piAttempt.run(attempt, () => prompt(text, options)); }
+      finally {
+        attempt.closed = true;
+        activeAttempt = undefined;
+        if (!attempt.stopped() || attempt.pending) lifecycle.quarantine();
+        else checkpoint.reset();
+      }
+    },
     events(): AsyncIterable<SessionEvent> {
       return deps.queue.stream;
     },
     async abort(): Promise<void> {
       if (deps.strictLifecycle && !lifecycle.isActive()) return;
+      if (activeAttempt) activeAttempt.interrupted = true;
       deps.diagnostics?.record("session.abort.start", { turnId: lifecycle.currentTurnId() });
       lifecycle.fail("aborted", "ABORTED");
       try {
@@ -1720,7 +1773,11 @@ export function makeRoleSession(deps: RoleSessionDeps): RoleSession {
         deps.diagnostics?.record("session.abort.end", { turnId: lifecycle.currentTurnId(), ok: true });
       } catch (error) {
         lifecycle.quarantine();
-        deps.diagnostics?.error("session.abort.failed", error, { turnId: lifecycle.currentTurnId(), errorCode: isTimeoutError(error) ? "CLEANUP_TIMEOUT" : "CLEANUP_FAILED" });
+        deps.diagnostics?.error("session.abort.failed", activeAttempt ? new Error("Pi abort failed") : error, { turnId: lifecycle.currentTurnId(), errorCode: isTimeoutError(error) ? "CLEANUP_TIMEOUT" : "CLEANUP_FAILED" });
+        if (activeAttempt) {
+          piAttempt.run(activeAttempt, () => lifecycle.finish());
+          throw new Error("Pi abort failed");
+        }
         lifecycle.finish();
         throw error;
       }
@@ -1902,16 +1959,21 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
         const queue = createEventQueue<SessionEvent>();
         let lifecycle!: TurnLifecycle;
         const emit = (event: SessionEvent): void => {
+          const attempt = piAttempt.getStore();
+          if (attempt?.closed) return;
+          if (attempt && event.kind !== "settled") attempt.output = true;
           const detail = event.detail !== null && typeof event.detail === "object" ? event.detail : {};
           const isToolProjection = opts.projectToolEvent !== undefined && (typeof (detail as { toolName?: string }).toolName === "string" || (detail as { source?: string }).source === "tool-display-diagnostic");
           const turnId = event.turnId ?? (detail as { turnId?: string }).turnId ?? (isToolProjection ? undefined : lifecycle.currentTurnId());
-          queue.push({ ...event, runtime: "pi", roleId: role.id, turnId, detail: { turnId, ...detail } });
+          queue.push({ ...event, ...(attempt && { recoveryAttempt: attempt.number }),
+            runtime: "pi", roleId: role.id, turnId, detail: { turnId, ...detail } });
         };
         lifecycle = createTurnLifecycle(emit, diagnostics, opts.currentTurnId);
         reasoningState.canConfirm = () => lifecycle.isActive() && !lifecycle.isInterrupted();
         if (opts.verifierReview?.ackRule === 1)
           reasoningState.failDelivery = () => lifecycle.fail("failed", "PI_UNCONFIRMED_DELIVERY");
         reasoningState.notice = (summary, state) => {
+          if (piAttempt.getStore()) return;
           if (!lifecycle.isActive() || lifecycle.isInterrupted()) return;
           emit({ kind: "message", summary, detail: { source: "system", reasonCode: "PI_REASONING", state } });
         };
@@ -2170,6 +2232,20 @@ export function createRealPiRuntimeAdapter(input: RealPiAdapterOptions, dependen
           && mcpWhitelist.length === configuredMcpNames.length
           && mcpWhitelist.every((name, index) => name === configuredMcpNames[index]);
         const roleSession = makeRoleSession({ session, promptMs, turnLastResortMs, gate: interactionGate, emit, log, queue, unsubscribe: () => { unsubscribe(); callFacts.clear(); }, lifecycle, diagnostics, abortTimeoutMs: 900, strictLifecycle: true, emitPromptInput: false, lengthFollowup, sessionShutdown, onPromptStart,
+          recovery: {
+            firstByteMs: opts.requestFirstByteTimeoutMs ?? 90_000,
+            idleMs: opts.requestIdleTimeoutMs ?? 300_000,
+            prepare() {
+              const retry = session.autoRetryEnabled, compact = session.autoCompactionEnabled;
+              session.setAutoRetryEnabled(false);
+              session.setAutoCompactionEnabled(false);
+              const isolated = !mcpWhitelist.length && !verifierReplies?.length && !callFacts.size;
+              return {
+                restore: isolated ? checkpointPiSession(session, sessionSelection) : () => false,
+                reset() { session.setAutoRetryEnabled(retry); session.setAutoCompactionEnabled(compact); },
+              };
+            },
+          },
           requireSdkSettled: opts.verifierReview?.ackRule === 1,
           ...(applicationSurfaceEligible ? { applicationToolSurface: { appTools: appToolNames, foreignMcpServers: [...mcpWhitelist], nativeBuiltinTools: [] } } : {}),
           nativeObservation: { roleId: role.id, nativeSessionId: sessionSelection.manager.getSessionId(), currentTurnId: opts.currentTurnId, mcpTransports } });

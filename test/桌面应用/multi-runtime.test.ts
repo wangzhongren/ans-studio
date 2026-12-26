@@ -1,5 +1,6 @@
 // D1 independent Window evidence. Only temporary fake credentials and injected engines.
 import test from "node:test";
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -24,7 +25,9 @@ import type { OrchestrationEvent, TaskHandback } from "../../src/common/编排/h
 // Isolate host transport from file proof validation. Persist through JSON and
 // run the real Pipeline review guard on every refresh, including partial rows.
 import { beginReview, recountReview, replayBindingConflict, teamEvidence, reviewFailure, reviewOf, reviewSession, storeReview, verifyReview } from '../../app/desktop/direct-delivery-session-review.ts';
-import { DirectRoleRunError } from '../../app/desktop/direct-delivery-roles.ts';
+import { DirectRoleRunError, runDirectRole, type DirectRoleInput } from '../../app/desktop/direct-delivery-roles.ts';
+import type { RuntimeModelFailure } from '../../src/model/runtime.ts';
+import { runPlanning } from '../../app/desktop/direct-delivery-planning.ts';
 import { fileDigest } from '../../app/desktop/direct-delivery-file-store.ts';
 import { receiptDigest } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import type { SessionEvidence } from '../../app/desktop/direct-delivery-session-evidence.ts';
@@ -272,7 +275,9 @@ test('legacy review caps lookups including local rejects and stops on the twelft
 
 import { runReviewTeams } from '../../app/desktop/direct-delivery-review-teams.ts';
 import { sessionEvidence } from '../../app/desktop/direct-delivery-session-evidence.ts';
-import { deriveExecutionContract, criterionFingerprints } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { deriveExecutionContract, criterionFingerprints, DirectDeliveryService, enqueue, settlePlanningContract } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { executionPrompt, recordExecutionBatch, replayExecution } from '../../app/desktop/direct-delivery-execution.ts';
+import { attachCommandArtifactEvidence, candidateCommandArtifactReceipts } from '../../app/desktop/direct-delivery-verification.ts';
 import type { DurableExecutionContract } from '../../src/model/durable-workflow.ts';
 
 // Isolated frozen file bytes and command receipt matching the file-port tests.
@@ -288,9 +293,8 @@ const drawEntry = [
   'print("pixels:", rec.calls[0])',
 ].join('\n');
 
-async function groupedSession(testBody = drawEntry, stdout = 'pixels: 5\n', behavior = 'Measure pixels on stdout',
-  sourceText = 'def draw(canvas, x):\n    canvas.draw(x)\n', receiptRule?: 1) {
-  const root = path.resolve(os.tmpdir(), 'isolated-session');
+function drawInputs(testBody = drawEntry, stdout = 'pixels: 5\n', behavior = 'Measure pixels on stdout',
+  sourceText = 'def draw(canvas, x):\n    canvas.draw(x)\n', root = path.resolve(os.tmpdir(), 'isolated-session')) {
   const checked = [['scene.py', sourceText], ['test_scene.py', testBody]]
     .map(([path, text]) => ({ path, text, size: Buffer.byteLength(text), sha256: fileDigest(text) }));
   const files = checked.map(({ path, sha256, size }) => ({ path, sha256, size }));
@@ -335,6 +339,11 @@ async function groupedSession(testBody = drawEntry, stdout = 'pixels: 5\n', beha
   value.verificationVersion = 3;
   value.reviewRule = 3;
   for (const work of value.jobs) work.verificationVersion = 3;
+  return { value, common, candidate, binding, checked, contract };
+}
+
+async function groupedSession(testBody?: string, stdout?: string, behavior?: string, sourceText?: string, receiptRule?: 1) {
+  const { value, common, candidate, binding, checked } = drawInputs(testBody, stdout, behavior, sourceText);
   const job: DirectJob = { ...common, kind: 'verification', role: 'verifier', title: 'check', id: 'verify',
     verificationVersion: 3, reviewRule: 3, status: 'active', lease: 'local', reviewDeadline: Date.now() + 600000,
     baseId: candidate.id };
@@ -358,15 +367,182 @@ async function groupedSession(testBody = drawEntry, stdout = 'pixels: 5\n', beha
   return { options, verify, job, value, evidence, revoke() { current = false; } };
 }
 
+async function ordinaryExecution(t: import('node:test').TestContext, body?: string, stdout?: string, source?: string, behavior?: string) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-'));
+  const service = new DirectDeliveryService(root);
+  t.after(() => { service.dispose(); fs.rmSync(root, { recursive: true, force: true }); });
+  const fixture = drawInputs(body, stdout, behavior, source, root);
+  const { candidate, checked, binding } = fixture;
+  const { reviewTeams: _teams, ...base } = fixture.contract;
+  const contract: DurableExecutionContract = { ...base, reviewMode: 'execution',
+    reviewRisk: { payment: false, access: false, migration: false, requested: false, basis: 'Local drawing' } };
+  const digest = deriveExecutionContract(contract).contractSha256;
+  const created = service.start(root, 'isolated', 'demo', { id: 'draw', text: 'Draw on a canvas' });
+  const pending = service.modify(created, current => {
+    const planner = current.jobs.at(-1)!;
+    planner.status = 'done';
+    settlePlanningContract(current, { contract, digest }, planner.id);
+  });
+  const value = service.decide(pending, pending.approval!.id, 'approve', '', 'customer', () => assert.fail());
+  value.jobs.at(-1)!.status = 'done';
+  binding.deliveryId = value.id;
+  for (const worker of fixture.value.jobs) value.jobs.push({ ...worker, contractDigest: digest });
+  value.integrated = fixture.value.integrated;
+  const job = enqueue(value, 'verification', 'review', 'Review', { baseId: candidate.id });
+  Object.assign(job, { status: 'active', lease: 'local', attempt: 1 });
+  let current = true;
+  const open = (order: DirectDelivery, replaced = false) => sessionEvidence(order, { project: binding, candidate, checked,
+    dependencyInstalls: [], artifactEvidence: {}, withArtifacts: rows => {
+      const receipts = candidateCommandArtifactReceipts(order);
+      const physical = receipts.map(({ artifact }) => replaced ? { ...artifact, sha256: fileDigest('different') } : artifact);
+      return attachCommandArtifactEvidence(order, rows, receipts, physical);
+    } },
+    { readCandidate: async () => assert.fail() }, undefined, () => current, true, 1);
+  return { job, value, open, evidence: await open(value), candidate: candidate.id, revoke() { current = false; } };
+}
+
+test('N execution binds explicit positions to the only cited proof, rejects wrong candidates, missing and duplicate rows, and rechecks originals', async t => {
+  const { value, job, evidence, candidate, revoke } = await ordinaryExecution(t);
+  const prompt = executionPrompt(value, job, evidence)!;
+  const packet = JSON.parse(prompt.split('\n').at(-1)!);
+  assert.equal(packet.items.length, 3);
+  const location = { path: 'scene.py', use: 'implementation', line: 1, end: 2 };
+  const assertion = { path: 'test_scene.py', use: 'assertion', line: 8, end: 8 };
+  const result = { path: 'test_scene.py', use: 'result', channel: 'stdout', line: 1, end: 1 };
+  const rows = [
+    { id: 'AC-1', status: 'pass', detail: 'Observed five pixels', refs: [location, assertion, result] },
+    { id: 'AC-2', status: 'pass', detail: 'Draws using the supplied canvas', refs: [location] },
+    { id: 'AC-3', status: 'pass', detail: 'Forwards the actual argument', refs: [location] },
+  ];
+  const send = (rows: unknown[], identity = candidate, input = prompt) =>
+    recordExecutionBatch(value, job, evidence, 'draw-1', input, JSON.stringify({ candidate: identity, rows }));
+  assert.throws(() => send(rows, 'other'));
+  assert.throws(() => send(rows, candidate, prompt.slice(0, -1)));
+  assert.throws(() => send(rows.slice(1)));
+  assert.throws(() => send([rows[0], rows[1], rows[1]]));
+  assert.throws(() => send([{ ...rows[0], evidence: [fileDigest('other')] }, ...rows.slice(1)]));
+  for (const refs of [[location], [location, assertion, { ...result, channel: 'stderr' }],
+    [location, assertion, { ...result, end: 80 }], [location, assertion, { ...result, path: 'else.py' }],
+    [location, assertion, 'r10000'], [location, { ...assertion, line: 9, end: 9 }, result]])
+    assert.throws(() => send([{ ...rows[0], refs }, ...rows.slice(1)]));
+  assert.equal(job.executionProgress, undefined);
+  const progress = send(rows);
+  assert.equal(progress.rows[0]!.evidence!.length, 1);
+  assert.equal(progress.rows[0]!.evidence![0], evidence.proofs[0]!.proofs.find(row => row.execution)!.id);
+  assert.ok(progress.batches[0]!.ranges.some(row => row.line === 8 && row.end === 8));
+  assert.throws(() => send(rows));
+  assert.equal(executionPrompt(value, job, evidence), undefined);
+  replayExecution(value, job, evidence);
+  assert.equal(DirectDeliveryService.executionReport(value, job).session, undefined);
+  revoke();
+  assert.throws(() => replayExecution(value, job, evidence));
+});
+
+test('N execution resumes a long line from the last confirmed turn and rejects unseen, partial and changed originals', async t => {
+  const output = 'pixels: 5 ' + '🚀'.repeat(15100);
+  const fixture = await ordinaryExecution(t, undefined, output);
+  let value = fixture.value;
+  let evidence = fixture.evidence;
+  const refs: string[] = [];
+  let joined = '';
+  let turns = 0;
+  for (;;) {
+    const job = value.jobs.at(-1)!;
+    const prompt = executionPrompt(value, job, evidence);
+    if (!prompt) break;
+    const packet = JSON.parse(prompt.split('\n').at(-1)!);
+    assert.equal(packet.batch, ++turns);
+    const rows = packet.items.map(({ id, final }: { id: string; final: boolean }) => {
+      const current = packet.ranges.filter((row: { criterionId: string; channel?: string }) =>
+        row.criterionId === id && row.channel !== 'stderr');
+      const locations = current.map((row: { id: string }) => row.id);
+      if (id === 'AC-1') {
+        refs.push(...locations);
+        for (const part of current) if (part.channel === 'stdout') {
+          assert.equal(part.offset, joined.length);
+          joined += part.text;
+        }
+      }
+      return { id, status: final ? 'pass' : 'continue', detail: 'Checked the candidate', refs: final && id === 'AC-1' ? refs : locations };
+    });
+    const send = (answers: unknown[]) => recordExecutionBatch(value, job, evidence, 'turn-' + turns, prompt,
+      JSON.stringify({ candidate: fixture.candidate, rows: answers }));
+    if (turns === 1) {
+      assert.equal(rows[0]!.status, 'continue');
+      assert.throws(() => send([{ ...rows[0], refs: ['r999'] }]));
+      assert.throws(() => send([{ ...rows[0], status: 'pass' }]));
+    }
+    if (rows[0]!.id === 'AC-1' && rows[0]!.status === 'pass')
+      assert.throws(() => send([{ ...rows[0], refs: refs.slice(0, -1) }, ...rows.slice(1)]));
+    send(rows);
+    value = JSON.parse(JSON.stringify(value));
+    evidence = await fixture.open(value);
+    assert.ok(turns < 15);
+  }
+  assert.equal(joined, output);
+  assert.ok(turns >= 3);
+  const job = value.jobs.at(-1)!;
+  replayExecution(value, job, evidence);
+  const worker = value.jobs.find(item => item.id === 'worker')!;
+  worker.tests = worker.tests!.map(row => ({ ...row, output: { ...row.output!, stdout: 'different' } }));
+  const changed = await fixture.open(value);
+  assert.throws(() => replayExecution(value, job, changed));
+});
+
+test('N execution rejects mere printed success and keeps missing evidence separate from a scoped defect', async t => {
+  const { value, job, evidence, candidate } = await ordinaryExecution(t, 'print("passed")', 'passed');
+  const prompt = executionPrompt(value, job, evidence)!;
+  const packet = JSON.parse(prompt.split('\n').at(-1)!);
+  const rows = packet.items.map(({ id }: { id: string }) => ({ id, status: 'pass', detail: 'Result',
+    refs: packet.ranges.filter((item: { criterionId: string }) => item.criterionId === id).map((item: { id: string }) => item.id) }));
+  const send = () => recordExecutionBatch(value, job, evidence, 'actual', prompt, JSON.stringify({ candidate, rows }));
+  assert.throws(send);
+  rows[0] = { ...rows[0], status: 'missing', detail: 'No effective assertion', refs: [] };
+  rows[1] = { ...rows[1], status: 'defect', detail: 'Wrong draw call', repairPaths: ['other.py'] };
+  assert.throws(send);
+  rows[1].repairPaths = ['scene.py'];
+  assert.deepEqual(send().rows.map(row => row.status), ['missing','defect','pass']);
+  replayExecution(value, job, evidence);
+});
+
+
+test('N execution matches delivery artifacts to the cited build and rejects ambiguous positions and changed readback', async t => {
+  const { value, job, open, candidate } = await ordinaryExecution(t, undefined, undefined, undefined, 'Measure pixels on stdout and deliver draw.zip');
+  const worker = value.jobs.find(item => item.id === 'worker')!;
+  const testRun = worker.tests![0]!;
+  const artifact = { path: 'draw.zip', size: 4, receiptId: fileDigest('build'), sha256: fileDigest('data') };
+  worker.tests!.push({ ...testRun, toolCallId: 'build', commandEvidence: { ...testRun.commandEvidence!, artifacts: [artifact] } });
+  const evidence = await open(value);
+  const prompt = executionPrompt(value, job, evidence)!;
+  const packet = JSON.parse(prompt.split('\n').at(-1)!);
+  const output = { path: 'test_scene.py', use: 'result', line: 1, end: 1, channel: 'stdout' };
+  const submit = (result: object) => {
+    const rows = packet.items.map(({ id }: { id: string }) => {
+      const refs = packet.ranges.filter((range: { criterionId: string; channel?: string }) =>
+        range.criterionId === id && !range.channel).map((range: { id: string }) => range.id);
+      if (id === 'AC-1') refs.push(result);
+      return { id, status: 'pass', detail: 'Inspected draw behavior', refs };
+    });
+    return recordExecutionBatch(value, job, evidence, 'artifact', prompt, JSON.stringify({ candidate, rows }));
+  };
+  const proof = (call: string) => evidence.proofs[0]!.proofs.find(row => row.execution?.toolCallId === call)!.id;
+  assert.throws(() => submit(output));
+  assert.throws(() => submit({ ...output, proofId: proof('run') }));
+  assert.deepEqual(submit({ ...output, proofId: proof('build') }).rows[0]!.evidence, [proof('build')]);
+  replayExecution(value, job, evidence);
+  const replaced = await open(value, true);
+  assert.throws(() => replayExecution(value, job, replaced));
+});
+
 type TeamRun = Parameters<typeof runReviewTeams>[0]['run'];
-async function groupTurn([session, started]: Parameters<TeamRun>, prompt = session.prompt, index = 0) {
+async function groupTurn([session, started]: Parameters<TeamRun>, prompt = session.prompt, index = 0, previousPacket?: object) {
   const { binding, exchange, settled } = session.verifierReview;
   assert.equal(binding.rule, 3);
   const sourceTurnId = binding.teamId + '-' + index;
   started(sourceTurnId);
   const origin = { binding, sourceTurnId };
   await exchange({ ...origin, phase: 'prompt', promptDigest: fileDigest(prompt) }, sourceTurnId);
-  const packet = JSON.parse(prompt.split('\n').at(-1)!).packet;
+  const packet = previousPacket ?? JSON.parse(prompt.split('\n').at(-1)!).packet;
   assert.equal(packet.team.id, binding.teamId);
   const invoke = (tool: string, args: object, callId = 'shared', source = sourceTurnId) => {
     const event = { binding, sourceTurnId: source, tool, args, callId, requestId: index + '-' + callId };
@@ -399,10 +575,263 @@ async function finishTurn(turn: Awaited<ReturnType<typeof groupTurn>>) {
 const slidingGroups = () => groupedSession(undefined, undefined, undefined,
   'def draw(canvas, x):\n    canvas.draw(x)\n' + Array.from({ length: 8 }, (_, i) => '# keyword' + i).join('\n'), 1);
 
-test('receipt-v1 rechecks each group on wake and accepts progress in one turn beyond an hour', async t => {
+async function feedbackGroups() {
+  const data = await slidingGroups();
+  Object.assign(data.job, { id: 'feedback-' + randomUUID(), feedbackRule: 1 });
+  return data;
+}
+
+// The host here consumes a structured diagnostic from the evidence boundary.
+// Evidence resolution and model transports have their own end-to-end suites.
+const rangeIssue = { kind: 'range', field: 'refs[1].end', reason: '末行越界', action: 'Use 86–172 or read another page.' };
+function rejectRange(options: Awaited<ReturnType<typeof feedbackGroups>>['options']) {
+  const refresh = options.refresh;
+  options.refresh = async () => {
+    const source = await refresh();
+    return { ...source, submit(args, pages) {
+      if (args.detail === 'out of range') throw Object.assign(new Error('internal text'), { issue: rangeIssue });
+      return source.submit(args, pages);
+    } };
+  };
+}
+
+test('feedback-v1 same batch waiting, empty turns, repeated reads and explicit refusals remain repairable', async t => {
   const now = Date.now();
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
-  const { options, verify, job } = await slidingGroups();
+  const { options, verify, job } = await feedbackGroups();
+  rejectRange(options);
+  await runReviewTeams({ ...options, async run(...args) {
+    const session = args[0];
+    let turn = await groupTurn(args);
+    if (turn.packet.id === 'AC-2') return finishTurn(turn);
+    assert.match(session.prompt, /600/);
+    assert.doesNotMatch(session.prompt, /连续四次|Four consecutive/);
+    for (let n = 1; n <= 5; ++n) {
+      const next = await turn.settled();
+      turn = await groupTurn(args, next!, n, turn.packet);
+    }
+    assert.equal(firstJournal(job).budgets['AC-1'].stalled, 5);
+    const list = turn.invoke('verify_list', { id: 'index' }, 'list');
+    await list.ask();
+    for (let i = 0; i < 5; i++) await localSignal(session, turn.sourceTurnId, 'waiting-delivery', 'list', '5-list', 'wait-' + i);
+    assert.equal(firstJournal(job).budgets['AC-1'].stalled, 10);
+    await list.ack();
+    assert.equal(firstJournal(job).budgets['AC-1'].stalled, 0);
+    for (let n = 0; n < 3; ++n) {
+      const repeat = turn.invoke('verify_list', { id: 'index' }, 'again-' + n);
+      await repeat.ask();
+      await repeat.ack();
+    }
+    t.mock.timers.tick(134999);
+    const before = firstJournal(job);
+    const rejected = turn.invoke('verify_submit', { status: 'pass', detail: 'out of range', refs: turn.packet.refs }, 'bad');
+    const message = JSON.stringify(rangeIssue);
+    assert.deepEqual(await rejected.ask(), { requestId: '5-bad', ok: false, message });
+    const after = firstJournal(job);
+    assert.deepEqual(after.delivered, before.delivered);
+    assert.equal(after.rows.length, 0);
+    assert.equal(after.progressAt, now);
+    assert.equal(after.budgets['AC-1'].stalled, 4);
+    assert.equal(after.calls.at(-1)!.feedbackDigest, fileDigest(message));
+    assert.equal(after.budgets['AC-1'].bytes - before.budgets['AC-1'].bytes, Buffer.byteLength(message));
+    assert.equal((await rejected.ask())!.message, message);
+    assert.equal(firstJournal(job).seal, after.seal);
+    const feedback = JSON.stringify({ ...rangeIssue, kind: 'arguments' });
+    const { binding, exchange } = session.verifierReview;
+    assert.equal(binding.rule, 3);
+    for (let n = 0; n < 5; ++n) {
+      const event = { binding, sourceTurnId: turn.sourceTurnId, phase: 'rejected', category: 'submit', callId: 'early-' + n,
+        code: 'invalid-arguments', feedback, feedbackDigest: fileDigest(feedback), feedbackBytes: Buffer.byteLength(feedback),
+        argumentDigest: fileDigest('args') } as const;
+      await exchange(event, turn.sourceTurnId);
+      await exchange(event, turn.sourceTurnId);
+    }
+    assert.equal(firstJournal(job).budgets['AC-1'].stalled, 9);
+    assert.equal(firstJournal(job).progressAt, now);
+    assert.ok((await turn.pass.ask())?.ok);
+    assert.equal(firstJournal(job).rows.length, 1);
+    assert.equal(firstJournal(job).calls.at(-1)?.delivered, undefined);
+    await turn.pass.ack();
+    assert.equal(firstJournal(job).calls.at(-1)?.delivered, true);
+    assert.equal(firstJournal(job).turns.at(-1)?.closed, undefined);
+    const prompt = await turn.settled();
+    await finishTurn(await groupTurn(args, prompt!, 6));
+  } });
+  assert.equal(verify()?.rows.length, 3);
+  const state = firstJournal(job);
+  assert.equal(state.progressAt, now + 134999);
+  t.diagnostic(JSON.stringify({ empty: 5, waiting: 5, repeats: 3, refusedAtMs: 134999, rejected: 6, saved: state.rows.length }));
+});
+
+test('feedback-v1 five isolated lookups after confirmed rejections retain no grants and do not change the clock', async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const { options, job, verify } = await feedbackGroups();
+  rejectRange(options);
+  let sessions = 0;
+  await runReviewTeams({ ...options, async run(...args) {
+    const session = args[0];
+    if (session.verifierReview.binding.teamId === 'code') return finishTurn(await groupTurn(args));
+    const n = sessions++;
+    const turn = await groupTurn(args, session.prompt, n);
+    const state = firstJournal(job);
+    assert.equal(state.budgets['AC-1'].stalled, n * 2);
+    assert.equal(state.progressAt, now);
+    assert.equal(state.delivered.filter(page => page.request.op === 'list').length, 0);
+    if (n === 5) {
+      t.mock.timers.tick(99999);
+      const prompt = await finishTurn(turn);
+      return finishTurn(await groupTurn(args, prompt!, n + 1));
+    }
+    t.mock.timers.tick(100000);
+    const bad = turn.invoke('verify_submit', { status: 'pass', detail: 'out of range', refs: turn.packet.refs }, 'bad');
+    assert.equal((await bad.ask())?.ok, false);
+    await turn.invoke('verify_list', { id: 'index' }, 'lost').ask();
+    await localSignal(session, turn.sourceTurnId, 'missing-delivery', 'lost', n + '-lost');
+    session.verifierReview.isolated!();
+  } });
+  assert.equal(firstJournal(job).calls.filter(call => call.voided).length, 5);
+  assert.equal(firstJournal(job).progressAt, now + 599999);
+  assert.equal(verify()?.rows.length, 3);
+});
+
+test('feedback-v1 repeated reads stay live at 599.999s and only that group stops at 600s', async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const { options, verify, job } = await feedbackGroups();
+  let late: (() => Promise<unknown>) | undefined;
+  let live = false;
+  await assert.rejects(runReviewTeams({ ...options, async run(...args) {
+    const turn = await groupTurn(args);
+    if (turn.packet.id === 'AC-2') return finishTurn(turn);
+    late = turn.pass.ask;
+    for (let i = 0; i <= 6; ++i) {
+      if (i) t.mock.timers.tick(i === 6 ? 99999 : 100000);
+      const list = turn.invoke('verify_list', { id: 'index' }, 'list-' + i);
+      assert.ok((await list.ask())?.ok);
+      await list.ack();
+    }
+    const state = firstJournal(job);
+    assert.equal(state.budgets['AC-1'].stalled, 6);
+    assert.equal(state.progressAt, now);
+    assert.ok(!state.stop && !args[2].aborted && Date.now() === now + 599999);
+    live = true;
+    t.mock.timers.tick(1);
+  } }));
+  assert.ok(live);
+  assert.equal(Date.now() - now, 600000);
+  assert.equal(firstJournal(job).stop, 'timeout');
+  assert.ok(reviewOf(job)!.teams![1]!.summary);
+  const before = reviewOf(job)!.seal;
+  await assert.rejects(late!());
+  assert.equal(reviewOf(job)!.seal, before);
+  assert.equal(verify(), undefined);
+  t.diagnostic(JSON.stringify({ consecutive: 6, liveMs: 599999, stoppedMs: Date.now() - now, stop: firstJournal(job).stop }));
+});
+
+test('feedback-v1 upgrades an explicit old rejection without reissuing grants or resetting coverage', async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const { value, job, options, verify, evidence } = await slidingGroups();
+  job.id = 'receipt-' + randomUUID();
+  await assert.rejects(runReviewTeams({ ...options, async run(...args) {
+    const turn = await groupTurn(args);
+    if (turn.packet.id === 'AC-2') return finishTurn(turn);
+    assert.match(args[0].prompt, /连续四次|Four consecutive/);
+    for (let n = 0; n < 4; n++) {
+      const list = turn.invoke('verify_list', { id: 'index' }, 'list-' + n);
+      await list.ask();
+      await list.ack();
+    }
+    t.mock.timers.tick(134999);
+    await turn.invoke('verify_submit', { status: 'pass', detail: 'No refs', refs: [] }).ask();
+  } }));
+  const original = firstJournal(job);
+  assert.equal(original.stop, 'budget');
+  assert.equal(original.calls.at(-1)?.ok, false);
+  assert.equal(original.calls.at(-1)?.feedbackDigest, undefined);
+  assert.equal(original.turns.at(-1)?.closed, undefined);
+  assert.equal(original.budgets['AC-1'].stalled, 4);
+  assert.equal(verify(), undefined);
+  const previous = structuredClone(reviewOf(job)!);
+  job.failures = [{ at: new Date().toISOString(), attempt: 1, detail: 'budget' }];
+  t.mock.timers.tick(1000000);
+  const start = Date.now();
+  const approvalId = receiptDigest([value.id, job.id, 'recovery', 1, 1]);
+  const feedback = { feedbackRule: 1 as const, seal: previous.seal, authorizationDigest: fileDigest('scope'), basisDigest: evidence.fingerprint };
+  job.verifierReviewRetry = { approvalId, previous, feedback };
+  const choice = { id: approvalId, option: 'retry', actor: 'customer' as const, at: new Date().toISOString() };
+  const feedbackDigest = receiptDigest(['direct-feedback/v1', value.projectRoot, value.identity, value.runtime, value.id,
+    job.id, job.reviewSourceId, job.receiptSourceId, job.revisionId, job.contractDigest, job.baseId, job.failures[0],
+    job.verifierReviewRetry, value.decisions, choice]);
+  value.decisions.push({ ...choice, verifierReviewRetry: { jobId: job.id, seal: previous.seal, feedbackDigest } });
+  job.attempt = 2;
+  job.feedbackRule = 1;
+  assert.equal(verify(), undefined);
+  await runReviewTeams({ ...options, async run(...args) {
+    const turn = await groupTurn(args);
+    assert.equal(turn.packet.id, 'AC-1');
+    assert.match(args[0].prompt, /600/);
+    assert.equal(firstJournal(job).startedAt, start);
+    assert.equal(firstJournal(job).progressAt, start);
+    assert.equal(firstJournal(job).budgets['AC-1'].stalled, 4);
+    assert.equal(firstJournal(job).budgets['AC-1'].bytes, original.budgets['AC-1'].bytes + Buffer.byteLength(args[0].prompt));
+    assert.ok(firstJournal(job).delivered.every(p => !original.delivered.some(old => old.ref === p.ref)));
+    t.mock.timers.tick(599999);
+    const list = turn.invoke('verify_list', { id: 'index' }, 'again');
+    await list.ask();
+    await list.ack();
+    assert.equal(firstJournal(job).progressAt, start);
+    assert.equal(firstJournal(job).budgets['AC-1'].stalled, 5);
+    assert.equal(firstJournal(job).budgets['AC-1'].lookups, 5);
+    const prompt = await finishTurn(turn);
+    return finishTurn(await groupTurn(args, prompt!, 1));
+  } });
+  assert.equal(verify()?.rows.length, 3);
+  assert.deepEqual(reviewOf(job)!.teams![1], previous.teams![1]);
+  assert.deepEqual(previous.teams![0], original);
+  assert.equal(firstJournal(job).progressAt, start + 599999);
+  t.diagnostic(JSON.stringify({ firstFailureMs: 134999, recoveryDelayMs: 1000000, oldStalls: 4, inheritedRepeat: 5, acceptedMs: 599999 }));
+});
+
+test('feedback-v1 rejected argument conflict, damaged feedback, unknown host error and unacknowledged submit fail closed', async () => {
+  for (const mode of ['conflict', 'damage', 'host', 'unacknowledged']) {
+    const { options, job, verify } = await feedbackGroups();
+    if (mode === 'host') {
+      const refresh = options.refresh;
+      options.refresh = async () => ({ ...await refresh(), submit() { throw new Error('private host failure'); } });
+    }
+    await assert.rejects(runReviewTeams({ ...options, async run(...args) {
+      const turn = await groupTurn(args);
+      if (turn.packet.id === 'AC-2') return mode === 'host' ? undefined : finishTurn(turn);
+      const { binding, exchange } = args[0].verifierReview;
+      assert.equal(binding.rule, 3);
+      if (mode === 'host') return turn.pass.ask();
+      if (mode === 'unacknowledged') {
+        assert.ok((await turn.pass.ask())?.ok);
+        return turn.invoke('verify_submit', { status: 'pass', refs: turn.packet.refs, detail: 'again' }, 'again').ask();
+      }
+      const feedback = JSON.stringify({ ...rangeIssue, kind: 'arguments' });
+      const event = { binding, sourceTurnId: turn.sourceTurnId, phase: 'rejected', category: 'submit', callId: 'early',
+        code: 'invalid-arguments', feedback, feedbackDigest: fileDigest(feedback), feedbackBytes: Buffer.byteLength(feedback),
+        argumentDigest: fileDigest('args') } as const;
+      if (mode === 'damage') return exchange({ ...event, feedbackBytes: 1 }, turn.sourceTurnId);
+      await exchange(event, turn.sourceTurnId);
+      await exchange({ ...event, argumentDigest: fileDigest('changed') }, turn.sourceTurnId);
+    } }));
+    const state = firstJournal(job);
+    assert.equal(state.stop, mode === 'host' ? 'stale' : 'delivery', mode);
+    assert.equal(state.calls.length, mode === 'damage' || mode === 'host' ? 0 : 1);
+    assert.equal(state.summary, undefined);
+    assert.equal(verify(), undefined);
+  }
+});
+
+for (const [name, fixture] of [['receipt-v1', slidingGroups], ['feedback-v1', feedbackGroups]] as const)
+test(name + ' rechecks each group on wake and accepts progress in one turn beyond an hour', async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const { options, verify, job } = await fixture();
   let late: (() => Promise<unknown>) | undefined;
   let silent = false;
   const task = runReviewTeams({ ...options, async run(...args) {
@@ -462,10 +891,11 @@ test('receipt-v1 repeats do not refresh and the fourth consecutive stall stops o
   assert.equal(verify(), undefined);
 });
 
-test('receipt-v1 restart preserves start time, a silent group expires without a new prompt', async t => {
+for (const [name, fixture] of [['receipt-v1', slidingGroups], ['feedback-v1', feedbackGroups]] as const)
+test(name + ' restart preserves start time, a silent group expires without a new prompt', async t => {
   const now = Date.now();
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
-  const { options, verify, job } = await slidingGroups();
+  const { options, verify, job } = await fixture();
   let initial: DirectJob | undefined;
   await assert.rejects(runReviewTeams({ ...options, save(update) {
     const saved = options.save(update);
@@ -1314,6 +1744,208 @@ function projectRoots() {
   fs.mkdirSync(one); fs.mkdirSync(two);
   return { one, two, cleanup() { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } };
 }
+
+// Keep the real desktop → Pipeline → runtime → desktop event path. Only the
+// native transport and the durable host callback are controlled.
+function recoveryFixture(roleId = 'chief', runtime: RuntimeKind = 'pi') {
+  const roots = projectRoots();
+  const calls: { text: string; attempt?: number; turn?: string }[] = [];
+  const records: RuntimeModelFailure[] = [];
+  const turns: string[] = [];
+  const transport = {
+    legacy: false, partial: false, effect: false, stopped: true, rejectDispose: false,
+    respond: (_n: number): object | undefined => undefined,
+  };
+  const factory: RuntimeProviderFactory = provider => {
+    provider.registerToolDisplayProfile?.({ credentials: [] });
+    return {
+      async composeContext() { return { systemPrompt: '' }; },
+      async bindRole() {
+        const stream = queue<SessionEvent>();
+        return {
+          async prompt(text, options) {
+            const turnId = provider.currentTurnId();
+            const n = calls.push({ text, turn: turnId, attempt: options?.recoveryAttempt });
+            const identity = { turnId, ...(!transport.legacy && { recoveryAttempt: options?.recoveryAttempt }) };
+            const failure = transport.respond(n);
+            if (transport.effect) stream.push({ ...identity, kind: 'denied', summary: 'controlled tool' });
+            if (!failure || transport.partial)
+              stream.push({ ...identity, kind: 'message', summary: failure ? 'partial' : 'finished' });
+            stream.push({ ...identity, kind: 'settled', summary: 'PRIVATE', detail: failure ? {
+              outcome: 'failed', modelFailure: { version: 1, attempts: 1, category: 'busy', stopped: transport.stopped,
+                contextReusable: true, replaySafe: true, ...failure, body: 'PRIVATE' },
+            } : { outcome: 'completed' } });
+          },
+          events: () => stream.events(),
+          async abort() {},
+          async dispose() { stream.close(); if (transport.rejectDispose) throw new Error('PRIVATE'); },
+        };
+      },
+    };
+  };
+  const input: DirectRoleInput = {
+    project: buildProjectConfig(listing(roots.one), { accepted: false, source: 'test' }, {}),
+    runtime, roleId, prompt: 'controlled input', runtimeOptions: { providerFactories: { [runtime]: factory } },
+    onStart: ({ turnId }) => turns.push(turnId),
+    modelRecovery: { isCurrent: () => true, onFailure: fact => { records.push(fact); } },
+  };
+  if (roleId === 'artist') input.worker = {
+    root: fs.realpathSync.native(roots.two), duty: 'draw', paths: ['art.txt'], isCurrent: () => true,
+    claimFileWrite: async () => { throw new Error('unexpected write'); },
+  };
+  return { input, calls, records, turns, transport, cleanup: roots.cleanup };
+}
+
+test('direct recovery preserves one logical turn across planning, assignment, worker and verification', async t => {
+  await Promise.all(['chief', 'convener', 'artist', 'verifier'].map(async (role, index) => {
+    const f = recoveryFixture(role, (['pi', 'codex', 'claude', 'pi'] as const)[index]);
+    t.after(f.cleanup);
+    f.transport.respond = n => n === 1 ? { category: 'rate-limit', status: 429 } : undefined;
+    assert.equal(await runDirectRole(f.input), 'finished');
+    assert.equal(f.turns.length, 1);
+    assert.deepEqual(f.calls, [1, 2].map(attempt => ({ attempt, text: f.input.prompt, turn: f.turns[0] })));
+    assert.deepEqual(f.records.map(row => [row.stopReason, row.status, row.attempts]), [['retrying', 429, 1], ['recovered', 429, 2]]);
+    assert.doesNotMatch(JSON.stringify(f.records), /PRIVATE/);
+    t.diagnostic(JSON.stringify({ role, runtime: f.input.runtime, turns: f.turns.length, records: f.records }));
+  }));
+});
+
+test('direct recovery accepts an untagged legacy success and blocks an untagged failure', async t => {
+  const f = recoveryFixture();
+  t.after(f.cleanup);
+  f.transport.legacy = true;
+  assert.equal(await runDirectRole(f.input), 'finished');
+  f.transport.respond = () => ({});
+  await assert.rejects(runDirectRole(f.input), (error: DirectRoleRunError) =>
+    error.facts.delegationUnsafe === true && error.facts.modelFailure?.replaySafe === false);
+  assert.equal(f.calls.length, 2);
+});
+
+test('direct recovery distinguishes stopped model failures from unsettled, storage and teardown failures', async t => {
+  for (const mode of ['partial', 'effect', 'auth', 'running', 'storage', 'dispose', 'deadline'] as const) {
+    const f = recoveryFixture();
+    t.after(f.cleanup);
+    f.transport.respond = () => mode === 'auth' ? { category: 'auth', status: 401 } : { retryAfterMs: 700000 };
+    if (mode === 'partial') f.transport.partial = true;
+    if (mode === 'effect') f.transport.effect = true;
+    if (mode === 'running') f.transport.stopped = false;
+    if (mode === 'dispose') f.transport.rejectDispose = true;
+    if (mode === 'storage') f.input.modelRecovery!.onFailure = () => { throw new Error('PRIVATE'); };
+    await assert.rejects(runDirectRole(f.input), error => {
+      assert.ok(error instanceof DirectRoleRunError);
+      assert.doesNotMatch(error.message + JSON.stringify(error.facts), /PRIVATE/);
+      assert.equal(error.facts.delegationUnsafe === true, ['effect', 'running', 'storage', 'dispose'].includes(mode), mode);
+      if (mode === 'partial') assert.equal(error.facts.replaySafe, false);
+      if (mode === 'storage') assert.equal(error.facts.modelFailure?.stopReason, 'storage');
+      t.diagnostic(JSON.stringify({ mode, facts: error.facts }));
+      return true;
+    });
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test('direct recovery immediately cancels waiting through either host signal', async t => {
+  for (const source of ['role', 'recovery']) {
+    const f = recoveryFixture();
+    t.after(f.cleanup);
+    const role = new AbortController();
+    const recovery = new AbortController();
+    f.input.signal = role.signal;
+    f.input.modelRecovery!.signal = recovery.signal;
+    f.transport.respond = () => ({ retryAfterMs: 30000 });
+    const pending = assert.rejects(runDirectRole(f.input), (error: DirectRoleRunError) =>
+      error.facts.delegationUnsafe === true);
+    await until(() => f.records.length > 0);
+    (source === 'role' ? role : recovery).abort();
+    await pending;
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.records.at(-1)?.stopReason, 'cancelled');
+  }
+});
+
+test('direct recovery uses the group progress deadline without opening a second job attempt', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { options, job } = await feedbackGroups();
+  const results: RuntimeModelFailure[] = [];
+  let advanced = false;
+  await assert.rejects(runReviewTeams({ ...options, async run(session, started, signal) {
+    if (!advanced) t.mock.timers.tick(590000);
+    advanced = true;
+    const f = recoveryFixture('verifier');
+    t.after(f.cleanup);
+    const expires = session.verifierReview.expires!();
+    assert.equal(expires - Date.now(), 10000);
+    f.transport.respond = () => ({ retryAfterMs: expires - Date.now() + 1 });
+    await runDirectRole({ ...f.input, prompt: session.prompt, verifierReview: session.verifierReview,
+      onStart: ({ turnId }) => started(turnId), signal,
+      modelRecovery: { isCurrent: () => true, onFailure: fact => { results.push(fact); } } });
+  } }));
+  assert.deepEqual(results.map(row => [row.stopReason, row.attempts]), [['deadline', 1], ['deadline', 1]]);
+  assert.equal(job.attempt, 1);
+  for (const team of reviewOf(job)!.teams!) {
+    assert.equal(team.safeToRetry, undefined);
+    assert.equal(team.packages.length, 1);
+  }
+  t.diagnostic(JSON.stringify({ attempt: job.attempt, results }));
+});
+
+test('direct recovery respects legacy review deadline and does not stack the earlier retry rule', async t => {
+  const f = recoveryFixture('verifier');
+  t.after(f.cleanup);
+  const review = reviewFixture();
+  review.state.deadline = Date.now() + 30000;
+  const session = review.session();
+  f.transport.respond = () => ({ retryAfterMs: 40000 });
+  await assert.rejects(runDirectRole({ ...f.input, verifierReview: session.verifierReview, prompt: session.prompt,
+    onStart: ({ turnId }) => { session.started(turnId); review.save(); } }), error => {
+    assert.ok(error instanceof DirectRoleRunError);
+    assert.equal(error.facts.modelFailure?.stopReason, 'deadline');
+    reviewFailure(review.state, new DirectRoleRunError('MODEL_REQUEST_FAILED', true, 'failed',
+      { ...error.facts, errorCode: 'MODEL_REQUEST_FAILED' }));
+    assert.equal(review.state.safeToRetry, undefined);
+    return true;
+  });
+  assert.equal(f.calls.length, 1);
+});
+
+test('direct recovery keeps a terminal model fault even when a missing lookup has been isolated', async () => {
+  const { options, verify, job } = await feedbackGroups();
+  let opens = 0;
+  await assert.rejects(runReviewTeams({ ...options, async run(...args) {
+    const turn = await groupTurn(args);
+    if (turn.packet.id === 'AC-2') return finishTurn(turn);
+    assert.equal(++opens, 1);
+    await turn.invoke('verify_list', { id: 'index' }, 'lost').ask();
+    await localSignal(args[0], turn.sourceTurnId, 'missing-delivery', 'lost', '0-lost');
+    args[0].verifierReview.isolated!();
+    throw new DirectRoleRunError('role-turn-failed', true, 'failed', {
+      outcome: 'failed', modelFailure: { version: 1, category: 'quota', attempts: 1, replaySafe: false,
+        at: Date.now(), stopReason: 'permanent' },
+    });
+  } }), DirectRoleRunError);
+  assert.equal(opens, 1);
+  assert.equal(firstJournal(job).stop, 'delivery');
+  assert.ok(!firstJournal(job).calls.some(call => call.voided));
+  assert.equal(verify(), undefined);
+});
+
+test('direct recovery planning hands the original deadline and specialist cutoff to each request', async () => {
+  const { job, value } = reviewFixture();
+  value.reviewRule = 3;
+  Object.assign(job, { reviewRule: 3, kind: 'planning', lease: 'planning' });
+  const ends: number[] = [];
+  const branches = ['aa', 'bb'].map(id => ({ id, question: 'advice?' }));
+  await runPlanning({ job, prompt: 'input', inputDigest: fileDigest('input'),
+    timeout: 600000, capacity: 2, guard() {}, signal: new AbortController().signal,
+    save(update) { update(value, job); },
+    async run(prompt, _signal, start, end) {
+      ends.push(end);
+      start('turn-' + ends.length);
+      if (prompt.startsWith('[planning:lead]')) return JSON.stringify({ specialists: branches });
+      return JSON.stringify({ advice: 'ok', basis: 'reviewed', openQuestions: 'none' });
+    } });
+  assert.deepEqual(ends, [ends[0], ends[0] - 200000, ends[0] - 200000, ends[0]]);
+});
 function harness(extra: Partial<SessionManagerDeps> = {}) {
   const opened: { root: string; role: string; runtime: RuntimeKind; stream: ReturnType<typeof queue<OrchestrationEvent>>; sent: string[]; input: Parameters<SessionManagerDeps["openRoleSession"]>[0]; handle: RoleSessionHandle }[] = [];
   const envelopes: SessionEventEnvelope[] = [];

@@ -5,6 +5,8 @@
 
 | 功能 | 一句话用途 | 状态 | 文档 |
 | --- | --- | --- | --- |
+| 普通直交由执行验收 | 规划判定复核方式，执行交付，联合、敏感或点名单保留独立复核 | 已接线，待独立验收 | [流程](docs/feature/direct-role-capabilities.md) · [实施记录](docs/change/2026-12-26-two-roles.md) |
+| 引用纠错与按组静默 | 显示引用出错位置和修正方向，合格的旧次数停办卡可在同一作业续验 | 已接线，待独立验收 | [当前流程](docs/feature/direct-role-capabilities.md) · [实施记录](docs/change/2026-12-22-review-feedback.md) |
 | 跨项回执与按进展验收 | 查验同次执行和调用链，各组独立计时，合格的旧超时卡可按新依据重验 | 已接线，待独立验收 | [当前流程](docs/feature/direct-role-capabilities.md) · [实施记录](docs/change/2026-12-22-review-receipts.md) |
 | 查询签收与原卡续验 | 隔离未签收的只读查询，同项继续查证，符合条件的旧卡可续验一次 | 已接线，待独立验收 | [当前流程](docs/feature/direct-role-capabilities.md) · [实施记录](docs/change/2026-12-22-review-ack.md) |
 | 专项规划与分组验收 | 一轮只读专项建议汇成唯一契约，按组验收后核一份报告 | 已接线，待独立验收 | [当前流程](docs/feature/direct-role-capabilities.md) · [实施记录](docs/change/2026-12-22-review-team.md) |

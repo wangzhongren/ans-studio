@@ -1,8 +1,9 @@
 import { ChevronRight, CircleAlert, CircleCheck, ClipboardCheck, Dot } from "lucide-react";
 import { BusySpinner } from "@/chat/BusySpinner";
-import { DelegationNotice } from "@/chat/DelegationNotice";
+import { DelegationNotice, ModelFailureNotice } from "@/chat/DelegationNotice";
 import { Button } from "@/components/ui/button";
 import { PendingPlanningChange } from "@/chat/PlanningDeliveryChanges";
+import { ReviewProgress } from "@/chat/PlanningDeliveryReply";
 import { currentDeliveryRoleWork, isExecutionJob } from "@/chat/direct-job-view";
 import { useT, type MessageKey } from "@/i18n";
 import type { DirectDeliveryView } from "@/lib/platform";
@@ -55,7 +56,9 @@ export function PlanningDeliveryStatus({ delivery, stale, animateReceipt }: {
   const t = useT();
   const statuses = currentStatuses(delivery, stale, animateReceipt);
   const showChange = delivery?.change && !stale && !delivery.canStart && !delivery.receipt;
-  if (!statuses.length && !showChange) return null;
+  const showFailure = delivery?.modelFailure && !stale;
+  const showProgress = !stale && delivery?.review;
+  if (!statuses.length && !showChange && !showFailure && !showProgress) return null;
   return (
     <section id="planning-delivery-status" className="planning-delivery-status" aria-label={t("ui.directDelivery.activityLabel")}
       data-delivery-status={delivery?.id}>
@@ -63,6 +66,8 @@ export function PlanningDeliveryStatus({ delivery, stale, animateReceipt }: {
         <CurrentDeliveryLine key={current.id} delivery={delivery} current={current} animateReceipt={animateReceipt} />
       ))}
       {showChange ? <PendingPlanningChange delivery={delivery} /> : null}
+      {showProgress ? <ReviewProgress delivery={delivery} compact /> : null}
+      {showFailure ? <ModelFailureNotice delivery={delivery} /> : null}
     </section>
   );
 }
@@ -85,7 +90,7 @@ function CurrentDeliveryLine({ delivery, current, animateReceipt }: {
       {current.working ? <BusySpinner /> : <Icon size={16} aria-hidden="true" />}
       <div className="planning-delivery-summary">
         <strong role="status">{t(currentLabels[current.kind])}{current.working ? " · " + t("shared.common.working") : ""}</strong>
-        {approval?.delegation ? <DelegationNotice approval={approval} /> : null}
+        {approval?.delegation ? <DelegationNotice approval={approval} modelFailure={delivery?.modelFailure} /> : null}
       </div>
       {approval ? (
         <Button type="button" size="sm" variant="outline" aria-haspopup="dialog" aria-expanded={drawerOpen && tab === "tasks"}

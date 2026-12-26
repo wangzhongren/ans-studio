@@ -1,5 +1,13 @@
 # Claude适配器工作备忘录
 
+2026-12-26 [A3 F1](docs/change/2026-12-26-delegation-recovery.md#清理前保留故障)。先观察匹配的错误结果再清理。核清理期间取消和到期是否各保留一笔 500，同时没有停止凭据。证据从 11 开始。
+
+2026-12-26 [A3 收尾复核](docs/change/2026-12-26-delegation-recovery.md#二轮核对)。SDK 迭代器会等清理，宿主取消与本地工具中止分开。HTTP 500 的慢收尾用例核 1001 毫秒流结束、2001 毫秒再次发出，诊断核先后顺序。
+
+2026-12-26 [A3 直交恢复](docs/change/2026-12-26-delegation-recovery.md)。首轮仅凭单一请求匹配的 result 和消息流清理判可重建。interrupt 先返回时还要等结果。旧存储测试须用临时 HOME 与 USERPROFILE，Windows 目录联接需要相应运行能力。
+
+2026-12-26 [A3 引用反馈](docs/change/2026-12-22-review-feedback.md)。测试入口 Claude feedback。核 PreToolUse 的拒绝原文以及 SDK 客户端收到的错误消息，另核同号重放、异参冲突和新号改正。沿用生产路径，证明判断为夹具。
+
 2026-12-22 [A3 进展计时](docs/change/2026-12-22-review-receipts.md)。测试入口 Claude receipt clock。仅完整启用新版的验收组解除单轮兜底。waitForTurn 使用 0 仍响应取消，重试判断须同时核对退避前后。SDK 查询受控，内存注册，未连服务。
 
 2026-12-22 [A3 补查签收](docs/change/2026-12-22-review-ack.md)。核预交同号重放要看 SDK 的两次用户消息及主机账本，HTTP 历史可能只有一份。隔离测试入口为 Claude ack desktop。材料与存储为夹具，未访问正式服务。

@@ -2,12 +2,12 @@ import { randomUUID } from 'node:crypto';
 import type { DirectApproval, DirectChange, DirectChangeReview, DirectDelivery, DirectDeliveryView, DirectFileSnapshot,
   DirectInput, DirectJob } from '../../model/direct-delivery.ts';
 import type { DurableExecutionContract, DurableExecutionContractAcceptance, DurableExecutionContractWorkItem } from '../../model/durable-workflow.ts';
-import { enqueue, receiptDigest, sourceWorkerJob } from './job-state.ts';
+import { enqueue, groupedContract, receiptDigest, sourceWorkerJob } from './job-state.ts';
 import { applyRosterChanges, approvedRosterFrom } from './role-roster.ts';
 import { DirectPlanError } from './reports.ts';
 
 export function directChangeFenced(value: DirectDelivery): boolean {
-  return !!value.change && value.change.status !== 'clarifying' && !value.closed;
+  return !!value.change && (value.flowVersion === 'two-roles' || value.change.status !== 'clarifying') && !value.closed;
 }
 
 export function directChangeAllowsJob(value: DirectDelivery, job: DirectJob): boolean {
@@ -24,7 +24,9 @@ export function directChangeAllowsJob(value: DirectDelivery, job: DirectJob): bo
 export function changeView(value: DirectDelivery): DirectDeliveryView['change'] {
   const change = value.change;
   if (!change || value.closed) return;
+  const proposed = change.proposal?.contract;
   return { id: change.id, status: change.status, publicationHeld: directChangeFenced(value),
+    ...(proposed?.reviewRisk && { reviewMode: proposed.reviewMode, reviewRisk: structuredClone(proposed.reviewRisk) }),
     ...(change.proposal ? { summary: change.proposal.summary, affectedItemIds: change.proposal.affectedItemIds } : {}) };
 }
 
@@ -40,7 +42,8 @@ function beginReview(value: DirectDelivery, input: DirectInput, clarification?: 
   const task = enqueue(value, 'planning', '规划', '核对执行中的来信', { changeId: id });
   value.change = { id, status: 'reviewing', parentDigest: value.contract.digest, input, jobId: task.id,
     ...(clarification ? { context: [...(clarification.context ?? []), clarification.input] } : {}),
-    ...(value.approval ? { suspendedApproval: value.approval } : {}) };
+    ...(value.approval ? { suspendedApproval: value.approval } :
+      clarification?.suspendedApproval ? { suspendedApproval: clarification.suspendedApproval } : {}) };
   delete value.approval;
 }
 
@@ -108,7 +111,8 @@ export function compareChangeScope(previous: DurableExecutionContract, next: Dur
   const affected = new Set(declared);
   const objectiveChange = !equals(sorted(previous.objectives), sorted(next.objectives)) || !equals(sorted(previous.outOfScope), sorted(next.outOfScope));
   const teamChange = !equals(previous.reviewTeams, next.reviewTeams);
-  let requiresApproval = objectiveChange || teamChange;
+  const reviewChange = previous.reviewMode !== next.reviewMode || !equals(previous.reviewRisk, next.reviewRisk);
+  let requiresApproval = objectiveChange || teamChange || !!previous.reviewMode || !!next.reviewMode;
   if (objectiveChange && !declared.length) for (const id of itemIds) affected.add(id);
 
   const roleIds = new Set([...previous.roles, ...next.roles].map(role => role.id));
@@ -145,7 +149,7 @@ export function compareChangeScope(previous: DurableExecutionContract, next: Dur
     for (const item of related.length ? related : itemIds) affected.add(item);
   }
   for (const pending of affected) for (const item of allItems) if (item.dependsOn.includes(pending)) affected.add(item.id);
-  if (!affected.size && !teamChange) throw new DirectPlanError([{ field: 'affectedItemIds', message: '实施修订须明确至少一项实际返工。若只是询问，请直接回复。' }]);
+  if (!affected.size && !teamChange && !reviewChange) throw new DirectPlanError([{ field: 'affectedItemIds', message: '实施修订须明确至少一项实际返工。若只是询问，请直接回复。' }]);
   return { requiresApproval, affectedItemIds: [...affected].sort() };
 }
 
@@ -160,6 +164,7 @@ function makeChangeApproval(value: DirectDelivery, change: DirectChange): Direct
   const { contract } = proposal;
   const previous = value.contract!.value;
   const details = [proposal.summary, `原契约摘要 ${change.parentDigest}`, `修订契约摘要 ${proposal.digest}`,
+    ...(contract.reviewRisk ? [(contract.reviewMode === 'execution' ? '执行验收' : '独立复核') + ' · ' + contract.reviewRisk.basis] : []),
     `需重新核对的工作项 ${proposal.affectedItemIds.join('、')}`,
     ...contract.objectives, '范围之外', ...contract.outOfScope,
     '修订后的角色与写域', ...contract.roles.map(role => `${role.id} · ${role.duty} · ${role.writePaths.join('、')}`),
@@ -183,13 +188,17 @@ export function settleChangeReview(value: DirectDelivery, job: DirectJob, review
   if (review.kind === 'clarify') {
     appendMessage(value, change, 'clarification', review.text);
     change.status = 'clarifying';
-    value.approval = change.suspendedApproval;
-    delete change.suspendedApproval;
+    if (!value.flowVersion) {
+      value.approval = change.suspendedApproval;
+      delete change.suspendedApproval;
+    }
     nextQueued(value, change);
     return;
   }
   if (review.kind !== 'change') throw new Error('规划没有给出可处理结果。');
-  if (value.reviewRule === 3 && !review.draft.contract.reviewTeams?.length)
+  if (value.flowVersion && !groupedContract(review.draft.contract, review.draft.digest, value.flowVersion))
+    throw new DirectPlanError([{ field: 'reviewMode', message: '修订契约的复核方式、依据或分组与当前流程不符。' }]);
+  if (!value.flowVersion && value.reviewRule === 3 && !review.draft.contract.reviewTeams?.length)
     throw new DirectPlanError([{ field: 'reviewTeams', message: '修订契约须明确验收分组。' }]);
   const scope = compareChangeScope(value.contract!.value, review.draft.contract, review.affectedItemIds);
   applyRosterChanges(value.approvedRoleRoster?.roles ?? value.contract!.value.roles, review.draft.contract.roles);
@@ -261,7 +270,10 @@ export function completeChangeApply(value: DirectDelivery, job: DirectJob, recon
   const change = activeChange(value, job);
   const old = value.contract!;
   const proposal = change.proposal;
-  if (change.status !== 'applying' || !proposal || (proposal.requiresApproval && !value.decisions.some(row =>
+  if (change.status !== 'applying' || !proposal || value.flowVersion && (!proposal.requiresApproval
+    || !groupedContract(proposal.contract, proposal.digest, value.flowVersion)
+    || change.decisionId !== makeChangeApproval(value, change).id)
+    || (proposal.requiresApproval && !value.decisions.some(row =>
     row.id === change.decisionId && row.option === 'approve-change'))) throw new Error('没有当前修订的有效批准。');
   if (value.base && value.base.id !== reconstructed.base.id) throw new Error('重建候选与已批准的项目基线不一致。');
   const eligible = new Set(reusableChangeJobIds(value));
@@ -298,6 +310,7 @@ export function completeChangeApply(value: DirectDelivery, job: DirectJob, recon
   value.base = reconstructed.base;
   value.integrated = { snapshot: reconstructed.snapshot, itemIds: [...retained] };
   delete value.verification;
+  if (value.flowVersion) delete value.verificationEvidence;
   delete value.publication;
   delete value.acceptedMissing;
   for (const previous of value.jobs) if (previous.id !== job.id && previous.status !== 'done') {

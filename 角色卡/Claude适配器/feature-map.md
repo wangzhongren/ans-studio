@@ -2,6 +2,7 @@
 
 | 功能 | 用途 | 当前状态 | 说明 |
 | --- | --- | --- | --- |
+| 直交模型恢复 | 同轮区分多次请求，遇到故障核实能否安全重发 | 受控验证通过，待独立验收 | [流程](docs/feature/direct-role-capabilities.md) |
 | 直交验收 v3 | 签收当前项并关联后续交付和逐次拒绝，分组版按原始轮次交接 | 本机回环通过，待独立验收 | [流程](docs/feature/direct-role-capabilities.md) |
 | 直交验收 v2 | 同一内存会话连续取证、交项与总结，凭 SDK 回显确认结果 | 随包 CLI 本机回环通过，待独立验收 | [实现和证据](docs/change/2026-12-16-verifier-session.md) |
 | Claude 会话 | 选择 Claude 后沿用 ANS 工具、确认、停止和会话隔离 | 正式包20/20、原生回环探针及整仓类型检查通过；项目集成待验收 | [当前流程](docs/feature/claude-session.md) |

@@ -124,15 +124,23 @@ export interface ProjectNavigation {
   workspaceRail: boolean;
   hasProjectHome: boolean;
   conversationRoles: RoleView[];
+  twoRoles?: boolean;
 }
 
-export function projectNavigation(roles: RoleView[], projectRoot: string | null, directDeliveryEnabled: boolean): ProjectNavigation {
+export function projectNavigation(roles: RoleView[], projectRoot: string | null, directDeliveryEnabled: boolean, twoRoles = false): ProjectNavigation {
   const hasProjectHome = directDeliveryEnabled && !!projectRoot
     && roles.some((role) => role.builtIn && role.roleId === "chief");
+  if (hasProjectHome && twoRoles) {
+    return { workspaceRail: true, hasProjectHome, conversationRoles: [], twoRoles: true };
+  }
   const conversationRoles = directDeliveryEnabled
     ? roles.filter((role) => !role.builtIn || !["chief", "convener", "verifier"].includes(role.roleId))
     : roles;
   return { workspaceRail: directDeliveryEnabled, hasProjectHome, conversationRoles };
+}
+
+export function selectedWorkspaceRole(navigation: ProjectNavigation, selected: string | null) {
+  return navigation.twoRoles && selected !== "convener" ? "chief" : selected;
 }
 
 export function groupRoles(

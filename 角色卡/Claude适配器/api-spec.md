@@ -1,5 +1,11 @@
 # Claude 适配器实现报告
 
+**[关闭前故障观察](docs/change/2026-12-26-delegation-recovery.md#清理前保留故障)** 直交启用恢复后，每次请求捕获核心传入的 observeModelFailure。收到已匹配本次请求且无歧义的错误 result 时，在 closeEngine 之前同步通知至多一次，仅含 version、category、可选 status 和 attempts。该通知不含停止或重发资格。合成错误、迟到或错轮结果不触发该通知。
+
+**[直交收尾核对](docs/change/2026-12-26-delegation-recovery.md#二轮核对)** 失败结果的 user_message_uuid 或单元素 user_message_uuids 必须对应原生提交的同一 SDK 输入，提供两者时需一致。消息流收尾按实际完成、宿主中止及首次故障起的原窗口判断，不因关闭工具通道而提前结束等待。纯文本输出会阻止重放。工具已发出或终态归属不明时，同时不能向核心报告可用于接管的停止事实。
+
+**[直交模型恢复](docs/change/2026-12-26-delegation-recovery.md)** 核心传入 recoveryEnabled 与 recoveryAttempt 时，每次调用捕获尝试号并标在顶层事件。SDK 合成错误不作正文或签收，系统心跳不投递。失败及 SDK 内部恢复后的 settled.detail.modelFailure 使用 RuntimeModelFailureEvidence。SDK 的 api_retry 以可见通知计数，记录首次故障时间。仅当原生输入与单一结果匹配、查询已关闭、消息流已结束、无清理错误或在途工具，并且可重建首轮上下文且无交互或输出时，失败才可交核心判断重发。此模式停用下文的本地兼容改写和请求重试。SDK 未提供的状态码和服务等待时间不推测。
+
 **[按组进展计时](docs/change/2026-12-22-review-receipts.md)** 仅 verifierSession 为 true 且 verifierReview 的 rule、ackRule、receiptRule 分别为 3、1、1 时，整轮不设固定上限，主机核对已签收进展。下文一小时上限适用于其他会话。首字节、流空闲、离线窗口、构造时限及取消均不变。
 
 **[补查签收](docs/change/2026-12-22-review-ack.md)** 当 verifierReview.ackRule 为 1 时，reject 的第五参数为原始助手调用参数，不带适配器令牌。通过 rejectionMessage 取等待反馈，重放时重新核对原参。原文、调用或会话身份明确错配才报 conflict。缺回显与断流不合成签收或成功收轮。是否能作废和补查由运行时及桌面主机核准。

@@ -1,7 +1,8 @@
-import type { DirectDelivery, DirectFileDeliverySnapshot, DirectFileSnapshot, DirectJob, DirectSelfTest } from '../../src/model/direct-delivery.ts';
+import type { DirectDelivery, DirectExecutionRange, DirectFileDeliverySnapshot, DirectFileSnapshot, DirectJob, DirectSelfTest } from '../../src/model/direct-delivery.ts';
 import type { DirectCommandArtifact, ProjectDependencyReceipt } from '../../src/model/runtime.ts';
 import { candidateDependencyInstalls, candidateProofs as serviceProofs, deliveryVerificationDigest, deriveExecutionContract, receiptDigest, verificationFormat } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { mainT } from './i18n.ts';
+import { recoveryText } from './direct-delivery-recovery.ts';
 import { translate } from '../../src/common/shared/i18n/index.ts';
 import { coversFile, stable } from './direct-delivery-file-store.ts';
 import { jointDeclarations, jointExecutionChecks } from './direct-delivery-joint-proof-data.ts';
@@ -156,18 +157,40 @@ function packageRequirement(rule: Rule) {
   return [...new Set(outputs)];
 }
 
-function requiredOutputs(value: DirectDelivery, criterionId: string, receipts: Receipts, verified: readonly DirectCommandArtifact[]) {
+function requiredOutputs(value: DirectDelivery, criterionId: string, receipts: Receipts, verified: readonly DirectCommandArtifact[],
+  covered = false) {
   const rule = value.contract?.value.acceptance.find(row => row.id === criterionId);
   const required = rule ? packageRequirement(rule) : [];
   const owners = value.contract?.value.workItems.filter(item => rule?.workItemId ? item.id === rule.workItemId
     : rule?.paths?.some(file => coversFile(file, item.paths) || item.paths.some(path => coversFile(path, [file]))));
-  const candidates = receipts.filter(receipt => owners?.some(item => item.id === receipt.itemId)
+  const candidates = receipts.filter(receipt => (covered || owners?.some(item => item.id === receipt.itemId))
     && packageExtension.test(receipt.artifact.path));
   const matching = candidates.filter(row => required.some(name => name === '*' || row.artifact.path.toLowerCase() === name.toLowerCase()));
   const available = verified.filter(file => matching.some(row => stable(row.artifact) === stable(file)));
   const missing = required.filter(name => !available.some(file => name === '*' || name.toLowerCase() === file.path.toLowerCase()))
     .map(name => name === '*' ? matching[0]?.artifact.path ?? 'outputs' : name);
   return { matching, available, missing };
+}
+
+// Artifact IDs are not evidence of behavior. When a behavior check also
+// requires a deliverable, only actual outputs of its cited run qualify.
+function citedOutputs(value: DirectDelivery, criterionId: string, receipts: Receipts, evidence: readonly string[]) {
+  return receipts.filter(({ test, entryPaths }) => value.jobs.some(job => job.tests?.includes(test)
+    && entryPaths.some(path => evidence.includes(receiptDigest([value.integrated!.snapshot.id, criterionId,
+      job.id, test.turnId, test.toolCallId, path, receiptDigest(test)])))));
+}
+
+export function checkExecutionOutputs(value: DirectDelivery, check: ReturnType<typeof candidateProofs>[number],
+  ranges: DirectExecutionRange[]) {
+  const rule = value.contract!.value.acceptance.find(row => row.id === check.criterionId)!;
+  if (!packageRequirement(rule).length) return;
+  const cited = ranges.flatMap(range => range.use === 'result' && range.proofId ? [range.proofId] : []);
+  let receipts = candidateCommandArtifactReceipts(value);
+  if (cited.length) receipts = citedOutputs(value, rule.id, receipts, cited);
+  const verified = receipts.map(row => row.artifact).filter(file => check.proofs.some(proof =>
+    proof.id === receiptDigest(['command-artifact/v1', file.receiptId, file.path, file.sha256])));
+  const { missing } = requiredOutputs(value, rule.id, receipts, verified, cited.length > 0);
+  if (missing.length) throw new Error(mainT('main.directDelivery.commandArtifactReceiptMissing', { path: missing.join(', ') }));
 }
 
 export function missingCommandArtifactReceipts(value: DirectDelivery, itemId: string) {
@@ -182,7 +205,17 @@ export function missingCommandArtifactReceipts(value: DirectDelivery, itemId: st
 export function attachCommandArtifactEvidence(value: DirectDelivery, proofs: ReturnType<typeof candidateProofs>,
   receipts: Receipts, verified: readonly DirectCommandArtifact[]) {
   return proofs.map(check => {
-    const { matching, available, missing } = requiredOutputs(value, check.criterionId, receipts, verified);
+    let considered = receipts;
+    let covered = false;
+    if (receipts.length && value.contract?.value.reviewMode === 'execution'
+      && value.contract.value.acceptance.some(rule => rule.id === check.criterionId && rule.capability === 'module-shell')) {
+      const eligible = citedOutputs(value, check.criterionId, receipts, check.proofs.map(proof => proof.id));
+      if (eligible.length) {
+        considered = eligible;
+        covered = true;
+      }
+    }
+    const { matching, available, missing } = requiredOutputs(value, check.criterionId, considered, verified, covered);
     if (!missing.length && !available.length) return check;
     const additions = available.map(file => ({ id: receiptDigest(['command-artifact/v1', file.receiptId, file.path, file.sha256]),
       detail: mainT('main.directDelivery.commandArtifactVerified', { path: file.path, size: file.size, sha256: file.sha256 }) }));
@@ -193,6 +226,11 @@ export function attachCommandArtifactEvidence(value: DirectDelivery, proofs: Ret
   });
 }
 
+function missingEvidence(value: DirectDelivery): Error {
+  if (value.contract?.value.reviewMode === 'execution') return new Error(recoveryText().executionMissing);
+  return new Error(mainT('main.directDelivery.independentVerificationMissingEvidence'));
+}
+
 // Approval checks are synchronous. Rebind the sealed execution IDs to
 // their issuer here. Publication additionally supplies the fully reopened
 // checks, including derived entries, after replaying every citation.
@@ -200,7 +238,7 @@ function receiptChecks(value: DirectDelivery, candidate: DirectFileSnapshot, reo
   const report = value.verification!;
   const rules = value.contract!.value.acceptance;
   const joint = jointExecutionChecks(value);
-  const invalid = (): never => { throw new Error(mainT('main.directDelivery.independentVerificationMissingEvidence')); };
+  const invalid = (): never => { throw missingEvidence(value); };
   if (verificationFormat(value) !== 'v3' || reopened && reopened.length !== rules.length) invalid();
   for (const [index, rule] of rules.entries()) {
     const row = report.rows[index]!;
@@ -208,7 +246,9 @@ function receiptChecks(value: DirectDelivery, candidate: DirectFileSnapshot, reo
     if (reopened && (check?.criterionId !== rule.id || check.receiptRule !== 1 || check.version !== 3
       || check.fingerprint !== value.verificationEvidence!.fingerprints[rule.id]
       || row.status === 'pass' && (check.missing.length || !check.proofs.length
-        || stable(check.proofs.map(proof => proof.id)) !== stable(row.evidence)))) invalid();
+        || (report.execution
+          ? !row.evidence?.length || row.evidence.some(id => !check.proofs.some(proof => proof.id === id))
+          : stable(check.proofs.map(proof => proof.id)) !== stable(row.evidence))))) invalid();
   }
   if (reopened) return reopened;
   return rules.filter(rule => rule.capability === 'module-shell').map(rule => {
@@ -244,21 +284,28 @@ export function assertRequiredArtifacts(value: DirectDelivery, reopened?: Return
   const candidate = value.integrated?.snapshot;
   // The session preflight separately reopens the complete scripts and replays
   // submissions. Legacy proof IDs cannot represent a derived entry.
-  if (value.verification?.session && verificationFormat(value) !== (value.verificationVersion === 3 ? 'v3' : 'v2'))
-    throw new Error(mainT('main.directDelivery.independentVerificationMissingEvidence'));
+  if (value.contract?.value.reviewMode === 'execution' || value.verification?.execution) {
+    if (!value.verification?.execution || value.verification.session || verificationFormat(value) !== 'v3')
+      throw missingEvidence(value);
+  } else if (value.verification?.session && verificationFormat(value) !== (value.verificationVersion === 3 ? 'v3' : 'v2'))
+    throw missingEvidence(value);
   const audit = value.jobs.findLast(job => job.kind === 'verification' && job.revisionId === value.revisionId
     && job.baseId === candidate?.id && job.contractDigest === value.contract?.digest);
   const checks = value.selfTestProfile === 'worker-test/v1' && candidate
-    ? audit?.receiptRule ? receiptChecks(value, candidate, reopened) : candidateProofs(value, candidate, candidate.files) : [];
+    ? audit?.receiptRule || audit?.executionRule ? receiptChecks(value, candidate, reopened) : candidateProofs(value, candidate, candidate.files) : [];
   for (const joint of value.contract ? jointDeclarations(value.contract.value) : []) {
     const check = checks.find(item => item.criterionId === joint.criterionId);
     const row = value.verification?.rows.find(item => item.id === joint.criterionId);
     if (!candidate || value.verification?.candidate !== candidate.id || !check?.proofs.length || check.missing.length
       || row?.status !== 'pass' || check.proofs.some(proof => !row.evidence?.includes(proof.id)))
-      throw new Error(mainT('main.directDelivery.independentVerificationMissingEvidence'));
+      throw missingEvidence(value);
   }
   for (const rule of value.contract?.value.acceptance ?? []) {
-    const { missing } = requiredOutputs(value, rule.id, receipts, verified);
+    const row = value.verification?.rows.find(row => row.id === rule.id);
+    let eligible = receipts;
+    const covered = !!audit?.executionRule && rule.capability === 'module-shell' && row?.status === 'pass';
+    if (covered) eligible = citedOutputs(value, rule.id, receipts, row.evidence ?? []);
+    const { missing } = requiredOutputs(value, rule.id, eligible, verified, covered);
     if (missing.length) throw new Error(mainT('main.directDelivery.commandArtifactReceiptMissing', { path: missing.join(', ') }));
   }
   for (const check of checks) {
@@ -273,7 +320,7 @@ export function assertRequiredArtifacts(value: DirectDelivery, reopened?: Return
       && !job.evidenceOnly && job.workerReceipt?.changes.length === 0);
     if ((row?.status === 'pass' || unchanged) && (check.missing.length || !check.proofs.length
       || row?.status === 'pass' && !check.proofs.some(proof => row.evidence?.includes(proof.id))))
-      throw new Error(mainT('main.directDelivery.independentVerificationMissingEvidence'));
+      throw missingEvidence(value);
   }
 }
 

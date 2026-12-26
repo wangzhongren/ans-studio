@@ -2,6 +2,7 @@ import { ChevronRight, CircleAlert } from "lucide-react";
 import { BusySpinner } from "@/chat/BusySpinner";
 import { DelegationNotice } from "@/chat/DelegationNotice";
 import { DeliveryRoleAvatar } from "@/chat/DeliveryRoleAvatar";
+import { ReviewPlan } from "@/chat/PlanningDeliveryReply";
 import { Button } from "@/components/ui/button";
 import { useT, type MessageKey } from "@/i18n";
 import type { DirectDeliveryView } from "@/lib/platform";
@@ -66,6 +67,7 @@ export function PendingPlanningChange({ delivery }: { delivery: DirectDeliveryVi
         <span>{t(pending && change.status !== "awaiting-approval" ? "ui.directDelivery.activityIssue" : changeLabels[change.status])}</span>
       </p>
       {summary ? <p className="planning-change-text">{summary}</p> : null}
+      <ReviewPlan mode={change.reviewMode} risk={change.reviewRisk} proposed />
       {change.publicationHeld ? <p className="planning-change-hold" data-publication-held>{t("ui.directDelivery.change.publicationHeld")}</p> : null}
       {pending ? (
         <>
@@ -78,7 +80,7 @@ export function PendingPlanningChange({ delivery }: { delivery: DirectDeliveryVi
               <dt>{t("ui.directDelivery.change.retained")}</dt><dd>{change.retainedItemIds.map((id) => <code key={id}>{id}</code>)}</dd>
             </> : null}
           </dl>
-          {pending.delegation ? <DelegationNotice approval={pending} /> : null}
+          {pending.delegation ? <DelegationNotice approval={pending} modelFailure={delivery.modelFailure} /> : null}
           <Button type="button" size="sm" variant="outline" aria-haspopup="dialog" aria-expanded={drawerOpen && drawerTab === "tasks"}
             onClick={(event) => openDrawerTab("tasks", event.currentTarget)}>
             {t("ui.directDelivery.change.openApproval")}<ChevronRight size={14} aria-hidden="true" />

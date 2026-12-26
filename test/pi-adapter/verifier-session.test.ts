@@ -10,6 +10,9 @@ import { createRuntimeAdapter } from "../../src/service/runtime/session.ts";
 import { createPiRuntimeAdapter } from "../../src/provider/pi/session.ts";
 import { reviewSession, reviewFailure, type Review } from "../../app/desktop/direct-delivery-session-review.ts";
 import type { SessionEvidence } from "../../app/desktop/direct-delivery-session-evidence.ts";
+import { rejectSubmission, type FeedbackReason } from "../../app/desktop/direct-delivery-feedback.ts";
+import { stable } from "../../app/desktop/direct-delivery-file-store.ts";
+import { createMainI18n, mainLocale } from "../../app/desktop/i18n.ts";
 import { makeGate, makeRole } from "./fixtures.ts";
 
 const verifier = { ...makeRole(), kind: "built-in-governance" as const, id: "verifier" };
@@ -556,7 +559,164 @@ function desktopHost(receipts = false) {
     replay() {}, submit: (args: object) => args,
     report: (submissions: object[]) => ({ rows: submissions, session: { submissions }, summary: "fixture" }),
   } as unknown as SessionEvidence;
-  return { state, open: () => reviewSession(state, evidence, async () => evidence, () => {}) };
+  return { state, evidence, open: () => reviewSession(state, evidence, async () => evidence, () => {}) };
+}
+
+const feedbackBinding = { ...receiptBinding, feedbackRule: 1 as const };
+const feedbackCases: [FeedbackReason | "schema" | "correct", string, object, string?][] = [
+  ["schema", "refs[1].end", { end: 0 }],
+  ["end", "refs[1].end", { end: 173 }, "86–172"],
+  ["unknown", "refs[1].id", { id: "private-expired" }],
+  ["search", "refs[1].id", { id: "private-hit" }],
+  ["directory", "refs[1].id", { id: "private-index" }],
+  ["use", "refs[1].use", { use: "result" }],
+  ["line", "refs[1].line", { line: 80 }, "81–172"],
+  ["offset", "refs[1].offset", { line: 81, offset: 1 }, "4–12"],
+  ["length", "refs[1].length", { length: 200 }, "1–96"],
+  ["pair", "refs[1].length", { length: 1 }],
+  ["result", "refs[1].id", { id: "private-stderr" }],
+  ["run", "refs[0],refs[1]", { id: "private-other-run" }],
+  ["joint", "refs", { id: "private-joint" }],
+  ["correct", "", { end: 172 }],
+];
+
+for (const locale of ["zh-CN", "en-US"] as const) {
+  test("Pi feedback reaches the next SDK request unchanged, including replay and correction " + locale,
+    { timeout: 30000 }, async t => {
+      const root = mkdtempSync(join(tmpdir(), "pi-feedback-"));
+      const prior = mainLocale(), old = process.env.ANTHROPIC_AUTH_TOKEN;
+      process.env.ANTHROPIC_AUTH_TOKEN = "offline-fixture";
+      createMainI18n(locale);
+      t.after(() => {
+        createMainI18n(prior);
+        if (old === undefined) delete process.env.ANTHROPIC_AUTH_TOKEN;
+        else process.env.ANTHROPIC_AUTH_TOKEN = old;
+        rmSync(root, { recursive: true, force: true });
+      });
+      const { state, evidence, open } = desktopHost(true);
+      state.locale = locale;
+      state.feedbackRule = 1;
+      state.binding = feedbackBinding;
+      const calls = feedbackCases.map(([kind, field, patch, range], i) => ({
+        i, kind, field, range, patch, id: "submit-" + i,
+        args: { status: "pass", detail: "private-original", refs: [
+          { id: "private-first", use: "result" }, { id: "private-page", use: "call", line: 86, end: 172, ...patch },
+        ] },
+      }));
+      // Simulate signed-page facts only. Use the real localized error, exchange,
+      // mailbox and SDK serialization, including SDK preflight on invalid end.
+      const submit = evidence.submit;
+      evidence.submit = (args, pages) => {
+        const sample = calls.find(row => stable(row.args.refs) === stable(args.refs));
+        assert.ok(sample && sample.kind !== "schema");
+        if (sample.kind !== "correct") rejectSubmission(sample.field, sample.kind, sample.range);
+        return submit(args, pages);
+      };
+      const host = open();
+      const steps = calls.flatMap(call => call.i < 2 ? [call, call] : [call]);
+      const received: { results: Wire["messages"][number]["content"]; journal: Review }[] = [];
+      const preflight: string[] = [];
+      let cursor = 0;
+      t.mock.method(globalThis, "fetch", async (request: Request) => {
+        const wire = await request.json() as Wire;
+        if (cursor) {
+          // Allow the private event pump to journal a local SDK rejection.
+          await new Promise<void>(resolve => setImmediate(resolve));
+          received.push({ results: wire.messages.at(-1)!.content, journal: structuredClone(state) });
+        }
+        const next = steps[cursor++];
+        return next ? batch([next.id, "verify_submit", next.args]) : sse();
+      });
+      const live = await createRuntimeAdapter({
+        projectRoot: root, skillRoot: root, runtime: "pi", gate: makeGate({ skill: [], project: [] }),
+        directDeliveryReadOnly: "snapshot", persistSession: false, verifierSession: feedbackBinding,
+        modelId: "local", baseUrl: "http://127.0.0.1:1/", providerId: "ans-gateway",
+        providerFactories: { pi(options) {
+          const transport = options.verifierReview!;
+          return createPiRuntimeAdapter({ ...options, verifierReview: { ...transport,
+            reject(turn, id, tool, code, args) {
+              preflight.push(id);
+              return transport.reject(turn, id, tool, code, args);
+            },
+          } });
+        } },
+      }).bindRole(verifier);
+      const messages = new Map<string, string>();
+      const delivered: string[] = [];
+      let outcome: unknown;
+      const consume = (async () => {
+        for await (const event of live.events()) {
+          if (event.kind === "settled") outcome = (event.detail as { outcome: string }).outcome;
+          const entry = event.verifierReview;
+          if (!entry) continue;
+          assert.ok(event.turnId);
+          assert.equal(entry.sourceTurnId, event.turnId);
+          assert.deepEqual(entry.binding, feedbackBinding);
+          const reply = await host.verifierReview.exchange(entry, event.turnId);
+          if (entry.phase === "rejected") {
+            assert.equal(entry.code, "invalid-arguments");
+            assert.equal(entry.feedbackBytes, Buffer.byteLength(entry.feedback!));
+            assert.equal(entry.feedbackDigest, digest(entry.feedback!));
+            messages.set(entry.callId, entry.feedback!);
+          } else if (entry.phase === "request") {
+            assert.ok(reply);
+            assert.equal(reply.ok, entry.callId === calls.at(-1)!.id);
+            messages.set(entry.callId, reply.message);
+            assert.ok(live.respondVerifier!(reply));
+          } else if (entry.phase === "delivered") delivered.push(entry.callId);
+        }
+      })();
+      void consume.catch(() => live.abort!());
+      try { await live.prompt(host.prompt, { onTurnStarted: event => host.started(event.turnId) }); }
+      finally { await live.dispose(); await consume; }
+      assert.equal(received.length, steps.length);
+      for (const [index, { kind, field, range, args, i, id, patch }] of steps.entries()) {
+        const { results, journal } = received[index];
+        assert.equal(results.length, 1);
+        assert.equal(results[0].type, "tool_result");
+        assert.equal(results[0].tool_use_id, id);
+        const actual = results[0].content!;
+        assert.equal(actual, messages.get(id));
+        const row = journal.calls[i];
+        assert.equal(row.callId, id);
+        assert.equal(row.bytes, Buffer.byteLength(actual));
+        assert.equal(row.delivered, undefined);
+        assert.equal(journal.submissions.length, kind === "correct" ? 1 : 0);
+        assert.equal(journal.summary, undefined);
+        assert.equal(journal.budgets.A.stalled, kind === "correct" ? 0 : i + 1);
+        if (kind === "correct") continue;
+        assert.deepEqual(journal.pending, ["A"]);
+        assert.equal(journal.progressAt, journal.startedAt);
+        assert.equal(actual, row.feedback ?? row.message);
+        assert.equal(digest(actual), row.feedbackDigest);
+        if (kind === "schema") assert.equal(row.argumentDigest, digest(stable(["verify_submit", args])));
+        else assert.equal(row.digest, digest(JSON.stringify(stable([feedbackBinding, row.turnId, "verify_submit", { ...args, id: "A" }]))));
+        const issue = JSON.parse(actual);
+        assert.equal(issue.field, field);
+        assert.equal(issue.kind, kind === "schema" ? "arguments" : kind === "run" || kind === "joint" ? "combination" : "reference");
+        assert.match(issue.reason, locale === "zh-CN" ? /[一-龥]/ : /[a-z]+ [a-z]+/);
+        assert.match(issue.action, locale === "zh-CN" ? /新调用号/ : /new call ID/);
+        if (range) assert.ok(issue.action.includes(range));
+        if (["offset", "length", "pair"].includes(kind)) assert.match(issue.action, /UTF-16/);
+        if (kind === "search") assert.match(issue.action, /verify_read/);
+        if (kind === "joint") assert.match(issue.action, /implementation.*call.*assertion.*result/);
+        assert.doesNotMatch(actual, /private-|ZodError|stack|verifierReplyId|Validation failed/);
+        if (steps[index - 1]?.id === id) {
+          assert.deepEqual(received[index], received[index - 1]);
+          t.diagnostic(JSON.stringify({ locale, replay: id, calls: journal.budgets.A.calls, bytes: journal.budgets.A.bytes }));
+        } else t.diagnostic(JSON.stringify({ locale, kind, id, input: patch, issue,
+          callDigest: row.argumentDigest ?? row.digest, bytes: row.bytes, digest: row.feedbackDigest }));
+      }
+      assert.equal(outcome, "completed");
+      assert.deepEqual(preflight, ["submit-0", "submit-0"]);
+      assert.deepEqual(delivered, [calls.at(-1)!.id]);
+      assert.equal(state.calls.length, calls.length);
+      assert.equal(state.calls.at(-1)?.delivered, true);
+      assert.equal(state.summary, undefined);
+      assert.equal(await host.verifierReview.settled(), undefined);
+      assert.equal(state.summary, "fixture");
+      t.diagnostic(JSON.stringify({ locale, outcome, preflight, delivered, corrections: state.submissions.length, closed: state.turns[0].closed }));
+    });
 }
 
 async function piAck(t: TestContext, mode: AckCase, host: ReturnType<typeof reviewSession>) {
@@ -680,6 +840,26 @@ async function piAck(t: TestContext, mode: AckCase, host: ReturnType<typeof revi
   }
   return live.nativeSessionId;
 }
+
+test("Pi feedback preserves waiting, conflicts, interruption and settlement guards", { timeout: 30000 }, async t => {
+  const old = process.env.ANTHROPIC_AUTH_TOKEN;
+  process.env.ANTHROPIC_AUTH_TOKEN = "offline-fixture";
+  t.after(() => { if (old === undefined) delete process.env.ANTHROPIC_AUTH_TOKEN; else process.env.ANTHROPIC_AUTH_TOKEN = old; });
+  for (const mode of ["batch", "changed", "wrong-id", "disconnect", "submit", "unsettled"] as const) {
+    await t.test(mode, async sub => {
+      const { state, open } = desktopHost(true);
+      state.feedbackRule = 1;
+      state.binding = feedbackBinding;
+      const host = open();
+      await piAck(sub, mode, host);
+      assert.equal(host.discardMissing(), false);
+      host.verifierReview.isolated!();
+      assert.equal(host.discardMissing(), mode === "disconnect");
+      assert.equal(state.submissions.length, ["batch", "submit", "unsettled"].includes(mode) ? 1 : 0);
+      assert.equal(state.summary, mode === "batch" ? "fixture" : undefined);
+    });
+  }
+});
 
 for (const receipts of [false, true]) test(receipts ? "Pi receipt desktop" : "Pi ack desktop", { timeout: 90000 }, async t => {
   const old = process.env.ANTHROPIC_AUTH_TOKEN;

@@ -3,9 +3,31 @@ import { constants, readFileSync } from "node:fs";
 import { access, copyFile, lstat, mkdir, readdir } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
-import type { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { RuntimeSessionStorage } from "../../model/runtime.ts";
 import type { SessionManagerSelection } from "./real-adapter.ts";
+
+/** Rewind only the isolated in-memory branch and the matching agent context.
+ * A failed prompt has already appended its user and assistant messages by the time it settles. */
+export function checkpointPiSession(session: AgentSession, selection: SessionManagerSelection): () => boolean {
+  const manager = selection.manager;
+  if (selection.mode !== "in-memory" || session.isIdle !== true || session.pendingMessageCount !== 0
+    || session.agent.hasQueuedMessages() || session.autoRetryEnabled || session.autoCompactionEnabled) return () => false;
+  const leaf = manager.getLeafId();
+  const messages = [...session.agent.state.messages];
+  return () => {
+    try {
+      if (!session.isIdle || session.pendingMessageCount || session.agent.hasQueuedMessages()) return false;
+      const current = session.agent.state.messages;
+      if (current.length < messages.length || messages.some((message, i) => current[i] !== message)) return false;
+      if (leaf === null) manager.resetLeaf();
+      else manager.branch(leaf);
+      session.agent.state.messages = messages;
+      return manager.getLeafId() === leaf && session.agent.state.messages.length === messages.length
+        && messages.every((message, i) => session.agent.state.messages[i] === message);
+    } catch { return false; }
+  };
+}
 
 /**
  * 检测会话文件里是否含**网关不认识的工具变更块**（`tool_removal` / `tool_addition`，`inline-tools-2026-09-15`

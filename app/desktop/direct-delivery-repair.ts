@@ -120,7 +120,7 @@ function reportedFindings(value: DirectDelivery) {
           && (workerTests || /\.(?:js|mjs|cjs)$/i.test(file)))
         : [];
     const criterion = { id: row.id, detail: row.detail };
-    const onlyRetest = verification.session && bound && value.jobs.some(job => job.verifierMigration
+    const onlyRetest = (verification.session || verification.execution) && bound && value.jobs.some(job => job.verifierMigration
       || job.itemId === bound.id && job.tests?.some(test => test.inputPath || test.commandEvidence?.entries.length));
     const targets: DirectRepairTarget[] = outside || onlyRetest && !paths.length ? [] : bound && !paths.length
       ? [{ itemId: bound.id, mode: 'test-write', paths: [...bound.paths], criteria: [criterion] }]
@@ -161,7 +161,7 @@ export function repairChoices(value: DirectDelivery): { fresh: Finding[]; stalle
       if (row.targets.length) selection.fresh.push(finding);
     } else {
       selection.stalled.push(finding);
-      if (!(value.verification?.session && finding.previous.includes('self-test'))
+      if (!((value.verification?.session || value.verification?.execution) && finding.previous.includes('self-test'))
         && !attempts.some(attempt => attempt.mode === 'investigate')) selection.investigate.push(finding);
     }
   }

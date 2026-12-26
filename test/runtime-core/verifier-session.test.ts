@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { isVerifierSessionBinding } from "../../src/common/runtime-core/verifier-session.ts";
+import { isVerifierSessionBinding, verifierCallPayload } from "../../src/common/runtime-core/verifier-session.ts";
 import { createRequestDeadline, createRequestTimeoutFailure } from "../../src/common/runtime-core/request-timeout.ts";
 import { VERIFIER_TOOL_NAMES, type VerifierSessionBinding, type VerifierSessionEvent } from "../../src/model/runtime.ts";
 import { createVerifierTransport } from "../../src/provider/runtime/tools.ts";
@@ -21,6 +21,7 @@ const teamBinding: VerifierBoundSessionBinding = {
 };
 const ackBinding: VerifierBoundSessionBinding = { ...teamBinding, ackRule: 1 };
 const receiptBinding: VerifierBoundSessionBinding = { ...ackBinding, receiptRule: 1 };
+const feedbackBinding: VerifierBoundSessionBinding = { ...receiptBinding, feedbackRule: 1 };
 const blocked = { id: "AC-1", status: "blocked", detail: "A contradicts B. Decide which applies.", refs: [] };
 
 test("Rule 3 requires all three extra identity fields and leaves the old V3 schema intact", async () => {
@@ -47,8 +48,8 @@ const boundArgs: VerifierBoundReviewToolArgs = {
     refs: [{ id: "page", use: "result", line: 1, length: 2 }] },
 };
 
-async function waitingLookup() {
-  const box = await createVerifierTransport(ackBinding, "claude");
+async function waitingLookup(selected = ackBinding) {
+  const box = await createVerifierTransport(selected, "claude");
   const controller = new AbortController();
   const review = box.review!;
   assert.equal(review.ackRule, 1);
@@ -76,6 +77,172 @@ async function waitingLookup() {
   };
   return { box, controller, submit, review, next, confirm, close, waitingFor };
 }
+
+test("Feedback requires grouped receipt supervision and does not rewrite older refusals", async () => {
+  for (const old of [binding, reviewBinding, teamBinding, ackBinding])
+    assert.equal(isVerifierSessionBinding({ ...old, feedbackRule: 1 }), false);
+  for (const feedbackRule of [undefined, 0, "1", 2])
+    assert.equal(isVerifierSessionBinding({ ...receiptBinding, feedbackRule }), false);
+  assert.ok(isVerifierSessionBinding({ ...feedbackBinding, attempt: 2 }));
+  const { submit, review, next, confirm, close } = await waitingLookup(receiptBinding);
+  assert.equal(review.feedbackRule, undefined);
+  assert.ok(confirm());
+  assert.equal((await next()).phase, "delivered");
+  assert.match(submit.promptGuidelines![0], /Submit only once/);
+  assert.ok(review.reject("turn", "legacy", submit.name, "invalid-arguments", { refs: null }));
+  assert.equal(review.rejectionMessage!("turn", "legacy"), VERIFIER_REVIEW_REJECTION_MESSAGE);
+  assert.deepEqual(await next(), { binding: receiptBinding, phase: "rejected", code: "invalid-arguments",
+    callId: "legacy", category: "submit", sourceTurnId: "turn" });
+  await close();
+});
+
+test("Handler and native preflight return identical bilingual corrections with original indices, digest and byte count",
+  { timeout: 5000 }, async t => {
+    const { submit, review, next, confirm, close } = await waitingLookup(feedbackBinding);
+    assert.equal(review.feedbackRule, 1);
+    assert.match(submit.description, /new call ID/);
+    assert.doesNotMatch(submit.promptGuidelines![0], /Submit only once/);
+    assert.ok(confirm());
+    assert.equal((await next()).phase, "delivered");
+    const first = { id: "PRIVATE-FIRST", use: "result" };
+    const second = { id: "PRIVATE-SECOND", use: "assertion" };
+    const base = { status: "pass", detail: "PRIVATE-DETAIL" };
+    const samples: [string, Record<string, unknown>][] = [
+      ["refs", base], ["refs", { ...base, refs: "PRIVATE-ARRAY" }],
+      ["refs[1]", { ...base, refs: [first, null] }],
+      ["refs[1]", { ...base, refs: [first, { ...second, "PRIVATE-KEY": true }] }],
+      ["status", { ...base, status: "PRIVATE-STATUS", refs: [] }],
+      ["detail", { ...base, detail: " ", refs: [] }],
+      ["repairPaths[1]", { ...base, refs: [], repairPaths: ["PRIVATE-PATH", 11] }],
+    ];
+    for (const [key, value] of Object.entries({ id: "", use: "PRIVATE-USE", line: 0, end: 0, offset: -1, length: 0 }))
+      samples.push(["refs[1]." + key, { ...base, refs: [first, { ...second, [key]: value }] }]);
+    const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+    for (const [index, [field, args]] of samples.entries()) {
+      const call = { name: submit.name, toolCallId: "handler-" + index, verifierSourceTurnId: "turn", args };
+      const result = await submit.handler(call);
+      assert.equal(result.ok, false);
+      assert.equal(result.verifierReplyId, undefined);
+      const feedback = JSON.parse(result.message);
+      assert.equal(feedback.kind, "arguments");
+      assert.equal(feedback.field, field);
+      for (const part of [feedback.reason, feedback.action]) {
+        assert.match(part, /\p{Script=Han}/u);
+        assert.match(part, /[a-z]+/);
+      }
+      assert.match(feedback.action, /new call ID/);
+      const event = await next();
+      assert.deepEqual(event, { binding: feedbackBinding, sourceTurnId: "turn", phase: "rejected", category: "submit",
+        code: "invalid-arguments", callId: call.toolCallId, argumentDigest: digest(verifierCallPayload(submit.name, args)!),
+        feedback: result.message, feedbackDigest: digest(result.message), feedbackBytes: Buffer.byteLength(result.message) });
+      assert.doesNotMatch(JSON.stringify(event), /PRIVATE/);
+      const nativeId = "native-" + index;
+      assert.ok(review.reject("turn", nativeId, submit.name, "invalid-arguments", args));
+      assert.equal(review.rejectionMessage!("turn", nativeId), result.message);
+      assert.deepEqual(await next(), { ...event, callId: nativeId });
+      assert.deepEqual(await submit.handler({ ...call, toolCallId: nativeId }), result);
+      assert.equal(review.rejectionMessage!("expired", nativeId), undefined);
+      if (field.startsWith("refs[1].")) t.diagnostic(JSON.stringify({ field, returned: feedback, bytes: event.feedbackBytes }));
+    }
+    await close();
+  });
+
+test("Explicit host refusal replays verbatim once per ID, waiting stays separate, a fresh corrected call needs confirmation",
+  { timeout: 5000 }, async t => {
+    const { box, submit, review, next, confirm, close } = await waitingLookup(feedbackBinding);
+    const args = { status: "pass", detail: "fixture", refs: [
+      { id: "first", use: "result" }, { id: "second", use: "assertion", line: 86, end: 173 }] };
+    const call = { name: submit.name, toolCallId: "decision", verifierSourceTurnId: "turn", args };
+    assert.ok(review.reject("turn", "waiting", call.name, "invalid-arguments", args));
+    assert.equal((await next()).code, "waiting-delivery");
+    assert.ok(confirm());
+    assert.equal((await next()).phase, "delivered");
+    assert.equal((await submit.handler({ ...call, toolCallId: "waiting" })).message, VERIFIER_REVIEW_WAIT_MESSAGE);
+    const pending = submit.handler(call);
+    const request = await next();
+    assert.equal(request.callId, "decision");
+    const message = JSON.stringify({ kind: "reference", field: "refs[1].end",
+      reason: "超过已签收页 81–172。 Outside confirmed lines 81–172.",
+      action: "改为 86–172 或续读。 Use 86–172 or read the next page and use its new ref. Retry with a new call ID." });
+    assert.ok(box.respond({ requestId: request.requestId, ok: false, message }));
+    assert.deepEqual(await pending, { ok: false, message });
+    assert.equal(submit.confirmVerifierDelivery!(request.requestId, call.toolCallId, message), false);
+    assert.deepEqual(await submit.handler(call), { ok: false, message });
+    assert.ok(review.reject("turn", call.toolCallId, call.name, "unconfirmed-delivery", args));
+    assert.equal(review.rejectionMessage!("turn", call.toolCallId), message);
+    const corrected = structuredClone(call);
+    corrected.toolCallId = "corrected";
+    corrected.args.refs[1].end = 172;
+    const saved = submit.handler(corrected);
+    const accepted = await next();
+    assert.equal(accepted.callId, "corrected");
+    assert.ok(box.respond({ requestId: accepted.requestId, ok: true, message: "stored" }));
+    assert.ok(submit.confirmVerifierDelivery!((await saved).verifierReplyId!, corrected.toolCallId, "stored"));
+    assert.equal((await next()).phase, "delivered");
+    t.diagnostic(JSON.stringify({ hostFixture: message, chargedRefusals: 1, accepted: accepted.callId }));
+    await close();
+  });
+
+test("Only feedback-rule explicit refusal permits missing-delivery on a later lookup in the same turn",
+  { timeout: 5000 }, async t => {
+    for (const mode of ["legacy", "pending", "accepted", "confirmed", "refused"]) {
+      const selected = mode === "legacy" ? receiptBinding : feedbackBinding;
+      const { box, submit, next, confirm } = await waitingLookup(selected);
+      assert.ok(confirm());
+      assert.equal((await next()).phase, "delivered");
+      const call = { name: submit.name, toolCallId: "decision", args: boundArgs.verify_submit, verifierSourceTurnId: "turn" };
+      const attempt = submit.handler(call);
+      const { requestId } = await next();
+      const refused = mode === "refused" || mode === "legacy";
+      assert.equal(box.respond({ requestId: "unknown", ok: false, message: "refused" }), false);
+      if (mode !== "pending") {
+        assert.ok(box.respond({ requestId, ok: !refused, message: refused ? "refused" : "stored" }));
+        assert.equal((await attempt).ok, !refused);
+        if (mode === "confirmed") {
+          assert.ok(submit.confirmVerifierDelivery!(requestId, "decision", "stored"));
+          assert.equal((await next()).phase, "delivered");
+        }
+      }
+      const read = box.tools[2]!;
+      const lookup = read.handler({ name: read.name, args: boundArgs.verify_read,
+        toolCallId: "later", verifierSourceTurnId: "turn" });
+      const expected = [];
+      if (refused) {
+        const request = await next();
+        assert.equal(request.callId, "later");
+        assert.ok(box.respond({ requestId: request.requestId, ok: true, message: "unconfirmed read" }));
+        if (mode === "refused") expected.push({ binding: selected, sourceTurnId: "turn", phase: "rejected",
+          code: "missing-delivery", category: "lookup", callId: "later",
+          waitingFor: { requestId: request.requestId, callId: "later" } });
+      } else if (mode !== "confirmed") assert.equal((await next()).code, "unconfirmed-delivery");
+      assert.equal((await lookup).ok, refused);
+      box.setTurn();
+      box.queue.close();
+      assert.equal((await attempt).ok, mode === "accepted" || mode === "confirmed");
+      const events = [];
+      for await (const event of box.queue.stream) events.push(event.verifierReview);
+      assert.deepEqual(events, expected, mode);
+      t.diagnostic(JSON.stringify({ mode, events }));
+    }
+  });
+
+test("Feedback never crosses origins or allows changed arguments under a refused ID", { timeout: 5000 }, async () => {
+  const { box, submit, review, next, confirm, close } = await waitingLookup(feedbackBinding);
+  assert.ok(confirm());
+  assert.equal((await next()).phase, "delivered");
+  const call = { name: submit.name, toolCallId: "attempt", verifierSourceTurnId: "turn", args: boundArgs.verify_submit };
+  const result = submit.handler(call);
+  const request = await next();
+  const message = "fixture explanation";
+  assert.ok(box.respond({ requestId: request.requestId, ok: false, message }));
+  assert.equal((await result).message, message);
+  assert.equal((await submit.handler({ ...call, verifierSourceTurnId: "expired" })).message, VERIFIER_REVIEW_REJECTION_MESSAGE);
+  assert.equal(review.reject("turn", call.toolCallId, call.name, "invalid-arguments", { ...call.args, refs: [] }), false);
+  assert.equal((await next()).code, "delivery-conflict");
+  assert.equal(review.rejectionMessage!("turn", call.toolCallId), undefined);
+  assert.equal((await submit.handler({ ...call, toolCallId: "fresh" })).ok, false);
+  await close();
+});
 
 test("Ack rule requires an exact eleven-field identity and preserves prior bindings", async () => {
   for (const old of [binding, reviewBinding, teamBinding]) {

@@ -1,5 +1,9 @@
 # Pi 公开接口（ANS-RUNTIME-V2 revision 1 / P1）
 
+## 2026-12-26 直交模型恢复
+
+开启 `recoveryEnabled` 时按请求捕获 `recoveryAttempt`。失败只在收轮传 `detail.modelFailure` 封闭字段。核心依据停稳、会话复用、外部交互和自身授权及时限判断重发，Pi 不重开任务。见[变更与自测](docs/change/2026-12-26-delegation-recovery.md)。
+
 ## 2026-12-22 查询等待与失联
 
 自动绑定且 `verifierReview.ackRule === 1` 时，Pi 将 SDK 拒绝的原参交给核心 `reject` 核同号重放，返回 `rejectionMessage` 对应的反馈。首笔回显核对本轮实际调用、参数、结果和原文，明确错配报 `conflict`。缺回显和断流不补签。核心发出未确认查询的关联号，由桌面在会话隔离后判断能否重查。Pi 缺少 `agent_settled` 不能报成功。见[变更与自测](docs/change/2026-12-22-review-ack.md)。

@@ -1,6 +1,7 @@
 import { DeliveryRoleAvatar } from "@/chat/DeliveryRoleAvatar";
 import { isExecutionJob } from "@/chat/direct-job-view";
-import { useT } from "@/i18n";
+import { useLocaleState, useT } from "@/i18n";
+import messages from "@/i18n/two-roles.json";
 import type { DirectDeliveryView } from "@/lib/platform";
 import "@/chat/planning-delivery-changes.css";
 
@@ -13,6 +14,8 @@ type Reply = {
   title?: string;
   detail?: string;
   verdicts?: ("pass" | "defect" | "missing")[];
+  judge?: "convener" | "verifier";
+  acceptedMissing?: boolean;
 };
 
 const verdictLabels = {
@@ -42,11 +45,11 @@ export function deliveryOutcomeReplies(delivery: DirectDeliveryView | null | und
 
   const approval = !stale && delivery.approval?.kind === "issue" ? delivery.approval : undefined;
   const issueJob = approval && delivery.jobs.find((job) => job.id === approval.jobId);
-  const issueRole = issueJob?.kind === "verification" ? "verification"
-    : issueJob && isExecutionJob(issueJob) ? "execution" : undefined;
+  const issueRole = issueJob && isExecutionJob(issueJob, delivery) ? "execution"
+    : issueJob?.kind === "verification" ? "verification" : undefined;
   const reports: NonNullable<DirectDeliveryView["chatVerification"]> = delivery.chatVerification
     ?? (delivery.verification ? [delivery.verification] : []);
-  const issueReports = issueRole === "verification" && issueJob?.status === "done" && issueJob.revisionInputId !== null
+  const issueReports = issueJob?.kind === "verification" && issueJob.status === "done" && issueJob.revisionInputId !== null
     ? reports.filter((report) => report.candidate === delivery.verification?.candidate && shortText(report.summary)
       && report.revisionInputId === issueJob.revisionInputId) : [];
   const owner = issueReports.length === 1 ? issueReports[0] : undefined;
@@ -77,7 +80,9 @@ export function deliveryOutcomeReplies(delivery: DirectDeliveryView | null | und
     const reason = report === owner ? shortText(approval?.details) ?? shortText(approval?.summary) : undefined;
     const statuses = new Set(report.rows.map((row) => row.status));
     if (statuses.size > 1) statuses.delete("pass");
-    replies.set(id, { id, role: "verification", kind: "verification", text: reportText, revisionInputId: report.revisionInputId,
+    replies.set(id, { id, role: report.judge === "convener" ? "execution" : "verification",
+      kind: "verification", judge: report.judge, text: reportText, revisionInputId: report.revisionInputId,
+      acceptedMissing: !!report.judge && report.rows.some((row) => row.acceptedMissing),
       detail: reason !== reportText ? reason : undefined, verdicts: [...statuses] });
   }
 
@@ -91,6 +96,7 @@ export function deliveryOutcomeReplies(delivery: DirectDeliveryView | null | und
 
 export function DeliveryOutcomeMessages({ replies, revisionInputId }: { replies: readonly Reply[]; revisionInputId?: string }) {
   const t = useT();
+  const copy = messages[useLocaleState((state) => state.locale)];
   if (!replies.length) return null;
 
   return (
@@ -105,9 +111,11 @@ export function DeliveryOutcomeMessages({ replies, revisionInputId }: { replies:
               {t(reply.role === "execution" ? "ui.directDelivery.execution" : "ui.directDelivery.acceptance")}
             </div>
             <strong className="delivery-outcome-title">
-              {reply.title ?? t(reply.kind === "verification" ? "ui.directDelivery.workspace.report" : "ui.directDelivery.receipt")}
+              {reply.title ?? (reply.judge === "convener" ? copy.executionReport : reply.judge === "verifier"
+                ? copy.independentReport : t(reply.kind === "verification" ? "ui.directDelivery.workspace.report" : "ui.directDelivery.receipt"))}
             </strong>
             {reply.verdicts?.length ? <p className="planning-change-text">{reply.verdicts.map((status) => t(verdictLabels[status])).join(" · ")}</p> : null}
+            {reply.acceptedMissing ? <p className="planning-change-text">{copy.approvedMissing}</p> : null}
             <p className="planning-change-text delivery-outcome-summary">{reply.text}</p>
             {reply.detail ? <p className="planning-change-text">{reply.detail}</p> : null}
           </div>

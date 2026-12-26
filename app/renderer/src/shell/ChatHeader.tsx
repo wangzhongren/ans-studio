@@ -46,9 +46,11 @@ import { EngineSelect } from "@/shell/EngineSelect";
 import { McpWorkbenchProjects } from "@/shell/McpWorkbenchProjects";
 import { BusySpinner } from "@/chat/BusySpinner";
 import { PlanningDeliveryWorkspaceActions } from "@/chat/PlanningDeliveryWorkspace";
+import { hasTwoRoles } from "@/chat/direct-job-view";
 import { useLocaleState, useT } from "@/i18n";
 import "@/shell/phase4b.css";
 export interface ChatHeaderProps {
+  delivery?: DirectDeliveryView | null;
   activeWorkers: ActiveWorkers;
   executionWorking: boolean;
   planningDeliveryPhase?: "execution" | "verification";
@@ -87,7 +89,7 @@ function DirectWorkerStatus({ workers, expanded, openTasks }: {
   );
 }
 
-export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPhase, deliveryDecisionPending, workbench }: ChatHeaderProps) {
+export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPhase, deliveryDecisionPending, workbench, delivery }: ChatHeaderProps) {
   const t = useT();
   const locale = useLocaleState((s) => s.locale);
   const runtime = useUiStore((s) => s.runtime);
@@ -157,7 +159,8 @@ export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPh
   }, [projectRoot, runtime, locale, anyRoleBusy]);
 
   const role = findRole(roles, selectedRoleId);
-  const roleName = roleDisplayName(role, locale);
+  const roleName = hasTwoRoles(delivery) && selectedRoleId === "convener"
+    ? t("ui.directDelivery.execution") : roleDisplayName(role, locale);
   const directDelivery = typeof getDesktopBridge()?.directDeliveryStart === "function";
   const directBuiltIn = directDelivery && !!projectRoot && role?.builtIn === true;
   const directPlanning = directBuiltIn && selectedRoleId === "chief";
@@ -278,7 +281,7 @@ export function ChatHeader({ activeWorkers, executionWorking, planningDeliveryPh
                 </span>
               </div>
             ) : null}
-            {directPlanning ? <PlanningDeliveryWorkspaceActions /> : null}
+            {directPlanning ? <PlanningDeliveryWorkspaceActions delivery={delivery} /> : null}
             <Button
               id="tab-tasks"
               variant="ghost"

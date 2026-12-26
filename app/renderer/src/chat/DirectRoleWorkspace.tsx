@@ -1,8 +1,10 @@
 import { ChevronRight, CircleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { approvalLabels, jobLabels } from "@/chat/direct-delivery-labels";
-import { isExecutionJob } from "@/chat/direct-job-view";
-import { useT, type MessageKey } from "@/i18n";
+import { hasTwoRoles, isExecutionJob } from "@/chat/direct-job-view";
+import { ReviewProgress } from "@/chat/PlanningDeliveryReply";
+import { useLocaleState, useT, type MessageKey } from "@/i18n";
+import messages from "@/i18n/two-roles.json";
 import type { DirectDeliveryView } from "@/lib/platform";
 import { openDrawerTab, queueDrawerFocus, useDrawerStore } from "@/stores/drawer-store";
 import { useUiStore } from "@/stores/ui-store";
@@ -34,7 +36,9 @@ function DirectIssueDetails({ approval, job }: { approval: Approval; job?: Job }
   );
 }
 
-function WorkOrder({ job, role, stale, hasReceipt }: { job: Job; role: DirectWorkspaceRole; stale: boolean; hasReceipt: boolean }) {
+function WorkOrder({ job, role, stale, hasReceipt, workerLabel }: {
+  job: Job; role: DirectWorkspaceRole; stale: boolean; hasReceipt: boolean; workerLabel?: string;
+}) {
   const t = useT();
   const assignee = job.kind === "worker" ? job.role : t(role === "execution" ? "ui.directDelivery.execution" : "ui.directDelivery.acceptance");
   const unknown = stale && job.status === "active";
@@ -46,7 +50,7 @@ function WorkOrder({ job, role, stale, hasReceipt }: { job: Job; role: DirectWor
       <div className="direct-workspace-card-heading">
         <div>
           <h3>{job.title}</h3>
-          <p className="direct-workspace-meta">{assignee}</p>
+          <p className="direct-workspace-meta">{assignee}{workerLabel ? " · " + workerLabel : null}</p>
         </div>
         <span className="direct-workspace-status" data-status={unknown ? "unknown" : job.status}>{t(statusLabel)}</span>
       </div>
@@ -68,9 +72,11 @@ function WorkOrder({ job, role, stale, hasReceipt }: { job: Job; role: DirectWor
 
 function VerificationReport({ report }: { report: Report }) {
   const t = useT();
+  const copy = messages[useLocaleState((state) => state.locale)];
   return (
     <section className="direct-workspace-report" aria-labelledby="direct-workspace-report-title">
-      <h2 id="direct-workspace-report-title">{t("ui.directDelivery.workspace.report")}</h2>
+      <h2 id="direct-workspace-report-title">{report.judge === "convener" ? copy.executionReport
+        : report.judge === "verifier" ? copy.independentReport : t("ui.directDelivery.workspace.report")}</h2>
       <p className="direct-workspace-summary">{report.summary}</p>
       <p className="direct-workspace-meta">{t("ui.directDelivery.workspace.verifiedCandidate")} <code>{report.candidate}</code></p>
       <ul className="direct-workspace-list">
@@ -101,13 +107,17 @@ export function DirectRoleWorkspace({ role, delivery, stale, insideDrawer = fals
   const drawerOpen = useUiStore((state) => state.drawerOpen);
   const tab = useDrawerStore((state) => state.tab);
   const execution = role === "execution";
+  const copy = messages[useLocaleState((state) => state.locale)];
+  const combined = execution && hasTwoRoles(delivery);
   const activeWorkerCount = execution && !stale ? delivery?.activeWorkers?.length ?? 0 : 0;
-  const jobs = delivery?.jobs.filter((job) => execution ? isExecutionJob(job) : job.kind === "verification") ?? [];
-  const report = execution ? undefined : delivery?.verification;
+  const jobs = delivery?.jobs.filter((job) => execution ? isExecutionJob(job, delivery) || combined && job.kind === "verification"
+    : job.kind === "verification" && !isExecutionJob(job, delivery)) ?? [];
+  const report = combined || !execution ? delivery?.verification : undefined;
+  const members = [...new Set(delivery?.planning?.contract?.workItems.map((item) => item.roleId))];
   const approval = delivery?.approval;
   const approvalJob = jobs.find((job) => job.id === approval?.jobId);
   const pending = !!approval && approval.kind !== "change" && (!!approvalJob
-    || (execution ? approval.kind === "contract" : approval.kind === "delivery"));
+    || (execution && approval.kind === "contract") || ((!execution || combined) && approval.kind === "delivery"));
   const tasksOpen = drawerOpen && tab === "tasks";
   const receipt = delivery?.receipt;
   const receiptJob = execution && receipt ? jobs.find((job) => job.kind === "delivery" && job.result === receipt.summary) : undefined;
@@ -123,6 +133,7 @@ export function DirectRoleWorkspace({ role, delivery, stale, insideDrawer = fals
   return (
     <section className="direct-role-workspace" data-role-workspace={role}
       aria-label={t(execution ? "ui.directDelivery.workspace.executionOrders" : "ui.directDelivery.workspace.verificationOrders")}>
+      {combined && members.length ? <p className="direct-workspace-meta">{copy.team} · {members.join(" · ")}</p> : null}
       {activeWorkerCount > 0 ? (
         <p className="direct-workspace-meta" data-execution-workers={activeWorkerCount} role="status">
           {t("ui.directDelivery.activeWorkers", { count: activeWorkerCount })}
@@ -158,10 +169,14 @@ export function DirectRoleWorkspace({ role, delivery, stale, insideDrawer = fals
       {delivery !== undefined && jobs.length === 0 && !report && !pending && (!stale || !!delivery) ? (
         <p className="direct-workspace-empty">{t(execution ? "ui.directDelivery.workspace.executionEmpty" : "ui.directDelivery.workspace.verificationEmpty")}</p>
       ) : null}
+      {delivery?.review && !stale ? <ReviewProgress delivery={delivery} /> : null}
       {report ? <VerificationReport report={report} /> : null}
       {jobs.length > 0 ? (
         <ul className="direct-workspace-list" aria-label={t(execution ? "ui.directDelivery.workspace.executionOrders" : "ui.directDelivery.workspace.verificationOrders")}>
-          {jobs.map((job) => <WorkOrder key={job.id} job={job} role={role} stale={stale} hasReceipt={job.id === receiptJob?.id} />)}
+          {jobs.map((job) => <WorkOrder key={job.id} job={job}
+            workerLabel={combined && job.kind === "worker" ? copy.tests : undefined}
+            role={job.kind === "verification" && !isExecutionJob(job, delivery ?? undefined) ? "verification" : role}
+            stale={stale} hasReceipt={job.id === receiptJob?.id} />)}
         </ul>
       ) : null}
       {receipt && !receiptJob ? (

@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { reviewSession, reviewFailure, type Review } from "../../app/desktop/direct-delivery-session-review.ts";
 import type { SessionEvidence } from "../../app/desktop/direct-delivery-session-evidence.ts";
+import { rejectSubmission, type FeedbackReason } from "../../app/desktop/direct-delivery-feedback.ts";
+import { stable } from "../../app/desktop/direct-delivery-file-store.ts";
+import { createMainI18n, mainLocale } from "../../app/desktop/i18n.ts";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { VERIFIER_REVIEW_TOOL_NAMES, VERIFIER_REVIEW_WAIT_MESSAGE, type VerifierReviewEvent } from "../../src/model/runtime.ts";
@@ -287,18 +290,66 @@ function desktopFixture(receipts = false) {
     submit: (args: object) => args,
     report: (submissions: object[]) => ({ rows: submissions, session: { submissions }, summary: "fixture" }),
   } as unknown as SessionEvidence;
-  return { state, open: () => reviewSession(state, evidence, async () => evidence, () => {}) };
+  return { state, evidence, open: () => reviewSession(state, evidence, async () => evidence, () => {}) };
 }
+
+type FeedbackSample = [FeedbackReason | "schema" | "correct", string, object, string?];
+const feedbackSamples: FeedbackSample[] = [
+  ["schema", "refs[1].end", { end: 0 }],
+  ["end", "refs[1].end", { end: 173 }, "86–172"],
+  ["unknown", "refs[1].id", { id: "private-stale" }],
+  ["search", "refs[1].id", { id: "private-hit" }],
+  ["directory", "refs[1].id", { id: "private-index" }],
+  ["use", "refs[1].use", { use: "result" }],
+  ["line", "refs[1].line", { line: 80 }, "81–172"],
+  ["offset", "refs[1].offset", { line: 81, offset: 1 }, "4–12"],
+  ["length", "refs[1].length", { length: 200 }, "1–96"],
+  ["pair", "refs[1].length", { length: 1 }],
+  ["result", "refs[1].id", { id: "private-stderr" }],
+  ["run", "refs[0],refs[1]", { id: "private-other-run" }],
+  ["joint", "refs", { id: "private-joint" }],
+  ["correct", "", { end: 172 }],
+];
+const digestText = (s: string) => createHash("sha256").update(s).digest("hex");
+const clockModes = ["progress", "legacy", "first-byte", "idle", "abort", "interrupted", "altered"] as const;
 
 // The real adapter, SDK tool registration, in-memory client, core and desktop
 // exchange run on one logical clock. No subprocess or external service.
 test("Claude receipt clock keeps one progressing prompt alive and preserves independent stops", async t => {
-  for (const mode of ["progress", "legacy", "first-byte", "idle", "abort", "interrupted", "altered"] as const) await t.test(mode, async t => {
+  for (const mode of clockModes) await t.test(mode, t => controlledReview(t, mode));
+});
+test("Claude feedback through PreToolUse and SDK tools, replay and correction", async t => {
+  for (const locale of ["zh-CN", "en-US"] as const) await t.test(locale, t => controlledReview(t, locale));
+  await t.test("different arguments on a rejected ID", t => controlledReview(t, "en-US", true));
+});
+
+async function controlledReview(t: TestContext, mode: typeof clockModes[number] | "zh-CN" | "en-US", conflict = false) {
     const start = Date.now();
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
-    const { state, open } = desktopFixture(true);
+    const { state, evidence, open } = desktopFixture(true);
+    const feedback = mode === "zh-CN" || mode === "en-US";
+    if (feedback) {
+      const prior = mainLocale();
+      t.after(() => { createMainI18n(prior); });
+      createMainI18n(mode);
+      state.locale = mode;
+      state.feedbackRule = 1;
+      state.binding = { ...receiptBinding, feedbackRule: 1 };
+      // Controlled signed-page facts. The actual feedback renderer and desktop
+      // exchange must preserve the original second position and safe bounds.
+      const submit = evidence.submit;
+      evidence.submit = (args, pages) => {
+        const sample = feedbackSamples.find(([, , patch]) => stable(args.refs[1]) === stable(secondRef(patch)));
+        assert.ok(sample && sample[0] !== "schema");
+        if (sample[0] !== "correct") rejectSubmission(sample[1], sample[0], sample[3]);
+        return submit(args, pages);
+      };
+    }
+    function secondRef(patch: object) {
+      return { id: "private-page", use: "call", line: 86, end: 172, ...patch };
+    }
     const host = open();
-    const transport = await createVerifierTransport(mode === "legacy" ? ackBinding : receiptBinding, "claude");
+    const transport = await createVerifierTransport(mode === "legacy" ? ackBinding : state.binding, "claude");
     const turn = "clock-turn", signal = new AbortController().signal;
     transport.setTurn(turn, signal);
     transport.expectPrompt(turn, host.prompt);
@@ -307,7 +358,8 @@ test("Claude receipt clock keeps one progressing prompt alive and preserves inde
       const { value: event } = await events.next();
       assert.equal(event.verifierReview.phase, phase);
       const reply = await host.verifierReview.exchange(event.verifierReview, turn);
-      if (reply) assert.ok(reply.ok && transport.respond(reply));
+      if (reply) assert.ok((feedback || reply.ok) && transport.respond(reply));
+      return reply;
     };
     const ready = Promise.withResolvers<void>(), closed = Promise.withResolvers<void>();
     const client = new Client({ name: "clock", version: "1" });
@@ -329,6 +381,96 @@ test("Claude receipt clock keeps one progressing prompt alive and preserves inde
         const frame = (fields: object) => ({ session_id: native, parent_tool_use_id: null,
           user_message_uuid: user.uuid, ...fields }) as SDK.SDKMessage;
         const stream = (event: object) => frame({ type: "stream_event", event });
+        if (feedback) {
+          const name = "mcp__ans__verify_submit";
+          let serial = 0;
+          function* response(call?: object) {
+            const id = "response-" + serial++;
+            yield stream({ type: "message_start", message: { id } });
+            yield frame({ type: "assistant", message: { id, role: "assistant", content: call ? [call] : [] } });
+            yield stream({ type: "message_delta", delta: { stop_reason: call ? "tool_use" : "end_turn" } });
+            yield stream({ type: "message_stop" });
+          }
+          for (const [i, [kind, field, patch, range]] of feedbackSamples.entries()) {
+            t.mock.timers.tick(100);
+            const id = "submit-" + i, accepted = kind === "correct";
+            const input = { status: "pass", detail: "private-original", refs: [
+              { id: "private-first", use: "result" }, secondRef(patch)] };
+            const call = { type: "tool_use", id, name, input };
+            const invoke = async () => {
+              const result = await opts.hooks!.PreToolUse![0].hooks[0]({ ...hook, hook_event_name: "PreToolUse",
+                tool_name: name, tool_input: input, tool_use_id: id, mcp_server: { name: "ans", source: "sdk" } }, id, { signal });
+              return (result as { hookSpecificOutput: { permissionDecision: string; permissionDecisionReason: string;
+                updatedInput: Record<string, unknown> } }).hookSpecificOutput;
+            };
+            yield* response(call);
+            if (!i) await exchange("prompt");
+            const decision = await invoke();
+            let actual: string;
+            if (kind === "schema") {
+              assert.equal(decision.permissionDecision, "deny");
+              actual = decision.permissionDecisionReason;
+              await exchange("rejected");
+            } else {
+              assert.equal(decision.permissionDecision, "allow");
+              const result = client.callTool({ name: "verify_submit", arguments: decision.updatedInput });
+              const reply = await exchange("request");
+              const received = await result;
+              assert.equal(received.isError, !accepted);
+              assert.deepEqual(received.content, [{ type: "text", text: reply?.message }]);
+              actual = (received.content as { text: string }[])[0].text;
+            }
+            const row = state.calls[i];
+            assert.equal(row.callId, id);
+            assert.equal(row.bytes, Buffer.byteLength(actual));
+            assert.equal(state.submissions.length, accepted ? 1 : 0);
+            assert.equal(state.budgets.A.stalled, accepted ? 0 : i + 1);
+            assert.equal(row.delivered, undefined);
+            if (!accepted) {
+              assert.equal(state.progressAt, start);
+              assert.equal(actual, row.feedback ?? row.message);
+              assert.equal(row.feedbackDigest, digestText(actual));
+              if (kind === "schema") assert.equal(row.argumentDigest, digestText(stable(["verify_submit", input])));
+              else assert.equal(row.digest, digestText(JSON.stringify(stable([state.binding, turn, "verify_submit", { ...input, id: "A" }]))));
+              const issue = JSON.parse(actual);
+              assert.equal(issue.field, field);
+              assert.equal(issue.kind, kind === "schema" ? "arguments" : kind === "run" || kind === "joint" ? "combination" : "reference");
+              assert.match(issue.reason, mode === "zh-CN" ? /[\u4e00-\u9fff]/ : /[a-z]+ [a-z]+/);
+              assert.match(issue.action, mode === "zh-CN" ? /新调用号/ : /new call ID/);
+              if (range) assert.ok(issue.action.includes(range));
+              if (["offset", "length", "pair"].includes(kind)) assert.match(issue.action, /UTF-16/);
+              if (kind === "search") assert.match(issue.action, /verify_read/);
+              if (kind === "joint") assert.match(issue.action, /implementation.*call.*assertion.*result/);
+              assert.doesNotMatch(actual, /private-|__ans_call_context|ZodError|stack/);
+              t.diagnostic(JSON.stringify({ mode, kind, id, path: kind === "schema" ? "PreToolUse" : "SDK",
+                callDigest: row.argumentDigest ?? row.digest, bytes: row.bytes, digest: row.feedbackDigest, issue }));
+            }
+            yield frame({ type: "user", message: { role: "user", content: [
+              { type: "tool_result", tool_use_id: id, is_error: !accepted, content: actual }] } });
+            if (kind === "schema" || kind === "end") {
+              if (conflict && kind === "end") {
+                yield* response({ ...call, input: { ...input, detail: "private-different" } });
+                assert.fail("changed arguments must not reuse the prior rejection");
+              }
+              const before = structuredClone(state);
+              yield* response(call);
+              const replay = await invoke();
+              assert.equal(replay.permissionDecision, "deny");
+              assert.equal(replay.permissionDecisionReason, actual);
+              assert.deepEqual(state, before);
+              t.diagnostic(JSON.stringify({ mode, replay: id, calls: state.budgets.A.calls, bytes: state.budgets.A.bytes }));
+              yield frame({ type: "user", message: { role: "user", content: [
+                { type: "tool_result", tool_use_id: id, is_error: true, content: replay.permissionDecisionReason }] } });
+            }
+          }
+          yield* response();
+          await exchange("delivered");
+          assert.equal(state.calls.at(-1)?.delivered, true);
+          assert.equal(state.summary, undefined);
+          yield frame({ type: "result", subtype: "success", is_error: false });
+          await closed.promise;
+          return;
+        }
         if (mode !== "progress" && mode !== "interrupted" && mode !== "altered") {
           if (mode === "idle") yield frame({ type: "user", message: { role: "user", content: [] } });
           ready.resolve();
@@ -377,7 +519,23 @@ test("Claude receipt clock keeps one progressing prompt alive and preserves inde
     { env: { ANTHROPIC_API_KEY: "fixture-only" }, loadSdk: async () => ({ createSdkMcpServer: SDK.createSdkMcpServer, query }) }).bindRole(role);
     try {
       const sent = session.prompt(host.prompt);
-      if (mode === "progress") {
+      if (conflict) {
+        await assert.rejects(sent, /delivery unconfirmed/);
+        const { value: event } = await events.next();
+        assert.equal(event.verifierReview.code, "delivery-conflict");
+        await assert.rejects(host.verifierReview.exchange(event.verifierReview, turn));
+        assert.equal(state.stop, "delivery");
+        assert.equal(state.submissions.length, 0);
+      } else if (feedback) {
+        await sent;
+        assert.equal(await host.verifierReview.settled(), undefined);
+        assert.equal(state.summary, "fixture");
+        assert.equal(state.budgets.A.calls, feedbackSamples.length);
+        assert.equal(state.budgets.A.bytes, state.packages[0].bytes + state.calls.reduce((sum, row) => sum + row.bytes!, 0));
+        assert.equal(state.progressAt, Date.now());
+        t.diagnostic(JSON.stringify({ mode, correctedEnd: 172, accepted: state.calls.at(-1)?.callId,
+          delivered: state.calls.at(-1)?.delivered, closed: state.turns[0].closed, budget: state.budgets.A }));
+      } else if (mode === "progress") {
         await sent;
         assert.equal(state.calls.length, 7);
         assert.ok(state.calls.every(call => call.delivered && call.progressAt));
@@ -413,8 +571,7 @@ test("Claude receipt clock keeps one progressing prompt alive and preserves inde
       await client.close();
       transport.setTurn();
     }
-  });
-});
+}
 
 test("Claude ack desktop", { timeout: 110000 }, async t => {
   for (const scenario of ackCases) await t.test(scenario, { timeout: 30000 }, async t => {

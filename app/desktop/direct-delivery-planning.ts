@@ -5,6 +5,7 @@ import messages from './direct-delivery-planning.json' with { type: 'json' };
 
 type Options = {
   job: DirectJob;
+  flowVersion?: DirectDelivery['flowVersion'];
   prompt: string;
   inputDigest: string;
   capacity: number;
@@ -12,7 +13,7 @@ type Options = {
   signal: AbortSignal;
   guard(): void;
   save(update: (value: DirectDelivery, job: DirectJob) => void): void;
-  run(prompt: string, signal: AbortSignal, start: (turnId: string) => void): Promise<string>;
+  run(prompt: string, signal: AbortSignal, start: (turnId: string) => void, deadlineAt: number): Promise<string>;
 };
 
 function object(text: string): Record<string, unknown> | undefined {
@@ -42,7 +43,7 @@ function suggestion(text: string) {
 
 // The adapter may return after cancellation. Close the callback window before
 // yielding the gap to the lead, even if the session ignores its abort signal.
-async function turn(options: Options, prompt: string, signal: AbortSignal, start: (id: string) => void) {
+async function turn(options: Options, prompt: string, signal: AbortSignal, deadlineAt: number, start: (id: string) => void) {
   options.guard();
   signal.throwIfAborted();
   let open = true;
@@ -54,7 +55,7 @@ async function turn(options: Options, prompt: string, signal: AbortSignal, start
       if (!open || signal.aborted) return;
       options.guard();
       start(id);
-    })]);
+    }, deadlineAt)]);
     signal.throwIfAborted();
     options.guard();
     return result;
@@ -67,6 +68,7 @@ async function turn(options: Options, prompt: string, signal: AbortSignal, start
 export async function runPlanning(options: Options) {
   const { job, guard, inputDigest, prompt, save } = options;
   const copy = messages[mainLocale()];
+  const rules = options.flowVersion ? copy.routing + copy.teams : copy.teams;
   let round = job.planningRound;
   const started = Date.now();
   const deadline = round?.deadline ?? started + options.timeout;
@@ -85,7 +87,7 @@ export async function runPlanning(options: Options) {
     guard();
     if (Date.now() >= deadline) throw stale();
     save((_current, row) => { row.sent = true; });
-    return turn(options, request, leadSignal, turnId => save((current, row) => {
+    return turn(options, request, leadSignal, deadline, turnId => save((current, row) => {
       row.turnId = turnId;
       if (!job.changeId) recordDeliveryActivity(current, 'planning-started', row.id);
     }));
@@ -104,7 +106,7 @@ export async function runPlanning(options: Options) {
     });
   };
   if (!round) {
-    const text = await lead(['[planning:lead]', copy.teams, copy.lead, prompt].join('\n'));
+    const text = await lead(['[planning:lead]', rules, copy.lead, prompt].join('\n'));
     const branches = questions(text);
     if (!branches) return finish(text);
     commit(branches);
@@ -127,7 +129,7 @@ export async function runPlanning(options: Options) {
     let response: string;
     try {
       response = await turn(options, ['[planning:specialist]', copy.specialist, prompt, copy.specialist,
-        JSON.stringify({ id, question })].join('\n'), signal, turnId => {
+        JSON.stringify({ id, question })].join('\n'), signal, cutoff, turnId => {
         if (branch.turnId || Date.now() >= cutoff) throw stale();
         Object.assign(branch, { turnId, startedAt: Date.now() });
         commit(branches);
@@ -143,7 +145,7 @@ export async function runPlanning(options: Options) {
   }));
   const reports = branches.map(({ id, question, response, detail }) =>
     ({ id, question, ...(response ? { report: suggestion(response) } : { gap: detail }) }));
-  const text = await lead(['[planning:integrate]', copy.teams, prompt, copy.integrate, JSON.stringify(reports)].join('\n'));
+  const text = await lead(['[planning:integrate]', rules, prompt, options.flowVersion ? copy.merge : copy.integrate, JSON.stringify(reports)].join('\n'));
   if (questions(text)) throw new DirectPlanError([{ field: 'specialists', message: copy.integrate }]);
   return finish(text);
 }

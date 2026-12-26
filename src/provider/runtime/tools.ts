@@ -2,6 +2,7 @@
 import { coreToolTarget, utf8Prefix } from "../../common/runtime-core/tool-display.ts";
 import { createEventQueue } from "../../common/runtime-core/event-queue.ts";
 import { isVerifierSessionBinding, verifierCallPayload, verifierReviewCategory } from "../../common/runtime-core/verifier-session.ts";
+import { verifierArgumentFeedback } from "../../common/runtime-core/verifier-feedback.ts";
 import { resolveProjectList } from "../../common/runtime-core/list-dir.ts";
 import { sensitiveClass, SHELL_JUDGE_MAX_LIST_ENTRIES } from "../../common/runtime-core/shell-judge/policy.ts";
 import { isolatePackageManifest, readPackageManifest, verifyPackageLock } from "../../common/runtime-core/governed-package-lock.ts";
@@ -6691,10 +6692,11 @@ export async function createVerifierTransport(input: VerifierSessionBinding, run
   const binding = structuredClone(input);
   if (!isVerifierSessionBinding(binding)) throw new Error("Invalid verifier session binding");
   const queue = createEventQueue<SessionEvent>();
-  const schemas = verifierToolDescriptions(binding.version, binding.rule);
+  const schemas = verifierToolDescriptions(binding.version, binding.rule, binding.feedbackRule);
   let names: readonly VerifierSessionEvent["tool"][] = VERIFIER_TOOL_NAMES;
   if (binding.version === 3) names = VERIFIER_REVIEW_TOOL_NAMES;
   const { fromJSONSchema } = await import("zod");
+  const validators = new Map(names.map(name => [name as string, fromJSONSchema(schemas[name].parameters)]));
   let turn: {
     id: string; signal: AbortSignal; expected?: string; confirmed?: boolean; failed?: boolean;
     requests?: Set<string>; submitted?: boolean;
@@ -6748,6 +6750,7 @@ export async function createVerifierTransport(input: VerifierSessionBinding, run
     ...(binding.ackRule === 1 && {
       ackRule: binding.ackRule, conflict,
       ...(binding.receiptRule === 1 && { receiptRule: binding.receiptRule }),
+      ...(binding.feedbackRule === 1 && { feedbackRule: binding.feedbackRule }),
       rejectionMessage(turnId: string, callId: string) {
         if (turn?.id === turnId && !turn.ack?.conflict) return turn.ack?.calls.get(callId)?.rejection;
       },
@@ -6776,11 +6779,25 @@ export async function createVerifierTransport(input: VerifierSessionBinding, run
         }
         const category = verifierReviewCategory(toolName);
         const waitingFor = turn.ack.waiting;
-        if (waitingFor && code === "unconfirmed-delivery" && category !== "other"
+        if (waitingFor && (code === "unconfirmed-delivery" || binding.feedbackRule === 1 && code === "invalid-arguments")
+          && category !== "other"
           && turn.confirmed && pending.size === 1 && pending.get(waitingFor.requestId)?.answered) {
           turn.ack.calls.set(callId, { ...identity, rejection: VERIFIER_REVIEW_WAIT_MESSAGE });
           emitReview(turnId, { binding, phase: "rejected", code: "waiting-delivery", callId, category,
             argumentDigest: identity.digest, waitingFor });
+          return true;
+        }
+        if (binding.feedbackRule === 1 && turn.confirmed && !pending.size
+          && (code === "invalid-arguments" || code === "invalid-call" || code === "unavailable-tool")) {
+          // The SDK may reject before the handler runs. Validate the original arguments with
+          // exactly the same schema, without copying any SDK message or supplied values.
+          const issue = code === "invalid-arguments"
+            ? validators.get(toolName)?.safeParse(args).error?.issues[0] : undefined;
+          const feedback = JSON.stringify(verifierArgumentFeedback(toolName, code, issue));
+          turn.ack.calls.set(callId, { ...identity, rejection: feedback });
+          emitReview(turnId, { binding, phase: "rejected", callId, category, code,
+            argumentDigest: identity.digest, feedback, feedbackBytes: Buffer.byteLength(feedback),
+            feedbackDigest: createHash("sha256").update(feedback).digest("hex") });
           return true;
         }
         turn.ack.calls.set(callId, { ...identity, rejection: VERIFIER_REVIEW_REJECTION_MESSAGE });
@@ -6795,7 +6812,7 @@ export async function createVerifierTransport(input: VerifierSessionBinding, run
   };
   const tools = names.map((name): ToolDefinition => {
     const { parameters, description, promptGuidelines } = schemas[name];
-    const validator = fromJSONSchema(parameters);
+    const validator = validators.get(name)!;
     return {
       name, description, promptGuidelines, inputSchema: parameters, displayInputRule: "none", executionMode: "sequential",
       async handler(call) {
@@ -6893,7 +6910,16 @@ export async function createVerifierTransport(input: VerifierSessionBinding, run
         exchange.answered = { message: reply.message };
         if (turn.ack && exchange.event.tool !== "verify_submit")
           turn.ack.waiting = { requestId: reply.requestId, callId: exchange.event.callId };
-      } else remove(exchange);
+      } else {
+        // An explicit refusal is final for this call ID only. It grants no delivery or citation.
+        const identity = turn.ack?.calls.get(exchange.event.callId);
+        if (binding.feedbackRule === 1 && turn.ack && identity) {
+          identity.rejection = reply.message;
+          // Only the single in-flight submit's explicit refusal clears its guard for later reads.
+          if (exchange.event.tool === "verify_submit" && !turn.submitted) turn.ack.attemptedSubmit = false;
+        }
+        remove(exchange);
+      }
       exchange.resolve({ ok: reply.ok, message: reply.message, ...(reply.ok ? { verifierReplyId: reply.requestId } : {}) });
       return true;
     },

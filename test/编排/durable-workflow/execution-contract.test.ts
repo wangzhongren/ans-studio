@@ -84,6 +84,84 @@ test('execution contract derives exact file/directory grants in both real bounda
 const direct: ExecutionContractValidationContext = { ...context, mode: 'direct-delivery' };
 const team = (id: string, ...criterionIds: string[]) => ({ id, duty: '核对报表。', criterionIds });
 
+const twoRoles: ExecutionContractValidationContext = { ...context, mode: 'direct-two-roles' };
+const ordinary = () => ({ ...fixture(), reviewMode: 'execution', reviewRisk: {
+  payment: false, access: false, migration: false, requested: false, basis: '仅本地生成报表，客户未要求另行复核。',
+} });
+
+test('two-role contract binds the exact risks, reason, mode and criteria without granting a review team', () => {
+  const raw = ordinary();
+  const result = parseExecutionContract(raw, twoRoles);
+  assert.ok(result.ok);
+  assert.deepEqual(result.contract, raw);
+  assert.equal(Object.hasOwn(result.contract, 'reviewTeams'), false);
+  assert.equal(result.sha256, digest(stableJson(raw)));
+  assert.deepEqual(parseExecutionContract(JSON.parse(JSON.stringify(raw)), twoRoles), result);
+  const generated = deriveExecutionContract(result.contract);
+  assert.equal(generated.contractSha256, result.sha256);
+  assert.deepEqual(generated.roster.map(role => role.roleId), raw.roles.map(role => role.id));
+  assert.deepEqual(generated.acceptance, raw.acceptance);
+  for (const updated of [
+    { ...raw, reviewRisk: { ...raw.reviewRisk, basis: '仅本地格式转换。' } },
+    { ...raw, acceptance: raw.acceptance.map(row => ({ ...row, behavior: '另一个行为' })) },
+  ]) {
+    const changed = parseExecutionContract(updated, twoRoles);
+    assert.ok(changed.ok);
+    assert.notEqual(changed.sha256, result.sha256);
+  }
+  raw.reviewRisk.payment = true;
+  assert.equal(result.contract.reviewRisk?.payment, false);
+});
+
+test('fixed protocol rejects incomplete, coerced and downgraded two-role plans', () => {
+  const raw = ordinary();
+  rejected(raw, 'shape', 'schemaVersion');
+  rejected(raw, 'shape', 'schemaVersion', direct);
+  rejected(fixture(), 'shape', 'reviewRisk', twoRoles);
+  rejected({ ...fixture(), reviewTeams: [team('review-all', 'AC-1', 'AC-2')] }, 'shape', 'reviewRisk', twoRoles);
+  rejected({ ...fixture(), reviewRisk: raw.reviewRisk }, 'shape', 'reviewMode', twoRoles);
+  rejected({ ...raw, mode: 'direct-delivery' }, 'shape', 'schemaVersion', twoRoles);
+  rejected({ ...raw, reviewMode: 'independent' }, 'conflict', 'reviewMode', twoRoles);
+  rejected({ ...raw, reviewMode: 'worker' }, 'shape', 'reviewMode', twoRoles);
+  for (const key of Object.keys(raw.reviewRisk)) {
+    const partial = Object.fromEntries(Object.entries(raw.reviewRisk).filter(([name]) => name !== key));
+    rejected({ ...raw, reviewRisk: partial }, 'shape', 'reviewRisk', twoRoles);
+  }
+  for (const basis of ['', ' ', '\n', 'a'.repeat(2049), false]) {
+    rejected({ ...raw, reviewRisk: { ...raw.reviewRisk, basis } }, 'shape', 'reviewRisk.basis', twoRoles);
+  }
+  for (const bad of [null, [], { approval: true }, { migration: 0 }, { requested: 'false' }, { access: undefined }, { payment: 1 }])
+    rejected({ ...raw, reviewRisk: bad && !Array.isArray(bad) ? { ...raw.reviewRisk, ...bad } : bad }, 'shape', 'reviewRisk', twoRoles);
+  for (const reviewTeams of [undefined, [], [team('review-all', 'AC-1', 'AC-2')]])
+    rejected({ ...raw, reviewTeams }, 'conflict', 'reviewTeams', twoRoles);
+  raw.acceptance[1]!.id = 'AC-1';
+  rejected(raw, 'conflict', 'acceptance', twoRoles);
+});
+
+test('each risk and a joint declaration require independent coverage of every item including self-tests', () => {
+  const raw = ordinary();
+  const reviewTeams = [team('review-all', 'AC-1', 'AC-2')];
+  const variants = ['payment', 'access', 'migration', 'requested'].map(key =>
+    ({ ...raw, reviewRisk: { ...raw.reviewRisk, [key]: true, basis: '必须整单复核。' } }));
+  // The host validates the actual declaration and source authorization separately.
+  variants.push({ ...raw, objectives: [...raw.objectives, 'joint/v1 example'] });
+  const digests = new Set<string>();
+  for (const variant of variants) {
+    rejected(variant, 'conflict', 'reviewMode', twoRoles);
+    const required = { ...variant, reviewMode: 'independent' };
+    rejected(required, 'shape', 'reviewTeams', twoRoles);
+    rejected({ ...required, reviewTeams: [team('review-final', 'AC-2')] }, 'dependency', 'reviewTeams', twoRoles);
+    const grouped = { ...required, reviewTeams };
+    rejected(grouped, 'shape', 'schemaVersion', direct);
+    const result = parseExecutionContract(grouped, twoRoles);
+    assert.ok(result.ok);
+    assert.deepEqual(result.contract, grouped);
+    assert.equal(result.sha256, digest(stableJson(grouped)));
+    digests.add(result.sha256);
+  }
+  assert.equal(digests.size, variants.length);
+});
+
 test('only the host opts into required review teams, preserving the original six-field digest', () => {
   const original = fixture();
   const legacy = parseExecutionContract(original, context);

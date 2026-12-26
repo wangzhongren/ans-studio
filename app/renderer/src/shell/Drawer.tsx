@@ -13,6 +13,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { X } from "lucide-react";
 import { useChatStore } from "@/chat/chat-store";
 import { DirectRoleWorkspace } from "@/chat/DirectRoleWorkspace";
+import { hasTwoRoles } from "@/chat/direct-job-view";
 import { findRole, roleDisplayName } from "@/chat/role-view";
 import { useUiStore } from "@/stores/ui-store";
 import {
@@ -68,6 +69,11 @@ export function Drawer({ workspaceDelivery, workspaceStale = false }: {
   const workspaceRole = effective === "delivery-execution" ? "execution"
     : effective === "delivery-verification" ? "verification" : undefined;
   const roleKey = currentReadingKey(selectedRoleId);
+  useLayoutEffect(() => {
+    if (open && tab === "delivery-verification" && hasTwoRoles(workspaceDelivery)) {
+      useDrawerStore.getState().close({ restoreFocus: false });
+    }
+  }, [open, tab, workspaceDelivery]);
 
   const role = findRole(roles, selectedRoleId);
   const roleName = role ? roleDisplayName(role, locale) : t("ui.role.noneSelected");

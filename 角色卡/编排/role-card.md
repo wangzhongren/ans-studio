@@ -14,6 +14,10 @@
 
 必读[跨工作项回执与按进展验收方案 P1.1](../../docs/planning/2026-12-22-review-receipts.md)和[指派 T1.0](../../docs/scheduling/2026-12-22-review-receipts.md)。P 在 `src/pipeline/orchestration/direct-delivery.ts` 经 Service 公开入口向桌面交接回执、进展、恢复与原卡关联的新作业，保留原审批链。回执核验、进展判定及原卡资格复核仍由桌面窗口负责。
 
+必读[引用纠错与静默检测方案 P1.0](../../docs/planning/2026-12-22-review-feedback.md)和[指派 T1.0](../../docs/scheduling/2026-12-22-review-feedback.md)。P 在 `src/pipeline/orchestration/direct-delivery.ts` 经服务公开入口交接字段反馈、进度重放与原卡同一作业第二次尝试，保留审批链。由桌面窗口核验原始引用和续验资格。
+
+必读[普通新工单双角色方案 P1.1](../../docs/planning/2026-12-26-two-roles.md)和[指派 T1.0](../../docs/scheduling/2026-12-26-two-roles.md)。C 在 `src/model/durable-workflow.ts` 定义直交专用风险依据、复核方式和条件分组类型，在 `src/service/durable-workflow/execution-contract.ts` 解析契约、按风险分流、校验条件分组覆盖并计算摘要。保留非直交格式和旧摘要。在 `src/pipeline/orchestration/direct-delivery.ts` 经服务公开入口向桌面交接分流结果、执行核验与进度重放，保留审批链。
+
 ## 系统功能导航
 
 当前导航见[编排功能导航](feature-map.md)。本角色负责的系统功能由本角色在验收后建立稳定功能文档。

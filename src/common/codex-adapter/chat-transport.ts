@@ -18,6 +18,7 @@
 // · 不实现原生 MCP、联网搜索、线程恢复与思考等级；这些能力在 chat 模式下结构性缺席，
 //   装配时对非空声明 fail-closed（见 session.ts）。
 import { randomUUID } from "node:crypto";
+import type { DiagnosticLogger } from "../shared/diagnostics.ts";
 import type { ResolvedRole } from "../../model/role.ts";
 import type {
   InteractionGate, PromptImage, PromptOptions, RoleSession, RuntimeToolErrorFactsV1,
@@ -26,10 +27,11 @@ import type {
   RuntimeApplicationToolSurfaceFacts, RuntimeNativeLifecycleFacts, RuntimeActiveToolFact, RuntimeNativeToolSurfaceFacts,
 } from "../../model/runtime.ts";
 import { isRuntimeNativeToolSurfaceFacts, VERIFIER_REVIEW_REJECTION_MESSAGE } from "../../model/runtime.ts";
-import { eventQueue, object, pausedDeadline, observeNativeStop } from "./protocol.ts";
+import { eventQueue, object, pausedDeadline, observeNativeStop, transportFailure, type CodexTransportFailure } from "./protocol.ts";
 import { CODEX_IMAGE_UNAVAILABLE_NOTE, CODEX_TOOL_RESULT_IMAGE_MIMES, mapCodexToolResultImages } from "./tool-result-images.ts";
 
 export interface CodexChatSessionOptions {
+  diagnostics?: DiagnosticLogger;
   /** Private reference from the Provider's actual resolved preparation; absent for legacy direct binds. */
   factoryPlan?: { planId: string; configDigest: string };
   role: ResolvedRole;
@@ -45,6 +47,8 @@ export interface CodexChatSessionOptions {
   currentTurnId?: () => string | undefined;
   projectToolEvent?: RuntimeToolEventProjector;
   turnLastResortMs: number;
+  requestFirstByteTimeoutMs?: number;
+  requestIdleTimeoutMs?: number;
   /** Test/embedding seam; defaults to global fetch. */
   fetchImpl?: typeof fetch;
   /** Per-turn model rounds (one round = one Chat Completions request); guard against runaway loops. */
@@ -158,15 +162,18 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
     if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, scrub(item)]));
     return value;
   };
-  const emit = (turnId: string, kind: SessionEvent["kind"], summary: string, detail?: unknown) => {
-    queue.push({ runtime: "codex", roleId: role.id, turnId, kind, summary: redact(summary), ...(detail === undefined ? {} : { detail: scrub(detail) }) });
+  type Attempt = { turnId: string; recoveryAttempt?: number; failure?: CodexTransportFailure; interacted: boolean };
+  const emit = ({ turnId, recoveryAttempt }: Attempt, kind: SessionEvent["kind"], summary: string, detail?: unknown) => {
+    queue.push({ runtime: "codex", roleId: role.id, turnId, ...(recoveryAttempt && { recoveryAttempt }), kind, summary: redact(summary), ...(detail === undefined ? {} : { detail: scrub(detail) }) });
   };
   // 与 app-server 路径同形的工具投影出口；投影失败只发有界诊断，不改模型面。
-  const emitTool = (turnId: string, facts: RuntimeToolEventFactsV1, legacyKind: SessionEvent["kind"], legacySummary: string, legacyDetail: unknown) => {
-    if (!options.projectToolEvent) { emit(turnId, legacyKind, legacySummary, legacyDetail); return; }
+  const emitTool = (attempt: Attempt, facts: RuntimeToolEventFactsV1, legacyKind: SessionEvent["kind"], legacySummary: string, legacyDetail: unknown) => {
+    const { turnId, recoveryAttempt } = attempt;
+    if (!options.projectToolEvent) { emit(attempt, legacyKind, legacySummary, legacyDetail); return; }
     try {
-      queue.push(options.projectToolEvent({ ...facts, runtime: "codex", roleId: role.id, turnId }, redact));
+      queue.push({ ...options.projectToolEvent({ ...facts, runtime: "codex", roleId: role.id, turnId }, redact), ...(recoveryAttempt && { recoveryAttempt }) });
     } catch {
+      if (recoveryAttempt) return;
       queue.push({ runtime: "codex", kind: "message", summary: "Tool display projection failed",
         detail: { version: 1, source: "tool-display-diagnostic", code: "PROJECTION_FAILED" } });
     }
@@ -185,7 +192,7 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
     return { role: "user", content: parts };
   };
 
-  const requestModelBody = async (signal: AbortSignal) => {
+  const requestModelBody = async (signal: AbortSignal, attempt: Attempt, activity?: () => void) => {
     const payload = JSON.stringify({
       model: options.model, messages, stream: false,
       ...(toolSpecs.length > 0 ? { tools: toolSpecs, tool_choice: "auto" } : {}),
@@ -200,9 +207,35 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
       });
     } catch (error) {
       if (signal.aborted) throw error;
+      if (attempt.recoveryAttempt) {
+        attempt.failure = transportFailure(error);
+        throw new Error("Codex chat request failed");
+      }
       throw new Error(`Codex chat transport request failed: ${redact(error)}`);
     }
-    const body = await response.text();
+    activity?.();
+    const retryAfter = response.headers?.get("retry-after");
+    if (activity && !response.ok) attempt.failure = transportFailure(undefined, response.status, retryAfter);
+    let body = "";
+    if (activity && response.body) {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      try {
+        while (true) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          if (chunk.value.length) activity();
+          body += decoder.decode(chunk.value, { stream: true });
+        }
+        body += decoder.decode();
+      } finally { reader.releaseLock(); }
+    } else body = await response.text();
+    if (activity && !response.ok) {
+      let error: unknown;
+      try { error = JSON.parse(body); } catch { /* Only a structured error can refine the status. */ }
+      attempt.failure = transportFailure(error, response.status, retryAfter);
+      throw new Error("Codex chat request failed");
+    }
     if (!response.ok) throw new Error(`Codex chat transport HTTP ${response.status}: ${redact(body.slice(0, 512))}`);
     let parsed: unknown;
     try { parsed = JSON.parse(body); } catch { throw new Error("Codex chat transport returned invalid JSON"); }
@@ -220,10 +253,28 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
       throw new Error("Codex chat verifier response is incomplete");
     return { message, sent: review ? JSON.parse(payload).messages as ChatMessage[] : undefined };
   };
-  const requestModel = async (signal: AbortSignal) => {
+  const requestModel = async (signal: AbortSignal, attempt: Attempt) => {
+    const controller = new AbortController();
+    let clear = () => {};
+    const arm = (category: "first-byte" | "idle", ms?: number) => {
+      clear();
+      clear = pausedDeadline(options.interactionGate, ms ?? 0, () => {
+        attempt.failure ??= { category };
+        controller.abort();
+      });
+    };
+    const requestSignal = attempt.recoveryAttempt ? AbortSignal.any([signal, controller.signal]) : signal;
     requestsInFlight++;
-    try { return await requestModelBody(signal); }
-    finally { requestsInFlight--; }
+    if (attempt.recoveryAttempt) arm("first-byte", options.requestFirstByteTimeoutMs);
+    try {
+      const result = await requestModelBody(requestSignal, attempt,
+        attempt.recoveryAttempt ? () => arm("idle", options.requestIdleTimeoutMs) : undefined);
+      requestSignal.throwIfAborted();
+      return result;
+    } catch (error) {
+      if (attempt.recoveryAttempt) attempt.failure ??= transportFailure(error);
+      throw error;
+    } finally { clear(); requestsInFlight--; }
   };
 
   /**
@@ -232,7 +283,16 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
    * Fail-closed: failed result / invalid payload ⇒ no image part + honest note.
    */
   type PendingReply = { tool: ToolDefinition; replyId: string; callId: string; message: string; index: number };
-  const runToolCall = async (turnId: string, call: NormalizedToolCall, signal: AbortSignal, pending: PendingReply[]): Promise<string | ChatContentPart[]> => {
+  const checkedFeedback = (turnId: string, callId: string, text?: string) => {
+    const feedback = review?.rejectionMessage?.(turnId, callId);
+    if (!feedback || redact(feedback) !== feedback || (text !== undefined && text !== feedback)) {
+      review?.conflict?.(turnId, callId);
+      throw new Error("Codex chat verifier feedback unavailable");
+    }
+    return feedback;
+  };
+  const runToolCall = async (attempt: Attempt, call: NormalizedToolCall, signal: AbortSignal, pending: PendingReply[]): Promise<string | ChatContentPart[]> => {
+    const { turnId } = attempt;
     const proxyName = call.function.name;
     const name = proxyName.startsWith(TOOL_PREFIX) ? proxyName.slice(TOOL_PREFIX.length) : "";
     const tool = toolMap.get(name);
@@ -242,14 +302,15 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
         if (!review.reject(turnId, call.id, name || proxyName, !tool ? "unavailable-tool" : "invalid-arguments",
             args ?? call.function.arguments))
           throw new Error("Codex chat verifier rejection could not be recorded");
-        return review.rejectionMessage?.(turnId, call.id) ?? VERIFIER_REVIEW_REJECTION_MESSAGE;
+        return review.feedbackRule === 1 ? checkedFeedback(turnId, call.id)
+          : review.rejectionMessage?.(turnId, call.id) ?? VERIFIER_REVIEW_REJECTION_MESSAGE;
       }
       const message = !tool ? "ANS refused an unregistered tool" : "ANS refused non-object tool arguments";
-      emitTool(turnId, { toolName: name || proxyName, toolCallId: call.id, input: { rule: "none", args: {} }, phase: "result", origin: "handler-result" }, "denied", message, { toolName: name, name, toolCallId: call.id, ok: false });
+      emitTool(attempt, { toolName: name || proxyName, toolCallId: call.id, input: { rule: "none", args: {} }, phase: "result", origin: "handler-result" }, "denied", message, { toolName: name, name, toolCallId: call.id, ok: false });
       return message;
     }
     const facts = { toolName: name, toolCallId: call.id, input: { rule: tool.displayInputRule, args } };
-    emitTool(turnId, { ...facts, phase: "start", origin: "handler-start" }, "tool_call", name, { toolName: name, name, toolCallId: call.id, args });
+    emitTool(attempt, { ...facts, phase: "start", origin: "handler-start" }, "tool_call", name, { toolName: name, name, toolCallId: call.id, args });
     let result: ToolResult;
     let displayError: RuntimeToolErrorFactsV1 | undefined;
     activeTools.set(call.id, { id: call.id, name, turnId });
@@ -257,17 +318,19 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
       result = await tool.handler({ name, args, toolCallId: call.id, signal,
         ...(review?.rule === 3 && { verifierSourceTurnId: turnId }) });
     } catch (error) {
-      displayError = error instanceof Error ? { message: error.message } : {};
-      result = { ok: false, message: redact(error) };
+      if (review?.feedbackRule === 1) throw new Error("Codex chat verifier handler failed");
+      displayError = !attempt.recoveryAttempt && error instanceof Error ? { message: error.message } : {};
+      result = { ok: false, message: attempt.recoveryAttempt ? "Codex tool failed" : redact(error) };
     }
     finally { activeTools.delete(call.id); }
+    if (review?.feedbackRule === 1 && !result.ok && !signal.aborted) checkedFeedback(turnId, call.id, result.message);
     const mapping = mapCodexToolResultImages(result);
     const deliveredOk = result.ok && !mapping.invalid;
     const modelMessage = mapping.invalid ? `${result.message}${CODEX_IMAGE_UNAVAILABLE_NOTE}` : result.message;
     const resultFacts: RuntimeToolResultFactsV1 = { ok: deliveredOk, message: modelMessage, ...(result.execution !== undefined ? { execution: result.execution } : {}) };
     let source: RuntimeToolEventFactsV1 = { ...facts, phase: "result", origin: "handler-result", result: resultFacts };
     if (displayError !== undefined) source = { ...facts, phase: "result", origin: "handler-result", error: displayError };
-    emitTool(turnId, source, deliveredOk ? "accepted" : "denied", modelMessage, { toolName: name, name, toolCallId: call.id, ok: deliveredOk });
+    emitTool(attempt, source, deliveredOk ? "accepted" : "denied", modelMessage, { toolName: name, name, toolCallId: call.id, ok: deliveredOk });
     const text = redact(modelMessage);
     if (options.verifierSession && result.ok) {
       if (!result.verifierReplyId || !deliveredOk || mapping.images.length || text !== result.message) {
@@ -348,11 +411,13 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
       if (review?.rule === 3 && !coreTurnId?.trim()) throw new Error("Codex chat verifier requires a source turn");
       active = turnState;
       const turnId = coreTurnId ?? randomUUID();
+      const recoveryAttempt = promptOptions?.recoveryEnabled ? promptOptions.recoveryAttempt ?? 1 : undefined;
+      const attempt: Attempt = { turnId, recoveryAttempt, interacted: false };
       promptState = "running"; settledAt = undefined;
       promptCount += 1;
-      if (!configurationShown) {
+      if (!configurationShown && !recoveryAttempt) {
         configurationShown = true;
-        emit(turnId, "message", "本会话使用 Codex Chat Completions 兼容传输：不启动原生 app-server；思考等级、原生 MCP 与联网搜索不适用。", { source: "system", reasonCode: "chat-transport", state: "configured" });
+        emit(attempt, "message", "本会话使用 Codex Chat Completions 兼容传输：不启动原生 app-server；思考等级、原生 MCP 与联网搜索不适用。", { source: "system", reasonCode: "chat-transport", state: "configured" });
       }
       const historyMark = messages.length;
       const state: { outcome: RuntimeTurnOutcome; failure?: string } = { outcome: "completed" };
@@ -368,8 +433,9 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
         let rounds = 0;
         const pending: PendingReply[] = [];
         while (!controller.signal.aborted) {
-          const { message, sent } = await requestModel(controller.signal);
+          const { message, sent } = await requestModel(controller.signal, attempt);
           if (controller.signal.aborted) break;
+          attempt.interacted = true;
           let toolCalls: NormalizedToolCall[];
           try { toolCalls = normalizeToolCalls(message.tool_calls, options.verifierSession); }
           catch (error) {
@@ -406,7 +472,7 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
           }
           pending.length = 0;
           const contentText = typeof message.content === "string" ? message.content : "";
-          if (contentText !== "") emit(turnId, "message", contentText, { text: contentText });
+          if (contentText !== "") emit(attempt, "message", contentText, { text: contentText });
           if (toolCalls.length > 0 && ++rounds > maxRounds) throw new Error(`Codex chat tool loop exceeded ${maxRounds} rounds`);
           // DeepSeek 思考模式要求把 reasoning_content 原样回传；不携带会 400。
           messages.push({
@@ -418,21 +484,29 @@ export function createCodexChatSession(options: CodexChatSessionOptions): RoleSe
           if (toolCalls.length === 0) break;
           for (const call of toolCalls) {
             if (controller.signal.aborted) break;
-            const parts = await runToolCall(turnId, call, controller.signal, pending);
+            const parts = await runToolCall(attempt, call, controller.signal, pending);
             messages.push({ role: "tool", tool_call_id: call.id, content: parts });
           }
         }
         if (controller.signal.aborted && state.outcome !== "timed_out") state.outcome = "aborted";
       } catch (error) {
         if (state.outcome !== "timed_out") state.outcome = controller.signal.aborted ? "aborted" : "failed";
-        if (state.outcome === "failed") state.failure = redact(error);
+        if (state.outcome === "failed") state.failure = recoveryAttempt ? "Codex chat request failed" : redact(error);
       } finally {
         stopTimer();
         // 失败/中止/超时：回滚本轮历史，绝不让半截 assistant.tool_calls 在下一次请求里悬空。
         if (state.outcome !== "completed") messages.length = historyMark;
         if (active === turnState) active = undefined;
         promptState = "settled"; settledAt = new Date().toISOString();
-        emit(turnId, "settled", `Codex chat turn ${state.outcome}`, { outcome: state.outcome, ...(state.failure !== undefined ? { error: state.failure } : {}) });
+        const stopped = !requestsInFlight && !activeTools.size && !attempt.interacted && !disposed;
+        const modelFailure = recoveryAttempt && state.outcome !== "completed" ? {
+          version: 1, attempts: 1, ...(attempt.failure ?? { category: "unknown" }),
+          stopped, contextReusable: stopped, replaySafe: stopped && state.outcome === "failed",
+        } : undefined;
+        if (modelFailure) options.diagnostics?.record("request.recovery", { attempt: recoveryAttempt, mode: modelFailure.category,
+          count: modelFailure.attempts, replayPlan: modelFailure.replaySafe ? "safe" : "unsafe" });
+        emit(attempt, "settled", `Codex chat turn ${state.outcome}`, { outcome: state.outcome,
+          ...(modelFailure ? { modelFailure } : state.failure !== undefined ? { error: state.failure } : {}) });
         resolveSettled();
       }
       if (state.outcome === "failed" || state.outcome === "timed_out") throw new Error(state.failure ?? `Codex chat turn ${state.outcome}`);

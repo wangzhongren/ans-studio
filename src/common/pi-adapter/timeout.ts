@@ -1,4 +1,144 @@
 // 硬超时工具（契约 §4 修复：prompt / 构造不得无限期挂起）。
+import type { PiAttempt } from "./lifecycle.ts";
+
+function retryAfter(headers: Headers): number | undefined {
+  const seconds = headers.get("retry-after");
+  const millis = headers.get("retry-after-ms");
+  const duration = seconds === null ? 0 : /^\d+(\.\d+)?$/.test(seconds)
+    ? Number(seconds) * 1000 : Date.parse(seconds) - Date.now();
+  const value = Math.ceil(Math.max(0, Number.isNaN(duration) ? 0 : duration,
+    millis && /^\d+$/.test(millis) ? Number(millis) : 0));
+  return value ? Math.min(Number.MAX_SAFE_INTEGER, value) : undefined;
+}
+
+function classifyHttp(attempt: PiAttempt, status: number, errorBody: string) {
+  // Only the provider envelope is inspected. Never retain its body, free-form code or message.
+  let code: unknown, type: unknown, message: unknown;
+  try {
+    const parsed = JSON.parse(errorBody);
+    ({ code, type, message } = parsed.error ?? parsed);
+  } catch { /* HTTP status remains available. */ }
+  const quota = [code, type].some(value => typeof value === "string" && ["billing_error", "insufficient_quota", "quota_exceeded",
+    "insufficient_credits", "billing_hard_limit_reached"].includes(value))
+    || typeof message === "string" && /(?:insufficient (?:quota|credits|balance)|exceeded your current quota|credit balance is too low|quota exhausted|余额不足|额度耗尽)/i.test(message);
+  attempt.status = status;
+  attempt.category = quota || status === 402 ? "quota" : status === 401 || status === 403 ? "auth"
+    : status === 429 ? "rate-limit" : status === 408 ? "connection"
+    : [425, 500, 502, 503, 504, 529].includes(status) ? "busy"
+    : [400, 404, 422].includes(status) ? "configuration" : "permanent";
+}
+
+function networkError(attempt: PiAttempt, error: unknown) {
+  const value = error as { code?: unknown; cause?: { code?: unknown } } | undefined;
+  const code = value?.cause?.code ?? value?.code;
+  if (typeof code !== "string") return;
+  if (["ENETDOWN", "ENETUNREACH", "EHOSTUNREACH"].includes(code)) attempt.category = "offline";
+  else if (["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "UND_ERR_SOCKET",
+    "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT"].includes(code)) attempt.category = "connection";
+}
+
+/** Observe the actual HTTP exchange, including drain/cancel of the response stream. The SDK
+ * reduces transport errors to a string later, which is neither safe nor sufficient evidence. */
+export async function observePiRequest(attempt: PiAttempt, fetcher: typeof fetch, request: Request): Promise<Response> {
+  if (attempt.closed || attempt.interrupted) throw new Error("Pi request inactive");
+  const controller = new AbortController();
+  const signal = AbortSignal.any([request.signal, controller.signal]);
+  attempt.requests++;
+  attempt.pending++;
+  attempt.category = attempt.status = attempt.retryAfterMs = undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let ended = false;
+  let expired = false;
+  // An ignored abort is a failed stop, never an invitation to start a second request.
+  let rejectPending: ((reason: Error) => void) | undefined;
+  function observe<T>(work: Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      rejectPending = reject;
+      work.then(resolve, reject);
+    });
+  }
+  function interrupted() {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      attempt.interrupted = true;
+      rejectPending?.(new Error("Pi transport did not stop"));
+    }, 900);
+  }
+  signal.addEventListener("abort", interrupted, { once: true });
+  function arm(kind: "first-byte" | "idle") {
+    if (signal.aborted) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      expired = true;
+      if (!attempt.status) attempt.category = kind;
+      attempt.firstFailureAt ??= Date.now();
+      controller.abort();
+    }, kind === "first-byte" ? attempt.firstByteMs : attempt.idleMs);
+  }
+  function finish() {
+    if (ended) return;
+    ended = true;
+    clearTimeout(timer);
+    signal.removeEventListener("abort", interrupted);
+    attempt.pending--;
+  }
+  function failed(error: unknown) {
+    if (!expired && !attempt.status) networkError(attempt, error);
+    attempt.firstFailureAt ??= Date.now();
+    finish();
+  }
+  if (signal.aborted) { finish(); throw new Error("Pi request cancelled"); }
+  arm("first-byte");
+  try {
+    const response = await observe(fetcher(new Request(request, { signal })));
+    if (signal.aborted) {
+      attempt.interrupted = true;
+      void response.body?.cancel().catch(() => {});
+      throw new Error("Pi response arrived after abort");
+    }
+    if (!response.ok) {
+      classifyHttp(attempt, response.status, "");
+      if (response.headers.get("x-should-retry") === "false") attempt.replayBlocked = true;
+      attempt.retryAfterMs = retryAfter(response.headers);
+      attempt.firstFailureAt ??= Date.now();
+    }
+    if (!response.body) { finish(); return response; }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let envelope = "";
+    const body = new ReadableStream<Uint8Array>({
+      async pull(stream) {
+        try {
+          const chunk = await observe(reader.read());
+          if (signal.aborted && !chunk.done) {
+            attempt.interrupted = true;
+            void reader.cancel().catch(() => {});
+            throw new Error("Pi data arrived after abort");
+          }
+          if (chunk.done) {
+            if (!response.ok) classifyHttp(attempt, response.status, envelope + decoder.decode());
+            finish();
+            stream.close();
+          } else {
+            if (!response.ok && envelope.length < 32768)
+              envelope += decoder.decode(chunk.value.subarray(0, 32768 - envelope.length), { stream: true });
+            arm("idle");
+            stream.enqueue(chunk.value);
+          }
+        } catch (error) { failed(error); stream.error(new Error("Pi response interrupted")); }
+      },
+      async cancel() {
+        try { await observe(reader.cancel()); }
+        catch { attempt.interrupted = true; }
+        finally { finish(); }
+      },
+    });
+    return new Response(body, { status: response.status, headers: response.headers });
+  } catch (error) {
+    failed(error);
+    throw new Error("Pi transport failed");
+  }
+}
 //
 // 归属：Pi适配器角色私有辅助（src/common/pi-adapter/）。与 runtime-core/timeout.ts 保持镜像。
 // 不 import 任何 Pi 包，可在纯单测中加载。

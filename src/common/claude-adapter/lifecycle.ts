@@ -1,6 +1,40 @@
 import type * as SDK from "@anthropic-ai/claude-agent-sdk";
 import { isDeepStrictEqual } from "node:util";
-import type { InteractionGate, VerifierReviewRejectionCode, VerifierReviewTransport } from "../../model/runtime.ts";
+import type { InteractionGate, RuntimeModelFailureCategory, VerifierReviewRejectionCode, VerifierReviewTransport } from "../../model/runtime.ts";
+
+type TransportFault = { category: RuntimeModelFailureCategory; status?: number; retryAfterMs?: number };
+
+// Accept only transport metadata or SDK synthetic error frames. Never parse a
+// normal assistant message or pass the SDK payload into the event stream.
+export function claudeTransportFault(status: unknown, code?: unknown, errorText = ""): TransportFault {
+  const http = typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599
+    ? status : undefined;
+  const fault = (category: RuntimeModelFailureCategory): TransportFault =>
+    http === undefined ? { category } : { category, status: http };
+  if (code === "billing_error" || code === "insufficient_quota" || http === 402
+    || /insufficient[_ ]quota|quota[_ ]exceeded|credit balance is too low|billing_hard_limit_reached|额度已耗尽/i.test(errorText))
+    return fault("quota");
+  if (code === "authentication_failed" || code === "cloud_credential_error" || code === "oauth_org_not_allowed"
+    || http === 401 || http === 403) return fault("auth");
+  if (code === "invalid_request" || code === "model_not_found" || http === 400 || http === 404 || http === 422)
+    return fault("configuration");
+  if (code === "verification_required" || code === "account_on_hold" || code === "max_output_tokens"
+    || code === "refusal" || code === "model_refusal") return fault("permanent");
+  if (http === 429 || code === "rate_limit") return fault("rate-limit");
+  if (http === 408 || http === 504 || code === "ECONNRESET" || code === "ETIMEDOUT" || code === "EPIPE"
+    || code === "EAI_AGAIN" || code === "UND_ERR_SOCKET") return fault("connection");
+  if (code === "ENETUNREACH" || code === "ENETDOWN" || code === "EHOSTUNREACH") return fault("offline");
+  if (http === 425 || http === 500 || http === 502 || http === 503 || http === 529 || code === "overloaded")
+    return fault("busy");
+  return fault(http !== undefined && http >= 400 && http < 500 ? "permanent" : "unknown");
+}
+
+export function claudeTransportException(error: unknown): TransportFault {
+  const e = error as { code?: unknown; status?: unknown; cause?: { code?: unknown }; retryAfterMs?: number };
+  const fault = claudeTransportFault(e?.status, e?.code ?? e?.cause?.code);
+  if (Number.isSafeInteger(e?.retryAfterMs) && e.retryAfterMs! >= 0) fault.retryAfterMs = e.retryAfterMs;
+  return fault;
+}
 
 // A CLI can issue PreToolUse as soon as one block arrives, before the response
 // has even finished streaming. Wait for the *whole* response, including its

@@ -2,6 +2,7 @@ import { useRef } from "react";
 import { Folder, LayoutGrid, MessagesSquare, Settings, ShieldCheck } from "lucide-react";
 import ansIcon from "@/assets/ans-studio-ans-icon.png";
 import { useChatStore } from "@/chat/chat-store";
+import { DeliveryRoleAvatar } from "@/chat/DeliveryRoleAvatar";
 import { roleDisplayName, type ProjectNavigation } from "@/chat/role-view";
 import {
   DropdownMenu,
@@ -56,7 +57,7 @@ export function WorkspaceRail({ navigation }: {
         <DropdownMenuContent id="workspace-menu" className="w-60" side="right" sideOffset={8} aria-label={workspace}
           finalFocus={restoreMenuFocus}>
           <DropdownMenuGroup>
-            {navigation.hasProjectHome ? (
+            {navigation.hasProjectHome && !navigation.twoRoles ? (
               <DropdownMenuItem id="project-home" title={projectRoot ?? undefined}
                 aria-current={selectedRoleId === "chief" ? "page" : undefined}
                 onClick={() => { if (selectedRoleId !== "chief") selectView("chief"); }}>
@@ -83,6 +84,14 @@ export function WorkspaceRail({ navigation }: {
           {warnings.length ? <div className="warnings" role="status">{warnings.join("\n")}</div> : null}
         </DropdownMenuContent>
       </DropdownMenu>
+      {navigation.twoRoles ? (["chief", "convener"] as const).map((id) => {
+        const label = t(id === "chief" ? "ui.directDelivery.planning" : "ui.directDelivery.execution");
+        return <button key={id} type="button" data-role-id={id} className="workspace-rail-button"
+          aria-current={id === selectedRoleId ? "page" : undefined} title={label} aria-label={label}
+          onClick={() => selectView(id)}>
+          <DeliveryRoleAvatar role={id === "chief" ? "planning" : "execution"} />
+        </button>;
+      }) : null}
       <OpenProjectButton compact />
       {projectRoot && getDesktopBridge()?.openSettings ? (
         <button id="tab-project-access" className="workspace-rail-button" type="button"

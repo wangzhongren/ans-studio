@@ -1,5 +1,23 @@
 # 运行时核心公开接口（ANS-RUNTIME-V2 revision 1 / C1）
 
+## 直交请求恢复
+
+清理前已确认错误时，适配器用原请求的 `PromptOptions.observeModelFailure` 一次性上报版本、类别、可选状态码及实际请求次数。核心只接受当前未结束请求的首个有效上报。可选的 `RuntimeModelRecovery.onObservation` 同步接收不可重发的暂存记录，保存失败须抛错。取消或到期仍由 `onFailure` 传最终停因。暂存记录不能证明已停、可重发或可接管。
+
+动态组时限由 `RuntimeModelRecovery.replayBefore?()` 返回当前毫秒截止点，仅用于判断能否等待和重发，调用进行中由组进展监控负责取消。失败终态的 `detail.modelStopped?: true` 只表示本次请求确认已停，核过工具、交互、取消和入账状态。部分文本已输出时仍可确认停止，此时禁止自动重放。宿主另核 prompt 结束和会话隔离才可判断接管条件。
+
+[Model](../../src/model/runtime.ts) 约定直交宿主在每次 prompt 的 `modelRecovery` 提供当前授权检查、取消信号和已知绝对截止时间（毫秒）。`onFailure` 接收 `RuntimeModelFailure`，仅在落账确认后返回。等待前和最终结束时各通知，缺回执或抛错停发。最终事件 `settled.detail.modelFailure` 使用同一投影，`attempts` 为实际请求总数，`at` 为最近故障的毫秒时间。宿主入账前可用 `isRuntimeModelFailure` 校验。
+
+核心只向适配器传原文、原图副本、`recoveryEnabled: true` 和从 1 起的 `recoveryAttempt`。适配器在发起时捕获轮次及序号，所有事件顶层携带该序号。失败时在唯一的 `settled.detail.modelFailure` 给 `RuntimeModelFailureEvidence`，多次内部请求需附首次连续故障时间。单独抛错不能作为已停证明。适配器负责原生请求隔离与阻断迟到工具。详见[变更记录](docs/change/2026-12-26-delegation-recovery.md)。
+
+## 按字段纠正验收调用
+
+仅新版尝试在下述绑定追加 `feedbackRule: 1`。三端检查 `options.verifierReview?.feedbackRule`。等待首笔回显仍按签收规则处理，不能预交。结构及证据错误明确退回后，保持原项，用新调用号修正。
+
+- 结构预检和处理器采用同一声明。适配器提前拒绝时调用 `review.reject(turnId, callId, name, "invalid-arguments", originalArgs)`，返回成功后取 `review.rejectionMessage?.(turnId, callId)` 原文。进入处理器的直接使用 result.message。不要把 SDK 错误和原始参数发给模型。
+- 本地可纠正拒绝的事件保留原 code、category、callId、绑定和轮次。argumentDigest 按工具名和原参键排序后的规范数组计算。feedback 为 `VerifierReviewFeedback` 对应的 JSON 原文，含 kind、field、reason 和 action。参数错误 kind 为 arguments，field 使用原始零基下标，原因和动作同时含中英文。feedbackDigest 是该原文 UTF-8 SHA-256 小写十六进制，feedbackBytes 是 UTF-8 字节数。
+- 证据和已签收范围由宿主核实。宿主以 `respondVerifier({ requestId, ok: false, message })` 退回时，按原文交给发起调用的验收员。相同轮次、调用号和参数重放只返原拒绝，异参触发冲突。没有成功答复就没有交付确认。
+
 ## 按组进展计时
 
 仅新版 V3 绑定同时含 `rule: 3`、`ackRule: 1` 和 `receiptRule: 1` 时，核心及三端通过 `verifierReview.receiptRule` 区分本规则，跳过固定整轮兜底。请求断线检测、调用来源、签收和宿主取消仍有效。桌面按组账的实际进展负责 600 秒无进展窗口。旧协议保留原整轮时限。

@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { DirectDelivery, DirectFileSnapshot, DirectReviewProgress, DirectSelfTest } from '../../src/model/direct-delivery.ts';
 import { createDirectDeliveryLedger } from '../../src/provider/direct-delivery/public.ts';
-import { receiptDigest, reviewProgressValid, workerEvidence, workerReport } from '../../src/pipeline/orchestration/direct-delivery.ts';
+import { DirectPlanError, readPlan, readChangeReview, receiptDigest, reviewProgressValid, workerEvidence, workerReport }
+  from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { deliveryVerificationDigest, deliveryView, DirectDeliveryService, enqueue, readyItems, recordDeliveryActivity, reviseApprovedContract, settlePlanningContract }
   from '../../src/service/direct-delivery/public.ts';
 import { compareChangeScope, completeChangeApply, directChangeAllowsJob, directChangeFenced, reusableChangeJobIds, settleChangeFailure, settleChangeReview }
   from '../../src/service/direct-delivery/midrun-change.ts';
-import { candidateProofs, criterionFingerprints, DirectVerificationReportError, readPlan, reusableVerificationRows, verificationReport }
+import { candidateProofs, criterionFingerprints, DirectVerificationReportError, reusableVerificationRows, verificationReport }
   from '../../src/service/direct-delivery/reports.ts';
 
 const plan = {
@@ -31,21 +33,74 @@ const groupedPlan = { ...plan, reviewTeams: [
   { id: 'review-integration', duty: 'Check the integrated behavior', criterionIds: ['AC-3'] },
 ] };
 
-function fixture(t: TestContext, protocol: 'legacy' | 'prior-v3' | 'grouped' = 'grouped', initialPlan = groupedPlan) {
+type PriorProtocol = 'legacy' | 'prior-v3' | 'grouped';
+
+test('Pipeline keeps v7 review policy through planning, restart and proposed upgrade alongside a v8 replay', t => {
+  const { root, service, approved } = fixture(t);
+  assert.match(approved.id, /^direct-[\da-f]{8}-[\da-f]{4}-8/);
+  assert.equal(approved.flowVersion, undefined);
+  const project = join(root, 'new-project');
+  const initial = service.start(project, 'new-identity', 'claude', { id: 'start', text: 'Deliver' });
+  assert.match(initial.id, /^direct-[\da-f]{8}-[\da-f]{4}-7/);
+  assert.equal(initial.flowVersion, 'two-roles');
+  const args = [() => true, true, initial.selfTestProfile, initial.flowVersion] as const;
+  const reviewRisk = { payment: false, access: false, migration: false, requested: false, basis: 'Local report only' };
+  const raw = { ...plan, reviewRisk, reviewMode: 'execution' };
+  assert.throws(() => readPlan(JSON.stringify(groupedPlan), ...args), DirectPlanError);
+  assert.throws(() => readPlan(JSON.stringify(raw), () => true, true, initial.selfTestProfile, 'initial'), DirectPlanError);
+  const draft = readPlan(JSON.stringify(raw), ...args);
+  assert.equal(Object.hasOwn(draft.contract, 'reviewTeams'), false);
+  const pending = service.modify(initial, value => {
+    const job = value.jobs[0]!;
+    job.status = 'done';
+    settlePlanningContract(value, draft, job.id);
+  });
+  const active = service.decide(pending, pending.approval!.id, 'approve', '', 'customer', () => assert.fail());
+  const reopened = new DirectDeliveryService(join(root, 'data'));
+  try {
+    assert.deepEqual(reopened.current(project)?.contract, active.contract);
+    assert.deepEqual(reopened.current(approved.projectRoot)?.contract, approved.contract);
+    const revised = { ...groupedPlan, reviewMode: 'independent', reviewRisk: { ...reviewRisk, requested: true, basis: 'Customer request' } };
+    const change = (contract: unknown) => readChangeReview(JSON.stringify({
+      kind: 'change', summary: 'Independent review', contract, affectedItemIds: [],
+    }), ...args);
+    assert.throws(() => change({ ...revised, reviewTeams: undefined }), DirectPlanError);
+    assert.throws(() => change({ ...revised, reviewMode: 'execution' }), DirectPlanError);
+    const revision = reopened.start(project, 'new-identity', 'claude', { id: 'upgrade', text: 'Independent review' });
+    const proposed = reopened.modify(revision, value => {
+      const job = value.jobs.at(-1)!;
+      job.status = 'done';
+      settleChangeReview(value, job, change(revised));
+    });
+    assert.equal(proposed.approval?.kind, 'change');
+    assert.equal(proposed.contract?.digest, draft.digest);
+    assert.equal(proposed.change?.proposal?.contract.reviewMode, 'independent');
+    assert.deepEqual(proposed.change?.proposal?.contract.reviewTeams, groupedPlan.reviewTeams);
+    assert.ok(directChangeFenced(proposed));
+  } finally { reopened.dispose(); }
+});
+
+function seedPriorPlan(root: string, project: string, identity: string, input: { id: string; text: string }, protocol: PriorProtocol) {
+  const ledger = createDirectDeliveryLedger(join(root, 'data'));
+  try {
+    const uuid = randomUUID();
+    const grouped = protocol === 'grouped';
+    const old: DirectDelivery = { id: grouped ? 'direct-' + uuid.slice(0, 14) + '8' + uuid.slice(15) : 'prior-delivery',
+      projectRoot: project, identity, runtime: 'claude',
+      ...(protocol !== 'legacy' && { verificationVersion: 3, selfTestProfile: 'worker-test/v1' }),
+      ...(grouped && { reviewRule: 3, activity: [] }),
+      requestId: input.id, inputs: [input], decisions: [], jobs: [] };
+    enqueue(old, 'planning', '规划', '起草执行契约');
+    assert.equal(ledger.create(project, old.requestId, old).created, true);
+  } finally { ledger.close(); }
+}
+
+function fixture(t: TestContext, protocol: PriorProtocol = 'grouped', initialPlan = groupedPlan) {
   const root = mkdtempSync(join(tmpdir(), 'ans-direct-change-'));
   const project = join(root, 'project');
   const service = new DirectDeliveryService(join(root, 'data'));
   t.after(() => { service.dispose(); rmSync(root, { recursive: true, force: true }); });
-  if (protocol !== 'grouped') {
-    const ledger = createDirectDeliveryLedger(join(root, 'data'));
-    try {
-      const old: DirectDelivery = { id: 'prior-delivery', projectRoot: project, identity: 'project-one', runtime: 'claude',
-        ...(protocol === 'prior-v3' && { verificationVersion: 3, selfTestProfile: 'worker-test/v1' }),
-        requestId: 'request', inputs: [{ id: 'request', text: 'Start project' }], decisions: [], jobs: [] };
-      enqueue(old, 'planning', '规划', 'Plan');
-      ledger.create(project, old.requestId, old);
-    } finally { ledger.close(); }
-  }
+  seedPriorPlan(root, project, 'project-one', { id: 'request', text: 'Start project' }, protocol);
   const initial = service.start(project, 'project-one', 'claude', { id: 'request', text: 'Start project' });
   assert.equal(initial.verificationVersion, protocol === 'legacy' ? undefined : 3);
   assert.equal(initial.reviewRule, protocol === 'grouped' ? 3 : undefined);
@@ -65,7 +120,7 @@ function fixture(t: TestContext, protocol: 'legacy' | 'prior-v3' | 'grouped' = '
     job.status = 'done';
     settleChangeReview(current, job, review);
   });
-  return { project, service, draft, approved, decide, send, answer };
+  return { root, project, service, draft, approved, decide, send, answer };
 }
 
 for (const protocol of ['prior-v3', 'grouped'] as const)
@@ -91,9 +146,12 @@ test(`Pipeline only accepts v3 worker locators and sealed progress for the curre
   });
   const job = active.jobs.at(-1)!;
   if (protocol === 'grouped') {
+    assert.match(job.id, /^feedback-/);
+    assert.equal(job.feedbackRule, 1);
     assert.equal(job.receiptRule, 1);
     assert.equal(job.reviewDeadline, 0);
   } else {
+    assert.equal(job.feedbackRule, undefined);
     assert.equal(job.receiptRule, undefined);
     assert.ok(job.reviewDeadline);
     assert.ok(job.reviewDeadline > Date.now());
@@ -122,13 +180,18 @@ test(`Pipeline only accepts v3 worker locators and sealed progress for the curre
       assert.throws(() => DirectDeliveryService.mergeReviewTeam(active, job, mixed), /Invalid verification team update/);
       assert.throws(() => DirectDeliveryService.mergeReviewTeam(active, job, journal), /Invalid verification team update/);
       const startedAt = Date.now();
-      const current = { ...journal, receiptRule: job.receiptRule, startedAt, progressAt: startedAt,
+      const prior = { ...journal, receiptRule: job.receiptRule, startedAt, progressAt: startedAt,
         binding: { ...journal.binding, receiptRule: job.receiptRule } };
+      const current = { ...prior, feedbackRule: job.feedbackRule, binding: { ...prior.binding, feedbackRule: job.feedbackRule } };
+      for (const invalid of [prior, { ...prior, binding: journal.binding }, { ...prior, binding: current.binding },
+        { ...current, binding: prior.binding }, { ...current, stop: 'budget' as const }]) {
+        const sealed = { ...invalid, seal: receiptDigest({ ...invalid, seal: undefined }) };
+        assert.throws(() => DirectDeliveryService.mergeReviewTeam(active, job, sealed), /Invalid verification team update/);
+      }
       current.seal = receiptDigest({ ...current, seal: undefined });
-      const staleBinding = { ...current, binding: journal.binding };
-      staleBinding.seal = receiptDigest({ ...staleBinding, seal: undefined });
-      assert.throws(() => DirectDeliveryService.mergeReviewTeam(active, job, staleBinding), /Invalid verification team update/);
       saved = DirectDeliveryService.mergeReviewTeam(active, job, current);
+      assert.equal(saved.feedbackRule, 1);
+      assert.equal(saved.binding.feedbackRule, 1);
       assert.equal(saved.receiptRule, 1);
       assert.equal(saved.teams?.at(-1)?.progressAt, startedAt);
     }
@@ -144,8 +207,9 @@ test(`Pipeline only accepts v3 worker locators and sealed progress for the curre
 });
 
 test('the planning view follows recorded turns and approved contracts without exposing draft or diagnostic contents', t => {
-  const { service, project, draft } = fixture(t);
+  const { root, service, project, draft } = fixture(t);
   const planningProject = project + '-planning';
+  seedPriorPlan(root, planningProject, 'isolated-planning', { id: 'prepare', text: 'Original request' }, 'grouped');
   const initial = service.start(planningProject, 'isolated-planning', 'claude', { id: 'prepare', text: 'Original request' });
   const jobId = initial.jobs[0]!.id;
   assert.deepEqual(service.view(planningProject)?.planning, { jobId, status: 'queued', correctionCount: 0 });

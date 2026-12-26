@@ -3,6 +3,7 @@ import path from "node:path";
 import { flushDiagnostics, getDiagnosticsStatus } from "../../src/common/shared/diagnostics.ts";
 import { translate } from "../../src/common/shared/i18n/index.ts";
 import type { DirectJob } from "../../src/model/direct-delivery.ts";
+import { isRuntimeModelFailure, type RuntimeModelFailure } from "../../src/model/runtime.ts";
 import { mainT } from "./i18n.ts";
 
 export type DirectRoleFailureFacts = {
@@ -11,6 +12,8 @@ export type DirectRoleFailureFacts = {
   attempts?: number;
   replaySafe?: boolean;
   timeoutKind?: "first-byte" | "idle";
+  modelFailure?: RuntimeModelFailure;
+  delegationUnsafe?: boolean;
 };
 
 const requestFailureCodes = new Set([
@@ -29,12 +32,16 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 export function roleFailureFacts(value: unknown): DirectRoleFailureFacts {
-  const { errorCode, outcome, attempts, replaySafe, timeoutKind } = record(value);
+  const { errorCode, outcome, attempts, replaySafe, timeoutKind, modelFailure, delegationUnsafe } = record(value);
+  const failure = isRuntimeModelFailure(modelFailure) ? modelFailure : undefined;
   return {
     ...(typeof errorCode === "string" && requestFailureCodes.has(errorCode) ? { errorCode } : {}),
     ...(outcome === "failed" || outcome === "aborted" || outcome === "timed_out" ? { outcome } : {}),
-    ...(typeof attempts === "number" && Number.isSafeInteger(attempts) && attempts > 0 && attempts <= 1000 ? { attempts } : {}),
-    ...(typeof replaySafe === "boolean" ? { replaySafe } : {}),
+    ...(failure ? { modelFailure: { ...failure }, attempts: failure.attempts, replaySafe: failure.replaySafe } : {
+      ...(typeof attempts === "number" && Number.isSafeInteger(attempts) && attempts > 0 && attempts <= 1000 ? { attempts } : {}),
+      ...(typeof replaySafe === "boolean" ? { replaySafe } : {}),
+    }),
+    ...(delegationUnsafe === true && { delegationUnsafe: true }),
     ...(timeoutKind === "first-byte" || timeoutKind === "idle" ? { timeoutKind } : {}),
   };
 }

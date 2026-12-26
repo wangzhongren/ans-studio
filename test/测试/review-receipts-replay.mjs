@@ -30,7 +30,7 @@ async function signed(input, prompt) {
   };
 }
 
-async function publish(context, ready) {
+export async function publish(context, ready, delegated = false) {
   const { current, reopen, projectRoot, read, ports, waitFor, scope, sample } = context;
   const approve = () => current().decide(projectRoot, ready.id, ready.approval.id, 'approve', '', ports);
   const before = read();
@@ -46,15 +46,29 @@ async function publish(context, ready) {
   }
   assert.deepEqual(read(), before);
   for (const name of Object.keys(sample.files)) await assert.rejects(readFile(join(projectRoot, name)), { code: 'ENOENT' });
-  const decision = await approve();
-  assert.ok(decision.ok, decision.message);
+  if (delegated) {
+    assert.equal(ports.decisionMode().enabled, true);
+    ports.decide = async ({ approval, allowedOptions, recommendedOption }) => {
+      assert.equal(approval.id, ready.approval.id);
+      assert.equal(recommendedOption, 'approve');
+      assert.deepEqual(allowedOptions.map(row => row.id), ['approve']);
+      return { id: 'approve', detail: 'Validated all independent judgments.' };
+    };
+    assert.ok((await current().resume(ports)).ok);
+    for (let n = 0; n < 400 && !read().decisions.some(d => d.id === ready.approval.id); ++n)
+      await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(read().decisions.find(d => d.id === ready.approval.id)?.actor, 'delegated');
+  } else {
+    const decision = await approve();
+    assert.ok(decision.ok, decision.message);
+  }
   const { receipt } = await waitFor(row => !!row.receipt);
   assert.deepEqual([...receipt.files].sort(), Object.keys(sample.files).sort());
   for (const [path, data] of Object.entries(sample.files)) assert.equal(sha(await readFile(join(projectRoot, path))), sha(data));
   return receiptDigest(receipt);
 }
 
-export function renewal(t, linked) {
+export function renewal(t, linked, feedback) {
   let hook, frozenRefs;
   const attempts = [];
   async function review(context) {
@@ -62,6 +76,7 @@ export function renewal(t, linked) {
     const { binding, settled } = input.verifierReview;
     attempts.push([binding.jobId, binding.attempt]);
     if (binding.receiptRule === 1) {
+      if (feedback) return feedback.review(context);
       assert.equal(binding.attempt, 1);
       trace.previousRefs = [frozenRefs];
       return boundReview(context);
@@ -152,8 +167,13 @@ export function renewal(t, linked) {
     assert.equal((await retry(card)).ok, false);
     assert.deepEqual(read(), frozen);
     scope.grants.set(scope.target, 'scope');
+    if (feedback) hook = priorRelease(context, undefined, true);
     const pair = await Promise.all([retry(card), retry(card)]);
     assert.equal(pair.filter(row => row.ok).length, 1, JSON.stringify(pair));
+    if (feedback) {
+      hook.mock.restore();
+      return feedback.check(context);
+    }
     const ready = await waitFor(row => row.approval?.kind === 'delivery');
     const latest = read();
     const next = latest.jobs.at(-1);
@@ -184,7 +204,7 @@ export function renewal(t, linked) {
   return exercise(t, 'receipt-renewal', {
     ...(linked ? originalCard(false, check) : { newOrder: true, check, count: 26,
       configure(_ports, _trace, ctx) { hook = priorRelease({ t, ...ctx }); } }),
-    expectedStop: e => e instanceof VerifierHostError || e instanceof DirectRoleRunError, review,
+    expectedStop: e => e instanceof VerifierHostError || e instanceof DirectRoleRunError, review, prepare: feedback?.prepare,
   });
 }
 

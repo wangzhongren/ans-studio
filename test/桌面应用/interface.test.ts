@@ -1789,6 +1789,16 @@ async function verificationTurn(input: import("../../app/desktop/direct-delivery
     return '';
   } };
 }
+function seedV8(ledger: ReturnType<typeof createDirectDeliveryLedger>, projectRoot: string, id: string, text: string, external = false) {
+  const { identity } = externalAiWorkspaceIdentity(projectRoot)!;
+  const uuid = randomUUID();
+  const task: DirectDelivery = { id: "direct-" + uuid.slice(0, 14) + "8" + uuid.slice(15),
+    requestId: id, projectRoot, identity, runtime: "claude", selfTestProfile: "worker-test/v1", verificationVersion: 3, reviewRule: 3,
+    inputs: [{ id, text }], jobs: [], activity: [], decisions: [] };
+  enqueue(task, "planning", "规划", "起草执行契约");
+  ledger.create(projectRoot, id, external ? { ...task, externalRequests: [{ id, mode: "submit", textDigest: receiptDigest(text) }] } : task);
+}
+
 function contractFixture(runRole: NonNullable<ConstructorParameters<typeof DesktopDirectDelivery>[0]["runRole"]>,
   extra: Partial<DirectDeliveryProjectPorts> = {}) {
   const fixture = tempDir("ans-contract-");
@@ -1998,6 +2008,7 @@ test("unified MCP stdio to signed launch and HTTP: project approval, direct deci
   const { projectId } = (await call("ans_request_project_access", { directory: projectRoot })).value;
   assert.equal(dialogs, 1);
   const saved = fs.readFileSync(registry);
+  seedV8(fx.ledger, projectRoot, "original-c", "Initialize orders.", true);
   const { taskId } = (await call("ans_submit_task", { projectId, requestId: "original-c", requirement: "Initialize orders." })).value;
   const status = () => call("ans_get_task_status", { id: taskId, idType: "taskId", projectId });
   const choose = ({ approvalId, decisionDigest }: Card, optionId: string) =>
@@ -2122,6 +2133,7 @@ test("desktop worker deadline is one hour, with ten-minute governance and legacy
   const ports = fx.ports(fx.b);
   const read = () => fx.ledger.latest<DirectDelivery>(projectRoot)!;
   try {
+    seedV8(fx.ledger, projectRoot, "deadline", "Implement orders");
     const started = await fx.host.start({ projectRoot, requestId: "deadline", runtime: "claude", requirement: "Implement orders" },
       { ...ports, decisionMode: () => ({ enabled: true }), async decide({ recommendedOption }) {
         if (recommendedOption !== "approve") return;
@@ -2772,6 +2784,7 @@ test("delegation recovery retains the original verified card, retries only that 
             const otherRoot = fx.a.projectRoot;
             const ports: DirectDeliveryProjectPorts = { ...fx.ports(fx.a), decisionMode: () => ({ enabled: true, revision: 1 }),
               async decide(input) { otherCalls++; input.onPending?.({ reason: "model-error" }); } };
+            seedV8(fx.ledger, otherRoot, "other", "Plan another order.");
             const started = await fx.host.start({ projectRoot: otherRoot, runtime: "claude", requestId: "other",
               requirement: "Plan another order." }, ports);
             assert.ok(started.ok);
@@ -3343,6 +3356,7 @@ test("a revision can be delegated while its original worker is still active", as
     };
     const send = (requestId: string, requirement: string) => host.start({ projectRoot, runtime: "claude", requestId, requirement }, ports);
     try {
+      seedV8(ledger, projectRoot, "initial-score", "Implement a score of one.");
       const submitted = await send("initial-score", "Implement a score of one.");
       assert.ok(submitted.ok && submitted.value);
       const id = submitted.value.id;

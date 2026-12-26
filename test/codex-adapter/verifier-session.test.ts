@@ -11,6 +11,9 @@ import { createRuntimeAdapter } from "../../src/service/runtime/session.ts";
 import { VERIFIER_REVIEW_WAIT_MESSAGE } from "../../src/model/runtime.ts";
 import { reviewSession, reviewFailure, type Review } from "../../app/desktop/direct-delivery-session-review.ts";
 import type { SessionEvidence } from "../../app/desktop/direct-delivery-session-evidence.ts";
+import { rejectSubmission, type FeedbackReason } from "../../app/desktop/direct-delivery-feedback.ts";
+import { stable } from "../../app/desktop/direct-delivery-file-store.ts";
+import { createMainI18n, mainLocale } from "../../app/desktop/i18n.ts";
 import { createVerifierTransport } from "../../src/provider/runtime/tools.ts";
 import { harness, options, role, start, tick, until } from "./fixtures.ts";
 
@@ -415,9 +418,10 @@ const ackBinding = { ...binding, version: 3 as const, rule: 3 as const, ackRule:
   teamId: "integration", contractDigest: "contract" };
 const receiptBinding = { ...ackBinding, receiptRule: 1 as const };
 function desktopHost(receipts = false) {
+  const startedAt = Date.now();
   const state: Review = { version: 3, rule: 3, ackRule: 1, binding: receipts ? receiptBinding : ackBinding, locale: "zh-CN",
-    fingerprint: "fixture", deadline: Date.now() + 600000, seal: "", attempt: 1, pending: ["A"],
-    ...(receipts && { receiptRule: 1, deadline: 0, startedAt: Date.now(), progressAt: Date.now() }),
+    fingerprint: "fixture", deadline: startedAt + 600000, seal: "", attempt: 1, pending: ["A"],
+    ...(receipts && { receiptRule: 1, deadline: 0, startedAt, progressAt: startedAt }),
     turns: [], calls: [], packages: [], submissions: [], delivered: [], rows: [],
     budgets: { A: { bytes: 0, calls: 0, stalled: 0, lookups: 0 } } };
   // Frozen materials and storage are local fixtures. The host owns identity, accounting and recovery.
@@ -432,7 +436,201 @@ function desktopHost(receipts = false) {
     replay() {}, submit: (args: object) => args,
     report: (submissions: object[]) => ({ rows: submissions, session: { submissions }, summary: "fixture" }),
   } as unknown as SessionEvidence;
-  return { state, open: () => reviewSession(state, evidence, async () => evidence, () => {}) };
+  return { state, evidence, open: () => reviewSession(state, evidence, async () => evidence, () => {}) };
+}
+
+const feedbackBinding = { ...receiptBinding, feedbackRule: 1 as const };
+const feedbackCases: [FeedbackReason | "schema" | "correct", string, object, string?][] = [
+  ["schema", "refs[1].end", { end: 0 }],
+  ["end", "refs[1].end", { end: 173 }, "86–172"],
+  ["unknown", "refs[1].id", { id: "private-old" }],
+  ["search", "refs[1].id", { id: "private-hit" }],
+  ["directory", "refs[1].id", { id: "private-index" }],
+  ["use", "refs[1].use", { use: "result" }],
+  ["line", "refs[1].line", { line: 80 }, "81–172"],
+  ["offset", "refs[1].offset", { line: 81, offset: 1 }, "4–12"],
+  ["length", "refs[1].length", { length: 200 }, "1–96"],
+  ["pair", "refs[1].length", { length: 1 }],
+  ["result", "refs[1].id", { id: "private-stderr" }],
+  ["run", "refs[0],refs[1]", { id: "private-other-run" }],
+  ["joint", "refs", { id: "private-joint" }],
+  ["correct", "", { end: 172 }],
+];
+
+for (const wireApi of ["chat", "responses"] as const) for (const locale of ["zh-CN", "en-US"] as const) {
+  test("Codex feedback " + wireApi + " " + locale + " corrects a submission after replay", { timeout: 15000 }, async t => {
+    const prior = mainLocale();
+    t.after(() => { createMainI18n(prior); });
+    createMainI18n(locale);
+    const { state, evidence, open } = desktopHost(true);
+    state.locale = locale;
+    state.feedbackRule = 1;
+    state.binding = feedbackBinding;
+    const calls = feedbackCases.map(([kind, field, patch, range], i) => ({
+      kind, field, range, id: "submit-" + i, i,
+      args: { status: "pass", detail: "private-original", refs: [
+        { id: "private-result", use: "result" }, { id: "private-page", use: "call", line: 86, end: 172, ...patch },
+      ] },
+    }));
+    // Only the signed-page facts are simulated. Use the desktop's actual issue renderer and journal.
+    const submit = evidence.submit;
+    evidence.submit = (args, pages) => {
+      const sample = calls.find(row => stable(row.args.refs) === stable(args.refs));
+      assert.ok(sample && sample.kind !== "schema");
+      if (sample.kind !== "correct") rejectSubmission(sample.field, sample.kind, sample.range);
+      return submit(args, pages);
+    };
+    const steps = calls.flatMap(call => call.i < 2 ? [call, call] : [call]);
+    const host = open();
+    const engines = harness();
+    const core = await createVerifierTransport(feedbackBinding, "codex");
+    const turn = "native-source";
+    core.setTurn(turn, new AbortController().signal);
+    core.expectPrompt(turn, host.prompt);
+    host.started(turn);
+    const messages = new Map<string, string>();
+    const delivered: string[] = [];
+    const pump = (async () => {
+      for await (const event of core.queue.stream) {
+        const entry = event.verifierReview!;
+        assert.equal(entry.sourceTurnId, turn);
+        const reply = await host.verifierReview.exchange(entry, turn);
+        if (entry.phase === "rejected") {
+          assert.equal(entry.code, "invalid-arguments");
+          assert.equal(entry.feedbackBytes, Buffer.byteLength(entry.feedback!));
+          messages.set(entry.callId, entry.feedback!);
+        } else if (entry.phase === "request") {
+          assert.ok(reply);
+          assert.equal(reply.ok, entry.callId === calls.at(-1)!.id);
+          messages.set(entry.callId, reply.message);
+          assert.ok(core.respond(reply));
+        } else if (entry.phase === "delivered") delivered.push(entry.callId);
+      }
+    })();
+    let cursor = 0, beforeReplay: Review | undefined;
+    const inspect = async (call: typeof calls[number], actual: string) => {
+      await nextFrame();
+      const { id, kind, field, range, i, args } = call;
+      const row = state.calls[i];
+      assert.equal(actual, messages.get(id));
+      assert.equal(row.callId, id);
+      assert.equal(row.bytes, Buffer.byteLength(actual));
+      assert.equal(row.delivered, undefined);
+      assert.equal(state.submissions.length, kind === "correct" ? 1 : 0);
+      assert.equal(state.summary, undefined);
+      assert.equal(state.budgets.A.stalled, kind === "correct" ? 0 : i + 1);
+      if (kind === "correct") return;
+      assert.equal(state.progressAt, state.startedAt);
+      assert.equal(actual, row.feedback ?? row.message);
+      assert.equal(digest(actual), row.feedbackDigest);
+      if (kind === "schema") assert.equal(row.argumentDigest, digest(stable(["verify_submit", args])));
+      else assert.equal(row.digest, digest(JSON.stringify(stable([state.binding, turn, "verify_submit", { ...args, id: "A" }]))));
+      const issue = JSON.parse(actual);
+      assert.equal(issue.field, field);
+      assert.equal(issue.kind, kind === "schema" ? "arguments" : kind === "run" || kind === "joint" ? "combination" : "reference");
+      assert.match(issue.reason, locale === "zh-CN" ? /[\u4e00-\u9fff]/ : /[a-z]+ [a-z]+/);
+      assert.match(issue.action, locale === "zh-CN" ? /新调用号/ : /new call ID/);
+      if (range) assert.ok(issue.action.includes(range));
+      if (["offset", "length", "pair"].includes(kind)) assert.match(issue.action, /UTF-16/);
+      if (kind === "search") assert.match(issue.action, /verify_read/);
+      if (kind === "joint") assert.match(issue.action, /implementation.*call.*assertion.*result/);
+      assert.doesNotMatch(actual, /private-|ansCallToken|ZodError|stack|verifierReplyId/);
+      if (beforeReplay) {
+        assert.deepEqual(state, beforeReplay);
+        beforeReplay = undefined;
+        t.diagnostic(JSON.stringify({ wireApi, locale, replay: id, calls: state.budgets.A.calls, bytes: state.budgets.A.bytes }));
+      } else {
+        if (i < 2) beforeReplay = structuredClone(state);
+        t.diagnostic(JSON.stringify({ wireApi, locale, kind, id, input: feedbackCases[i][2],
+          callDigest: row.argumentDigest ?? row.digest, bytes: row.bytes, digest: row.feedbackDigest, issue }));
+      }
+    };
+    const session = await createCodexRuntimeAdapter(options(".", engines, {
+      wireApi, verifierSession: true, verifierReview: core.review, tools: core.tools, currentTurnId: core.currentTurnId,
+      engineFactory: verifierEngine(engines), mcpLoader: localBridge,
+      async chatFetch(_url, init) {
+        const row = JSON.parse(String(init!.body)).messages.at(-1);
+        if (cursor) {
+          const prior = steps[cursor - 1];
+          assert.equal(row.role, "tool");
+          assert.equal(row.tool_call_id, prior.id);
+          await inspect(prior, row.content);
+        }
+        const call = steps[cursor++];
+        if (!call) return Response.json({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: null } }] });
+        const tool_calls = [{ id: call.id, type: "function", function: { name: "ans_verify_submit", arguments: JSON.stringify(call.args) } }];
+        return Response.json({ choices: [{ finish_reason: "tool_calls", message: { role: "assistant", tool_calls } }] });
+      },
+    })).bindRole(verifier);
+    void pump.catch(() => session.abort!());
+    try {
+      if (wireApi === "chat") await session.prompt(host.prompt);
+      else {
+        const engine = engines.engine;
+        const { completion } = await start(session, engine, host.prompt);
+        engine.event("item/completed", echo(host.prompt));
+        for (const call of steps) {
+          const output = await engine.call("verify_submit", call.args, { callId: call.id });
+          assert.equal(output.success, call.kind === "correct");
+          const content = output.contentItems as { text: string }[];
+          assert.equal(content.length, 1);
+          await inspect(call, content[0].text);
+          engine.event("item/completed", { id: call.id, type: "dynamicToolCall", tool: "ans_verify_submit",
+            status: output.success ? "completed" : "failed", ...output });
+          engine.event("thread/tokenUsage/updated", {});
+        }
+        engine.message("done");
+        engine.finish();
+        await completion;
+      }
+      await nextFrame();
+      assert.deepEqual(delivered, [calls.at(-1)!.id]);
+      assert.equal(state.budgets.A.calls, calls.length);
+      assert.equal(state.summary, undefined);
+      await host.verifierReview.settled();
+      assert.equal(state.summary, "fixture");
+      t.diagnostic(JSON.stringify({ wireApi, locale, delivered, calls: state.calls.length, summary: state.summary }));
+    } finally { await session.dispose(); core.setTurn(); core.queue.close(); await pump; }
+  });
+}
+
+for (const wireApi of ["chat", "responses"] as const) for (const fault of ["exception", "redaction"] as const) {
+  test("Codex feedback " + wireApi + " stops on " + fault + " without exposing diagnostics", async () => {
+    const engines = harness();
+    const core = await createVerifierTransport(feedbackBinding, "codex");
+    core.setTurn("origin", new AbortController().signal);
+    core.expectPrompt("origin", packetA);
+    const args = { status: "pass", detail: "private-original", refs: [{ id: "private-id", use: "call", end: 0 }] };
+    let posts = 0;
+    const session = await createCodexRuntimeAdapter(options(".", engines, {
+      wireApi, verifierSession: true, verifierReview: core.review, currentTurnId: core.currentTurnId,
+      tools: fault === "redaction" ? core.tools : core.tools.map(tool => ({ ...tool,
+        async handler() { throw new Error("private-sdk-error"); },
+      })),
+      // Force the ordinary credential scrubber to match a field in the controlled schema feedback.
+      env: { CODEX_API_KEY: fault === "redaction" ? "arguments" : "fixture-only" },
+      engineFactory: verifierEngine(engines), mcpLoader: localBridge,
+      async chatFetch() {
+        assert.equal(++posts, 1);
+        const tool_calls = [{ id: "bad", type: "function", function: { name: "ans_verify_submit", arguments: JSON.stringify(args) } }];
+        return Response.json({ choices: [{ finish_reason: "tool_calls", message: { role: "assistant", tool_calls } }] });
+      },
+    })).bindRole(verifier);
+    try {
+      if (wireApi === "chat") {
+        await assert.rejects(session.prompt(packetA), /Codex chat verifier (handler failed|feedback unavailable)/);
+        assert.equal(posts, 1);
+      } else {
+        const engine = engines.engine;
+        const { completion } = await start(session, engine, packetA);
+        engine.event("item/completed", echo(packetA));
+        const result = await engine.call("verify_submit", args, { callId: "bad" });
+        assert.equal(result.success, false);
+        assert.doesNotMatch(JSON.stringify(result), /private-|REDACTED|ZodError|stack/);
+        await assert.rejects(completion, /verifier feedback unavailable/);
+      }
+    } finally { await session.dispose(); core.setTurn(); core.queue.close(); }
+  });
 }
 
 const search = { id: "a", name: "verify_search", args: { id: "doc", query: "fixture" } };
@@ -560,6 +758,21 @@ async function runAck(wireApi: "chat" | "responses", scenario: AckScenario, host
 }
 
 for (const wireApi of ["chat", "responses"] as const) {
+  test("Codex feedback " + wireApi + " preserves waiting, receipt mismatch and interruption guards", async t => {
+    for (const scenario of ["batch", "wrong-id", "disconnect", "submit"] as const) await t.test(scenario, async () => {
+      const { state, open } = desktopHost(true);
+      state.feedbackRule = 1;
+      state.binding = feedbackBinding;
+      const host = open();
+      await runAck(wireApi, scenario, host);
+      assert.equal(host.discardMissing(), false);
+      host.verifierReview.isolated!();
+      assert.equal(host.discardMissing(), scenario === "disconnect");
+      assert.equal(state.submissions.length, scenario === "submit" || scenario === "batch" ? 1 : 0);
+      assert.equal(state.summary, scenario === "batch" ? "fixture" : undefined);
+    });
+  });
+
   test("Codex receipt clock " + wireApi + " progresses for 4193 seconds in one turn", async t => {
     const start = Date.now();
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });

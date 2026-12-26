@@ -1,4 +1,44 @@
-import type { InteractionGate, SessionEvent, RuntimeNativeLifecycleFacts, VerifierReviewTransport } from "../../model/runtime.ts";
+import type { InteractionGate, SessionEvent, RuntimeNativeLifecycleFacts, VerifierReviewTransport, RuntimeModelFailureEvidence } from "../../model/runtime.ts";
+
+export type CodexTransportFailure = Pick<RuntimeModelFailureEvidence, "category" | "status" | "retryAfterMs">;
+
+/** No message matching. In particular, an arbitrary body that mentions 503 is not an HTTP status. */
+export function transportFailure(error: unknown, httpStatus?: number, retryAfter?: string | null): CodexTransportFailure {
+  const fields = (value: unknown): Record<string, unknown> =>
+    value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const raw = fields(error);
+  const info = fields(raw.codexErrorInfo);
+  const detail = fields(info.httpConnectionFailed ?? info.responseStreamDisconnected ?? info.responseTooManyFailedAttempts);
+  const status = httpStatus ?? detail.httpStatusCode ?? raw.status;
+  const fact: CodexTransportFailure = { category: "unknown" };
+  if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) fact.status = status;
+  const ms = raw.retryAfterMs ?? detail.retryAfterMs;
+  if (typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0) fact.retryAfterMs = ms;
+  if (retryAfter) {
+    const value = retryAfter.trim();
+    const wait = /^\d+$/.test(value) ? Math.min(Number.MAX_SAFE_INTEGER, Number(value) * 1000)
+      : value.endsWith(" GMT") ? Date.parse(value) - Date.now() : NaN;
+    if (Number.isSafeInteger(wait)) fact.retryAfterMs = Math.max(fact.retryAfterMs ?? 0, wait);
+  }
+  const code = raw.code ?? fields(raw.cause).code;
+  const tokens = [code, raw.type, raw.codexErrorInfo, fields(raw.error).code, fields(raw.error).type];
+  const has = (...values: string[]) => tokens.some(token => typeof token === "string" && values.includes(token));
+  if (has("insufficient_quota", "quota_exceeded", "billing_hard_limit_reached", "usageLimitExceeded", "creditsExhausted") || status === 402) fact.category = "quota";
+  else if (has("unauthorized", "authentication_error", "invalid_api_key") || status === 401 || status === 403) fact.category = "auth";
+  else if (has("badRequest", "contextWindowExceeded", "invalid_request_error", "model_not_found") || status === 400 || status === 404 || status === 422) fact.category = "configuration";
+  else if (has("content_filter", "policyViolation", "refusal", "sandboxError")) fact.category = "permanent";
+  else if (status === 429) fact.category = "rate-limit";
+  else if (status === 408) fact.category = "connection";
+  else if (fact.status && [425, 500, 502, 503, 504, 529].includes(fact.status)) fact.category = "busy";
+  else if (fact.status && fact.status >= 400 && fact.status < 500) fact.category = "permanent";
+  else if (has("serverOverloaded", "overloaded_error")) fact.category = "busy";
+  else if (has("ENETDOWN", "ENETUNREACH", "EHOSTUNREACH")) fact.category = "offline";
+  else if (has("ECONNRESET", "EPIPE", "EAI_AGAIN", "ETIMEDOUT", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT")
+      || info.responseStreamDisconnected || info.httpConnectionFailed) fact.category = "connection";
+  else if (has("UND_ERR_HEADERS_TIMEOUT")) fact.category = "first-byte";
+  else if (has("UND_ERR_BODY_TIMEOUT")) fact.category = "idle";
+  return fact;
+}
 
 /** Infrastructure is constructed in Provider; these are adapter-private wire shapes. */
 export interface CodexRpcConnection {

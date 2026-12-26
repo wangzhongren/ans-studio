@@ -19,8 +19,8 @@ import { ChatStream } from "@/chat/ChatStream";
 import { DecisionDialog } from "@/chat/DecisionDialog";
 import { installChatRuntime } from "@/chat/ipc";
 import { useChatStore } from "@/chat/chat-store";
-import { currentDeliveryRoleWork, deliveryExecutionStatus } from "@/chat/direct-job-view";
-import { projectNavigation } from "@/chat/role-view";
+import { currentDeliveryRoleWork, deliveryExecutionStatus, hasTwoRoles } from "@/chat/direct-job-view";
+import { projectNavigation, selectedWorkspaceRole } from "@/chat/role-view";
 import { useDirectDelivery } from "@/chat/use-direct-delivery";
 import { useMcpWorkbench } from "@/chat/use-mcp-workbench";
 import { workingRolesSummary } from "@/chat/role-status-view";
@@ -54,7 +54,11 @@ export default function App() {
   const roles = useChatStore((s) => s.roles);
   const { delivery, stale, enteringReceiptId, recordReceipt } = useDirectDelivery(projectRoot);
   const directDeliveryEnabled = typeof getDesktopBridge()?.directDeliveryStart === "function";
-  const navigation = projectNavigation(roles, projectRoot, directDeliveryEnabled);
+  const navigation = projectNavigation(roles, projectRoot, directDeliveryEnabled, hasTwoRoles(delivery));
+  const visibleRole = selectedWorkspaceRole(navigation, selectedRoleId);
+  useLayoutEffect(() => {
+    if (visibleRole && visibleRole !== selectedRoleId) useUiStore.getState().selectRole(visibleRole);
+  }, [visibleRole, selectedRoleId]);
   const showCollapsedSidebar = !navigation.workspaceRail && sidebarCollapsed;
   const visibleSidebarWidth = navigation.workspaceRail ? workspaceRailWidth : showCollapsedSidebar ? 0 : sidebarWidth;
   const showPlanningWorkspace = !!projectRoot && selectedRoleId === "chief" && directDeliveryEnabled;
@@ -177,6 +181,7 @@ export default function App() {
                 </button> : null}
 
                   <ChatHeader activeWorkers={activeWorkers} executionWorking={executionStatus === "working"}
+                    delivery={delivery}
                     planningDeliveryPhase={planningDeliveryPhase} deliveryDecisionPending={!!currentPlanningDelivery?.approval}
                     workbench={workbench} />
 

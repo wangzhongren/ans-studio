@@ -1,4 +1,5 @@
-import type { DurableExecutionContract, DurableResult } from './durable-workflow.ts';
+import type { DurableExecutionContract, DurableExecutionContractReviewMode, DurableExecutionContractReviewRisk, DurableResult } from './durable-workflow.ts';
+import type { RuntimeModelFailure } from './runtime.ts';
 import type { DirectCommandArtifact, DirectWorkerTestInput, ImplementationSelfTestObservation, ProjectDependencyReceipt, PromptImage, RuntimeKind, VerifierSessionBinding, VerifierToolArgs } from './runtime.ts';
 
 export type DirectInput = { id: string; text: string; images?: readonly PromptImage[] };
@@ -50,6 +51,8 @@ export type DirectReviewAckCall = {
   /** Input charged once. deliveredAfter is the number of calls observed when this result was acknowledged. */
   bytes: number; waitingFor?: { requestId: string; callId: string }; argumentDigest?: string;
   deliveredAfter?: number; voided?: true; progressAt?: number;
+  /** Exact preflight reply. Application rejections keep their original message instead. */
+  feedback?: string; feedbackDigest?: string;
 };
 export type DirectReviewStop = 'runtime' | 'timeout' | 'budget' | 'input' | 'tools' | 'delivery' | 'canceled' | 'revoked' | 'stale' | 'blocked';
 export type DirectReviewBudget = { bytes: number; lookups: number; calls: number; stalled: number };
@@ -58,11 +61,13 @@ export type DirectReviewRecount = {
   rule: 2; seal: string; fingerprint: string; id: string; budgets: Record<string, DirectReviewBudget>;
 };
 export type DirectReceiptReview = { receiptRule: 1; seal: string; authorizationDigest: string; basisDigest: string };
+export type DirectFeedbackReview = Omit<DirectReceiptReview, 'receiptRule'> & { feedbackRule: 1 };
 export type DirectReviewOffer = { label: string } & (
-  { recount: DirectReviewRecount; binding?: never; ack?: never; receipt?: never }
-  | { binding: { rule: 3; seal: string; previousSeal: string; authorizationDigest: string }; recount?: never; ack?: never; receipt?: never }
-  | { ack: DirectReviewAck; binding?: never; recount?: never; receipt?: never }
-  | { receipt: DirectReceiptReview; binding?: never; recount?: never; ack?: never }
+  { recount: DirectReviewRecount; binding?: never; ack?: never; receipt?: never; feedback?: never }
+  | { binding: { rule: 3; seal: string; previousSeal: string; authorizationDigest: string }; recount?: never; ack?: never; receipt?: never; feedback?: never }
+  | { ack: DirectReviewAck; binding?: never; recount?: never; receipt?: never; feedback?: never }
+  | { receipt: DirectReceiptReview; binding?: never; recount?: never; ack?: never; feedback?: never }
+  | { feedback: DirectFeedbackReview; binding?: never; recount?: never; ack?: never; receipt?: never }
 );
 export type DirectPlanningBranch = {
   id: string; question: string; status: 'queued' | 'active' | 'done' | 'failed';
@@ -76,6 +81,7 @@ export type DirectReviewProgress = {
   ackRule?: 1;
   /** Only team journals have clocks. Zero deadline denotes no overall cutoff. */
   receiptRule?: 1;
+  feedbackRule?: 1;
   startedAt?: number;
   progressAt?: number;
   /** Only the aggregate has children. Each child is a separately sealed host journal. */
@@ -101,10 +107,28 @@ export type DirectVerifierReadRetry = {
 };
 /** The separate ID correction preserves both older grants and their failed attempts. */
 export type DirectVerifierIdRetry = DirectVerifierReadRetry & { historyDigest: string };
+/** Only material actually sent to execution. Lines are inclusive and one-based. */
+export type DirectExecutionRange = {
+  id: string; criterionId: string; use: 'implementation' | 'assertion' | 'call' | 'evidence' | 'result';
+  path: string; line: number; end: number; sha256: string; proofId?: string; channel?: 'stdout' | 'stderr';
+};
+export type DirectExecutionNote = { id: string; detail: string; refs: string[] };
+export type DirectExecutionBatch = {
+  turnId: string; promptDigest: string; responseDigest: string; items: string[];
+  ranges: DirectExecutionRange[]; notes: DirectExecutionNote[];
+};
+export type DirectExecutionProgress = {
+  version: 1; seal: string; batches: DirectExecutionBatch[];
+  rows: DirectVerification['rows']; fingerprints: Record<string, string>;
+};
 export type DirectJob = {
+  executionRule?: 1;
+  executionSeal?: string;
+  executionProgress?: DirectExecutionProgress;
   reviewRule?: 3;
   ackRule?: 1;
   receiptRule?: 1;
+  feedbackRule?: 1;
   receiptSourceId?: string;
   receiptReplacementId?: string;
   planningRound?: DirectPlanningRound;
@@ -126,7 +150,7 @@ export type DirectJob = {
   verificationDraft?: { basis: string; rows: DirectVerification['rows'] };
   verificationVersion?: 2 | 3;
   reviewDeadline?: number;
-  verifierReviewRetry?: { approvalId: string; previous: DirectReviewProgress; recount?: DirectReviewRecount; ack?: DirectReviewAck };
+  verifierReviewRetry?: { approvalId: string; previous: DirectReviewProgress; recount?: DirectReviewRecount; ack?: DirectReviewAck; feedback?: DirectFeedbackReview };
   verifierMigration?: { version: 2; approvalId: string; attempt: number; fingerprint: string; legacy: unknown };
   verifierReadRetry?: DirectVerifierReadRetry;
   verifierIdRetry?: DirectVerifierIdRetry;
@@ -169,6 +193,7 @@ export type DirectFileWorkerReceipt = { binding: DirectFileBinding; id: string; 
 export type DirectFileDeliverySnapshot = { baselineId: string; candidateId: string; digest: string; changes: readonly DirectFileChange[] };
 
 export type DirectVerification = {
+  execution?: { version: 1; judge: 'convener'; jobId: string; contractDigest: string; revisionId: string | null; seal: string };
   session?: { version: 2 | 3; submissions: DirectSessionSubmission[];
     teams?: { id: string; seal: string; criterionIds: string[]; reused: string[] }[] };
   candidate: string;
@@ -189,6 +214,7 @@ export type DirectRepairPlan = {
 };
 
 type DirectVerificationView = Pick<DirectVerification, 'candidate' | 'summary'> & {
+  judge?: 'convener' | 'verifier';
   rows: readonly (Pick<DirectVerification['rows'][number], 'id' | 'status' | 'detail'> & { behavior: string; acceptedMissing?: true })[];
 };
 
@@ -244,7 +270,30 @@ type DirectContract = { value: DurableExecutionContract; digest: string;
   | { decisionId?: never; roleReuse: DirectRoleRoster['source'] & { rosterDigest: string } }
 );
 
+/** Host audit lives outside the sealed job journals and approval payload. */
+export type DirectModelFailure = RuntimeModelFailure & {
+  callId: string;
+  runtime: RuntimeKind;
+  stage: 'planning' | 'assignment' | 'worker' | 'verification' | 'delegation';
+  role: 'chief' | 'convener' | 'worker' | 'verifier';
+  next: 'waiting' | 'recovered' | 'decision' | 'manual' | 'storage' | 'inspect';
+};
+
+export type DirectDelegationAudit = {
+  version: 1;
+  approvalId: string;
+  attempt: string;
+  origin: 'automatic' | 'legacy' | 'explicit';
+  state: 'started' | 'ended' | 'blocked' | 'settled';
+  /** A stopped, isolated chief request may allow handoff even when replay is unsafe. */
+  stoppedCallId?: string;
+  basis: string;
+};
+
 export type DirectDelivery = {
+  readonly flowVersion?: 'two-roles';
+  delegationAudit?: DirectDelegationAudit[];
+  modelFailures?: { target: string; fact: DirectModelFailure }[];
   reviewRule?: 3;
   verificationVersion?: 3;
   sharedContract?: DirectJointSource['sharedContract'];
@@ -266,7 +315,7 @@ export type DirectDelivery = {
   activity?: DirectDeliveryActivity[];
   decisions: { id: string; option: string; label?: string; detail?: string; at: string; actor: 'customer' | 'delegated' | 'mcp';
     verifierReadRetry?: { jobId: string; seal: string };
-    verifierReviewRetry?: { jobId: string; seal: string; recountDigest?: string; ackDigest?: string };
+    verifierReviewRetry?: { jobId: string; seal: string; recountDigest?: string; ackDigest?: string; feedbackDigest?: string };
     verifierReceiptRetry?: DirectReceiptReview & { jobId: string; replacementId: string; historyDigest: string };
     verifierBindingRetry?: { jobId: string; replacementId: string; seal: string; previousSeal: string;
       authorizationDigest: string; historyDigest: string };
@@ -281,6 +330,7 @@ export type DirectDelivery = {
     publication?: DirectDelivery['publication']; acceptedMissing?: DirectDelivery['acceptedMissing'] }[];
   verification?: DirectVerification;
   verificationEvidence?: { contractDigest: string; fingerprints: Record<string, string>; rows: DirectVerification['rows'];
+    execution?: DirectVerification['execution'];
     session?: DirectVerification['session'] };
   repairPlan?: DirectRepairPlan;
   repairAttempts?: { revisionId?: string; contractDigest: string; criterionId: string; fingerprint: string; mode: 'repair' | 'investigate' }[];
@@ -301,16 +351,24 @@ export type DirectDeliveryPlanning = {
     workItems: readonly { id: string; roleId: string; dependsOn: readonly string[] }[];
     acceptance: readonly { id: string; behavior: string }[];
     reviewTeams?: DurableExecutionContract['reviewTeams'];
+    reviewRisk?: DurableExecutionContractReviewRisk;
+    reviewMode?: DurableExecutionContractReviewMode;
   };
 };
 
 export type DirectDeliveryView = {
+  flowVersion?: DirectDelivery['flowVersion'];
+  joint?: boolean;
+  review?: { mode: DurableExecutionContractReviewMode; risk: DurableExecutionContractReviewRisk;
+    judge: 'convener' | 'verifier'; judged: number; total: number; active: boolean; blocked?: string };
+  modelFailure?: DirectModelFailure;
   id: string;
   requirement: string;
   runtime: RuntimeKind;
   inputs: { id: string; text: string }[];
   changeMessages?: readonly DirectChangeMessage[];
   change?: { id: string; status: DirectChange['status']; publicationHeld: boolean; summary?: string;
+    reviewRisk?: DurableExecutionContractReviewRisk; reviewMode?: DurableExecutionContractReviewMode;
     affectedItemIds?: readonly string[]; retainedItemIds?: readonly string[] };
   summary?: string;
   jobs: (Pick<DirectJob, 'id' | 'kind' | 'role' | 'title' | 'status' | 'detail'> & {

@@ -5,10 +5,11 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { DirectDelivery, DirectJointDeclaration, DirectJointSource } from '../../src/model/direct-delivery.ts';
+import type { DirectDelivery, DirectExecutionBatch, DirectJointDeclaration, DirectJointSource } from '../../src/model/direct-delivery.ts';
 import type { DurableExecutionContract, DurableResult } from '../../src/model/durable-workflow.ts';
 import { deliveryVerificationDigest, deriveExecutionContract, displayContract, readPlan, readChangeReview,
-  settlePlanningContract, deliveryView } from '../../src/pipeline/orchestration/direct-delivery.ts';
+  settlePlanningContract, deliveryView, DirectDeliveryService, directChangeFenced, enqueue, settleChangeReview,
+  completeChangeApply, candidateProofs, sessionVerificationReport } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { createDirectFilePort, directFileDeliveryDigest } from '../../app/desktop/direct-delivery-files.ts';
 import { fileDigest } from '../../app/desktop/direct-delivery-file-store.ts';
 import { SharedContracts, type ContractScope } from '../../app/desktop/shared-contract.ts';
@@ -541,7 +542,7 @@ const specimen: Record<string, string> = {
   ...Object.fromEntries(Array.from({ length: 11 }, (_, i) => ['support/leaf-' + i + '.txt', 'part ' + i])),
 };
 
-async function splitReceipt(change: Record<string, string> = {}, output = (text: string) => text, hidden = false) {
+async function splitReceipt(change: Record<string, string> = {}, output = (text: string) => text, hidden = false, feedbackRule?: 1) {
   const source = { ...specimen, ...change };
   const testSha = fileDigest([harness, suite].map(path => path + '\0' + source[path] + '\0').join(''));
   const rows = cases.map((kind, i) => '[' + (12 + i) + '] PASS | id=scale-ac1-' + kind + ' | source=' + suite + ':' + (4 + i)
@@ -590,7 +591,7 @@ async function splitReceipt(change: Record<string, string> = {}, output = (text:
   const items = ['logic', 'integration'];
   const jobs = [worker('worker', 'integration', 'tester', tests), worker('build', 'logic', 'owner', part)];
   const common = { contractDigest, verificationVersion: 3 as const };
-  const job = { ...common, reviewRule: 3 as const, ackRule: 1 as const, receiptRule: 1 as const, reviewDeadline: 0, attempt: 1,
+  const job = { ...common, ...(feedbackRule && { feedbackRule }), reviewRule: 3 as const, ackRule: 1 as const, receiptRule: 1 as const, reviewDeadline: 0, attempt: 1,
     kind: 'verification' as const, status: 'active' as const, title: 'verify', id: 'receipt-verify', role: 'verifier', baseId: candidate.id };
   value.contract = { value: contract, digest: contractDigest, decisionId: 'plan' };
   value.reviewRule = value.verificationVersion = 3;
@@ -598,11 +599,12 @@ async function splitReceipt(change: Record<string, string> = {}, output = (text:
   value.jobs = [{ ...value.jobs[0], ...common, role: 'owner', itemIds: ['logic'] },
     { ...value.jobs[0], ...common, id: 'assign-test', role: 'tester', itemIds: ['integration'] }, ...jobs,
     { ...value.jobs[2], ...common, workerIds: jobs.map(row => row.id) }, job];
-  const open = (rule = true) => sessionEvidence(value, { project: template.binding!, candidate, checked, dependencyInstalls: [], artifactEvidence: {},
-    withArtifacts: rows => rows }, { readCandidate: async () => assert.fail() }, undefined, () => true, true, rule ? 1 : undefined);
+  let active = true;
+  const open = (rule = true, feedback = feedbackRule) => sessionEvidence(value, { project: template.binding!, candidate, checked, dependencyInstalls: [], artifactEvidence: {},
+    withArtifacts: rows => rows }, { readCandidate: async () => assert.fail() }, undefined, () => active, true, rule ? 1 : undefined, feedback);
   const evidence = await open();
   const binding = { version: 3, rule: 3, ackRule: 1, receiptRule: 1, projectId: value.identity, taskId: value.id, revisionId: null,
-    jobId: job.id, teamId: 'review', candidateId: candidate.id, contractDigest, attempt: 1 } as const;
+    jobId: job.id, teamId: 'review', candidateId: candidate.id, contractDigest, attempt: 1, ...(feedbackRule && { feedbackRule }) } as const;
   const pages: SessionPage[] = [];
   const packet = evidence.packageFor('AC-1', binding, 0, 'session').packet;
   const read = (tool: string, args: object) => {
@@ -623,8 +625,77 @@ async function splitReceipt(change: Record<string, string> = {}, output = (text:
       refs: [{ id: impl.ref, use: 'implementation', line: 2, end: 2 }, { id: tests.ref, use: 'call', line: line + 4, end: line + 4 },
         { id: probe.ref, use: 'assertion' }, { id: result.ref, use: 'result', line, end: line }] }, pages);
   };
-  return { packet, open, evidence, submit, pages, read, entries, entry, run, mismatch, value, jobs };
+  return { packet, open, evidence, submit, pages, read, entries, entry, run, mismatch, value, jobs, revoke() { active = false; } };
 }
+
+function feedbackOf(run: () => unknown, field: string) {
+  try { run(); } catch (error) {
+    assert.ok(error instanceof Error && 'issue' in error, String(error));
+    const issue = JSON.parse(error.message);
+    assert.equal(issue.field, field, error.message);
+    assert.deepEqual(error.issue, issue);
+    assert.match(issue.action, /新调用号|new call ID/);
+    assert.doesNotMatch(error.message, /PRIVATE|Scaler|ScaleChecks|file:\/\/|node_modules/);
+    return issue;
+  }
+  assert.fail('Expected rejection for ' + field);
+}
+
+test('feedback-v1 signed page limits, original indexes, directory, search and UTF-16 corrections', async t => {
+  const locale = mainLocale();
+  t.after(() => { createMainI18n(locale); });
+  const extra = { [logic]: specimen[logic] + '\n' + Array(180).fill('//😀 abcd').join('\n') };
+  const { evidence, pages, entries, read, revoke } = await splitReceipt(extra, undefined, false, 1);
+  const id = entries.find(row => row.path === logic)!.id!;
+  const first = { id: read('verify_read', { id, line: 2, end: 2 }).ref, use: 'implementation' as const };
+  const page = read('verify_read', { id, line: 81, end: 172, offset: 2 });
+  const second = { id: page.ref, use: 'evidence' as const, line: 86, end: 172 };
+  const ask = (change: object) => evidence.submit({ id: 'AC-1', status: 'missing', detail: 'Not yet verified.',
+    refs: [first, { ...second, ...change }] }, pages);
+  assert.equal(ask({}).status, 'missing');
+  for (const language of ['zh-CN', 'en-US'] as const) {
+    createMainI18n(language);
+    const issue = feedbackOf(() => ask({ end: 173 }), 'refs[1].end');
+    assert.match(issue.action, /86–172/);
+    t.diagnostic(JSON.stringify({ language, issue }));
+  }
+  const unavailable = feedbackOf(() => ask({ id: 'PRIVATE' }), 'refs[1].id');
+  const carried = read('verify_read', { id, line: 3 });
+  pages.at(-1)!.carried = true;
+  assert.deepEqual(feedbackOf(() => ask({ id: carried.ref }), 'refs[1].id'), unavailable);
+  const search = read('verify_search', { id, query: 'current' });
+  assert.match(feedbackOf(() => ask({ id: search.ref }), 'refs[1].id').action, /verify_read/);
+  feedbackOf(() => ask({ use: 'result' }), 'refs[1].use');
+  feedbackOf(() => ask({ line: 80 }), 'refs[1].line');
+  feedbackOf(() => ask({ end: 85 }), 'refs[1].end');
+  feedbackOf(() => ask({ line: 81, offset: 1 }), 'refs[1].offset');
+  feedbackOf(() => ask({ line: 81, offset: 3 }), 'refs[1].offset');
+  feedbackOf(() => ask({ line: 81, offset: 2, length: 1 }), 'refs[1].length');
+  feedbackOf(() => ask({ length: 999999 }), 'refs[1].length');
+  feedbackOf(() => ask({ id: pages[0]!.ref, end: undefined, line: undefined, length: 1 }), 'refs[1].length');
+  assert.equal(ask({ line: 81, offset: 2, length: 2 }).status, 'missing');
+  assert.equal(ask({ line: 81, offset: 2, end: 82, length: 12 }).status, 'missing');
+  revoke();
+  assert.throws(() => ask({ end: 173 }), error => error instanceof Error && !('issue' in error));
+});
+
+test('feedback-v1 same material as receipt-v1, non-reference errors, wrong channel and corrected compiled chain', async () => {
+  const prior = await splitReceipt();
+  const current = await splitReceipt({}, undefined, false, 1);
+  assert.equal(current.evidence.fingerprint, prior.evidence.fingerprint);
+  const { evidence, pages, submit } = current;
+  const saved = submit();
+  assert.equal(saved.status, 'pass');
+  const attempt = (change: object) => evidence.submit({ ...saved, ...change }, pages);
+  feedbackOf(() => attempt({ refs: undefined }), 'refs');
+  feedbackOf(() => attempt({ refs: [saved.refs[0], null] }), 'refs[1]');
+  feedbackOf(() => attempt({ detail: '' }), 'detail');
+  feedbackOf(() => attempt({ repairPaths: ['PRIVATE'] }), 'repairPaths');
+  feedbackOf(() => attempt({ refs: saved.refs.slice(0, 2) }), 'refs');
+  const issue = feedbackOf(() => submit('stderr'), 'refs[3].id');
+  assert.match(issue.action, /stdout/);
+  assert.equal(submit().status, 'pass');
+});
 
 test('receipt-v1 cross-work-item split C# assertions, same-length receipts, paged output and replay', async t => {
   const { packet, open, evidence, submit, pages, entries, entry, run, mismatch, jobs } = await splitReceipt();
@@ -794,12 +865,23 @@ async function localJointSample(change: Record<string, string> = {}, output = (s
     cite(path, 'implementation', path === logic ? 2 : 1), cite(suite, 'call', 5), cite(harness, 'assertion', 6), result,
   ]);
   const contexts = new Map<string, CompiledJointReview>();
-  const validate = (references = cites) => validateCitations(value, check, { id: declaration.criterionId, status: 'pass',
-    refs: [], detail: 'Scale and forward the reading.' }, references, [declaration], files, new Set([driver]), contexts);
+  const validate = (references = cites, feedbackRule?: 1) => validateCitations(value, check, { id: declaration.criterionId, status: 'pass',
+    refs: [], detail: 'Scale and forward the reading.' }, references, [declaration], files, new Set([driver]), contexts, feedbackRule);
   const replay = (detail: string, context = contexts.get(declaration.criterionId)!) =>
     replayCompiledJoint(declaration, view.checked, detail, check, context);
   return { validate, replay, contexts, cites, result, check, declaration, view, value };
 }
+
+test('feedback-v1 joint evidence reports the affected original indexes and only accepts one complete run', async () => {
+  const { validate, replay, cites } = await localJointSample();
+  const missing = cites.slice(0, -4);
+  const issue = feedbackOf(() => validate(missing, 1), missing.map((_, i) => 'refs[' + i + '].id').join(', '));
+  assert.equal(issue.kind, 'combination');
+  assert.match(issue.action, /implementation.*call.*assertion.*result/);
+  const mixed = cites.map((c, i) => i === 7 ? { ...c, entry: { ...c.entry, sha256: fileDigest('other') } } : c);
+  feedbackOf(() => validate(mixed, 1), 'refs[3].id, refs[7].id, refs[11].id');
+  assert.ok(replay(validate(cites, 1)));
+});
 
 test('receipt-v1 compiled joint requires measured state on every cited link and one authenticated run', async () => {
   const { validate, replay, contexts, cites, result, check } = await localJointSample();
@@ -902,7 +984,7 @@ const drawEntry = [
   'print("pixels:", rec.calls[0])',
 ].join('\n');
 
-async function frozenSession(testBody = drawEntry, stdout = 'pixels: 5\n', behavior = 'Measure pixels on stdout',
+function drawFixture(testBody = drawEntry, stdout = 'pixels: 5\n', behavior = 'Measure pixels on stdout',
   sourceText = 'def draw(canvas, x):\n    canvas.draw(x)\n') {
   const root = path.resolve(os.tmpdir(), 'isolated-session');
   const checked = [['scene.py', sourceText], ['test_scene.py', testBody]]
@@ -940,6 +1022,11 @@ async function frozenSession(testBody = drawEntry, stdout = 'pixels: 5\n', behav
           outcome: { exitCode: 0 }, output: { stdout, stderr: 'pixels: 5\n', stdoutTruncated: false, stderrTruncated: false } }] },
       { ...common, id: 'merge', kind: 'integration', workerIds: ['worker'] },
     ] };
+  return { value, binding, candidate, checked };
+}
+
+async function frozenSession(...argsForFixture: Parameters<typeof drawFixture>) {
+  const { value, binding, candidate, checked } = drawFixture(...argsForFixture);
   let current = true;
   const open = (bundle?: JointBundle) => sessionEvidence(value, { project: binding, candidate, checked, dependencyInstalls: [], artifactEvidence: {},
     withArtifacts: rows => rows }, { readCandidate: async () => assert.fail() }, bundle, () => current);
@@ -1675,5 +1762,155 @@ test('T1.0 B • normalize once before signing, project both duties, require exp
   assert.equal(settlePlanningContract(value, plan, 'planning'), true);
   assert.deepEqual(value.approvedRoleRoster.roles.map(row => row.id), ['artist']);
   assert.deepEqual(deliveryView(value).planning?.contract?.reviewTeams, [team]);
+});
+
+const standardRisk = { payment: false, access: false, migration: false, requested: false, basis: 'Local drawing only' };
+const reviewTeams = [{ id: 'review-all', duty: 'Review all', criterionIds: ['AC-1', 'AC-2'] }];
+const drawingPlan = { ...displayContract(drawFixture().value.contract!.value), reviewRisk: standardRisk, reviewMode: 'execution' };
+const parseDrawing = (plan: unknown) => readPlan(JSON.stringify(plan), active, true, 'worker-test/v1', 'two-roles');
+const changeDrawing = (contract: unknown, affectedItemIds: string[] = []) => readChangeReview(JSON.stringify({
+  kind: 'change', summary: 'Revise drawing', contract, affectedItemIds,
+}), active, true, 'worker-test/v1', 'two-roles');
+
+test('P1.1 B · initial and revised contracts require explicit risk, mode and conditional review coverage', () => {
+  const draft = parseDrawing(drawingPlan);
+  assert.equal(Object.hasOwn(draft.contract, 'reviewTeams'), false);
+  assert.deepEqual(changeDrawing(drawingPlan), { kind: 'change', draft, affectedItemIds: [], summary: 'Revise drawing' });
+  for (const parse of [parseDrawing, changeDrawing]) {
+    assert.throws(() => parse({ ...drawingPlan, reviewRisk: undefined }));
+    assert.throws(() => parse({ ...drawingPlan, reviewRisk: { ...standardRisk, basis: '' } }));
+    assert.throws(() => parse({ ...drawingPlan, reviewMode: undefined }));
+    assert.throws(() => parse({ ...drawingPlan, reviewTeams }));
+    for (const flag of ['payment', 'access', 'migration', 'requested', 'joint']) {
+      const sensitive = flag === 'joint' ? { ...drawingPlan, objectives: ['joint/sample'] }
+        : { ...drawingPlan, reviewRisk: { ...standardRisk, [flag]: true } };
+      assert.throws(() => parse(sensitive));
+      const independent = { ...sensitive, reviewMode: 'independent' };
+      assert.throws(() => parse(independent));
+      assert.throws(() => parse({ ...independent, reviewTeams: [{ ...reviewTeams[0], criterionIds: ['AC-2'] }] }));
+      assert.notEqual(parseDrawing({ ...independent, reviewTeams }).digest, draft.digest);
+      assert.doesNotThrow(() => parse({ ...independent, reviewTeams }));
+    }
+  }
+});
+
+async function newDrawing(t: TestContext, plan = drawingPlan) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'db-'));
+  const service = new DirectDeliveryService(path.join(root, 'data'));
+  t.after(async () => { service.dispose(); await fs.rm(root, { recursive: true, force: true }); });
+  const send = (id: string) => service.start(path.join(root, 'project'), 'drawing', 'claude', { id, text: id });
+  const decide = (value: DirectDelivery, option: string) =>
+    service.decide(value, value.approval!.id, option, '', 'customer', () => assert.fail());
+  const draft = service.modify(send('draw'), value => {
+    assert.equal(value.flowVersion, 'two-roles');
+    const job = value.jobs[0]!;
+    job.status = 'done';
+    settlePlanningContract(value, parseDrawing(plan), job.id);
+  });
+  return { service, send, decide, value: decide(draft, 'approve') };
+}
+
+test('P1.1 B · clarification holds publication, upgrade needs approval and invalidates previous evidence', async t => {
+  const { service, send, decide } = await newDrawing(t);
+  const clarify = service.modify(send('review'), value => {
+    const job = value.jobs.at(-1)!;
+    job.status = 'done';
+    settleChangeReview(value, job, { kind: 'clarify', text: 'Independent review?' });
+  });
+  assert.ok(directChangeFenced(clarify));
+  const reviewRisk = { ...standardRisk, requested: true, basis: 'Customer requested' };
+  const proposed = service.modify(send('yes'), value => {
+    const job = value.jobs.at(-1)!;
+    job.status = 'done';
+    settleChangeReview(value, job, changeDrawing({ ...drawingPlan, reviewMode: 'independent', reviewRisk, reviewTeams }));
+  });
+  assert.equal(proposed.contract!.value.reviewMode, 'execution');
+  assert.equal(proposed.approval?.kind, 'change');
+  assert.match(proposed.approval!.details!, /Customer requested/);
+  assert.deepEqual(deliveryView(proposed).change?.reviewRisk, reviewRisk);
+  assert.equal(deliveryView(proposed).change?.reviewMode, 'independent');
+  const applying = decide(proposed, 'approve-change');
+  const base = { id: 'base', files: [], operationId: 'base' };
+  const apply = (value: DirectDelivery) => completeChangeApply(value, value.jobs.at(-1)!,
+    { base, snapshot: base, sourceJobIds: [], itemIds: [] });
+  const invalid = structuredClone(applying);
+  invalid.change!.proposal!.requiresApproval = false;
+  assert.throws(() => apply(invalid));
+  applying.verificationEvidence = { rows: [], fingerprints: {}, contractDigest: applying.contract!.digest };
+  apply(applying);
+  assert.equal(applying.verificationEvidence, undefined);
+  assert.equal(applying.contract!.value.reviewMode, 'independent');
+  assert.equal(enqueue(applying, 'verification', '验收', 'Review', { baseId: base.id }).receiptRule, 1);
+});
+
+test('P1.1 B · ordinary in-scope revision still requires approval', async t => {
+  const { send, service } = await newDrawing(t);
+  const proposed = service.modify(send('redraw'), value => {
+    const job = value.jobs.at(-1)!;
+    job.status = 'done';
+    settleChangeReview(value, job, changeDrawing(drawingPlan, ['draw']));
+  });
+  assert.ok(proposed.change?.proposal?.requiresApproval);
+  assert.equal(deliveryView(proposed).change?.reviewMode, 'execution');
+  assert.equal(proposed.change?.proposal?.contract.reviewTeams, undefined);
+});
+
+test('P1.1 B · cross-item receipt and sent ranges bind only the cited proof, without a session', async t => {
+  const { value } = await newDrawing(t, { ...drawingPlan,
+    roles: [{ id: 'artist', duty: 'Draw', writePaths: ['scene.py'] }, { id: 'tester', duty: 'Check', writePaths: ['test_scene.py'] }],
+    workItems: [{ id: 'draw', roleId: 'artist', paths: ['scene.py'], dependsOn: [] },
+      { id: 'measure', roleId: 'tester', paths: ['test_scene.py'], dependsOn: ['draw'] }] });
+  const { value: source, checked, candidate } = drawFixture();
+  const issuer = source.jobs[1]!;
+  const run = { ...issuer.tests![0]!, roleId: 'tester' };
+  issuer.tests = [run];
+  const binding = { ...issuer.binding!, paths: ['test_scene.py'], deliveryId: value.id, projectRoot: value.projectRoot };
+  const contractDigest = value.contract!.digest;
+  value.jobs.push({ ...source.jobs[0]!, contractDigest, itemIds: ['measure'] },
+    { ...issuer, binding, role: 'tester', itemId: 'measure', contractDigest, writes: issuer.writes!.slice(1),
+      workerReceipt: { ...issuer.workerReceipt!, binding, changes: issuer.workerReceipt!.changes.slice(1) } },
+    { ...source.jobs[2]!, contractDigest });
+  value.integrated = { snapshot: candidate, itemIds: ['draw', 'measure'] };
+  const job = enqueue(value, 'verification', '执行', 'Review', { baseId: candidate.id });
+  const proofs = () => candidateProofs(value, candidate, checked, 'verified-file-port-readback', undefined, 3, 1);
+  const checks = proofs();
+  const receipt = checks[0]!.proofs.find(row => row.execution)!;
+  assert.equal(receipt.execution?.itemId, 'measure');
+  const id = 'AC-1', detail = 'Five recorded pixels';
+  const batches: DirectExecutionBatch[] = [
+    { turnId: 'first', promptDigest: receiptDigest(1), responseDigest: receiptDigest(2), items: [id],
+      ranges: [{ id: 'impl', criterionId: id, use: 'implementation', path: 'scene.py', line: 1, end: 2, sha256: checked[0]!.sha256 }],
+      notes: [{ id, detail: 'Drawing code', refs: ['impl'] }] },
+    { turnId: 'second', promptDigest: receiptDigest(3), responseDigest: receiptDigest(4), items: [id],
+      ranges: [{ id: 'check', criterionId: id, use: 'assertion', path: 'test_scene.py', line: 8, end: 8, sha256: fileDigest(drawEntry.split('\n')[7]!) },
+        { id: 'run', criterionId: id, use: 'result', path: 'test_scene.py', line: 1, end: 1, sha256: fileDigest('pixels: 5'),
+          proofId: receipt.id, channel: 'stdout' }],
+      notes: [{ id, detail, refs: ['impl', 'check', 'run'] }] },
+    { turnId: 'third', promptDigest: receiptDigest(5), responseDigest: receiptDigest(6), items: ['AC-2'],
+      ranges: [{ id: 'scene', criterionId: 'AC-2', use: 'implementation', path: 'scene.py', line: 1, end: 2, sha256: checked[0]!.sha256 }],
+      notes: [{ id: 'AC-2', detail: 'Draw', refs: ['scene'] }] },
+  ];
+  const rows = [{ id, status: 'pass' as const, detail }, { id: 'AC-2', status: 'pass' as const, detail: 'Draw' }];
+  const verify = DirectDeliveryService.executionRows;
+  const result = verify(value, job, checks, batches, rows);
+  assert.deepEqual(result[0]!.evidence, [receipt.id]);
+  assert.ok(checks[1]!.proofs.length > 1);
+  assert.deepEqual(result[1]!.evidence, [receiptDigest([candidate.id, 'AC-2', 'scene.py', checked[0]!.sha256])]);
+  assert.deepEqual(verify(value, job, checks, batches, result), result);
+  assert.throws(() => sessionVerificationReport(value, checks, [], 'Independent'));
+  assert.throws(() => verify(value, { ...job, baseId: 'other' }, checks, batches, rows));
+  assert.throws(() => verify(value, { ...job, revisionId: 'other' }, checks, batches, rows));
+  assert.throws(() => verify(value, job, checks, batches, [...rows, rows[0]!]));
+  assert.throws(() => verify(value, job, checks, batches.slice(1), rows));
+  assert.throws(() => verify(value, job, checks, batches, [{ ...rows[0]!, evidence: result[1]!.evidence }]));
+  const swapped = structuredClone(batches);
+  swapped[2]!.notes[0]!.refs = ['impl'];
+  assert.throws(() => verify(value, job, checks, swapped, rows));
+  issuer.tests!.push({ ...run, toolCallId: 'failed', outcome: { exitCode: 1 } });
+  const conflict = proofs();
+  assert.ok(conflict[0]!.observations?.some(item => item.status === 'failed'));
+  assert.throws(() => verify(value, job, conflict, batches, rows));
+  run.output = { ...run.output!, stdout: 'different' };
+  assert.throws(() => verify(value, job, checks, batches, rows));
 });
 

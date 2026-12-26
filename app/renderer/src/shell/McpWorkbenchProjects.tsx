@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
-import { useT, type MessageKey } from "@/i18n";
+import { useLocaleState, useT, type MessageKey } from "@/i18n";
+import messages from "@/i18n/two-roles.json";
 import type { McpWorkbenchProjectStatus, McpWorkbenchView } from "@/lib/platform";
 import { setDrawerInvoker } from "@/stores/drawer-store";
 
@@ -17,6 +18,7 @@ export function McpWorkbenchProjects({ view, select }: {
   select: (projectId: string | null) => Promise<boolean>;
 }) {
   const t = useT();
+  const copy = messages[useLocaleState((state) => state.locale)];
   const latestClick = useRef(0);
   const [pending, setPending] = useState<{ projectId: string | null }>();
   const [failed, setFailed] = useState(false);
@@ -42,8 +44,9 @@ export function McpWorkbenchProjects({ view, select }: {
           </button>
         ) : null}
         {view.projects.map((project) => {
-          const status = t(statusLabels[project.status]);
           const selected = view.selection?.projectId === project.projectId;
+          const review = selected && project.status === "verification" ? view.selection?.snapshot?.delivery?.review : undefined;
+          const status = review ? copy[review.mode] : t(statusLabels[project.status]);
           return (
             <button type="button" className="mcp-workbench-project" key={project.projectId}
               title={`${project.name} · ${status}`} aria-label={`${project.name} · ${status}`}

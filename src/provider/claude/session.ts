@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import type * as SDK from "@anthropic-ai/claude-agent-sdk";
 import type * as Zod from "zod";
 import type { ResolvedRole } from "../../model/role.ts";
+import type { RuntimeModelFailureEvidence } from "../../model/runtime.ts";
 import type { RuntimeAdapter, RuntimeProviderOptions, RoleSession, SessionEvent, RuntimeTurnOutcome, PromptOptions, RuntimeToolEventFactsV1, RuntimeReasoningFactsV1, RuntimeNativeLifecycleFacts, RuntimeActiveToolFact, RuntimeApplicationToolSurfaceFacts, JsonSchema } from "../../model/runtime.ts";
 import { isChiefDecisionExecutionContext, MODEL_REQUEST_FAILED, MODEL_REQUEST_RETRY_EXHAUSTED, VERIFIER_TOOL_NAMES, VERIFIER_REVIEW_TOOL_NAMES, VERIFIER_REVIEW_REJECTION_MESSAGE } from "../../model/runtime.ts";
 import { RUNTIME_CREDENTIAL_ENV_VARS } from "../../common/shared/runtime-shared.ts";
@@ -30,7 +31,7 @@ import { NETWORK_OFFLINE_TIMEOUT } from "../../model/runtime.ts";
 import { toClaudeSchema } from "../../common/claude-adapter/schema.ts";
 import { CLAUDE_JUDGE_DISALLOWED_TOOLS, CLAUDE_JUDGE_TOOL_NAMES, assertClaudeJudgeToolSet, claudeJudgeReportToolName, claudeJudgeSystemPromptLine } from "../../common/claude-adapter/judge.ts";
 import { isClaudeImageMimeType, mapClaudeToolResultImages, type ClaudeImageMimeType } from "../../common/claude-adapter/tool-result-images.ts";
-import { abortError, createClaudeReviewTurn, createQueue, isQueryClosedError, waitForTurn } from "../../common/claude-adapter/lifecycle.ts";
+import { abortError, claudeTransportException, claudeTransportFault, createClaudeReviewTurn, createQueue, isQueryClosedError, waitForTurn } from "../../common/claude-adapter/lifecycle.ts";
 import { DEFAULT_TURN_LAST_RESORT_MS } from "../../common/runtime-core/timeout.ts";
 import { renderInstalledSkillsSection } from "../../common/编排/installed-skills.ts";
 
@@ -52,6 +53,18 @@ type Turn = {
   replayUnsafe: boolean;
   /** 客户交互/确认一旦出现（等待或已回答），本回合即不可安全重放——运行时状态，非模型自报。 */
   interactionSeen: boolean;
+  recoveryAttempt?: number;
+  observeModelFailure?: PromptOptions["observeModelFailure"];
+  fault?: ReturnType<typeof claudeTransportFault>;
+  sdkError?: SDK.SDKAssistantMessageError;
+  firstFailureAt?: number;
+  sdkRetries: number;
+  terminalReceived?: boolean;
+  submittedSession?: string;
+  /** Unlike controller (which also seals local tools on failure), only an external stop sets this. */
+  hostStop: AbortController;
+  ambiguous?: boolean;
+  interrupting?: PromiseWithResolvers<void>;
   verifierReplies?: Map<string, (content: string) => boolean>;
   review?: ReturnType<typeof createClaudeReviewTurn>;
 };
@@ -65,6 +78,8 @@ type Engine = {
   statusReported: boolean;
   toolTail: Promise<void>;
   pumpEnded: boolean;
+  pump?: Promise<void>;
+  recovery: boolean;
   pumpFailed: boolean;
   stopRequested: boolean;
   observedTools: Map<string, RuntimeActiveToolFact>;
@@ -239,6 +254,13 @@ const DEFAULT_REQUEST_ATTEMPT_MAX = 3;
 const DEFAULT_REQUEST_RETRY_BASE_MS = 1_000;
 const DEFAULT_REQUEST_RETRY_MAX_DELAY_MS = 8_000;
 const DEFAULT_REQUEST_RETRY_BUDGET_MS = 600_000;
+
+/** Neither field can excuse a contradictory or batched identity in the other. */
+function matchesSingleInput(frame: SDK.SDKAssistantMessage | SDK.SDKResultMessage, uuid: string): boolean {
+  const one = frame.user_message_uuid, many = frame.user_message_uuids;
+  return (one !== undefined || many !== undefined) && (one === undefined || one === uuid)
+    && (many === undefined || Array.isArray(many) && many.length === 1 && many[0] === uuid);
+}
 /** 结果帧可重试状态：408/425/429 与 5xx；无状态文本按瞬时错误处理（只做分类，正文不入日志）。 */
 const isRetryableResultFailureText = (text: string | undefined): boolean => {
   if (typeof text !== "string" || text.trim() === "") return true;
@@ -431,6 +453,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
       // Keep retired engines observable: rejecting the ANS turn does not drain their callbacks.
       const observedEngines = new Set<Engine>();
       let latestNativeEngine: Engine | undefined;
+      let retryTurnId: string | undefined;
       let observedNativeSessionId: string | undefined;
       // P1 请求级超时（每回合/每次尝试一把 deadline）：pump 的每条 SDK 消息喂 activity()；
       // 客户交互（InteractionGate）、工具执行、abort 清理期间 pause()；P2 网络暂停复用同一中性接口。
@@ -459,7 +482,12 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
       const events = createQueue<SessionEvent>();
       const emit = (turn: Turn, kind: SessionEvent["kind"], summary: string, detail?: unknown) => {
         if (turn.controller.signal.aborted && kind !== "settled") return;
-        events.push({ runtime: "claude", roleId: role.id, turnId: turn.id, kind, summary: redact(summary), detail });
+        if (turn.recoveryAttempt && kind !== "settled") {
+          if ((detail as { source?: string })?.source === "system") return;
+          turn.replayUnsafe = true;
+        }
+        events.push({ runtime: "claude", roleId: role.id, turnId: turn.id, kind, summary: redact(summary), detail,
+          ...(turn.recoveryAttempt && { recoveryAttempt: turn.recoveryAttempt }) });
       };
       const emitReasoningSystem = (turn: Turn, state: "configured" | "trying" | "compatible" | "request-error", summary: string) =>
         emit(turn, "message", summary, { source: "system", reasonCode: "claude-reasoning", state });
@@ -476,14 +504,15 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
       };
       const emitTool = (turn: Turn, facts: RuntimeToolEventFactsV1, legacyKind: SessionEvent["kind"], legacySummary: string) => {
         if (turn.controller.signal.aborted) return;
+        if (turn.recoveryAttempt) turn.replayUnsafe = true;
         if (!options.projectToolEvent) {
           emit(turn, legacyKind, legacySummary, { toolCallId: facts.toolCallId, toolName: facts.toolName });
           return;
         }
         try {
           const event = options.projectToolEvent({ ...facts, runtime: "claude", roleId: role.id, turnId: turn.id }, redact);
-          events.push(event);
-        } catch { projectionDiagnostic("PROJECTION_FAILED"); }
+          events.push(turn.recoveryAttempt ? { ...event, recoveryAttempt: turn.recoveryAttempt } : event);
+        } catch { if (!turn.recoveryAttempt) projectionDiagnostic("PROJECTION_FAILED"); }
       };
       const emitUnattributed = () => {
         if (!options.projectToolEvent) { projectionDiagnostic("CALL_CONTEXT_UNATTRIBUTED"); return; }
@@ -499,7 +528,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
       // segment) is reported — never the full error body. Servers still pending at this instant
       // (e.g. a hanging connect) stay silent this round; their tools are simply absent.
       const reportInstalledServerStatus = async (current: Engine, turn: Turn): Promise<void> => {
-        if (installedNames.size === 0) return;
+        if (turn.recoveryAttempt || installedNames.size === 0) return;
         let entries: SDK.McpServerStatus[];
         try { entries = await current.query.mcpServerStatus(); } catch { return; }
         for (const entry of entries) {
@@ -604,7 +633,20 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
         // too so prompt() cannot hang when no other path rejected it (e.g. abort/dispose racing).
         active?.reject(abortError());
         try { current.query.close(); }
-        catch (error) { teardownError = safeFailure(error); active?.reject(teardownError); }
+        catch (error) { teardownError = current.recovery ? new Error("Claude SDK 清理失败") : safeFailure(error); active?.reject(teardownError); }
+      };
+      const waitForCleanup = async (turn: Turn, work: () => Promise<void>, timeoutMs: number): Promise<boolean> => {
+        const signal = turn.hostStop.signal;
+        if (signal.aborted || timeoutMs <= 0) return false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const cancelled = Promise.withResolvers<boolean>();
+        const stop = () => cancelled.resolve(false);
+        signal.addEventListener("abort", stop, { once: true });
+        try {
+          timer = setTimeout(stop, timeoutMs);
+          return await Promise.race([work().then(() => true), cancelled.promise]);
+        } catch { return false; }
+        finally { clearTimeout(timer); signal.removeEventListener("abort", stop); }
       };
       const inspectNative = (): RuntimeNativeLifecycleFacts => {
         const engines = [...observedEngines];
@@ -641,6 +683,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
           if (input.expectedCoreTurnId !== undefined && input.expectedCoreTurnId !== (active ? active.coreTurnId : target?.coreTurnId)) throw new Error("Claude native core turn mismatch");
           if (!Number.isFinite(input.timeoutMs) || input.timeoutMs < 0) throw new Error("Claude native stop timeout must be finite and non-negative");
           if (signal?.aborted) return inspectNative();
+          active?.hostStop.abort();
           active?.controller.abort();
           for (const current of observedEngines) {
             if (current.stopRequested) continue;
@@ -682,8 +725,12 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
       const startEngine = async (turn: Turn, compatible: boolean): Promise<Engine> => {
         // 工厂或绑定后的配置漂移必须在加载 SDK 前被拒绝。
         assertMode(role);
-        if (engine && !engine.closed) return engine;
-        if (verifier && latestNativeEngine && (nativeId || latestNativeEngine.promptFact?.wireUuid !== turn.sdkUuid)) {
+        if (engine && !engine.closed) {
+          if (engine.recovery !== !!turn.recoveryAttempt) throw new Error("Claude recovery mode changed");
+          return engine;
+        }
+        if (verifier && latestNativeEngine && !(turn.recoveryAttempt && turn.recoveryAttempt > 1 && retryTurnId === turn.id)
+          && (nativeId || latestNativeEngine.promptFact?.wireUuid !== turn.sdkUuid)) {
           throw new Error("Claude verifier session ended before the next prompt");
         }
         teardownError = undefined;
@@ -714,7 +761,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
         childEnv.ANTHROPIC_API_KEY = apiKey;
         childEnv.CLAUDE_CONFIG_DIR = configDirectory;
         childEnv.CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS = "0";
-        if (review) {
+        if (review || turn.recoveryAttempt) {
           childEnv.CLAUDE_CODE_MAX_RETRIES = "0";
           childEnv.CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES = "0";
           childEnv.CLAUDE_CODE_DISABLE_REFUSAL_RETRY = "1";
@@ -740,7 +787,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
         // cannot preserve additionalProperties at the root; MCP registerTool accepts a Zod object.
         const server = sdk.createSdkMcpServer({ name: "ans", version: "1.0.0", tools: [] });
         server.timeout = MCP_TOOL_TIMEOUT_MS;
-        const current: Engine = { query: undefined as unknown as SDK.Query, input, controller, closed: false, resumeId: nativeId, statusReported: false, toolTail: Promise.resolve(), pumpEnded: false, pumpFailed: false, stopRequested: false, observedTools: new Map(), contexts: new Map(), nativeTurns: new Map(), pendingInputs: new Map(), nativeCalls: new Map() };
+        const current: Engine = { query: undefined as unknown as SDK.Query, input, controller, closed: false, resumeId: nativeId, statusReported: false, toolTail: Promise.resolve(), pumpEnded: false, pumpFailed: false, stopRequested: false, recovery: !!turn.recoveryAttempt, observedTools: new Map(), contexts: new Map(), nativeTurns: new Map(), pendingInputs: new Map(), nativeCalls: new Map() };
         // Actual registration order/targets of this engine's ANS MCP server (P1.6 §4.6 appTools source);
         // pushed only after registerTool accepts the tool, so a schema failure can never be reported.
         const registeredToolNames: string[] = [];
@@ -829,7 +876,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
               } catch (error) {
                 const message = `${tool.name} 执行失败；ANS 治理能力未返回成功`;
                 if (!signal.aborted && !current.closed) emitTool(callTurn, { ...facts, phase: "result", origin: "handler-result",
-                  error: error instanceof Error ? { message: error.message } : {} }, "denied", message);
+                  error: !callTurn.recoveryAttempt && error instanceof Error ? { message: error.message } : {} }, "denied", message);
                 return { content: [{ type: "text" as const, text: message }], isError: true };
               }
             });
@@ -877,6 +924,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
                 return { decision: "block", reason: "ANS 无法确认原始请求轮次" };
               }
               current.nativeTurns.set(hook.prompt_id, { turn, signal: hookOptions.signal });
+              turn.submittedSession = hook.session_id;
               turn.review?.submit(hook.session_id, hook.prompt.replace(INPUT_CONTEXT_PREFIX, ""));
               if (current.promptFact?.wireUuid === turn.sdkUuid) {
                 current.promptFact.nativeTurnId = hook.prompt_id;
@@ -889,6 +937,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
             if (hook.hook_event_name !== "PreToolUse") return {};
             const original = hook.prompt_id ? current.nativeTurns.get(hook.prompt_id) : undefined;
             const originalTurn = original?.turn;
+            if (current.recovery && !current.closed && active) active.ambiguous = active.replayUnsafe = true;
             // 隔离会话按各自的白名单放行已注册且绑定活动轮次的工具。
             const nativeMatch = !verifier || (hook.session_id === observedNativeSessionId && hook.tool_use_id?.trim()
               && (!_toolUseID || _toolUseID === hook.tool_use_id) && !originalTurn?.verifierReplies?.has(hook.tool_use_id));
@@ -937,7 +986,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
               emitTool(originalTurn, { origin: "governance-hook", phase: "blocked", toolName: tool?.name ?? hook.tool_name,
                 toolCallId: `${originalTurn.id}:${hook.tool_use_id}`,
                 result: { ok: false, message: blocked } }, "denied", blocked);
-            } else emitUnattributed();
+            } else if (!current.recovery) emitUnattributed();
             return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: chiefDecision
               ? `有界幕僚会话仅允许当前轮注册的 ${CHIEF_DECISION_TOOL_NAME}` : judgeMode
               ? `判断会话仅允许 ${options.tools.map((tool) => tool.name).join("/")}`
@@ -960,7 +1009,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
           nativeBuiltinTools: webSearchEnabled ? ["WebSearch"] : [],
           reasons: [],
         };
-        void (async () => {
+        current.pump = (async () => {
           try {
             // Keep the real query open on a review protocol error until the
             // interrupt below. IteratorClose can otherwise release PreToolUse.
@@ -973,16 +1022,96 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
             })() : current.query;
             for await (const message of messages) {
               const fact = current.promptFact;
-              if (message.type === "result" && fact && (message.user_message_uuid === fact.wireUuid || message.user_message_uuids?.includes(fact.wireUuid))) {
+              if (message.type === "result" && fact && (current.recovery ? matchesSingleInput(message, fact.wireUuid)
+                : message.user_message_uuid === fact.wireUuid || message.user_message_uuids?.includes(fact.wireUuid))) {
                 fact.state = "settled"; fact.settledAt = new Date().toISOString();
-                if (!verifier && current === latestNativeEngine) observedNativeSessionId = message.session_id;
+                if (!verifier && !current.recovery && current === latestNativeEngine) observedNativeSessionId = message.session_id;
               }
               // Observe native tool completion even after local stop seals normal event delivery.
               if (message.type === "user" && typeof message.message.content !== "string") for (const block of message.message.content) {
                 if (block.type === "tool_result") current.observedTools.delete(`native:${block.tool_use_id}`);
               }
               const callTurn = active;
-              if (current.closed || !callTurn || callTurn.controller.signal.aborted) continue;
+              if (current.closed && current.recovery && callTurn && fact?.wireUuid === callTurn.sdkUuid
+                && (message.type === "assistant" || message.type === "user" || message.type === "result"
+                  || message.type === "tool_progress" || message.type === "stream_event"))
+                callTurn.ambiguous = true;
+              if (current.closed || !callTurn || callTurn.controller.signal.aborted && !callTurn.interrupting) continue;
+              if (callTurn.recoveryAttempt) {
+                // API error frames are synthetic, not a completed verifier response.
+                // Never confirm delivery from them. Only an individually correlated
+                // SDK result can establish that this model request actually ended.
+                if (callTurn.interrupting && message.type !== "result") {
+                  if (message.type !== "system") callTurn.replayUnsafe = true;
+                  continue;
+                }
+                if (message.type === "system" && message.subtype === "api_retry") {
+                  callTurn.firstFailureAt ??= Date.now();
+                  callTurn.fault = message.no_response ? { category: "first-byte" }
+                    : claudeTransportFault(message.error_status, message.error);
+                  if (Number.isSafeInteger(message.retry_delay_ms) && message.retry_delay_ms >= 0)
+                    callTurn.fault.retryAfterMs = message.retry_delay_ms;
+                  if (review || callTurn.replayUnsafe || callTurn.interactionSeen) {
+                    callTurn.replayUnsafe = true;
+                    callTurn.reject(new Error("Claude SDK 意外重试"));
+                    continue;
+                  }
+                  callTurn.sdkRetries++;
+                  continue;
+                }
+                if (message.type === "assistant") {
+                  if (message.agent_id || message.parent_tool_use_id || message.resume_reason || message.supersedes
+                    || (message.user_message_uuid !== undefined || message.user_message_uuids !== undefined)
+                      && !matchesSingleInput(message, callTurn.sdkUuid)
+                    || message.session_id !== callTurn.submittedSession
+                    || message.message.content.some(block => block.type === "tool_use" || block.type === "server_tool_use"))
+                    callTurn.ambiguous = callTurn.replayUnsafe = true;
+                }
+                if (message.type === "assistant" && message.error) {
+                  callTurn.firstFailureAt ??= Date.now();
+                  callTurn.sdkError = message.error;
+                  callTurn.fault = claudeTransportFault(undefined, message.error,
+                    message.message.content.filter(block => block.type === "text").map(block => block.text).join("\n"));
+                  continue;
+                }
+                if (message.type === "result") {
+                  const matched = !!message.session_id && message.session_id === callTurn.submittedSession
+                    && !!fact?.nativeTurnId && current.nativeTurns.get(fact.nativeTurnId)?.turn === callTurn
+                    && matchesSingleInput(message, callTurn.sdkUuid) && !current.pendingInputs.has(callTurn.sdkUuid);
+                  callTurn.terminalReceived = matched;
+                  if (!matched || message.queued_turn_count || message.permission_denials?.length
+                    || message.num_turns > 1 || message.subtype === "success" && message.deferred_tool_use)
+                    callTurn.ambiguous = callTurn.replayUnsafe = true;
+                  if (callTurn.interrupting) {
+                    if (!message.is_error) callTurn.replayUnsafe = true;
+                    callTurn.interrupting.resolve();
+                    continue;
+                  }
+                  if (!matched || message.subtype !== "success" || message.is_error || callTurn.sdkError) {
+                    callTurn.firstFailureAt ??= Date.now();
+                    const status = message.subtype === "success" ? message.api_error_status : undefined;
+                    const code = message.subtype === "error_max_budget_usd" || callTurn.fault?.category === "quota"
+                      ? "billing_error" : message.stop_reason === "refusal" ? "refusal" : callTurn.sdkError;
+                    callTurn.fault = claudeTransportFault(status, code, message.subtype === "success" && message.is_error ? message.result : "");
+                    // A matched error can outlive the host deadline during SDK cleanup.
+                    // Checkpoint it now. Only the later settlement can attest a stop.
+                    if (matched && !callTurn.ambiguous && !callTurn.hostStop.signal.aborted && !disposed
+                      && (message.is_error === true || message.subtype !== "success")) {
+                      const observe = callTurn.observeModelFailure;
+                      callTurn.observeModelFailure = undefined;
+                      const { category, status } = callTurn.fault;
+                      observe?.({ version: 1, category, ...(status !== undefined && { status }), attempts: 1 + callTurn.sdkRetries });
+                    }
+                    callTurn.reject(new Error("Claude 模型请求失败"));
+                    resumeFailed(current);
+                    closeEngine(current);
+                    continue;
+                  }
+                }
+                if (message.type === "user" || message.type === "tool_progress")
+                  callTurn.ambiguous = callTurn.replayUnsafe = true;
+                if (message.type === "stream_event" && message.event.type !== "message_start") callTurn.replayUnsafe = true;
+              }
               if (callTurn.review) {
                 try { callTurn.review.observe(message); }
                 catch (error) {
@@ -1128,6 +1257,12 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
                   diagnostics.record("verifier.delivery.unconfirmed", { turnId: active?.id });
                 } finally { clearTimeout(timer); }
               }
+              if (current.recovery && active) {
+                active.fault ??= claudeTransportException(error);
+                active.firstFailureAt ??= Date.now();
+                active.reject(new Error("Claude SDK 事件流失败"));
+                return;
+              }
               lastFailureText ??= error instanceof Error ? error.message : String(error);
               const resumeConflict = current.resumeId !== undefined;
               resumeFailed(current);
@@ -1181,7 +1316,13 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
           // Observe rejection even if construction/abort fails before waitForTurn starts.
           void done.catch(() => {});
           const coreTurnId = options.currentTurnId();
-          const turn: Turn = { id: coreTurnId ?? randomUUID(), coreTurnId, sdkUuid: randomUUID(), controller: new AbortController(), done, resolve, reject, replayUnsafe: false, interactionSeen: false };
+          const turn: Turn = { id: coreTurnId ?? randomUUID(), coreTurnId, sdkUuid: randomUUID(), controller: new AbortController(), done, resolve, reject,
+            recoveryAttempt: promptOptions?.recoveryEnabled ? promptOptions.recoveryAttempt ?? 1 : undefined,
+            observeModelFailure: promptOptions?.recoveryEnabled ? promptOptions.observeModelFailure : undefined,
+            hostStop: new AbortController(), sdkRetries: 0, replayUnsafe: false, interactionSeen: false };
+          const fresh = !nativeId && !storage && !engine && (!latestNativeEngine || retryTurnId === turn.id);
+          let attemptedEngine: Engine | undefined;
+          let modelFailure: RuntimeModelFailureEvidence | undefined;
           active = turn;
           lastFailureText = undefined;
           promptStartedAt = Date.now();
@@ -1214,6 +1355,8 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
               try {
                 const start = startEngine(turn, compatibleAttempt);
                 const current = await waitForTurn(start, turn.controller.signal, options.constructTimeoutMs ?? 30000, options.interactionGate);
+                attemptedEngine = current;
+                retryTurnId = undefined;
                 if (!current.statusReported) { current.statusReported = true; await reportInstalledServerStatus(current, turn); }
                 current.pendingInputs.set(turn.sdkUuid, turn);
                 if (current !== latestNativeEngine) observedNativeSessionId = undefined;
@@ -1276,6 +1419,15 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
                 break;
               } catch (error) {
                 stopRequestDeadline();
+                // Direct requests have one retry owner. No compatibility rewrite,
+                // local backoff or replacement query before the host has persisted.
+                if (turn.recoveryAttempt) {
+                  turn.firstFailureAt ??= Date.now();
+                  if (isRequestTimeoutFailure(error)) turn.fault = { category: error.timeoutKind };
+                  else if (isNetworkOfflineFailure(error)) turn.fault = { category: "offline" };
+                  else if (!attemptedEngine) turn.fault = { category: "configuration" };
+                  throw error;
+                }
                 // P3：记录本次失败时的真实可重放性（供重试门槛/诊断/终态如实标注；非模型自报）。
                 lastFailureReplaySafe = !turn.replayUnsafe && !turn.interactionSeen;
                 if (!review && !turn.controller.signal.aborted && !(error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name)) && !teardownError && !compatibleAttempt && !turn.replayUnsafe && isReasoningRejection(lastFailureText)) {
@@ -1336,9 +1488,11 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
               }
             }
           } catch (error) {
-            failure = safeFailure(error);
+            failure = turn.recoveryAttempt
+              ? turn.controller.signal.aborted ? abortError() : new Error("Claude 模型请求失败")
+              : safeFailure(error);
             outcome = failure.name === "TimeoutError" ? "timed_out" : turn.controller.signal.aborted || failure.name === "AbortError" ? "aborted" : "failed";
-            if (outcome === "failed") {
+            if (outcome === "failed" && !turn.recoveryAttempt) {
               // P1：请求失败结构化事实——请求超时保留自身 code；P2 网络离线超窗保留
               // `network-offline-timeout`；其余请求级失败标记 MODEL_REQUEST_FAILED。
               // code/attempts/replaySafe 随错误上抛，由 Service 写入 settled.detail（客户文案仍为人话）。
@@ -1361,15 +1515,53 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
               });
             }
             turn.controller.abort();
+            if (turn.recoveryAttempt && outcome !== "aborted" && attemptedEngine && !attemptedEngine.closed && !turn.terminalReceived) {
+              // Interrupt before closing: a pending PreToolUse must never resume.
+              const completion = turn.interrupting = Promise.withResolvers<void>();
+              const current = attemptedEngine;
+              if (!await waitForCleanup(turn, async () => {
+                const receipt = await current.query.interrupt();
+                if (receipt?.still_queued.length) turn.replayUnsafe = true;
+                // The SDK can acknowledge interrupt before sending the terminal.
+                if (receipt) await completion.promise;
+              }, 1000)) turn.replayUnsafe = true;
+              turn.interrupting = undefined;
+            }
             if (engine) closeEngine(engine);
             if (!storage && nativeId) { nativeId = undefined; contextSource = "in-memory"; warning = "Claude 活会话已中断；下一条输入将新建上下文。"; }
           } finally {
             stopRequestDeadline();
             turn.controller.abort();
+            turn.observeModelFailure = undefined;
             turn.verifierReplies?.clear();
             if (engine) for (const [token, context] of engine.contexts) if (context.turn === turn) engine.contexts.delete(token);
             if (engine) for (const [id, call] of engine.nativeCalls) if (call.turn === turn) engine.nativeCalls.delete(id);
             engine?.pendingInputs.delete(turn.sdkUuid);
+            if (turn.recoveryAttempt && (failure || turn.sdkRetries)) {
+              const current = attemptedEngine;
+              // Query.close only starts cleanup. The SDK iterator awaits that cleanup in its
+              // finally block. Wait for this exact pump, bounded by the original failure
+              // window and by abort() from the core's earlier deadline or cancellation.
+              const firstFailureAt = turn.firstFailureAt ?? Date.now();
+              const remaining = firstFailureAt + DEFAULT_REQUEST_RETRY_BUDGET_MS - Date.now();
+              const drained = !failure || !!current?.pump && (current.pumpEnded
+                || await waitForCleanup(turn, () => current.pump!, remaining));
+              const stopped = drained && !turn.hostStop.signal.aborted && !turn.ambiguous
+                && !!turn.terminalReceived && !!current && !current.observedTools.size && !teardownError
+                && (!failure || current.closed && current.pumpEnded && !current.pumpFailed);
+              const contextReusable = stopped && fresh && !disposed;
+              const replaySafe = contextReusable && !turn.replayUnsafe && !turn.interactionSeen && outcome !== "aborted";
+              modelFailure = { version: 1, ...(turn.fault ?? { category: "unknown" }), attempts: 1 + turn.sdkRetries,
+                firstFailureAt, stopped, contextReusable, replaySafe };
+              if (failure && replaySafe) retryTurnId = turn.id;
+              diagnostics.record("request.recovery", { attempt: turn.recoveryAttempt, mode: modelFailure.category,
+                count: modelFailure.attempts, replayPlan: replaySafe ? "safe" : "unsafe",
+                durationMs: Math.max(0, Date.now() - firstFailureAt),
+                reasonCode: turn.hostStop.signal.aborted ? "cancelled" : !drained ? "pump-pending"
+                  : !turn.terminalReceived ? "unmatched-result" : turn.ambiguous ? "ambiguous"
+                  : !stopped ? "cleanup-unconfirmed" : !contextReusable ? "context" : replaySafe ? "safe" : "output" });
+              if (failure) Object.assign(failure, { modelFailure, replaySafe, attempts: modelFailure.attempts });
+            }
             if (active === turn) active = undefined;
             const settledSummary = outcome === "timed_out" && isTurnLastResortError(failure)
               ? `Claude 本轮超过最后兜底（${turnLastResortMs}ms），已中止`
@@ -1377,6 +1569,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
             const settledAttempts = Math.max(1, requestAttempt);
             emit(turn, "settled", settledSummary, {
               outcome, turnId: turn.id,
+              ...(modelFailure && { modelFailure, attempts: modelFailure.attempts, replaySafe: modelFailure.replaySafe }),
               // P3：仅在发生失败/重试时追加事实（普通首轮成功的 settled 逐字保持旧形状）。
               ...(settledAttempts > 1 || lastFailureReplaySafe !== undefined
                 ? { attempts: settledAttempts, ...(lastFailureReplaySafe !== undefined ? { replaySafe: lastFailureReplaySafe } : {}) }
@@ -1390,6 +1583,7 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
         async abort() {
           const turn = active;
           if (!turn) return;
+          turn.hostStop.abort();
           turn.controller.abort();
           const current = engine;
           if (!current) return;
@@ -1405,11 +1599,13 @@ export function createClaudeRuntimeAdapter(options: RuntimeProviderOptions, depe
           } finally { if (timer) clearTimeout(timer); closeEngine(current); }
           // A real teardown failure must never be swallowed — it wins over the interrupt rejection.
           if (teardownError) throw teardownError;
-          if (interruptFailure && !isQueryClosedError(interruptFailure.error)) throw interruptFailure.error;
+          if (interruptFailure && !isQueryClosedError(interruptFailure.error))
+            throw current.recovery ? new Error("Claude SDK 中断失败") : interruptFailure.error;
         },
         async dispose() {
           if (disposed) return;
           disposed = true;
+          active?.hostStop.abort();
           active?.controller.abort();
           if (engine) closeEngine(engine);
           events.close();

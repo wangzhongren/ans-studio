@@ -18,7 +18,7 @@ const interrupted = () => new DirectRoleRunError('interrupted', true, 'Controlle
 
 // The previous release created this target without ackRule. Change only the
 // version marker and its linkage at insertion, never a claimed job or a result.
-export function priorRelease({ t, ledger, projectRoot }, sourceId) {
+export function priorRelease({ t, ledger, projectRoot }, sourceId, receiptOnly = false) {
   const proto = Object.getPrototypeOf(ledger);
   const update = proto.update;
   return t.mock.method(proto, 'update', function (key, apply, id) {
@@ -28,7 +28,22 @@ export function priorRelease({ t, ledger, projectRoot }, sourceId) {
       if (key !== projectRoot || target.reviewSourceId !== sourceId || target.attempt || !target.ackRule) return task;
       assert.equal(target.status, 'queued');
       assert.equal(target.receiptRule, 1);
+      assert.equal(target.feedbackRule, 1);
+      assert.match(target.id, /^feedback-/);
+      delete target.feedbackRule;
+      target.id = target.id.replace(/^feedback-/, 'receipt-');
       assert.match(target.id, /^receipt-/);
+      if (receiptOnly) {
+        if (target.receiptSourceId) {
+          const source = task.jobs.at(-2);
+          const { verifierReceiptRetry: link, ...choice } = task.decisions.at(-1);
+          source.receiptReplacementId = link.replacementId = target.id;
+          const { historyDigest, ...binding } = link;
+          link.historyDigest = receiptDigest(['direct-receipt-review/v1', task.projectRoot, task.identity,
+            task.runtime, task.id, source, task.decisions.slice(0, -1), choice, binding]);
+        }
+        return task;
+      }
       const uuid = target.id.slice('receipt-'.length);
       assert.equal(uuid[14], '4');
       delete target.receiptRule;
@@ -47,7 +62,7 @@ export function priorRelease({ t, ledger, projectRoot }, sourceId) {
   });
 }
 
-function replay(mode) {
+function replay(mode, t) {
   const migrated = ['linked', 'delegated', 'terminal'].includes(mode);
   const large = migrated || mode === 'new';
   const history = [];
@@ -427,6 +442,9 @@ function replay(mode) {
 
   return {
     ...(migrated ? originalCard(false, migrate) : { newOrder: true, check }),
+    configure(_ports, _trace, context) {
+      if (mode === 'stalled') priorRelease({ ...context, t }, undefined, true);
+    },
     expectedStop: invalid, review,
     prepare(sample) {
       if (large) {
@@ -441,5 +459,5 @@ function replay(mode) {
 }
 
 export function ackCase(t, mode) {
-  return exercise(t, 'ack-' + mode, replay(mode));
+  return exercise(t, 'ack-' + mode, replay(mode, t));
 }

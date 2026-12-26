@@ -1,5 +1,29 @@
 # 桌面窗口 API 规格
 
+## 普通直交由执行验收（P1.1）
+
+桌面与 MCP 新单固定 flowVersion 为 two-roles。首份及正式修订契约的 reviewRisk 含 payment、access、migration、requested 四个布尔值和单行依据 basis。任一为真或有联合声明，reviewMode 为 independent，整单分组。其他单为 execution，不传 reviewTeams。
+
+状态与结果的 review 给出 mode、risk、judge、judged、total、active，阻塞时带 blocked。MCP 的 scope 列契约摘要、验收项编号和工作项属主。普通单 joint 为 false，已生效联合单保留联合详情。决定摘要继续绑定批准对象和许可代次。报告 judge 为 convener 或 verifier。历史单保留原接口。
+
+executionRule=1 时以 executionReview=true 调用只读 convener。每批记录实际 turnId、提示和回交摘要、已发送的行段、引用及结论。执行报告使用 execution 绑定作业、版本、修订、契约及封条，不生成独立会话收据。审批、补证、返工及送达前按原件复算。
+
+## 直交恢复与原卡接管（P1.0）
+
+直交宿主接收同步 `onObservation(fact)`。运行时在清理前给出已核的失败，主机按当前授权和作业租约或卡片代次保存，先记不可重发。清理期间中止，仅核实仍属本次调用的记录，补停因为 cancelled 或 deadline。迟到回调不能把它改为成功，观察记录也不能证明已停稳。其余终态和重发前的确认仍走 `onFailure`。
+
+见[实施记录](docs/change/2026-12-26-delegation-recovery.md)。主机向各次直交角色调用传入 `modelRecovery`。规划主轮共用初始总期限，专项分支使用原提前截止时间。代决策接口的同名参数为工厂，每次纠正另分配 callId，共用原十分钟总限。每次恢复等待前和终态以运行时闭集事实落账，保存失败抛错。接口返回 `onPending(notice, unsafe?, stopped?)`，副作用未明时传 true，不得转交 MCP。部分文本导致不可重发时，只有运行时确认纯模型已停、角色会话已隔离且故障与原记录一致，才传 stopped 并在结束审计绑定 stoppedCallId。未绑定或错号不得接管。
+
+工单视图和 MCP 状态的 `modelFailure` 含故障事实及 callId、runtime、role、stage、next。next 取 waiting、recovered、decision、manual、storage、inspect。旧卡没有具体原因时不推断。卡片 `delegation.retryable` 明确为 false 时不开放重试。查询可需再次读取以等待原件核验。只在本次 options 含 retry 时以相同客户端和授权、最新摘要明选。重试代决策依旧用 retry-delegation，不直接产生决定。
+
+## 引用纠错与按组静默（V3，reviewRule=3，ackRule=1，receiptRule=1，feedbackRule=1）
+
+[实施记录](docs/change/2026-12-22-review-feedback.md) · [证据](../../app/desktop/direct-delivery-session-evidence.ts) · [主机](../../app/desktop/direct-delivery.ts)。本节适用于新作业和获准续验的第二次尝试。旧组、旧消息、原材料和封印按原规则重放。
+
+- sessionEvidence 第八参为 feedbackRule。真正可纠正的提交错误通过 Error.issue 回交 kind、field、reason、action。field 使用原数组的零基下标。行从 1 计且含末行，偏移从 0 计，长度和偏移均按 UTF-16 代码单元计。未知、未签、过期和越权引用给出同一种提示。授权、实物及账本失效仍会拦截。
+- 同一轮内同号同参只返回已存反馈。结构拒绝保留参数摘要和实际反馈，证据拒绝保留反馈原文、摘要和字节数。改正后用新号提交，采纳后先存后答，签收收轮才能换项。连续数大于等于四仍记账，静默满 600 秒才按无进展停本组。
+- verifierFeedbackCandidate 在旧首次尝试按停办时间预筛。主机重放历次关联和当前尝试，核对授权与冻结实物。原卡决定绑定首次 seal、authorizationDigest 和 evidence.fingerprint，封存 verifierReviewRetry.feedback，新决定保留 feedbackDigest。认领、恢复、结算、审批和写回时复核。第二次尝试继承计数和已签位置，仍待核验的项重领包。
+
 ## 回执和进展（V3，reviewRule=3，ackRule=1，receiptRule=1）
 
 [实施记录](docs/change/2026-12-22-review-receipts.md) · [主机](../../app/desktop/direct-delivery.ts) · [分组执行](../../app/desktop/direct-delivery-review-teams.ts)。本节覆盖新版作业的材料、计时与原卡决定。旧作业沿用对应版本。

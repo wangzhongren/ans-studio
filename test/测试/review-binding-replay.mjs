@@ -65,7 +65,7 @@ async function migrate({ t, read, current, reopen, projectRoot, ports, trace, le
   assert.equal(next.attempt, 1);
   assert.equal(next.reviewRule, 3);
   if (next.receiptRule === 1) {
-    assert.match(next.id, /^receipt-/);
+    assert.match(next.id, next.feedbackRule === 1 ? /^feedback-/ : /^receipt-/);
     assert.equal(next.reviewDeadline, 0);
     assert.ok(next.exploration.teams[0].startedAt > old.reviewDeadline - 600000);
   } else assert.ok(next.reviewDeadline > old.reviewDeadline);

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { DirectDelivery, DirectJob, DirectReviewBudget, DirectReviewPackage, DirectReviewProgress,
   DirectReviewRecount, DirectReviewStop } from '../../src/model/direct-delivery.ts';
-import { VERIFIER_REVIEW_WAIT_MESSAGE, VERIFIER_REVIEW_REJECTION_MESSAGE, type VerifierReviewEvent, type VerifierLegacyReviewEvent, type VerifierSessionBinding,
+import { VERIFIER_REVIEW_WAIT_MESSAGE, VERIFIER_REVIEW_REJECTION_MESSAGE, type VerifierReviewEvent, type VerifierReviewFeedback, type VerifierLegacyReviewEvent, type VerifierSessionBinding,
   type VerifierSessionReply, type VerifierReviewToolArgs } from '../../src/model/runtime.ts';
 import { DirectDeliveryService, receiptDigest, reviewProgressValid } from '../../src/pipeline/orchestration/direct-delivery.ts';
 import { fileDigest, stable } from './direct-delivery-file-store.ts';
@@ -14,6 +14,7 @@ type Request = Extract<VerifierReviewEvent, { requestId: string }>;
 type InternalRequest = Extract<VerifierLegacyReviewEvent, { requestId: string }>;
 type Turn = { sessionId?: string; isolated?: true; followupBytes?: number; closed?: true; id: string; turnId: string; digest: string; confirmed: boolean; empty?: true; followup?: string };
 type Call = {
+  feedback?: string; feedbackDigest?: string;
   bytes?: number; waitingFor?: { requestId: string; callId: string }; argumentDigest?: string;
   deliveredAfter?: number; voided?: true; progressAt?: number;
   id: string; turnId: string; callId: string; digest: string;
@@ -31,7 +32,7 @@ export const seal = (state: Review) => receiptDigest({ ...state, seal: undefined
 const same = (a: unknown, b: unknown) => receiptDigest(a) === receiptDigest(b);
 const current = (state: Review) => state.pending[0]!;
 const budget = (state: Review, id: string): DirectReviewBudget => state.budgets[id]!;
-const exhausted = (state: Review, b: DirectReviewBudget) => (!state.rule && b.calls >= 12) || b.stalled >= 4 || !state.ackRule && b.bytes >= inputLimit;
+const exhausted = (state: Review, b: DirectReviewBudget) => (!state.rule && b.calls >= 12) || !state.feedbackRule && b.stalled >= 4 || !state.ackRule && b.bytes >= inputLimit;
 const inFlight = (state: Review) => state.packages.some(pack => !pack.delivered)
   || state.turns.some(turn => !turn.confirmed) || state.calls.some(call => (call.page || state.rule === 3 && call.ok) && !call.delivered && !call.voided);
 // A delivered acceptance cannot be advanced by a runtime retry before
@@ -59,7 +60,28 @@ function internalRequest(event: Request, id: string): InternalRequest {
   return { ...request, args: { ...event.args, ...(event.tool === 'verify_submit' ? { id } : { items: [id] }) } } as InternalRequest;
 }
 
-function rejectionDigest(category: Call['category'], code: string, waitingFor?: Call['waitingFor'], argumentDigest?: string) {
+function preventsIsolation(state: Review, call: Call) {
+  return call.category === 'submit' && !call.code && (!state.feedbackRule || call.ok !== false);
+}
+
+function validIssue(value: unknown): value is VerifierReviewFeedback {
+  return !!value && typeof value === 'object' && Object.keys(value).length === 4
+    && ['kind', 'field', 'reason', 'action'].every(key => {
+      const field = (value as Record<string, unknown>)[key];
+      return typeof field === 'string' && !!field.trim();
+    });
+}
+
+function validFeedback(message?: string, digest?: string, bytes?: number, early = false) {
+  if (!message || Buffer.byteLength(message) !== bytes || bytes > messageLimit || fileDigest(message) !== digest) return false;
+  try {
+    const issue = JSON.parse(message);
+    return validIssue(issue) && (!early || issue.kind === 'arguments');
+  } catch { return false; }
+}
+
+function rejectionDigest(category: Call['category'], code: string, waitingFor?: Call['waitingFor'], argumentDigest?: string, feedbackDigest?: string) {
+  if (feedbackDigest) return receiptDigest([category, code, argumentDigest, feedbackDigest]);
   return receiptDigest([category, code, ...(waitingFor ? [waitingFor, argumentDigest] : [])]);
 }
 
@@ -116,7 +138,9 @@ export function reviewFailure(state: Review, error: unknown) {
   if (facts?.outcome === 'aborted') return stopReview(state, 'canceled');
   if (inFlight(state) || awaitingSettlement(state)) return stopReview(state, 'delivery');
   if (error instanceof VerifierHostError) return stopReview(state, 'stale');
-  stopReview(state, 'runtime', facts?.replaySafe === true && facts.outcome === 'failed'
+  // A recovery terminal already consumed the transport policy. The old
+  // explicit second-attempt path only applies to legacy request failures.
+  stopReview(state, 'runtime', !facts?.modelFailure && facts?.replaySafe === true && facts.outcome === 'failed'
     && (facts.errorCode === 'MODEL_REQUEST_FAILED' || facts.errorCode === 'MODEL_REQUEST_RETRY_EXHAUSTED'));
 }
 
@@ -125,7 +149,8 @@ function envelope(state: Review, evidence: SessionEvidence, id: string, saved: n
   if (Buffer.byteLength(JSON.stringify(packet)) > 40 * 1024) throw new Error('Evidence packet exceeds input limit');
   const copy = messages[state.locale];
   const message = accepted === undefined
-    ? [...(state.rule === 3 ? copy.boundReview : state.rule ? copy.review : copy.legacyReview), ...(state.ackRule ? [copy.ackGuide] : []),
+    ? [...(state.feedbackRule ? [...copy.boundReview.slice(0, 2), copy.feedbackGuide]
+      : state.rule === 3 ? copy.boundReview : state.rule ? copy.review : copy.legacyReview), ...(state.ackRule ? [copy.ackGuide] : []),
       ...(state.receiptRule ? [copy.receiptGuide] : []), JSON.stringify({ packet })].join('\n')
     : JSON.stringify({ accepted, packet });
   return { message, pages, excerpts: packet.excerpts };
@@ -223,7 +248,7 @@ function replay(state: Review, evidence: SessionEvidence, previous?: Review,
   function progress(id: string, novel: boolean, old = novel) {
     advance(usage[id]!, state.rule ? novel : old);
     advance(revised[id]!, novel);
-    if (revised[id]!.stalled >= 4) consecutiveLimit = true;
+    if (!state.feedbackRule && revised[id]!.stalled >= 4) consecutiveLimit = true;
   }
   function packet(turn: Turn, link?: Call) {
     const id = ids[index]!;
@@ -272,7 +297,7 @@ function replay(state: Review, evidence: SessionEvidence, previous?: Review,
           progress(id, false);
           charge(id, VERIFIER_REVIEW_WAIT_MESSAGE);
           if (waiting?.call.deliveredAfter === callIndex) {
-            requireValid(usage[id]!.stalled < 4);
+            requireValid(state.feedbackRule || usage[id]!.stalled < 4);
             waiting.acknowledge();
             waiting = undefined;
           }
@@ -287,14 +312,17 @@ function replay(state: Review, evidence: SessionEvidence, previous?: Review,
       if (call.code) {
         requireValid(['submit', 'lookup', 'other'].includes(category)
           && ['invalid-arguments', 'invalid-call', 'unavailable-tool', 'unconfirmed-delivery'].includes(call.code)
-          && call.digest === receiptDigest([category, call.code]) && !requestId && !message && !page
+          && (state.feedbackRule
+            ? validFeedback(call.feedback, call.feedbackDigest, call.bytes, true) && /^[a-f0-9]{64}$/.test(call.argumentDigest ?? '')
+              && call.digest === rejectionDigest(category, call.code, undefined, call.argumentDigest, call.feedbackDigest)
+            : call.digest === receiptDigest([category, call.code])) && !requestId && !message && !page
           && call.ok === undefined && !call.result);
         progress(id, false);
         if (state.ackRule) requireValid(call.code !== 'unconfirmed-delivery'
-          && call.bytes === Buffer.byteLength(VERIFIER_REVIEW_REJECTION_MESSAGE));
+          && (state.feedbackRule || call.bytes === Buffer.byteLength(VERIFIER_REVIEW_REJECTION_MESSAGE)));
         if (!state.ackRule && usage[id]!.bytes + Buffer.byteLength(VERIFIER_REVIEW_REJECTION_MESSAGE) > inputLimit)
           requireValid(state.stop === 'input' && callIndex === state.calls.length);
-        else charge(id, VERIFIER_REVIEW_REJECTION_MESSAGE);
+        else charge(id, state.feedbackRule ? call.feedback! : VERIFIER_REVIEW_REJECTION_MESSAGE);
         continue;
       }
       const requestKey = turn.sessionId ? stable([turn.sessionId, requestId]) : requestId;
@@ -307,7 +335,9 @@ function replay(state: Review, evidence: SessionEvidence, previous?: Review,
       if (call.ok === false) {
         requireValid(message && !page && !call.delivered && call.content === undefined);
         const feedback = JSON.parse(message);
-        requireValid(feedback.id === id && typeof feedback.reason === 'string' && feedback.action === copy.reviewNext
+        if (state.feedbackRule && category === 'submit')
+          requireValid(validFeedback(message, call.feedbackDigest, call.bytes) && call.result === call.feedbackDigest);
+        else requireValid(feedback.id === id && typeof feedback.reason === 'string' && feedback.action === copy.reviewNext
           && (feedback.reason === copy.reviewLimit) === over);
         progress(id, false);
       } else if (page) {
@@ -360,8 +390,8 @@ function replay(state: Review, evidence: SessionEvidence, previous?: Review,
     }
     if (state.ackRule && turn.isolated) {
       requireValid(waiting?.call.voided && !waiting.call.delivered && !turn.closed && !turn.followup
-        && !state.calls.slice(start, callIndex).some(call => call.category === 'submit' && !call.code)
-        && usage[turn.id]!.stalled < 4);
+        && !state.calls.slice(start, callIndex).some(call => preventsIsolation(state, call))
+        && (state.feedbackRule || usage[turn.id]!.stalled < 4));
       progress(turn.id, false);
       discardItem(pages, turn.id);
     } else if (waiting) {
@@ -485,6 +515,8 @@ function verifyTeams(value: DirectDelivery, job: DirectJob, evidence: SessionEvi
     if (entry.attempt === 2) {
       requireValid(previous && (job.verifierReviewRetry?.ack
         ? previous.stop === 'delivery' && !previous.ackRule && entry.ackRule === 1
+        : job.verifierReviewRetry?.feedback
+        ? previous.stop === 'budget' && !previous.feedbackRule && entry.feedbackRule === 1 && !inFlight(previous) && !awaitingSettlement(previous)
         : previous.safeToRetry && previous.stop === 'runtime' && !inFlight(previous)));
       const prior = replay(previous, scoped);
       replay(entry as Review, scoped, previous, previous.budgets, prior.material);
@@ -515,15 +547,16 @@ export function verifyReview(value: DirectDelivery, job: DirectJob, evidence: Se
 export function beginReview(value: DirectDelivery, job: DirectJob, evidence: SessionEvidence, fingerprint: string, sameArtifacts: boolean, team?: Team): Review {
   requireValid((job.reviewRule === 3) === !!team);
   requireValid(value.verificationVersion === 3 && job.verificationVersion === 3
-    && job.receiptRule === evidence.receiptRule && job.reviewDeadline !== undefined
+    && (!job.feedbackRule || job.receiptRule === 1) && job.receiptRule === evidence.receiptRule && job.reviewDeadline !== undefined
     && (job.receiptRule ? team && job.ackRule === 1 && job.reviewDeadline === 0 : job.reviewDeadline > 0)
     && job.baseId === value.integrated!.snapshot.id && job.response === undefined);
   const binding: VerifierSessionBinding = { version: 3, projectId: value.identity, taskId: value.id,
     revisionId: value.revisionId ?? null, candidateId: job.baseId, jobId: job.id, attempt: job.attempt,
     ...(team && { rule: 3 as const, teamId: team.id, contractDigest: job.contractDigest!, ...(job.ackRule && { ackRule: job.ackRule }),
-      ...(job.receiptRule && { receiptRule: job.receiptRule }) }) } as VerifierSessionBinding;
+      ...(job.receiptRule && { receiptRule: job.receiptRule }), ...(job.feedbackRule && { feedbackRule: job.feedbackRule }) }) } as VerifierSessionBinding;
   const now = Date.now();
-  const clock = job.receiptRule && { receiptRule: job.receiptRule, startedAt: now, progressAt: now };
+  const clock = job.receiptRule && { receiptRule: job.receiptRule, startedAt: now, progressAt: now,
+    ...(job.feedbackRule && { feedbackRule: job.feedbackRule }) };
   const saved = reviewOf(job);
   const prior = team ? saved?.teams?.find(entry => entry.binding.teamId === team.id) as Review | undefined : saved;
   if (team) {
@@ -544,7 +577,9 @@ export function beginReview(value: DirectDelivery, job: DirectJob, evidence: Ses
       return state;
     }
     requireValid(job.attempt === 2 && prior.attempt === 1 && job.verifierReviewRetry && (team
-      ? job.verifierReviewRetry.previous.teams?.some(entry => entry.seal === state.seal && (entry.safeToRetry || job.verifierReviewRetry?.ack && entry.stop === 'delivery'))
+      ? job.verifierReviewRetry.previous.teams?.some(entry => entry.seal === state.seal && (entry.safeToRetry
+        || job.verifierReviewRetry?.ack && entry.stop === 'delivery'
+        || job.verifierReviewRetry?.feedback && entry.stop === 'budget' && !entry.feedbackRule))
       : job.verifierReviewRetry.previous.seal === state.seal));
     state.delivered = state.delivered.filter(page => !page.request.items.includes(current(state)));
     const updated = job.verifierReviewRetry.recount;
@@ -731,6 +766,25 @@ export function reviewSession(state: Review, evidence: SessionEvidence, refresh:
     } catch (error) {
       if (error instanceof VerifierHostError || state.stop) throw error;
       const diagnostic = evidenceDiagnostic(error);
+      if (state.feedbackRule && (event.tool === 'verify_submit' || !diagnostic)) {
+        if (event.tool === 'verify_submit' && error instanceof Error && 'issue' in error && validIssue(error.issue)) {
+          const { kind, field, reason, action } = error.issue;
+          const message = JSON.stringify({ kind, field, reason, action });
+          if (Buffer.byteLength(message) <= messageLimit) {
+            charge(call.id, message);
+            budget(state, call.id).stalled++;
+            call.ok = false;
+            call.message = message;
+            call.feedbackDigest = fileDigest(message);
+            return message;
+          }
+        }
+        // Never turn a host failure into a repairable model response.
+        requireValid(state.calls.pop() === call);
+        budget(state, call.id).calls--;
+        if (call.category === 'lookup') budget(state, call.id).lookups--;
+        return halt('stale');
+      }
       if (state.rule === 3 && diagnostic && ['id', 'items', 'budget'].includes(diagnostic.field))
         return reject(call, copy.readFailed);
       return reject(call, diagnostic ? [diagnostic.reason, diagnostic.action].join('\n')
@@ -787,6 +841,11 @@ export function reviewSession(state: Review, evidence: SessionEvidence, refresh:
     if (state.rule === 3 && (!turn.confirmed || !prior && turn.id !== current(state))) halt('delivery');
     const local = event.phase === 'rejected';
     const waiting = local && event.code === 'waiting-delivery';
+    const early = local && state.feedbackRule && ['invalid-arguments', 'invalid-call', 'unavailable-tool'].includes(event.code);
+    if (local && (early
+      ? event.waitingFor || !/^[a-f0-9]{64}$/.test(event.argumentDigest ?? '')
+        || !validFeedback(event.feedback, event.feedbackDigest, event.feedbackBytes, true)
+      : event.feedback !== undefined || event.feedbackDigest !== undefined || event.feedbackBytes !== undefined)) halt('delivery');
     if (waiting && prior) {
       if (!state.ackRule || prior.code !== event.code || prior.digest !== rejectionDigest(
         event.category, event.code, event.waitingFor, event.argumentDigest)) halt('delivery');
@@ -800,14 +859,14 @@ export function reviewSession(state: Review, evidence: SessionEvidence, refresh:
         || !pendingMessage || lookup.result !== fileDigest(pendingMessage)) halt('delivery');
       if (event.code === 'missing-delivery') {
         if (prior !== lookup || event.category !== 'lookup'
-          || state.calls.some(row => row.turnId === turnId && row.category === 'submit' && !row.code)) halt('delivery');
+          || state.calls.some(row => row.turnId === turnId && preventsIsolation(state, row))) halt('delivery');
         missing = lookup;
         return;
       }
       if (event.category === 'other' || !/^[a-f0-9]{64}$/.test(event.argumentDigest ?? '')) halt('delivery');
-    } else if (local && (event.waitingFor || event.argumentDigest || state.ackRule && event.code === 'unconfirmed-delivery')) halt('delivery');
+    } else if (local && (event.waitingFor || !early && event.argumentDigest || state.ackRule && event.code === 'unconfirmed-delivery')) halt('delivery');
     const requestEvent = local ? undefined : internalRequest(event, turn.id);
-    const digest = local ? rejectionDigest(event.category, event.code, event.waitingFor, event.argumentDigest) : requestDigest(requestEvent!, turnId);
+    const digest = local ? rejectionDigest(event.category, event.code, event.waitingFor, event.argumentDigest, event.feedbackDigest) : requestDigest(requestEvent!, turnId);
     const usedRequest = (id: string) => state.calls.some(row => row.requestId === id
       && (!sessionId || state.turns.some(t => t.turnId === row.turnId && t.sessionId === sessionId)));
     if (prior) {
@@ -844,8 +903,13 @@ export function reviewSession(state: Review, evidence: SessionEvidence, refresh:
     if (local) {
       call.code = event.code;
       b.stalled++;
-      const charged = charge(id, waiting ? VERIFIER_REVIEW_WAIT_MESSAGE : VERIFIER_REVIEW_REJECTION_MESSAGE);
+      const charged = charge(id, waiting ? VERIFIER_REVIEW_WAIT_MESSAGE : event.feedback ?? VERIFIER_REVIEW_REJECTION_MESSAGE);
       if (state.ackRule) call.bytes = charged;
+      if (early) {
+        call.feedback = event.feedback;
+        call.feedbackDigest = event.feedbackDigest;
+        call.argumentDigest = event.argumentDigest;
+      }
       if (waiting) {
         call.waitingFor = structuredClone(event.waitingFor);
         call.argumentDigest = event.argumentDigest;
@@ -873,6 +937,7 @@ export function reviewSession(state: Review, evidence: SessionEvidence, refresh:
     halt('input');
   const verifierReview: NonNullable<DirectRoleInput['verifierReview']> = {
     binding: structuredClone(state.binding),
+    expires: () => reviewExpires(state),
     ...(state.ackRule && { isolated() { isolated = true; } }),
     async exchange(event, turnId) {
       check();
@@ -942,7 +1007,7 @@ export function reviewSession(state: Review, evidence: SessionEvidence, refresh:
     missing.voided = true;
     turn.isolated = true;
     discardItem(state.delivered, missing.id);
-    if (++budget(state, missing.id).stalled >= 4) stopReview(state, 'budget');
+    if (++budget(state, missing.id).stalled >= 4 && !state.feedbackRule) stopReview(state, 'budget');
     return true;
   }
   return { prompt: expected, started, verifierReview, discardMissing, rotate: () => rotate && closed };

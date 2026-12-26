@@ -1,14 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { DirectDelivery, DirectJob, DirectReviewAckCall, DirectReviewAckTurn, DirectReviewProgress,
+import type { DirectDelivery, DirectExecutionProgress, DirectJob, DirectReviewAckCall, DirectReviewAckTurn, DirectReviewProgress,
   DirectReviewRecount, DirectVerification } from '../../model/direct-delivery.ts';
 import { VERIFIER_REVIEW_REJECTION_MESSAGE, VERIFIER_REVIEW_WAIT_MESSAGE, type DirectCommandArtifact } from '../../model/runtime.ts';
 import type { DurableExecutionContract, DurableExecutionContractReviewTeam } from '../../model/durable-workflow.ts';
 import { parseExecutionContract } from '../durable-workflow/execution-contract.ts';
+import { stableJson } from '../../provider/durable-workflow/public.ts';
 
 export const receiptDigest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 export function deliveryVerificationDigest(verification: DirectVerification, acceptedMissing: DirectDelivery['acceptedMissing'] | null,
   artifacts?: readonly DirectCommandArtifact[]): string {
+  if (verification.execution)
+    return receiptDigest(['direct-execution/v1', verification, acceptedMissing ?? null, artifacts ?? []]);
   if (verification.session?.version === 3)
     return receiptDigest(['direct-verification/v3', verification, acceptedMissing ?? null, artifacts ?? []]);
   if (Object.hasOwn(verification, 'session'))
@@ -26,8 +29,8 @@ export function reviewSummary(entries: readonly Pick<DirectVerification['rows'][
 }
 
 /** Re-parse saved group assignments without granting any new paths or capabilities. */
-export function groupedContract(contract: DurableExecutionContract, digest: string): boolean {
-  const result = parseExecutionContract(contract, { mode: 'direct-delivery', pathAllowed: () => true,
+export function groupedContract(contract: DurableExecutionContract, digest: string, flow?: DirectDelivery['flowVersion']): boolean {
+  const result = parseExecutionContract(contract, { mode: flow === 'two-roles' ? 'direct-two-roles' : 'direct-delivery', pathAllowed: () => true,
     capabilities: { stage: 'A12a', status: [
       { capability: 'module-inspection', status: 'available' }, { capability: 'module-shell', status: 'available' },
     ] } });
@@ -62,6 +65,8 @@ function ackHistoryMatches(value: DirectDelivery, target: DirectJob, migrationIn
   const retry = target.verifierReviewRetry;
   const choices = value.decisions.filter(row => row.verifierReviewRetry?.jobId === target.id);
   if (!retry) return !choices.length && target.attempt <= 1;
+  if (retry.feedback) return choices.length === 1 && target.receiptRule === 1
+    && migration.authorizationDigest === retry.feedback.authorizationDigest && value.decisions[migrationIndex + 1] === choices[0];
   const decision = choices[0];
   const ack = retry.ack;
   const first = retry.previous;
@@ -134,29 +139,152 @@ function receiptHistoryMatches(value: DirectDelivery) {
   });
 }
 
-/** Keep the legacy UUIDv7 and UUIDv8 meanings. New IDs identify the receipt protocol even if JSON flags disappear. */
+export function feedbackHistoryDigest(value: DirectDelivery, job: DirectJob, index: number) {
+  const { verifierReviewRetry: _, ...choice } = value.decisions[index]!;
+  return receiptDigest(['direct-feedback/v1', value.projectRoot, value.identity, value.runtime, value.id,
+    job.id, job.reviewSourceId, job.receiptSourceId, job.revisionId, job.contractDigest, job.baseId, job.failures?.[0],
+    job.verifierReviewRetry, value.decisions.slice(0, index), choice]);
+}
+
+function feedbackHistoryMatches(value: DirectDelivery, job: DirectJob) {
+  const retry = job.verifierReviewRetry;
+  const link = retry?.feedback;
+  const native = /^feedback-[\da-f]{8}-[\da-f]{4}-4/i.test(job.id);
+  if (job.feedbackRule !== undefined && (job.feedbackRule !== 1 || job.receiptRule !== 1)) return false;
+  if (!link) return native === (job.feedbackRule === 1);
+  const choice = value.decisions.find(row => row.id === retry.approvalId);
+  const source = value.decisions.find(row => row.verifierReceiptRetry?.replacementId === job.id)?.verifierReceiptRetry;
+  const marker = choice?.verifierReviewRetry;
+  return !native && job.feedbackRule === 1 && link.feedbackRule === 1 && !retry.ack && !retry.recount
+    && !!retry.previous && link.seal === retry.previous.seal && link.seal === receiptDigest({ ...retry.previous, seal: undefined })
+    && digest(link.basisDigest) && digest(link.authorizationDigest)
+    && (!source || source.basisDigest === link.basisDigest && source.authorizationDigest === link.authorizationDigest)
+    && !!choice && choice.option === 'retry' && ['customer','delegated','mcp'].includes(choice.actor)
+    && choice.id === receiptDigest([value.id, job.id, 'recovery', 1, 1])
+    && value.decisions.filter(row => row.id === choice.id || row.verifierReviewRetry?.jobId === job.id).length === 1
+    && marker?.jobId === job.id && marker.seal === link.seal && !marker.ackDigest && !marker.recountDigest
+    && marker.feedbackDigest === feedbackHistoryDigest(value, job, value.decisions.indexOf(choice));
+}
+
+/** Bind even the empty journal so removing all progress is not a restart. */
+export function executionSeal(value: DirectDelivery, job: DirectJob, next?: Omit<DirectExecutionProgress, 'seal'>): string {
+  return receiptDigest(['direct-execution-progress/v1', value.id, value.identity, value.flowVersion,
+    job.id, job.revisionId, job.contractDigest, job.baseId, job.role, job.executionRule,
+    next && [next.version, next.fingerprints, next.batches, next.rows]]);
+}
+
+function validExecution(value: DirectDelivery, job: DirectJob, contract: DurableExecutionContract): boolean {
+  const progress = job.executionProgress;
+  if (job.role !== '执行' || job.executionRule !== 1 || !job.baseId || job.reviewDeadline !== undefined || reviewState(job) !== undefined
+    || job.ackRule !== undefined || job.receiptRule !== undefined || job.feedbackRule !== undefined || job.verifierReviewRetry
+    || job.receiptSourceId || job.receiptReplacementId || job.reviewSourceId || job.reviewReplacementId
+    || job.executionSeal !== executionSeal(value, job, progress)) return false;
+  if (progress === undefined) return true;
+  if (!progress || progress.version !== 1 || progress.seal !== job.executionSeal || !Array.isArray(progress.batches)
+    || !progress.batches.length || !Array.isArray(progress.rows) || !progress.fingerprints) return false;
+  const criteria = new Set(contract.acceptance.map(rule => rule.id));
+  const turns = new Set<string>();
+  const ranges = new Map<string, DirectExecutionProgress['batches'][number]['ranges'][number]>();
+  const recorded = new Map<string, DirectExecutionProgress['batches'][number]['notes'][number]>();
+  for (const batch of progress.batches) {
+    if (!batch?.turnId?.trim() || turns.has(batch.turnId) || !digest(batch.promptDigest) || !digest(batch.responseDigest)
+      || !Array.isArray(batch.items) || !batch.items.length || new Set(batch.items).size !== batch.items.length
+      || batch.items.some(id => !criteria.has(id)) || !Array.isArray(batch.ranges) || !Array.isArray(batch.notes)) return false;
+    turns.add(batch.turnId);
+    for (const range of batch.ranges) {
+      if (!range?.id || ranges.has(range.id) || !batch.items.includes(range.criterionId) || !range.path?.trim()
+        || !Number.isSafeInteger(range.line) || range.line < 1 || !Number.isSafeInteger(range.end) || range.end < range.line
+        || !digest(range.sha256) || !['implementation','assertion','call','evidence','result'].includes(range.use)
+        || (range.use === 'result' ? !range.proofId || !['stdout','stderr'].includes(range.channel ?? '') : range.channel !== undefined))
+        return false;
+      ranges.set(range.id, range);
+    }
+    for (const note of batch.notes) {
+      if (!note || !batch.items.includes(note.id) || !note.detail?.trim() || !Array.isArray(note.refs)
+        || new Set(note.refs).size !== note.refs.length || note.refs.some(id => ranges.get(id)?.criterionId !== note.id)) return false;
+      recorded.set(note.id, note);
+    }
+  }
+  const seen = new Set<string>();
+  if (Object.entries(progress.fingerprints).some(([id, hash]) => !criteria.has(id) || !digest(hash))) return false;
+  for (const row of progress.rows) {
+    const note = recorded.get(row?.id);
+    if (!note || note.detail !== row.detail || seen.has(row.id) || !digest(progress.fingerprints[row.id])
+      || !row.detail?.trim() || !['pass','missing','defect'].includes(row.status)
+      || row.status !== 'missing' && !note.refs.length) return false;
+    if (row.status === 'pass') {
+      const proofs = new Set(note.refs.map(id => ranges.get(id)?.proofId).filter(Boolean));
+      if (!Array.isArray(row.evidence) || !row.evidence.length || new Set(row.evidence).size !== row.evidence.length
+        || row.evidence.some(id => !digest(id) || !proofs.has(id))) return false;
+    }
+    seen.add(row.id);
+  }
+  return true;
+}
+
+export function executionReport(value: DirectDelivery, job: DirectJob): DirectVerification {
+  const progress = job.executionProgress;
+  const contract = value.contract;
+  if (!progress || !contract || !value.jobs.includes(job) || !consistentVersions(value)
+    || job.revisionId !== value.revisionId || job.contractDigest !== contract.digest || job.baseId !== value.integrated?.snapshot.id
+    || !job.baseId || progress.rows.length !== contract.value.acceptance.length)
+    throw new Error('Incomplete or stale execution review');
+  const byId = new Map(progress.rows.map(row => [row.id, row]));
+  const rows = contract.value.acceptance.map(rule => byId.get(rule.id)!);
+  return { candidate: job.baseId, summary: reviewSummary(rows), rows: structuredClone(rows),
+    execution: { version: 1, judge: 'convener', jobId: job.id, contractDigest: contract.digest,
+      revisionId: job.revisionId ?? null, seal: progress.seal } };
+}
+
+/** Keep old attempts immutable, including the first journal of an upgraded receipt job. */
 export function consistentVersions(value: DirectDelivery): boolean {
   const current = value.verificationVersion === 3;
   const grouped = value.reviewRule === 3;
+  const two = value.flowVersion === 'two-roles';
+  if (two !== /^direct-[\da-f]{8}-[\da-f]{4}-7/i.test(value.id)
+    || (two ? !grouped || !/^direct-[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(value.id)
+      : Object.hasOwn(value, 'flowVersion'))) return false;
+  if (value.decisions.some(row => row.verifierReviewRetry?.feedbackDigest !== undefined &&
+    !value.jobs.some(job => job.id === row.verifierReviewRetry?.jobId && job.verifierReviewRetry?.feedback))) return false;
   if (value.decisions.some(row => row.verifierReviewRetry?.ackDigest !== undefined &&
     !value.jobs.some(job => job.reviewSourceId && job.id === row.verifierReviewRetry?.jobId && job.verifierReviewRetry?.ack))) return false;
   if (value.reviewRule !== undefined && !grouped || grouped && !current || !bindingHistoryMatches(value)
     || !receiptHistoryMatches(value)) return false;
   const contracts = [value.draft, value.change?.proposal, ...(value.changeHistory ?? []).map(row => row.proposal),
     ...[value.contract, ...(value.superseded ?? []).map(row => row.contract)].map(row => row && ({ contract: row.value, digest: row.digest }))];
-  if (contracts.some(row => row && (grouped ? !groupedContract(row.contract, row.digest) : Object.hasOwn(row.contract, 'reviewTeams'))))
+  if (contracts.some(row => row && (grouped ? !groupedContract(row.contract, row.digest, value.flowVersion)
+    : ['reviewTeams','reviewRisk','reviewMode'].some(key => Object.hasOwn(row.contract, key)))))
     return false;
   if (!current && (Object.hasOwn(value, 'verificationVersion') || /^direct-[\da-f]{8}-[\da-f]{4}-8/i.test(value.id)
     || value.decisions.some(entry => entry.verifierReviewRetry))) return false;
-  if (current && (value.selfTestProfile !== 'worker-test/v1' || value.verification && value.verification.session?.version !== 3
-    || value.verificationEvidence && value.verificationEvidence.session?.version !== 3
+  if (current && (value.selfTestProfile !== 'worker-test/v1'
     || value.decisions.some(entry => entry.verifierIdRetry || entry.verifierReadRetry))) return false;
-  for (const session of [value.verification?.session, value.verificationEvidence?.session,
-    ...(value.superseded ?? []).map(row => row.verification?.session)])
-    if (session && session.version !== (current ? 3 : 2)) return false;
+  const approved = [value.contract, ...(value.superseded ?? []).map(row => row.contract)];
+  const contractFor = (hash?: string) => approved.find(row => row && row.digest === hash)?.value;
+  for (const [report, hash] of [[value.verification, value.contract?.digest],
+    [value.verificationEvidence, value.verificationEvidence?.contractDigest],
+    ...(value.superseded ?? []).map(row => [row.verification, row.contract.digest] as const)] as const) {
+    if (!report) continue;
+    if (two && contractFor(hash)?.reviewMode === 'execution') {
+      const binding = report.execution;
+      const source = binding && value.jobs.find(job => job.id === binding.jobId);
+      if (report.session !== undefined || !binding || binding.version !== 1 || binding.judge !== 'convener'
+        || binding.contractDigest !== hash || source?.executionRule !== 1 || source.contractDigest !== hash
+        || (source.revisionId ?? null) !== binding.revisionId || binding.seal !== source.executionProgress?.seal) return false;
+    } else if (report.execution !== undefined || (report.session || current && (two || report === value.verification
+      || report === value.verificationEvidence)) && report.session?.version !== (current ? 3 : 2)) return false;
+  }
   return value.jobs.every(job => {
     const state = reviewState(job);
     const bound = job.reviewRule === 3;
+    const audit = two && job.kind === 'verification';
+    const plan = audit && contractFor(job.contractDigest);
+    if (audit && (!plan || (job.revisionId === value.revisionId && job.contractDigest !== value.contract?.digest))) return false;
+    if (plan && plan.reviewMode === 'execution') {
+      if (!job.id.startsWith('execution-') || !validExecution(value, job, plan)) return false;
+    } else if (job.id.startsWith('execution-') || job.executionRule !== undefined || job.executionProgress !== undefined
+      || job.executionSeal !== undefined || audit && (job.role !== '验收' || job.feedbackRule !== 1)) return false;
+    if (!feedbackHistoryMatches(value, job) || state && state.feedbackRule !== feedbackRule(job, state.attempt)) return false;
     if (/^receipt-[\da-f]{8}-[\da-f]{4}-4/i.test(job.id) && job.receiptRule !== 1
       || job.receiptRule !== undefined && (job.receiptRule !== 1 || job.ackRule !== 1 || job.kind !== 'verification'
         || /^[\da-f]{8}-[\da-f]{4}-[78]/i.test(job.id) || job.reviewDeadline !== undefined && job.reviewDeadline !== 0)
@@ -179,6 +307,8 @@ export function consistentVersions(value: DirectDelivery): boolean {
 }
 
 const attemptRule = (job: DirectJob, attempt: number) => attempt === 1 && job.verifierReviewRetry?.ack ? undefined : job.ackRule;
+const feedbackRule = (job: DirectJob, attempt: number) =>
+  attempt === 1 && job.verifierReviewRetry?.feedback ? undefined : job.feedbackRule;
 
 type AckJournal = DirectReviewProgress & {
   turns: DirectReviewAckTurn[]; calls: DirectReviewAckCall[]; opening?: true; conflict?: unknown;
@@ -251,13 +381,31 @@ export function lostLookup(state: DirectReviewProgress) {
 
 /** Count only the current attempt's journal on top of the sealed prior counters.
  * The host reopens the original pages and checks semantic progress and input bytes. */
+function validFeedback(call: DirectReviewAckCall, enabled: boolean) {
+  const local = !!call.code && call.code !== 'waiting-delivery';
+  const submit = !call.code && call.category === 'submit' && call.ok === false;
+  if (!enabled || !local && !submit) return call.feedback === undefined && call.feedbackDigest === undefined;
+  const message = local ? call.feedback : call.message;
+  if (typeof message !== 'string' || Buffer.byteLength(message) !== call.bytes
+    || createHash('sha256').update(message).digest('hex') !== call.feedbackDigest) return false;
+  if (local ? call.message !== undefined || !digest(call.argumentDigest)
+    || !['invalid-arguments', 'invalid-call', 'unavailable-tool'].includes(call.code!)
+    || call.digest !== receiptDigest([call.category, call.code, call.argumentDigest, call.feedbackDigest])
+    : call.feedback !== undefined || call.result !== call.feedbackDigest) return false;
+  try {
+    const feedback = JSON.parse(message);
+    return !!feedback && (local ? feedback.kind === 'arguments' : feedback.id === undefined || feedback.id === call.id)
+      && ['kind', 'field', 'reason', 'action'].every(key => typeof feedback[key] === 'string' && feedback[key].trim());
+  } catch { return false; }
+}
+
 function validAckJournal(state: DirectReviewProgress, criteria: Set<string>, previous?: DirectReviewProgress) {
   const { turns, calls } = state as AckJournal;
   if (!Array.isArray(turns) || !Array.isArray(calls) || !validClock(state, calls)
     || new Set(turns.map(turn => turn.turnId)).size !== turns.length)
     return false;
   const packs = state.packages.filter(row => row.attempt === state.attempt);
-  const counts = new Map([...criteria].map(id => [id, { bytes: 0, calls: 0, lookups: 0, ...previous?.budgets[id] }]));
+  const counts = new Map([...criteria].map(id => [id, { bytes: 0, calls: 0, lookups: 0, stalled: 0, ...previous?.budgets[id] }]));
   let packIndex = 0, callIndex = 0;
   const sessions = new Set<string>();
   const requests = new Set<string>();
@@ -284,19 +432,25 @@ function validAckJournal(state: DirectReviewProgress, criteria: Set<string>, pre
     while (calls[callIndex]?.turnId === turn.turnId) {
       const call = calls[callIndex++]!;
       if (submitted || !turn.confirmed || call.id !== turn.id || !call.callId?.trim() || ids.has(call.callId)
+        || !validFeedback(call, !!state.feedbackRule)
         || !digest(call.digest) || !within(call.bytes, 48 * 1024)) return false;
       ids.add(call.callId);
       usage.calls++;
       usage.bytes += call.bytes;
       if (call.category === 'lookup') usage.lookups++;
-      if (pending && pending.delivered && pending.deliveredAfter === callIndex - 1) pending = undefined;
+      // A waiting rejection precedes the page receipt even when the lookup started first.
+      if (pending && pending.delivered && pending.deliveredAfter === callIndex - 1) {
+        usage.stalled = pending.progressAt === undefined ? usage.stalled + 1 : 0;
+        pending = undefined;
+      }
       if (call.code) {
         const wait = call.code === 'waiting-delivery';
+        usage.stalled++;
         if (wait !== !!pending || call.ok !== undefined || call.result || call.requestId || call.page || call.delivered
           || call.voided || call.deliveredAfter !== undefined
-          || call.bytes !== Buffer.byteLength(wait ? VERIFIER_REVIEW_WAIT_MESSAGE : VERIFIER_REVIEW_REJECTION_MESSAGE)
+          || (wait || !state.feedbackRule) && call.bytes !== Buffer.byteLength(wait ? VERIFIER_REVIEW_WAIT_MESSAGE : VERIFIER_REVIEW_REJECTION_MESSAGE)
           || (wait ? !digest(call.argumentDigest) || !call.waitingFor || call.waitingFor.callId !== pending!.callId
-            || call.waitingFor.requestId !== pending!.requestId : call.waitingFor || call.argumentDigest)) return false;
+            || call.waitingFor.requestId !== pending!.requestId : call.waitingFor || !state.feedbackRule && call.argumentDigest)) return false;
         continue;
       }
       if (pending || call.waitingFor || call.argumentDigest || !call.requestId?.trim()) return false;
@@ -308,13 +462,16 @@ function validAckJournal(state: DirectReviewProgress, criteria: Set<string>, pre
           || call.deliveredAfter !== undefined && (!call.delivered || !within(call.deliveredAfter, calls.length)
             || call.deliveredAfter < callIndex)) return false;
         if (!call.delivered || (call.deliveredAfter ?? callIndex) > callIndex) pending = call;
+        else usage.stalled = call.progressAt === undefined ? usage.stalled + 1 : 0;
       } else {
         if (call.voided || call.deliveredAfter !== undefined || call.delivered && !call.ok
           || call.bytes !== Buffer.byteLength(call.message ?? '') || call.ok && call.category !== 'submit') return false;
-        if (call.ok) submitted = call;
+        if (call.ok) { submitted = call; usage.stalled = 0; }
+        else if (call.ok === false) usage.stalled++;
       }
     }
     if (pending?.delivered && pending.deliveredAfter !== callIndex) return false;
+    if (pending?.delivered || pending?.voided) usage.stalled = pending.progressAt === undefined ? usage.stalled + 1 : 0;
     if (pending?.voided !== turn.isolated || turn.isolated && (turn.followup || submitted || !turn.confirmed)
       || pending && !pending.delivered && !pending.voided && (turn.closed || state.summary || state.safeToRetry)
       || submitted && (!state.submissions.some(row => row.id === turn.id) || turn.closed && !submitted.delivered
@@ -323,6 +480,7 @@ function validAckJournal(state: DirectReviewProgress, criteria: Set<string>, pre
     if (turn.empty) {
       if (ids.size || !turn.confirmed) return false;
       usage.calls++;
+      usage.stalled++;
     }
     if (turn.followup) {
       if (!turn.closed || turn.followup !== turn.id || !turn.followupBytes || !within(turn.followupBytes, 48 * 1024)) return false;
@@ -331,7 +489,8 @@ function validAckJournal(state: DirectReviewProgress, criteria: Set<string>, pre
   }
   return packIndex === packs.length && callIndex === calls.length && [...counts].every(([id, totals]) => {
     const budget = state.budgets[id];
-    return budget && totals.bytes === budget.bytes && totals.calls === budget.calls && totals.lookups === budget.lookups;
+    return budget && totals.bytes === budget.bytes && totals.calls === budget.calls && totals.lookups === budget.lookups
+      && (!state.receiptRule || totals.stalled === budget.stalled);
   });
 }
 
@@ -340,7 +499,9 @@ function validProgress(value: DirectDelivery, job: DirectJob, state: DirectRevie
   const binding = state.binding;
   const rules = value.contract?.value.acceptance.filter(row => !team || team.criterionIds.includes(row.id));
   if (!team && job.reviewRule === 3) return validAggregate(value, job, state, attempt);
-  if (state.receiptRule !== job.receiptRule || state.receiptRule !== binding?.receiptRule
+  if (state.feedbackRule !== feedbackRule(job, attempt) || state.feedbackRule !== binding?.feedbackRule
+    || state.feedbackRule && state.stop === 'budget'
+    || state.receiptRule !== job.receiptRule || state.receiptRule !== binding?.receiptRule
     || state.ackRule !== attemptRule(job, attempt) || state.ackRule !== (binding?.rule === 3 ? binding.ackRule : undefined)
     || state.ackRule && !team) return false;
   if (state.teams !== undefined || (team ? state.rule !== 3 || binding?.rule !== 3 || binding.teamId !== team.id
@@ -370,7 +531,7 @@ function validProgress(value: DirectDelivery, job: DirectJob, state: DirectRevie
     if (!criteria.has(id) || !budget || !within(budget.bytes, state.ackRule ? Number.MAX_SAFE_INTEGER : 96 * 1024)
       || !within(budget.calls, state.rule ? Number.MAX_SAFE_INTEGER : 12)
       || !within(budget.lookups, state.rule ? budget.calls : Math.min(4, budget.calls))
-      || !within(budget.stalled, Math.min(4, budget.calls))) return false;
+      || !within(budget.stalled, state.feedbackRule ? budget.calls : Math.min(4, budget.calls))) return false;
   }
   const sent = new Map<string, number>();
   const seen = new Set<string>();
@@ -379,7 +540,8 @@ function validProgress(value: DirectDelivery, job: DirectJob, state: DirectRevie
   if (!state.ackRule && team && ((state as AckJournal).turns?.some(turn => turn.sessionId !== undefined
     || turn.isolated !== undefined || turn.followupBytes !== undefined)
     || (state as AckJournal).calls?.some(call => call.waitingFor !== undefined || call.voided !== undefined
-      || call.bytes !== undefined || call.deliveredAfter !== undefined || call.argumentDigest !== undefined))) return false;
+      || call.bytes !== undefined || call.deliveredAfter !== undefined || call.argumentDigest !== undefined
+      || call.feedback !== undefined || call.feedbackDigest !== undefined))) return false;
   for (const pack of state.packages) {
     if (!state.ackRule && pack.sessionId !== undefined) return false;
     const key = JSON.stringify([pack.attempt, pack.id, pack.sessionId]);
@@ -413,10 +575,14 @@ export function aggregateReview(value: DirectDelivery, job: DirectJob, journals:
   const stopped = ordered.find(row => row.stop && !row.safeToRetry) ?? ordered.find(row => row.stop);
   const complete = ordered.length === teams.length;
   const safe = stopped && complete && !job.reviewSourceId && ordered.every(row => row.summary && !row.stop || safeReviewStop(row));
+  const binding = { ...ordered[0]!.binding, attempt };
+  // A completed first group retains its old signed binding. Only the aggregate changes attempt.
+  if (binding.rule === 3 && feedbackRule(job, attempt)) binding.feedbackRule = 1;
   const state: DirectReviewProgress = {
     version: 3, rule: 3, ...(attemptRule(job, attempt) && { ackRule: 1 }),
-    ...(job.receiptRule && { receiptRule: job.receiptRule }), attempt, deadline, seal: '', teams: ordered,
-    binding: { ...ordered[0]!.binding, attempt },
+    ...(job.receiptRule && { receiptRule: job.receiptRule }), ...(feedbackRule(job, attempt) && { feedbackRule: 1 }),
+    attempt, deadline, seal: '', teams: ordered,
+    binding,
     fingerprint: receiptDigest(ordered.map(row => [row.binding.teamId, row.fingerprint])),
     submissions, rows, pending, packages: ordered.flatMap(row => row.packages),
     budgets: Object.fromEntries(ordered.flatMap(row => Object.entries(row.budgets))),
@@ -439,6 +605,8 @@ function validAggregate(value: DirectDelivery, job: DirectJob, state: DirectRevi
     const old = job.verifierReviewRetry?.previous.teams?.find(row => row.binding.teamId === team.id);
     if (attempt === 2 && (!old || old.fingerprint !== journal.fingerprint
       || (!old.pending.length || journal.attempt === 1) && old.seal !== journal.seal)) return false;
+    if (attempt === 2 && journal.attempt === 2 && journal.feedbackRule && old
+      && (journal.startedAt! < old.progressAt! || journal.startedAt! < Date.parse(job.failures?.[0]?.at ?? ''))) return false;
     if (journal.attempt !== attempt ? attempt !== 2 || journal.attempt !== 1 : journal.deadline !== state.deadline) return false;
   }
   return receiptDigest(state) === receiptDigest(aggregateReview(value, job, journals, attempt, state.deadline));
@@ -475,6 +643,37 @@ export function recountDigest(value: DirectDelivery, job: DirectJob, index: numb
     job.baseId, job.failures?.[0], job.verifierReviewRetry?.recount, value.decisions.slice(0, index), choice]);
 }
 
+/** A refusal is final for that call. A missing reply or a submission awaiting acknowledgement is not. */
+export function feedbackStop(value: DirectDelivery, job: DirectJob, state: DirectReviewProgress) {
+  const failure = job.failures?.[0];
+  if (state.attempt !== 1 || state.feedbackRule || state.receiptRule !== 1 || state.stop !== 'budget'
+    || !state.pending.length || !failure || !timelyFailure(state, failure.at)
+    || state.teams?.length !== reviewTeams(value, job).length) return false;
+  return state.teams.every(group => {
+    const { turns, calls, opening, conflict } = group as AckJournal;
+    const id = group.pending[0];
+    if (opening || conflict || group.blocked || group.safeToRetry || group.attempt !== 1
+      || (id ? group.stop !== 'budget' || group.budgets[id]?.stalled !== 4 : group.stop || !group.summary)
+      || !group.packages.every(pack => pack.delivered) || !Array.isArray(turns) || !Array.isArray(calls)) return false;
+    const submitted = new Set<string>();
+    for (const call of calls) {
+      const turn = turns.find(row => row.turnId === call.turnId);
+      if (!turn || !turn.confirmed || call.id !== turn.id) return false;
+      if (call.code) {
+        if (!['invalid-arguments','invalid-call','unavailable-tool','waiting-delivery'].includes(call.code)) return false;
+      } else if (call.ok === false) {
+        if (!call.message || call.result !== createHash('sha256').update(call.message).digest('hex')) return false;
+      } else if (!call.ok || !call.delivered && !(call.voided && turn.isolated && call.category === 'lookup')) return false;
+      else if (call.category === 'submit') {
+        if (!turn.closed || !call.delivered || submitted.has(call.id)) return false;
+        submitted.add(call.id);
+      }
+    }
+    return turns.every((turn, i) => turn.confirmed && (turn.closed || turn.isolated || i === turns.length - 1 && turn.id === id))
+      && group.submissions.every(row => group.reused?.includes(row.id) || submitted.has(row.id));
+  });
+}
+
 export function reviewProgressValid(value: DirectDelivery, job: DirectJob): boolean {
   const state = reviewState(job);
   if (!state || value.verificationVersion !== 3 || !consistentVersions(value) || job.kind !== 'verification'
@@ -496,7 +695,9 @@ export function reviewProgressValid(value: DirectDelivery, job: DirectJob): bool
     || value.decisions.filter(row => row.id === retry.approvalId).length !== 1
     || previous.fingerprint !== state.fingerprint || state.deadline < previous.deadline
     || receiptDigest(previous.packages) !== receiptDigest(state.packages.filter(pack => pack.attempt === 1))) return false;
-  if (retry.ack) {
+  if (retry.feedback) {
+    if (!feedbackStop(value, job, previous) || !feedbackHistoryMatches(value, job)) return false;
+  } else if (retry.ack) {
     if (!job.reviewSourceId || !lostLookup(previous)) return false;
   } else if (retry.recount !== undefined) {
     if (!retry.recount || !matchingRecount(previous, retry.recount)
@@ -526,7 +727,8 @@ export function safeReviewStop(state: DirectReviewProgress): boolean {
   const budget = id && state.budgets[id];
   return !!id && state.stop === 'runtime' && state.safeToRetry === true && !state.summary
     && state.packages.every(pack => pack.delivered)
-    && (!budget || (state.rule || budget.calls < 12) && budget.stalled < 4 && (!!state.ackRule || budget.bytes < 96 * 1024));
+    && (!budget || (state.rule || budget.calls < 12) && (!!state.feedbackRule || budget.stalled < 4)
+      && (!!state.ackRule || budget.bytes < 96 * 1024));
 }
 
 // Commit the history at the instant of the MCP decision. The next claim adds
@@ -575,6 +777,21 @@ export function verificationFormat(value: DirectDelivery): 'legacy' | 'v2' | 'v3
     || publication.reportDigest !== deliveryVerificationDigest(verification, value.acceptedMissing, publication.artifacts)) return 'invalid';
   const audit = value.jobs.findLast(job => job.kind === 'verification' && job.revisionId === value.revisionId
     && job.baseId === verification.candidate && job.contractDigest === contract.digest);
+  if (value.flowVersion === 'two-roles') {
+    const expected = createHash('sha256').update(stableJson({ deliveryId: value.id, contractSha256: contract.digest,
+      reportSha256: publication.reportDigest, snapshot: publication.snapshot })).digest('hex');
+    if (publication.digest !== expected || publication.snapshot.baselineId !== value.base?.id) return 'invalid';
+    if (audit?.executionRule === 1) {
+      const progress = audit.executionProgress;
+      if (!progress || audit.status !== 'done' || !audit.attempt || !verificationEvidence
+        || verificationEvidence.contractDigest !== contract.digest || progress.rows.length !== contract.value.acceptance.length
+        || receiptDigest(verification) !== receiptDigest(executionReport(value, audit))
+        || receiptDigest(verificationEvidence.execution) !== receiptDigest(verification.execution)
+        || receiptDigest(verificationEvidence.rows) !== receiptDigest(verification.rows)
+        || receiptDigest(verificationEvidence.fingerprints) !== receiptDigest(progress.fingerprints)) return 'invalid';
+      return 'v3';
+    }
+  }
   if (value.verificationVersion === 3) {
     if (!audit || !reviewProgressValid(value, audit)) return 'invalid';
     const progress = reviewState(audit)!;
@@ -630,12 +847,18 @@ export function enqueue(value: DirectDelivery, kind: DirectJob['kind'], role: st
   options: Partial<Pick<DirectJob, 'itemId' | 'itemIds' | 'instructions' | 'baseId' | 'workerIds' | 'evidenceOnly' | 'testPaths' | 'changeId'>> = {}): DirectJob {
   const bound = value.reviewRule === 3 || kind === 'verification' && value.decisions.some(row => row.verifierBindingRetry);
   const uuid = randomUUID();
-  const ack = bound && kind === 'verification';
-  const id = ack ? 'receipt-' + uuid
+  const execution = kind === 'verification' && value.flowVersion === 'two-roles' && value.contract?.value.reviewMode === 'execution';
+  const ack = bound && kind === 'verification' && !execution;
+  const id = execution ? 'execution-' + uuid : ack ? 'feedback-' + uuid
     : bound ? uuid.slice(0, 14) + '8' + uuid.slice(15) : uuid;
-  const job: DirectJob = { id, ...(ack && { ackRule: 1, receiptRule: 1 }),
+  const job: DirectJob = { id, ...(ack && { ackRule: 1, receiptRule: 1, feedbackRule: 1 }),
     ...(bound && { reviewRule: 3 }), kind, role, title, status: 'queued', attempt: 0, contractDigest: value.contract?.digest,
     revisionId: value.revisionId, ...options, ...(value.verificationVersion === 3 ? { verificationVersion: 3 } : {}) };
+  if (execution) {
+    job.role = '执行';
+    job.executionRule = 1;
+    job.executionSeal = executionSeal(value, job);
+  }
   value.jobs.push(job);
   return job;
 }

@@ -140,6 +140,27 @@ test("Pipeline keeps unbound snapshot empty and rejects invalid owners, attempts
   assert.throws(() => sessionVerificationReport(invalid, [], [], ""), DirectReportError);
 });
 
+test("Execution review stays read-only without a verifier binding or independent tools", async t => {
+  const { project } = await workspace(t);
+  const input = { project, roleId: "convener", runtime: "demo" as const, executionReview: true as const };
+  let opened = 0;
+  const demo: RuntimeProviderFactory = options => {
+    opened++;
+    assert.ok(!options.verifierSession);
+    assert.deepEqual(options.tools.map(tool => tool.name).sort(), ["list_dir", "read_file"]);
+    assert.deepEqual(options.installedMcpServers, []);
+    return createDemoRuntimeAdapter(options);
+  };
+  const options = { providerFactories: { demo }, verifierSession: binding };
+  const session = await openDirectDeliveryGovernanceSession(input, options);
+  assert.equal(session.respondVerifier, undefined);
+  await session.dispose();
+  for (const roleId of ["chief", "verifier", "worker"])
+    await assert.rejects(openDirectDeliveryGovernanceSession({ ...input, roleId }, options), /执行核验/);
+  await assert.rejects(openDirectDeliveryGovernanceSession({ ...input, verifierSession: binding }, options), /独立验收角色/);
+  assert.equal(opened, 1);
+});
+
 const filename = "test/duel/test_duel.py";
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const python = [

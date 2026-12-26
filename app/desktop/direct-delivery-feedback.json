@@ -1,0 +1,200 @@
+{
+  "zh-CN": {
+    "retry": "改正后用新调用号提交。",
+    "unknown": [
+      "本项没有可用的已签收引用。",
+      "请使用当前项证据包或新签收页的 ref。"
+    ],
+    "search": [
+      "搜索命中页不能作为正文。",
+      "先用 verify_read 读取命中行，再用该页返回的 ref。"
+    ],
+    "directory": [
+      "目录只证明本项已列出的文件。",
+      "先签收完整目录，使用 evidence 和对应文件所在行，不填结束行、偏移或长度。"
+    ],
+    "use": [
+      "引用用途与该页不符。",
+      "核对摘录用途。正文用于实现、调用或断言，执行结果用 result。"
+    ],
+    "line": [
+      "起始行不在已签收页内。",
+      "起始行从 1 计，本页可用 {range}。也可续读后使用新 ref。"
+    ],
+    "end": [
+      "结束行越过已签收页或早于起始行。",
+      "结束行含末行，可用 {range}，或续读后使用新 ref。"
+    ],
+    "offset": [
+      "行内偏移不在已签收片段内。",
+      "从 0 计 UTF-16 代码单元，本行已签收偏移为 {range}。"
+    ],
+    "length": [
+      "长度超过所选区间或不是正整数。",
+      "用 UTF-16 代码单元计，长度范围为 {range}，跨行计入换行符。"
+    ],
+    "pair": [
+      "引用边界切断了 UTF-16 代理对。",
+      "按 UTF-16 代码单元计，移动边界以保留完整字符。"
+    ],
+    "empty": [
+      "所选区间没有有效正文。",
+      "核对行、偏移和长度，选择已签收的非空片段。"
+    ],
+    "refs": [
+      "引用必须为数组。",
+      "将本项已签收引用写入 refs。"
+    ],
+    "element": [
+      "引用格式不正确。",
+      "引用应为含 id 和 use 的对象。"
+    ],
+    "missing": [
+      "缺少支持判断的引用或用途。",
+      "补充本项已签收的证据。需要 {range}。"
+    ],
+    "result": [
+      "本项要求同次执行的标准输出。",
+      "用 verify_receipt 读取 stdout，签收后引用实测行。"
+    ],
+    "run": [
+      "引用之间无法核实同一次成功执行。",
+      "核对同次运行的输入、实际调用和结果页。"
+    ],
+    "assertion": [
+      "引用没有证明实际断言。",
+      "核对实测值和预期值的有效比较，不能用导入、注释或常量代替。"
+    ],
+    "call": [
+      "实现和实际调用无法对应。",
+      "核对被测实现、真实接收者和入口调用，排除替身。"
+    ],
+    "joint": [
+      "联合证据未逐模块对应同一次实测。",
+      "按声明顺序为各模块提供 implementation、call、assertion 和同次 stdout 的 result。"
+    ],
+    "chain": [
+      "实现、调用、断言与实测行无法组成同一条证据链。",
+      "核对真实调用、有效断言和同次完整结果行。汇总或退出码不够。"
+    ],
+    "body": [
+      "缺少本项可核实的正文。",
+      "用 verify_read 读取本项原件并引用支持判断的正文。"
+    ],
+    "status": [
+      "当前证据不足或存在冲突，不能判过。",
+      "核对本项原件和执行记录，再据实判断。"
+    ],
+    "repair": [
+      "修复范围不适用于本次判断。",
+      "仅缺陷可填本项获准的修复文件。"
+    ],
+    "detail": [
+      "判断说明缺失或过长。",
+      "填写 1–4000 个字符。"
+    ],
+    "judgment": [
+      "判断类型无效。",
+      "核对 status 的可用选项。"
+    ]
+  },
+  "en-US": {
+    "retry": "Retry with a new call ID.",
+    "unknown": [
+      "No signed reference is available for this item.",
+      "Use a ref from the current packet or a newly signed page."
+    ],
+    "search": [
+      "Search hits are not source text.",
+      "Read the matching lines with verify_read and use the returned ref."
+    ],
+    "directory": [
+      "An index can only identify a listed file for this item.",
+      "Read the whole index, use evidence and the file row, and omit end, offset and length."
+    ],
+    "use": [
+      "This use does not match the page.",
+      "Check the excerpt use. Cite implementation, call or assertion from code and result from execution output."
+    ],
+    "line": [
+      "Start line is outside the signed page.",
+      "Lines start at 1. Use {range} on this page, or read another page and use its ref."
+    ],
+    "end": [
+      "End line exceeds the signed page or precedes the start line.",
+      "Use an inclusive end in {range}, or read the next page and use its new ref."
+    ],
+    "offset": [
+      "Offset is outside the signed part of the line.",
+      "Count UTF-16 code units from zero. Signed offsets on this line are {range}."
+    ],
+    "length": [
+      "Length exceeds the selected range or is not positive.",
+      "Use {range} UTF-16 code units, counting line breaks."
+    ],
+    "pair": [
+      "This boundary splits a UTF-16 surrogate pair.",
+      "Count UTF-16 code units and keep the entire character within the selected range."
+    ],
+    "empty": [
+      "The selected range contains no usable text.",
+      "Check line, offset and length. Cite nonblank signed text."
+    ],
+    "refs": [
+      "References must be an array.",
+      "Provide the signed references for this item in refs."
+    ],
+    "element": [
+      "This reference is malformed.",
+      "Use an object with id and use."
+    ],
+    "missing": [
+      "Supporting references or uses are missing.",
+      "Cite signed evidence for this item. Required uses include {range}."
+    ],
+    "result": [
+      "This item requires stdout from the same execution.",
+      "Read stdout with verify_receipt and cite the signed measured output."
+    ],
+    "run": [
+      "The references cannot be tied to one successful execution.",
+      "Check that inputs, calls and output belong to one run."
+    ],
+    "assertion": [
+      "The cited text does not establish a real assertion.",
+      "Cite a real comparison of expected and observed values, not an import, comment or constant."
+    ],
+    "call": [
+      "The implementation and invocation do not match.",
+      "Check the implementation, actual receiver and entry invocation. Exclude substitutes."
+    ],
+    "joint": [
+      "Joint references do not establish a single measured run for all modules.",
+      "For each module in declared order cite implementation, call, assertion and result from the same stdout."
+    ],
+    "chain": [
+      "Implementation, call, assertion and result do not form a verified chain.",
+      "Check the actual invocation, assertion and full measured result line from that run. A summary or exit code is insufficient."
+    ],
+    "body": [
+      "The selected material does not establish this item.",
+      "Use verify_read and cite the signed text supporting the judgment."
+    ],
+    "status": [
+      "Evidence is incomplete or conflicting for a pass.",
+      "Review the evidence and execution records before judging."
+    ],
+    "repair": [
+      "The repair scope does not apply to this judgment.",
+      "Only specify approved files for a defect."
+    ],
+    "detail": [
+      "The judgment detail is empty or too long.",
+      "Provide 1–4000 characters."
+    ],
+    "judgment": [
+      "Invalid judgment type.",
+      "Check the supported status values."
+    ]
+  }
+}

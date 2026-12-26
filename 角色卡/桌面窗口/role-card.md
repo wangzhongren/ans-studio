@@ -26,6 +26,10 @@
 
 必读[跨工作项回执与按进展验收方案 P1.1](../../docs/planning/2026-12-22-review-receipts.md)和[指派 T1.0](../../docs/scheduling/2026-12-22-review-receipts.md)。V 在 `src/model/direct-delivery.ts` 定义回执来源与覆盖、证据版本、组进展与事件、原卡封存决定和新作业关联类型。在 `job-state.ts` 识别版本，核对进展时间与事件、组账重放、续验关联、报告和发布摘要，防止降级。B 在 `reports.ts` 按出具方核验跨项正式回执及覆盖，核对冲突和替代关系、证明指纹、复用及普通和联合报告。L 在 `public.ts` 负责进展认领、保存与恢复，核准原卡资格与决定后原子封存并关联一个新作业入队，在结算和写回时复核授权与关联。V 在 `test/桌面应用/acceptance-evidence.test.ts` 核对分组进展、回执与续验封印的新旧版证据自洽性。F 在 `test/桌面应用/acceptance-dispatch.test.ts` 核对跨项证据包、调用链、签收引用、权限隔离和旧版重放。两项测试仅补夹具和反例，保留原有断言。
 
+必读[引用纠错与静默检测方案 P1.0](../../docs/planning/2026-12-22-review-feedback.md)和[指派 T1.0](../../docs/scheduling/2026-12-22-review-feedback.md)。V 在 `src/model/direct-delivery.ts` 按尝试定义反馈与静默规则、拒绝记录、组账、首次封存及同作业续验类型。在 `job-state.ts` 核对各次版本、反馈、连续数和时间、跨次组账、续验及旧关联、报告和发布摘要，防止降级。B 在 `reports.ts` 保留原始下标，区分引用、证据组合和其他拒因，核验逐项、联合、复用与重放报告。L 在 `public.ts` 确定规则版本、保存和恢复进展，核验旧版因次数停办的续验资格，原子登记决定、封存首次记录并将同一作业第二次尝试入队，在认领、结算和写回时复核。新版连续数只记账，各组按连续 600 秒无进展停办。V 在 `test/桌面应用/acceptance-evidence.test.ts` 核验新旧反馈、组账、连续数与续验封印自洽性。F 在 `test/桌面应用/acceptance-dispatch.test.ts` 核验逐字段引用反馈、组合与联合证明、权限、修正和旧版重放。两项测试仅补夹具与反例。
+
+必读[普通新工单双角色方案 P1.1](../../docs/planning/2026-12-26-two-roles.md)和[指派 T1.0](../../docs/scheduling/2026-12-26-two-roles.md)。V 在 `src/model/direct-delivery.ts` 定义新工单版本、复核原因、执行证据批次、进度和实际判断者类型。在 `job-state.ts` 重放批次，核对分支、执行报告与送达摘要的绑定，兼容旧版并拒绝删损降级。在 `public.ts` 创建时定版，按编排契约分流，处理免卡、执行检查进度、认领恢复和投影，在结算及写回前复核。B 在 `reports.ts` 按风险解析初版和修订，核对分支报告、跨批实发依据和跨项回执的真实性、冲突与复用条件。在 `midrun-change.ts` 展示修订后的复核方式和范围，处理升级、转联合和旧判断失效。V 在 `acceptance-evidence.test.ts` 覆盖版本、进度、执行报告、重放和送达摘要，B 在 `acceptance-dispatch.test.ts` 覆盖分流、跨批核证、报告和修订限制。两处均保留旧断言并补充正反例。
+
 维护桌面原生窗口与验收浏览器移除回归测试，写入范围仅增补 `test/桌面应用/durable-acceptance-browser.test.ts` 单文件。
 
 同时维护**B 受限项目文档读取**专属能力：本角色是 `src/model/project-document.ts` 的唯一主属，负责边界逐文件列出的 B Pipeline、Service 与 Provider。该职责限 B/r2 的已列文档只读链路，不授权整个 `src/`、各层目录或 `common/`，不承接其他角色的运行时、编排或写门禁能力。

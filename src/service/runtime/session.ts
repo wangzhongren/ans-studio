@@ -31,7 +31,10 @@ import type {
   RuntimeCreationPlanFacts, RuntimeCoreRegistryFacts, RuntimeApprovalChainPlanFacts,
   RuntimeBlockedRoleCapabilityCallbacks, RuntimeBlockedRoleCapabilityFacts, RuntimeRoleCapabilityTool, InstallSkillFn,
   RuntimeCoreConstructionFacts, RuntimeCoreConstructionFailureRef, VerifierSessionBinding,
+  RuntimeModelFailure, RuntimeModelFailureEvidence, RuntimeModelRecovery,
 } from "../../model/runtime.ts";
+import { failureRecord, readFailureEvidence, recoveryDelayMs, waitForRecovery } from "../../common/runtime-core/model-recovery.ts";
+import { isRuntimeModelFailure } from "../../model/runtime.ts";
 import { RUNTIME_KINDS } from "../../common/shared/runtime-shared.ts";
 import { inspectShellApproval, probeShellApproval, type FrozenShellApprovalFacts } from "../../common/shared/shell-approval-binding.ts";
 import { buildChiefDecisionTools, buildGovernedTools, createDemoRuntimeAdapter, createRuntimeToolLifecycle, createVerifierTransport, isFileEditReadProbe, inspectFileGateContext, loadBuiltinChiefWorkflow, type RuntimeToolLifecycle } from "../../provider/runtime/tools.ts";
@@ -441,6 +444,24 @@ export function createBlockedRoleCapabilityCallbacks(): RuntimeBlockedRoleCapabi
 }
 
 
+interface DirectAttempt {
+  number: number;
+  observed?: RuntimeModelFailure;
+  observationFailed?: boolean;
+  evidence?: RuntimeModelFailureEvidence;
+  settled: boolean;
+  matched: boolean;
+  output: boolean;
+  effect?: boolean;
+  outcome?: RuntimeTurnOutcome;
+}
+
+/** A status does not turn an unknown or explicit quota refusal into a transient failure. */
+function retryableTransport(fact: RuntimeModelFailureEvidence): boolean {
+  if (fact.status !== undefined && ![408, 425, 429, 500, 502, 503, 504, 529].includes(fact.status)) return false;
+  return ["offline", "connection", "first-byte", "idle", "rate-limit", "busy"].includes(fact.category);
+}
+
 export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAdapter {
   const verifierBinding = options.verifierSession === undefined ? undefined : structuredClone(options.verifierSession);
   if (verifierBinding !== undefined) {
@@ -482,6 +503,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
     throw new Error("shellJudge 与 governanceJudge 互斥：判断会话只能注入其中一种判断能力");
   }
   const providers = new Map<ResolvedRole, Promise<{
+    interacted(): boolean;
     verifier?: Awaited<ReturnType<typeof createVerifierTransport>>;
     adapter: RuntimeAdapter; options: RuntimeProviderOptions; display: ReturnType<typeof createToolDisplayContext>; backgroundTasks?: BackgroundTaskCapability; lifecycle: RuntimeToolLifecycle; factoryProvenance: "default-production" | "custom-override" | "demo"; initialAppTools: string[]; initialToolHandlers: RuntimeProviderOptions["tools"][number]["handler"][]; initialMcpServers: string[]; protectedGitRoots?: readonly string[]; registry: CoreRegistryEntry; prepareNative(): Promise<RuntimeNativeFactoryPreparation | undefined>; isCurrent(): boolean; setAdmissionGuard(guard: () => void): void; setTurn(id?: string, controller?: AbortController): void;
     roleCapabilityGuards(binding?: Pick<RuntimeBlockedRoleCapabilityFacts, "corePlanId" | "nativePlanId" | "nativeConfigDigest" | "sessionId">): RuntimeBlockedRoleCapabilityFacts | undefined;
@@ -539,6 +561,7 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
       const beginContinuation = () => { construction.pending++; publishConstruction(); let ended = false;
         return () => { if (!ended) { ended = true; construction.pending--; publishConstruction(); } }; };
       let turnId: string | undefined;
+      let interacted = false;
       let controller: AbortController | undefined;
       const interactionGate = createInteractionGate();
       const lifecycle = createRuntimeToolLifecycle();
@@ -629,7 +652,9 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
               return tool.handler({ ...call, signal: signal && call.signal ? AbortSignal.any([signal, call.signal]) : signal ?? call.signal });
             } })));
         // Verifier handlers and lifecycle are owned by the Provider mailbox, including delivery confirmation.
-        const tools = verifier ? sessionTools : sessionTools.map(tool => ({ ...tool, async handler(call: Parameters<typeof tool.handler>[0]) {
+        const tools = sessionTools.map(tool => ({ ...tool, async handler(call: Parameters<typeof tool.handler>[0]) {
+          interacted = true;
+          if (verifier) return tool.handler(call);
           const end = lifecycle.beginTool(tool.name, turnId);
           try { return await tool.handler(call); } finally { end(); }
         } }));
@@ -645,7 +670,15 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
           runtime: options.runtime, projectRoot: workerRoot ?? options.projectRoot, skillRoot: options.skillRoot,
           tools, storage, interactionGate, currentTurnId: verifier?.currentTurnId ?? (() => turnId),
           ...(verifier ? { verifierSession: true as const } : {}),
-          ...(verifier?.review && { verifierReview: verifier.review }),
+          ...(verifier?.review && { verifierReview: {
+            ...verifier.review,
+            confirmPrompt(id, text) { interacted = true; return verifier.review!.confirmPrompt(id, text); },
+            reject(...args) { interacted = true; return verifier.review!.reject(...args); },
+            ...(verifier.review.conflict && { conflict(id: string, callId?: string) {
+              interacted = true;
+              return verifier.review!.conflict!(id, callId);
+            } }),
+          } }),
           protectedGitRoots,
           toolDisplayMode:"required-v1", projectToolEvent:display.projectToolEvent, registerToolDisplayProfile:display.registerToolDisplayProfile, toolDisplayCredentialEnvNames:display.credentialEnvNames,
           modelId: options.modelId, baseUrl: options.baseUrl, providerId: options.providerId, apiKeyEnvVar: options.apiKeyEnvVar,
@@ -810,7 +843,9 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
         return { adapter, verifier, display, options: providerOptions, backgroundTasks, lifecycle, factoryProvenance, initialAppTools, initialToolHandlers, initialMcpServers, protectedGitRoots, registry, prepareNative, isCurrent, roleCapabilityGuards,
           revoke, beginContinuation, setAdmittedPlan, verifyApprovalChainBinding,
           setAdmissionGuard(guard: () => void) { assertAdmission = guard; },
+          interacted: () => interacted,
           setTurn(id?: string, nextController?: AbortController) {
+            interacted = false;
             turnId = id; controller = nextController;
             verifier?.setTurn(id, nextController?.signal);
           } };
@@ -869,7 +904,9 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
       const recordId = previous?.id ?? randomUUID();
       const sessionId = randomUUID();
       const createdAt = previous?.createdAt ?? new Date().toISOString();
-      type Turn = { plan?:DeliveryPlan; id: string; controller: AbortController; outcome: RuntimeTurnOutcome; outcomeLocked?: boolean; terminal: () => void; terminalPromise: Promise<void>; abortPromise?: Promise<void>; cleanupFailed?: boolean; attempts?: number; replaySafe?: boolean; providerStarted?: boolean; providerFinished?: boolean; promptFinalized?: boolean; rawSettledAt?: string };
+      type Turn = { plan?:DeliveryPlan; id: string; controller: AbortController; outcome: RuntimeTurnOutcome; outcomeLocked?: boolean; terminal: () => void; terminalPromise: Promise<void>; abortPromise?: Promise<void>; cleanupFailed?: boolean; attempts?: number; replaySafe?: boolean; providerStarted?: boolean; providerFinished?: boolean; promptFinalized?: boolean; rawSettledAt?: string;
+        attempt?: DirectAttempt; modelFailure?: RuntimeModelFailure; deadlineTimer?: ReturnType<typeof setTimeout>;
+        expired?: boolean; persisting?: boolean; };
       let active: Turn | undefined;
       let latestTurn: Turn | undefined;
       let stopRequested = false;
@@ -1031,6 +1068,35 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
             if (event.verifier !== undefined || event.verifierReview !== undefined) continue;
             const turn = active ?? (event.kind === "settled" ? latestTurn : undefined);
             if (!turn || (event.turnId && event.turnId !== turn.id)) continue;
+            const attempt = turn.attempt;
+            if (attempt) {
+              if (Number.isSafeInteger(event.recoveryAttempt) && event.recoveryAttempt! > 0 && event.recoveryAttempt! < attempt.number) continue;
+              if (turn.outcomeLocked || turn.controller.signal.aborted) continue;
+              if (event.kind !== "message" && event.kind !== "settled") attempt.effect = true;
+              if (attempt.settled) {
+                // Contradictory activity after an apparent stop invalidates its safety proof.
+                if (event.kind !== "settled") attempt.output = attempt.effect = true;
+                continue;
+              }
+              // Legacy providers may complete an initial prompt. Untagged failures cannot establish replay safety.
+              if (event.recoveryAttempt !== attempt.number && (event.recoveryAttempt !== undefined || attempt.number > 1)) {
+                attempt.outcome = "failed";
+                attempt.settled = true;
+                turn.terminal();
+                continue;
+              }
+              if (event.kind !== "settled") attempt.output = true;
+              else {
+                const detail = event.detail as { outcome?: RuntimeTurnOutcome; modelFailure?: unknown } | undefined;
+                attempt.settled = true;
+                attempt.matched = event.recoveryAttempt === attempt.number;
+                attempt.outcome = detail?.outcome ?? (detail?.modelFailure ? "failed" : "completed");
+                attempt.evidence = readFailureEvidence(detail?.modelFailure);
+                turn.rawSettledAt = new Date().toISOString();
+                turn.terminal();
+                continue;
+              }
+            }
             if (event.kind === "settled") {
               turn.rawSettledAt = new Date().toISOString();
               refreshDisposalEvidence();
@@ -1050,10 +1116,144 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
         } catch (error) {
           if (active) {
             if (!active.outcomeLocked) active.outcome = "failed";
-            emit({ kind: "denied", summary: `事件流失败：${error instanceof Error ? error.message : String(error)}`, runtime: options.runtime, roleId: role.id, turnId: active.id });
+            emit({ kind: "denied", summary: active.attempt ? "事件流失败" : `事件流失败：${error instanceof Error ? error.message : String(error)}`, runtime: options.runtime, roleId: role.id, turnId: active.id });
           }
         } finally { streamEnded = true; active?.terminal(); refreshDisposalEvidence(); }
       })();
+      function armDeadline(turn: Turn, deadline: number) {
+        clearTimeout(turn.deadlineTimer);
+        const remaining = deadline - Date.now();
+        if (remaining > 2_147_483_647) return;
+        const expire = () => {
+          if (turn.controller.signal.aborted) return;
+          turn.expired = true;
+          turn.controller.abort();
+        };
+        if (remaining <= 0) expire();
+        else turn.deadlineTimer = setTimeout(expire, remaining);
+      }
+
+      // One public turn and one verifier mailbox across attempts. Never restart the job or reset its acknowledgements.
+      async function runDirectPrompt(turn: Turn, text: string, images: PromptOptions["images"], recovery: RuntimeModelRecovery) {
+        const signal = turn.controller.signal;
+        const current = async () => {
+          try {
+            return !signal.aborted && await recovery.isCurrent() === true
+              && (!directWorker || await options.directDeliveryWorker!.isCurrent() === true)
+              && provider.isCurrent() && !signal.aborted && !stopSealed && !disposed;
+          } catch { return false; }
+        };
+        const safe = (attempt: DirectAttempt) => attempt.matched && !attempt.output && !provider.interacted()
+          && !streamEnded && !provider.options.interactionGate?.isWaiting();
+        let total = 0;
+        let deadline = recovery.deadlineAt === undefined ? Infinity
+          : Number.isSafeInteger(recovery.deadlineAt) ? recovery.deadlineAt : 0;
+        // The host's progress monitor can advance during a healthy request. Never arm a timer from this value.
+        const replayDeadline = () => {
+          if (!recovery.replayBefore) return deadline;
+          try {
+            const currentLimit = recovery.replayBefore();
+            return Number.isSafeInteger(currentLimit) ? Math.min(currentLimit, deadline) : 0;
+          } catch { return 0; }
+        };
+        armDeadline(turn, deadline);
+        const stop = (reason: RuntimeModelFailure["stopReason"]) => {
+          if (signal.aborted) return;
+          if (turn.modelFailure) turn.modelFailure.stopReason = reason;
+          turn.outcome = reason === "cancelled" || reason === "authorization" ? "aborted" : "failed";
+        };
+        for (let number = 1; ; number++) {
+          if (!await current()) return stop(signal.aborted ? "cancelled" : "authorization");
+          if (Date.now() >= (number === 1 ? deadline : replayDeadline())) return stop("deadline");
+          if (turn.attempt && !safe(turn.attempt)) {
+            if (turn.modelFailure) turn.modelFailure.replaySafe = false;
+            return stop("unsafe");
+          }
+          const attempt: DirectAttempt = { number, matched: false, settled: false, output: false };
+          turn.attempt = attempt;
+          turn.rawSettledAt = undefined;
+          turn.terminalPromise = new Promise(resolve => { turn.terminal = resolve; });
+          turn.providerStarted = true;
+          let rejected = false;
+          try {
+            await inner.prompt(text, { recoveryEnabled: true, recoveryAttempt: number,
+              observeModelFailure(raw) {
+                // Bind the receipt to the original attempt. Never read a provider error after cancellation.
+                const at = Date.now();
+                if (turn !== active || turn.attempt !== attempt || attempt.observed || attempt.settled
+                  || signal.aborted || turn.outcomeLocked || stopSealed || disposed || at >= deadline || !raw) return;
+                const { version, category, status, attempts } = raw;
+                if (!Number.isSafeInteger(attempts) || attempts <= 0) return;
+                const observed: RuntimeModelFailure = { version, category, ...(status !== undefined && { status }),
+                  attempts: total + attempts, at, replaySafe: false, stopReason: "unsafe" };
+                if (!isRuntimeModelFailure(observed)) return;
+                turn.modelFailure = attempt.observed = observed;
+                try { recovery.onObservation?.({ ...observed }); }
+                catch { attempt.observationFailed = true; observed.stopReason = "storage"; }
+              },
+              ...(images && { images: structuredClone(images) }) });
+          } catch (error) {
+            rejected = true;
+            // A provider can fail before starting a native turn. Drain any queued terminal event,
+            // but never infer that a thrown exception alone proves the previous attempt stopped.
+            if (!attempt.settled) await new Promise<void>(resolve => setImmediate(resolve));
+            if (!attempt.evidence && error instanceof Error) {
+              attempt.matched = false;
+              attempt.evidence = readFailureEvidence((error as Error & { modelFailure?: unknown }).modelFailure);
+            }
+          }
+          if (!rejected && !streamEnded && !attempt.settled)
+            await raceAbort(turn.terminalPromise, signal, "模型请求");
+          if (signal.aborted) return;
+          const evidence = attempt.evidence;
+          if (attempt.observationFailed) return stop("storage");
+          if (attempt.observed && (!evidence || evidence.category !== attempt.observed.category
+            || evidence.status !== attempt.observed.status || total + evidence.attempts !== attempt.observed.attempts
+            || attempt.outcome !== "failed")) {
+            attempt.matched = false;
+            return stop(attempt.outcome === "aborted" ? "cancelled" : "unsafe");
+          }
+          const now = Date.now();
+          const actual = total + (evidence?.attempts ?? 1);
+          total = Number.isSafeInteger(actual) ? actual : Number.MAX_SAFE_INTEGER;
+          const completed = !rejected && attempt.outcome === "completed" && turn.outcome === "completed";
+          if (completed) {
+            if (evidence) turn.modelFailure = failureRecord(evidence, now, total, evidence.replaySafe, "recovered");
+            else if (turn.modelFailure) turn.modelFailure = { ...turn.modelFailure, attempts: total, stopReason: "recovered" };
+            if (!await current()) return stop(signal.aborted ? "cancelled" : "authorization");
+            if (Date.now() >= deadline) return stop("deadline");
+            return;
+          }
+          if (attempt.outcome === "aborted") return stop("cancelled");
+          if (attempt.outcome === "timed_out" && !evidence) { turn.outcome = "timed_out"; return; }
+          const replaySafe = !!evidence?.stopped && evidence.contextReusable && evidence.replaySafe
+            && attempt.outcome === "failed" && safe(attempt);
+          turn.modelFailure = failureRecord(evidence, attempt.observed?.at ?? now, total, replaySafe, "retrying");
+          if (!evidence || evidence.category === "unknown") return stop("unknown");
+          if (!retryableTransport(evidence)) return stop("permanent");
+          if (!replaySafe || !Number.isSafeInteger(actual)
+            || (evidence.attempts > 1 && !evidence.firstFailureAt) || (evidence.firstFailureAt ?? now) > now) return stop("unsafe");
+          deadline = Math.min(deadline, (evidence.firstFailureAt ?? now) + 600_000);
+          const delay = recoveryDelayMs(total, evidence.retryAfterMs);
+          if (now + delay >= replayDeadline()) return stop("deadline");
+          armDeadline(turn, deadline);
+          if (!await current()) return stop(signal.aborted ? "cancelled" : "authorization");
+          if (!recovery.onFailure || persistenceError) return stop("storage");
+          turn.persisting = true;
+          try { await recovery.onFailure({ ...turn.modelFailure }); }
+          catch { return stop("storage"); }
+          finally { turn.persisting = false; }
+          if (signal.aborted) return;
+          const resumeAt = Date.now() + delay;
+          if (resumeAt >= replayDeadline()) return stop("deadline");
+          // Scope/version changes need not abort the host signal. Revalidate even during a long Retry-After.
+          while (Date.now() < resumeAt) {
+            await waitForRecovery(Math.min(250, resumeAt - Date.now()), signal);
+            if (signal.aborted) return;
+            if (Date.now() < resumeAt && !await current()) return stop("authorization");
+          }
+        }
+      }
       const wrapper: RoleSession = {
         sessionId,
         ...(provider.verifier ? { respondVerifier: provider.verifier.respond } : {}),
@@ -1215,6 +1415,15 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
           let terminal!: () => void;
           const terminalPromise = new Promise<void>((resolve) => { terminal = resolve; });
           const turn: Turn = { id: randomUUID(), controller: new AbortController(), outcome: "completed", terminal, terminalPromise };
+          const recovery = (directReadOnly || directWorker) && !chiefDecision ? promptOptions?.modelRecovery : undefined;
+          if (recovery) turn.controller.signal.addEventListener("abort", () => {
+            // Snapshot the first stop, before any asynchronous cleanup can cross the original deadline.
+            turn.expired ||= Date.now() >= (recovery.deadlineAt ?? Infinity)
+              || !!recovery.signal?.aborted && isTimeoutError(recovery.signal.reason);
+          }, { once: true });
+          const cancel = () => turn.controller.abort();
+          if (recovery?.signal?.aborted) cancel();
+          else recovery?.signal?.addEventListener("abort", cancel, { once: true });
           turn.plan=plan;
           persistence.attachTurn(plan,turn.id);
           active = turn;
@@ -1254,16 +1463,20 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
               plan.capture.receipt.providerMayHaveStarted=true;
               persistence.progress(plan,'provider-may-start',promptOptions);
             }
-            const nativeOptions=plan?(promptOptions?.images ? {images:promptOptions.images} : undefined):promptOptions;
+            const nativeOptions=plan || promptOptions?.modelRecovery || promptOptions?.recoveryEnabled || promptOptions?.recoveryAttempt || promptOptions?.observeModelFailure
+              ? (promptOptions?.images ? {images:promptOptions.images} : undefined):promptOptions;
             provider.verifier?.expectPrompt(turn.id, text);
-            turn.providerStarted = true;
-            underlying = Promise.resolve().then(() => inner.prompt(text, nativeOptions));
+            if (recovery) underlying = runDirectPrompt(turn, text, structuredClone(nativeOptions?.images), recovery);
+            else {
+              turn.providerStarted = true;
+              underlying = Promise.resolve().then(() => inner.prompt(text, nativeOptions));
+            }
             // 隔离的唯一语义＝「底层 provider 轮次可能仍在运行」。只要底层已 settle（成功或失败），
             // 隔离即解除——与清理是否失败无关；清理失败仅保留为诊断/事件事实。底层永不 settle 时，
             // 隔离保持（fail-closed 不放宽）。
             const settleUnderlying = () => { underlyingFinished = true; turn.providerFinished = true; quarantined = false; refreshDisposalEvidence(); };
             underlying.then(settleUnderlying, settleUnderlying);
-            const work = underlying.then(async () => { if (!streamEnded) await terminalPromise; });
+            const work = underlying.then(async () => { if (!recovery && !streamEnded) await terminalPromise; });
             // 新验收由宿主按已核实的组进展决定何时停止。所有模式仍接受取消。
             const running = raceAbort(work, turn.controller.signal, "本轮运行");
             if (verifierBinding?.receiptRule === 1) await running;
@@ -1275,6 +1488,14 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
             lastResortExpired = isTimeoutError(error) && (error as { label?: string }).label === "本轮最后兜底";
             if(plan?.capture && error instanceof Error && ["INVALID","PROVENANCE_TOO_LARGE","TEXT_PROJECTION_FAILED"].includes(error.message))plan.capture.receipt.code=error.message as RuntimePersistenceErrorCode;
             turn.outcome = isTimeoutError(error) ? "timed_out" : turn.controller.signal.aborted || isAbortError(error) ? "aborted" : "failed";
+            if (recovery && turn.modelFailure) {
+              const expired = lastResortExpired || turn.expired;
+              turn.modelFailure.stopReason = turn.persisting || turn.attempt?.observationFailed ? "storage" : expired ? "deadline" : "cancelled";
+              if (turn.attempt && !turn.attempt.settled) {
+                turn.modelFailure.replaySafe = false;
+                if (!turn.attempt.observed) turn.modelFailure.attempts++;
+              }
+            }
             turn.outcomeLocked = true;
             if (turn.outcome === "failed") {
               // P1：请求超时/请求失败的结构化事实（errorCode/attempts/replaySafe/timeoutKind）随终态 detail
@@ -1290,20 +1511,39 @@ export function createRuntimeAdapter(options: RuntimeSessionOptions): RuntimeAda
             turn.controller.abort();
             if (inner.abort && underlying !== undefined && !underlyingFinished && !(stopSealed && nativeLifecycle)) {
               try { await requestAbort(turn); }
-              catch (abortError) { emit({ kind: "denied", summary: `中止清理失败：${abortError instanceof Error ? abortError.message : String(abortError)}`, runtime: options.runtime, roleId: role.id, turnId: turn.id }); }
+              catch (abortError) { emit({ kind: "denied", summary: recovery ? "中止清理失败" : `中止清理失败：${abortError instanceof Error ? abortError.message : String(abortError)}`, runtime: options.runtime, roleId: role.id, turnId: turn.id }); }
             }
             quarantined = underlying !== undefined && !underlyingFinished;
           } finally {
+            let recorded = false;
+            if (turn.modelFailure && recovery?.onFailure && turn.modelFailure.stopReason !== "storage") {
+              try { await recovery.onFailure({ ...turn.modelFailure }); recorded = true; }
+              catch { turn.modelFailure.stopReason = "storage"; turn.outcome = "failed"; }
+            }
+            clearTimeout(turn.deadlineTimer);
+            recovery?.signal?.removeEventListener("abort", cancel);
+            if (recovery && turn.controller.signal.aborted && turn.outcome === "completed") {
+              turn.outcome = "aborted";
+              if (turn.modelFailure) turn.modelFailure.stopReason = turn.expired ? "deadline" : "cancelled";
+            }
             if(plan)deliveryPreflight=true;
             // Ending the native stream is not a successful end-of-turn acknowledgement.
             if (verifierBinding?.ackRule === 1 && turn.outcome === "completed" && !turn.rawSettledAt)
               turn.outcome = "failed";
+            // A failed read-only model request can be closed even if partial output made replay unsafe.
+            // Take this snapshot before setTurn clears the verifier/tool activity for the next prompt.
+            const modelStopped = recorded && !storage && !persistenceError && !turn.controller.signal.aborted
+              && turn.outcome === "failed" && underlyingFinished && !streamEnded && !stopSealed && !disposed
+              && turn.attempt?.matched && turn.attempt.outcome === "failed" && turn.attempt.evidence?.stopped === true
+              && !turn.attempt.effect && !provider.interacted() && !provider.options.interactionGate?.isWaiting();
             active = undefined;
             endedTurns.add(turn.id);
             provider.setTurn();
             // P3：重试耗尽 ≠ 网络失败；人话短报明说自动重试未成功（技术 code 只在 detail/诊断）。
             const retryExhausted = failureCode === MODEL_REQUEST_RETRY_EXHAUSTED;
             const event: SessionEvent = { kind: "settled", summary: turn.outcome === "completed" ? "会话结束" : turn.outcome === "aborted" ? "本轮已中止" : turn.outcome === "timed_out" ? (lastResortExpired ? "本轮超过最后兜底，已中止" : "本轮运行超时") : (networkFailure !== undefined ? networkOfflineSummary() : retryExhausted ? "本轮自动重试仍未成功，已结束。" : requestFailureTimeout !== undefined ? requestTimeoutSummary(requestFailureTimeout.timeoutKind) : "本轮运行失败"), runtime: options.runtime, roleId: role.id, turnId: turn.id, detail: { turnId: turn.id, outcome: turn.outcome, ...(turn.outcome === "failed" && failureCode !== undefined ? { errorCode: failureCode, ...(failureAttempts !== undefined ? { attempts: failureAttempts } : {}), ...(failureReplaySafe !== undefined ? { replaySafe: failureReplaySafe } : {}), ...(requestFailureTimeout !== undefined ? { timeoutKind: requestFailureTimeout.timeoutKind } : {}) } : {}), ...(turn.outcome === "completed" && (turn.attempts ?? 1) > 1 ? { attempts: turn.attempts, ...(turn.replaySafe !== undefined ? { replaySafe: turn.replaySafe } : {}) } : {}) } };
+            if (turn.modelFailure) event.detail = { ...event.detail as object, modelFailure: { ...turn.modelFailure },
+              replaySafe: turn.modelFailure.replaySafe, attempts: turn.modelFailure.attempts, ...(modelStopped ? { modelStopped: true } : {}) };
             emit(event,plan,!plan);
             await pendingPersist;
             const record: RuntimeSessionRecord = { version: 1, id: recordId, roleId: role.id, runtime: options.runtime, contextSource: wrapper.contextSource ?? "fresh", nativeSessionId: wrapper.nativeSessionId, contextWarning: plan&&wrapper.contextWarning?provider.display.protectText(wrapper.contextWarning,4096).text:wrapper.contextWarning, createdAt, updatedAt: new Date().toISOString() };

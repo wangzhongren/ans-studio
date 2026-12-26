@@ -210,7 +210,7 @@ export function ChatStream({ delivery, deliveryStale, enteringReceiptId }: {
     return (
       <div id="chat" className="chat workbench-conversation" data-state={error ? "err" : "idle"} key={selectedRoleId}>
         <DirectRoleWorkspace role={selectedRoleId === "convener" ? "execution" : "verification"}
-          delivery={delivery} stale={deliveryStale === true} />
+          delivery={delivery?.flowVersion === "two-roles" && delivery.runtime !== runtime ? null : delivery} stale={deliveryStale === true} />
       </div>
     );
   }

@@ -1,6 +1,6 @@
 import type { DirectDelivery, DirectJob, DirectReviewProgress, DirectReviewStop } from '../../src/model/direct-delivery.ts';
 import { DirectDeliveryService, recordDeliveryActivity } from '../../src/pipeline/orchestration/direct-delivery.ts';
-import { VerifierHostError } from './direct-delivery-roles.ts';
+import { DirectRoleRunError, VerifierHostError } from './direct-delivery-roles.ts';
 import type { SessionEvidence } from './direct-delivery-session-evidence.ts';
 import { sessionText } from './direct-delivery-session.ts';
 import { beginReview, reviewExpires, reviewFailure, reviewOf, reviewSession, seal, stopReview, teamEvidence, verifyReview,
@@ -128,6 +128,9 @@ export async function runReviewTeams(options: Options): Promise<DirectReviewProg
         } catch (error) { failed = { error }; }
         live();
         open = false;
+        // A lost lookup alone can be resumed after isolation. It cannot
+        // override a terminal model fault and start another recovery window.
+        if (failed?.error instanceof DirectRoleRunError && failed.error.facts.modelFailure) throw failed.error;
         if (session.discardMissing()) {
           save();
           if (state.stop) break;

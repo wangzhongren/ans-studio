@@ -1307,12 +1307,18 @@ const directDeliveryDuties = new Map([
 /** Read-only roles need the registry identity and project bytes, with no legacy state or Git authority. */
 export async function openDirectDeliveryGovernanceSession(input: {
   roleId: string; project: ProjectConfig; runtime: RuntimeKind; verifierSession?: VerifierSessionBinding;
+  /** Host-only duty for the ordinary two-role final check. Never grants independent tools. */
+  executionReview?: true;
 },
   runtimeOptions?: RuntimeAdapterFactoryOptions): Promise<RoleSession> {
   const { roleId, project, runtime } = input;
   const verifierSession = structuredClone(input.verifierSession);
   if (verifierSession !== undefined && roleId !== "verifier") throw new Error("验收会话只能绑定独立验收角色。");
-  const duty = directDeliveryDuties.get(roleId);
+  if (input.executionReview !== undefined && (input.executionReview !== true || roleId !== "convener"))
+    throw new Error("执行核验只能由执行角色承担。");
+  const duty = input.executionReview
+    ? "按获批契约只读核对应用实际送达的冻结候选和证据。逐项说明结论、依据位置及缺口，缺证或行为不符时提出补证或返工建议。"
+    : directDeliveryDuties.get(roleId);
   const spec = governanceRoleOf(roleId, "execution-contract/v1");
   if (!duty || !spec) throw new Error("Unavailable direct-delivery governance role");
   const projectRoot = await realpath(project.projectRoot);

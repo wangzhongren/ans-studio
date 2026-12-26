@@ -1,6 +1,10 @@
 import { mainT } from "./i18n.ts";
+import { auditFailure, checkedFailure, modelRecovery } from './direct-delivery-delegation.ts';
+import type { DirectModelFailure } from '../../src/model/direct-delivery.ts';
+import type { RuntimeModelFailure, RuntimeModelRecovery } from '../../src/model/runtime.ts';
 import { bindJointTest, jointProofSources } from './direct-delivery-joint-proof.ts';
 import { sessionEvidence } from './direct-delivery-session-evidence.ts';
+import { executionPrompt, recordExecutionBatch, replayExecution } from './direct-delivery-execution.ts';
 import { beginReview, recountReview, replayBindingConflict, reviewFailure, reviewOf, reviewSession, stopReview, storeReview, verifyReview } from './direct-delivery-session-review.ts';
 import { runReviewTeams, stopReviewTeams } from './direct-delivery-review-teams.ts';
 import { runPlanning } from './direct-delivery-planning.ts';
@@ -59,7 +63,8 @@ export interface DirectDeliveryProjectPorts {
   decisionMode?: () => { enabled: boolean; revision?: number };
   decide?: (input: { delivery: DirectDeliveryView; approval: DirectApproval; recommendedOption: string;
     allowedOptions: DirectApproval['options']; signal: AbortSignal; scope?: ReturnType<typeof directDecisionScope>; contractText?: string;
-    onPending?: (notice: DelegationNotice) => void;
+    onPending?: (notice: DelegationNotice, unsafe?: boolean, stopped?: RuntimeModelFailure) => void;
+    modelRecovery?: () => RuntimeModelRecovery;
     isApprovalCurrent?: () => boolean }) =>
     Promise<{ id: string; detail?: string } | undefined>;
 }
@@ -258,7 +263,7 @@ function enqueueRepairWave(value: DirectDelivery): void {
     plan.waveIndex++;
   }
   delete value.repairPlan;
-  enqueue(value, 'verification', '验收', mainT("main.directDelivery.verifyCandidate"), { baseId: snapshot.id });
+  enqueue(value, 'verification', '验收', verificationTitle(value), { baseId: snapshot.id });
 }
 
 function finishRepairWave(value: DirectDelivery): void {
@@ -360,6 +365,11 @@ function unreadableReview(value: DirectDelivery) {
   if (review !== (job.verificationVersion === 3) || !review && reviewOf(job)) return job;
   if (!review) return;
   try {
+    if (job.executionRule) {
+      if (!DirectDeliveryService.consistentVersions(value)) return job;
+      if (!supersededByRepair(value, job) && job.status === 'done' && value.verification && verificationFormat(value) !== 'v3') return job;
+      return;
+    }
     if (reviewOf(job) && supersededByRepair(value, job)) return;
     if (progressOf(job) && !reviewProgressValid(value, job)
       || job.status === 'done' && value.verification && verificationFormat(value) !== 'v3') return job;
@@ -393,7 +403,8 @@ function reviewProgressText(value: DirectDelivery, job: DirectJob) {
 type RetryStamp = string | DirectReviewOffer;
 
 function originalReviewCandidate(value: DirectDelivery, job: DirectJob) {
-  return DirectDeliveryService.verifierReceiptCandidate(value, job) || DirectDeliveryService.verifierAckCandidate(value, job)
+  return DirectDeliveryService.verifierFeedbackCandidate(value, job) || DirectDeliveryService.verifierReceiptCandidate(value, job)
+    || DirectDeliveryService.verifierAckCandidate(value, job)
     || DirectDeliveryService.verifierBudgetCandidate(value, job)
     || DirectDeliveryService.verifierBindingCandidate(value, job);
 }
@@ -402,13 +413,13 @@ function reviewCard(value: DirectDelivery, stamp?: RetryStamp | false) {
   const card = DirectDeliveryService.reviewApproval(value, typeof stamp === 'object' ? stamp : undefined);
   if (!card || card === value.approval || typeof stamp !== 'object') return card;
   const copy = recoveryText();
-  return { ...card, summary: stamp.receipt ? copy.fixedDeadline : stamp.ack ? copy.lostQuery
+  return { ...card, summary: stamp.feedback ? copy.oldStall : stamp.receipt ? copy.fixedDeadline : stamp.ack ? copy.lostQuery
     : stamp.binding ? copy.legacyBinding : copy.legacyBudget };
 }
 
 function question(value: DirectDelivery, job: DirectJob, workerFailure?: ClaudeWorkerFailure): DirectApproval {
   if (planningFormatExhausted(job)) return planningQuestion(value, job);
-  if (job.kind === 'verification' && job.verificationVersion === 3) {
+  if (!job.executionRule && job.kind === 'verification' && job.verificationVersion === 3) {
     const card: DirectApproval = {
       id: workOrderIssueId(value, job), kind: 'issue', jobId: job.id,
       summary: job.detail ?? recoveryText().reviewStop.stale, details: reviewProgressText(value, job),
@@ -452,12 +463,18 @@ function delegatedOptions(value: DirectDelivery, approval: DirectApproval): Dire
   return allowed ? approval.options.filter(row => row.id === option) : [];
 }
 
+function verificationTitle(value: DirectDelivery, revised = false) {
+  if (value.contract?.value.reviewMode === 'execution')
+    return revised ? recoveryText().executionRevised : recoveryText().executionCandidate;
+  return revised ? mainT("main.directDelivery.verifyRevisedCandidate") : mainT("main.directDelivery.verifyCandidate");
+}
+
 function verificationQuestion(value: DirectDelivery, job: DirectJob, baselineVerified: boolean): DirectApproval {
   const rows = value.verification!.rows.filter(row => row.status !== 'pass');
   const defects = rows.some(row => row.status === 'defect');
   const { fresh, stalled, investigate } = repairChoices(value);
   const canRepair = fresh.length > 0;
-  const manualTestWrite = !!value.verification?.session && fresh.some(row => row.targets.some(target => target.mode === 'test-write'));
+  const manualTestWrite = !!(value.verification?.session || value.verification?.execution) && fresh.some(row => row.targets.some(target => target.mode === 'test-write'));
   const baseline = !canRepair && baselineVerified ? baselineReverificationScope(value, job) : undefined;
   const canInvestigate = !canRepair && !baseline?.dependencyEvidence && !baseline?.correctedOutputBasis && investigate.length > 0;
   const canReverify = !canInvestigate && !!baseline;
@@ -469,7 +486,8 @@ function verificationQuestion(value: DirectDelivery, job: DirectJob, baselineVer
   if (canReverify) issueDetails.push(mainT("main.directDelivery.verificationBaselineHint"));
   if (!canRepair && !canInvestigate && !canReverify) issueDetails.push(mainT("main.directDelivery.verificationRecoveryUnavailable"));
   return { id: receiptDigest([value.id, job.id, value.verification]), kind: 'issue', jobId: job.id,
-    summary: defects ? mainT("main.directDelivery.independentVerificationDefects") : mainT("main.directDelivery.independentVerificationMissingEvidence"),
+    summary: job.executionRule ? defects ? recoveryText().executionDefects : recoveryText().executionMissing
+      : defects ? mainT("main.directDelivery.independentVerificationDefects") : mainT("main.directDelivery.independentVerificationMissingEvidence"),
     details: issueDetails.join('\n'),
     options: [
       ...canRepair ? [{ id: 'repair', label: defects || manualTestWrite ? mainT("main.directDelivery.originalOwnerRework") : mainT("main.directDelivery.originalOwnerEvidence") }] : [],
@@ -556,6 +574,8 @@ export class DesktopDirectDelivery {
   readonly #pumps = new Map<string, Pump>();
   readonly #reviewPumps = new Map<string, Pump>();
   readonly #delegating = new Map<string, string>();
+  readonly #reserved = new Map<string, { attempt: string; active: () => boolean }>();
+  readonly #storageFailures = new Map<string, DirectModelFailure>();
   readonly #unavailable = new Map<string, number>();
   readonly #unsavedNotices = new Map<string, DelegationNotice>();
   readonly #checkedCards = new Map<string, { fingerprint: string; expires: number; current: () => boolean; result: RetryStamp }>();
@@ -596,6 +616,11 @@ export class DesktopDirectDelivery {
       return pump && !pump.abort.signal.aborted && pump.ports.isCurrent?.() !== false;
     });
     const view = deliveryView(value, live ? this.#liveRoleLeases : undefined);
+    const unsaved = this.#storageFailures.get(value.id);
+    const facts = Array.isArray(value.modelFailures) ? value.modelFailures : [];
+    const latest = facts.findLast(row => row?.target === value.approval?.id) ?? facts.at(-1);
+    const fact = unsaved ?? checkedFailure(latest?.fact);
+    if (fact) view.modelFailure = fact;
     const damaged = unreadableReview(value);
     if (damaged) {
       const summary = recoveryText().reviewStop.stale;
@@ -603,7 +628,7 @@ export class DesktopDirectDelivery {
         jobs: view.jobs.map(row => ({ ...row, retryable: false })),
         approval: { id: workOrderIssueId(value, damaged), kind: 'issue', jobId: damaged.id, summary, details: summary, options: [] } };
     }
-    const audit = value.jobs.findLast(row => row.kind === 'verification' && row.verificationVersion === 3 && row.revisionId === value.revisionId);
+    const audit = value.jobs.findLast(row => !row.executionRule && row.kind === 'verification' && row.verificationVersion === 3 && row.revisionId === value.revisionId);
     if (!value.closed && audit && audit.status !== 'done') view.summary = reviewProgressText(value, audit);
     if (hasJoint(value)) {
       try {
@@ -638,8 +663,12 @@ export class DesktopDirectDelivery {
       delete visible.delegationAttempt;
       delete visible.delegation;
       if (delegation) visible.delegation = delegation;
+      if (delegation && visible.kind === 'issue' && audit && audit.id === visible.jobId && audit.verificationVersion === 3
+        && (delegation.reason === 'write-failed' || unsaved || !visible.options.some(option => option.id === 'retry')))
+        visible.delegation = Object.assign({}, delegation, { retryable: false });
       view.approval = visible;
     }
+    if (unsaved) view.summary = recoveryText().modelStorage;
     return { ...view, jobs: view.jobs.map(job => {
       const detail = visibleFailureDetail(job.detail);
       return detail === job.detail ? job : { ...job, detail };
@@ -775,7 +804,7 @@ export class DesktopDirectDelivery {
       return externalAiFailure('decision-stale', 'Refresh the task status.');
     }
     const shared = this.#contracts.feedback(value, scope);
-    this.#attachContract(value);
+    if (call.name !== 'ans_get_task_status' && call.name !== 'ans_get_task_result') this.#attachContract(value);
     requestId ??= value.requestId;
     if (call.name === 'ans_get_task_status') {
       const access = selection.decisionAccess;
@@ -783,6 +812,7 @@ export class DesktopDirectDelivery {
       const task = access && value.approval ? this.#service.current(root) ?? value : value;
       if (task.id !== value.id || task.identity !== identity) return externalAiFailure('decision-stale', 'Refresh the task status.');
       let decision;
+      let projected = task;
       if (access?.id && task.approval) {
         const participants = decisionParticipants(task, this.#contracts.snapshot(task)?.row.owner);
         const stamp = participants(scope);
@@ -791,7 +821,7 @@ export class DesktopDirectDelivery {
         const live = () => access.active() && participants(access.currentScope?.()) === stamp;
         const job = task.jobs.find(row => row.id === task.approval?.jobId);
         const key = receiptDigest([access.id, stamp, task.id, task.revisionId, task.contract, task.runtime, task.base,
-          task.integrated, task.jobs, task.approval, task.decisions, shared]);
+          task.integrated, task.jobs, task.approval, task.decisions, task.delegationAudit, task.modelFailures, ports.decisionMode?.(), shared]);
         let migration: RetryStamp | false | undefined;
         const renewal = job && (DirectDeliveryService.verifierReadRetry(task, job) || DirectDeliveryService.verifierIdRetry(task, job));
         const review = job && (DirectDeliveryService.verifierReviewRetry(task, job) || originalReviewCandidate(task, job));
@@ -811,8 +841,10 @@ export class DesktopDirectDelivery {
         }
         if (!live()) return externalAiFailure('access-revoked', 'Refresh the project authorization.');
         decision = this.#mcpCard(task, receiptDigest([access.id, stamp]), ports, shared, migration);
+        if (typeof migration === 'object' && decision.choices.some(row => row.id === 'retry'))
+          projected = { ...task, approval: reviewCard(task, migration) };
       }
-      return success({ ...externalAiTaskStatus(task, requestId, this.#view(task), decision), ...shared });
+      return success({ ...externalAiTaskStatus(task, requestId, this.#view(projected), decision), ...shared });
     }
     if (call.name === 'ans_get_task_result') return success({ ...externalAiTaskResult(value, requestId, this.#view(value)), ...shared });
     if (!value.closed) this.#kick(root, ports);
@@ -821,7 +853,7 @@ export class DesktopDirectDelivery {
 
   async #migrationAvailable(value: DirectDelivery, ports: DirectDeliveryProjectPorts, live: () => boolean): Promise<RetryStamp | false | undefined> {
     const job = value.jobs.find(row => row.id === value.approval?.jobId);
-    if (!job || job.kind !== 'verification' || job.status !== 'attention') return;
+    if (!job || job.executionRule || job.kind !== 'verification' || job.status !== 'attention') return;
     const idRetry = DirectDeliveryService.verifierIdRetry(value, job);
     const renewal = idRetry || DirectDeliveryService.verifierReadRetry(value, job);
     if (job.verifierReadRetry && !idRetry) return false;
@@ -836,17 +868,20 @@ export class DesktopDirectDelivery {
     };
     try {
       if (review) {
-        if (DirectDeliveryService.verifierReceiptCandidate(value, job)) {
+        const feedback = DirectDeliveryService.verifierFeedbackCandidate(value, job);
+        if (feedback || DirectDeliveryService.verifierReceiptCandidate(value, job)) {
           const authorizationDigest = this.#bindingGrant(value);
           const previous = this.#bindingGrants.get(value.approval!.id);
           if (!authorizationDigest || previous && previous !== authorizationDigest || !active()) return false;
-          await this.#replayTimedOut(value, job, active);
-          // The new material set is not interchangeable with the old journal.
-          // Only the evidence digest is independent of the future job ID.
+          if (feedback) await this.#replaySource(value, job, active);
+          else await this.#replayTimedOut(value, job, active);
           const next = await this.#sessionSnapshot(value, job, active, false, 1);
-          const offer: DirectReviewOffer = { label: recoveryText().resumeReceipt, receipt: {
-            receiptRule: 1, seal: reviewOf(job)!.seal, authorizationDigest, basisDigest: next.evidence.fingerprint,
-          } };
+          // Feedback changes the next attempt's protocol, not its evidence.
+          if (feedback && verifyReview(value, job, next.evidence, next.fingerprint) !== undefined) return false;
+          const link = { seal: reviewOf(job)!.seal, authorizationDigest, basisDigest: next.evidence.fingerprint };
+          const offer: DirectReviewOffer = feedback
+            ? { label: recoveryText().resumeFeedback, feedback: { feedbackRule: 1, ...link } }
+            : { label: recoveryText().resumeReceipt, receipt: { receiptRule: 1, ...link } };
           if (!next.current() || !active() || authorizationDigest !== this.#bindingGrant(value)
             || reviewCard(value, offer) === value.approval) return false;
           this.#bindingGrants.set(value.approval!.id, authorizationDigest);
@@ -907,13 +942,19 @@ export class DesktopDirectDelivery {
     const mode = ports.decisionMode?.();
     const job = value.jobs.find(row => row.id === value.approval?.jobId);
     const offer = typeof migration === 'object' ? migration : undefined;
+    const approval = reviewCard(value, offer);
+    const state = DirectDeliveryService.delegationState(value);
+    const pending = approval && this.#pendingDecision(approval);
+    const takeover = approval && state === 'ended' && !this.#unsavedNotices.has(approval.id)
+      && delegatedOptions(value, approval).length === 1 && mode?.enabled;
     const choices = DirectDeliveryService.mcpChoices(value, offer).filter(({ id, requiresDetail }) => {
-      if (id === 'repair' && value.verification?.session && !value.approval?.recommendedOption) return false;
+      if (id === 'repair' && (value.verification?.session || value.verification?.execution) && !value.approval?.recommendedOption) return false;
       if (id === 'retry' && job?.verifierReadRetry && value.approval
         && (this.#delegating.has(value.approval.id) || this.#pendingDecision(value.approval))) return false;
-      if (id === 'retry' && job?.kind === 'verification' && job.verificationVersion === 3) {
-        return !!migration && !requiresDetail && !!mode?.enabled && !!value.approval
-          && !this.#delegating.has(value.approval.id) && !this.#pendingDecision(value.approval);
+      if (id === 'retry' && job?.kind === 'verification' && !job.executionRule && job.verificationVersion === 3) {
+        return !!migration && !requiresDetail && !!mode?.enabled && !!approval
+          && !this.#delegating.has(approval.id) && !this.#reserved.has(approval.id)
+          && !this.#storageFailures.has(value.id) && (!pending || !!takeover && approval.recommendedOption === id);
       }
       if (id === 'retry' && migration !== undefined) return !!migration && !requiresDetail;
       if (id === 'retry' && job?.verifierReadRetry) return false;
@@ -932,8 +973,8 @@ export class DesktopDirectDelivery {
     });
     // Legacy tasks may acquire a reconstructed activity list inside modify(). It is not a decision input.
     const { activity: _activity, ...basis } = value;
-    return { choices, decisionDigest: receiptDigest([grant, basis, shared, choices, migration ? null : mode,
-      ...(offer ? [offer.receipt ?? offer.ack ?? offer.binding ?? offer.recount] : [])]) };
+    return { choices, decisionDigest: receiptDigest([grant, basis, shared, choices, mode,
+      ...(offer ? [offer.feedback ?? offer.receipt ?? offer.ack ?? offer.binding ?? offer.recount] : [])]) };
   }
 
   async externalAiDecide(call: ExternalAiDecisionCall, selection: ExternalAiSelection, _runtime: ExternalAiRuntime,
@@ -982,7 +1023,9 @@ export class DesktopDirectDelivery {
       if (!matches(this.#service.current(root))) return stale();
       if (!eligible) return rejected();
       const decided = this.#decision(value, approvalId, optionId, note, 'mcp', current =>
-        matches(current) && (typeof eligible !== 'function' || eligible()) && active(), migration || undefined);
+        matches(current) && (typeof eligible !== 'function' || eligible())
+        && (optionId !== 'retry' || typeof migration !== 'object' || frozenMigrationMatches(this.#profile, current)
+          && this.#recoveryAuthorized(current, ports)) && active(), migration || undefined);
       this.#unsavedNotices.delete(approvalId);
       this.#unavailable.delete(approvalId);
       this.#kick(root, ports);
@@ -1045,23 +1088,39 @@ export class DesktopDirectDelivery {
       const note = detail?.trim() ?? '';
       if (note.length > 6000) throw new Error(mainT("main.directDelivery.noteLengthLimit"));
       if (option === 'retry-delegation') {
-        // A retry is scoped to this card. It is neither a customer choice nor a job retry.
+        // Reserve only after replaying the *effective* card. The token is durable,
+        // but its authority to start a model call is deliberately process-local.
+        const mode = ports.decisionMode?.();
+        const modeDigest = receiptDigest(mode ?? null);
+        const active = () => !this.#closing && ports.isCurrent?.() !== false && !!mode?.enabled
+          && modeDigest === receiptDigest(ports.decisionMode?.() ?? null);
+        const stamp = await this.#migrationAvailable(value, ports, active);
+        const expected = DirectDeliveryService.delegationBasis(value);
         const retryable = (current: DirectDelivery) => {
-          const approval = current.approval;
-          if (note || !approval || approval.id !== approvalId || current.closed || current.identity !== identity
-            || this.#delegating.has(approvalId) || !ports.decide || ports.decisionMode?.().enabled !== true
-            || current.decisions.some(row => row.id === approvalId) || !delegatedOptions(current, approval).length
+          const approval = reviewCard(current, stamp);
+          if (note || !approval || approval.id !== approvalId || current.closed || current.identity !== identity || !active()
+            || this.#storageFailures.has(current.id)
+            || stamp === false || this.#reserved.has(approvalId) || this.#delegating.has(approvalId) || !ports.decide
+            || current.decisions.some(row => row.id === approvalId) || delegatedOptions(current, approval).length !== 1
             || approval.recommendedOption === 'approve-change' && !currentRevisionApproval(current)) return false;
           const pending = this.#pendingDecision(approval);
+          if (typeof stamp === 'object' && (DirectDeliveryService.delegationState(current) === 'blocked'
+            || !frozenMigrationMatches(this.#profile, current) || !this.#recoveryAuthorized(current, ports))) return false;
           return pending?.reason === 'invalid-format' || pending?.reason === 'model-error' || pending?.reason === 'write-failed'
             || pending?.reason === 'manual' && !pending.handoff;
         };
         if (!retryable(value)) return failure('delegation-retry-unavailable', mainT('main.directDelivery.decisionInsufficientRecords'));
+        const attempt = randomUUID();
         const cleared = this.#service.modify(value, current => {
-          if (!retryable(current)) throw new Error(mainT('main.directDelivery.deliveryApprovalChanged'));
+          if (expected !== DirectDeliveryService.delegationBasis(current)
+            || receiptDigest(current.delegationAudit ?? []) !== receiptDigest(value.delegationAudit ?? [])
+            || !retryable(current)) throw new Error(mainT('main.directDelivery.deliveryApprovalChanged'));
           delete (current.approval as DesktopApproval).delegation;
-          delete (current.approval as DesktopApproval).delegationAttempt;
+          (current.approval as DesktopApproval).delegationAttempt = attempt;
+          (current.delegationAudit ??= []).push({ version: 1, approvalId, attempt, origin: 'explicit',
+            state: 'started', basis: DirectDeliveryService.delegationBasis(current) });
         });
+        this.#reserved.set(approvalId, { attempt, active });
         this.#unsavedNotices.delete(approvalId);
         this.#unavailable.delete(approvalId);
         this.#kick(root, ports);
@@ -1084,7 +1143,10 @@ export class DesktopDirectDelivery {
         && (verifiedDiagnosis(value, job, value.approval) || baselineReverificationScope(value, job)?.correctedOutputBasis)
         && !await this.#canCorrectOutputs(value, job, ports)) throw new Error(mainT("main.directDelivery.verificationBaselineChanged"));
       const stamp = await this.#reviewDecision(value, option, ports);
-      const decided = this.#decision(value, approvalId, option, note, 'customer', undefined, stamp);
+      const decided = this.#decision(value, approvalId, option, note, 'customer', current =>
+        ports.isCurrent?.() !== false && (typeof stamp !== 'object' || frozenMigrationMatches(this.#profile, current)
+          && this.#recoveryAuthorized(current, ports)), stamp);
+      this.#reserved.delete(approvalId);
       this.#unsavedNotices.delete(approvalId);
       this.#unavailable.delete(approvalId);
       if (!decided.closed) this.#kick(root, ports);
@@ -1101,7 +1163,7 @@ export class DesktopDirectDelivery {
       if (stamp === false) throw new Error(exploreText().stale);
       return stamp;
     }
-    if (option === 'repair' && value.verification?.session && (!job || !await this.#checkInvestigation(value, job, ports)))
+    if (option === 'repair' && (value.verification?.session || value.verification?.execution) && (!job || !await this.#checkInvestigation(value, job, ports)))
       throw new Error(exploreText().stale);
     if (!(option === 'accept-missing' || option === 'approve' && value.approval?.kind === 'delivery'
       || option === 'retry' && job?.kind === 'delivery')) return;
@@ -1121,8 +1183,9 @@ export class DesktopDirectDelivery {
 
   #decision(value: DirectDelivery, approvalId: string, option: string, detail: string, actor: DirectDelivery['decisions'][number]['actor'],
     authorizeMcp?: (current: DirectDelivery) => boolean, stamp?: RetryStamp) {
-    const grant = typeof stamp === 'object' && (stamp.receipt ?? stamp.ack ?? stamp.binding);
-    if (value.decisions.some(row => row.id === approvalId && (row.verifierReceiptRetry || row.verifierBindingRetry || row.verifierReviewRetry?.ackDigest))
+    const grant = typeof stamp === 'object' && (stamp.feedback ?? stamp.receipt ?? stamp.ack ?? stamp.binding);
+    if (value.decisions.some(row => row.id === approvalId && (row.verifierReceiptRetry || row.verifierBindingRetry
+      || row.verifierReviewRetry?.ackDigest || row.verifierReviewRetry?.feedbackDigest))
       || grant && this.#bindingGrant(value) !== grant.authorizationDigest)
       throw new Error(exploreText().stale);
     if (option === 'approve' && value.approval?.kind === 'contract' && value.draft) jointPlan(value, value.draft);
@@ -1173,7 +1236,7 @@ export class DesktopDirectDelivery {
         const recovery = baselineReverificationScope(current, job);
         if (!recovery || !recovery.correctedOutputBasis && approval.id !== receiptDigest([current.id, job.id, current.verification]))
           throw new Error(mainT("main.directDelivery.verificationBaselineChanged"));
-        const audit = enqueue(current, 'verification', '验收', mainT("main.directDelivery.verifyCandidate"), { baseId: recovery.candidate.id });
+        const audit = enqueue(current, 'verification', '验收', verificationTitle(current), { baseId: recovery.candidate.id });
         audit.verificationRecovery = { sourceJobId: job.id, report: recovery.report,
           ...(recovery.correctedOutputBasis ? { correctedOutputBasis: recovery.correctedOutputBasis } : {}),
           ...(recovery.dependencyEvidence ? { dependencyEvidence: recovery.dependencyEvidence } : {}) };
@@ -1205,7 +1268,7 @@ export class DesktopDirectDelivery {
           const options = repairChoices(current);
           const investigation = option === 'repair-investigate';
           const findings = investigation ? options.investigate : options.fresh;
-          if (current.verification.session && actor !== 'customer' && findings.some(finding =>
+          if ((current.verification.session || current.verification.execution) && actor !== 'customer' && findings.some(finding =>
             finding.targets.some(target => target.mode === 'test-write'))) throw new Error(recoveryText().blocked);
           const previousDecision = current.decisions.slice(0, -1).findLast(decision => decision.option === 'repair' || decision.option === 'repair-investigate');
           if (!findings.length || investigation && (!detail.trim() || detail.trim() === previousDecision?.detail?.trim()))
@@ -1231,7 +1294,7 @@ export class DesktopDirectDelivery {
         return;
       }
       throw new Error(mainT("main.directDelivery.decisionInsufficientRecords"));
-    }, authorizeMcp, typeof stamp === 'object' ? (stamp.receipt ?? stamp.ack ?? stamp.binding ?? stamp.recount).seal
+    }, authorizeMcp, typeof stamp === 'object' ? (stamp.feedback ?? stamp.receipt ?? stamp.ack ?? stamp.binding ?? stamp.recount).seal
       : stamp ?? (publish && actor === 'mcp' ? value.publication?.digest : undefined),
     option === 'retry' && typeof stamp === 'object' ? stamp : undefined);
   }
@@ -1338,6 +1401,8 @@ export class DesktopDirectDelivery {
       if (migrated && (!migrated.authorizationDigest || migrated.authorizationDigest !== this.#bindingGrant(value))) return false;
       if (value.decisions.some(row => row.verifierReceiptRetry
         && row.verifierReceiptRetry.authorizationDigest !== this.#bindingGrant(value))) return false;
+      if (value.jobs.some(row => row.verifierReviewRetry?.feedback
+        && row.verifierReviewRetry.feedback.authorizationDigest !== this.#bindingGrant(value))) return false;
       return true;
     } catch { return false; }
   }
@@ -1401,7 +1466,7 @@ export class DesktopDirectDelivery {
     };
     try {
       if (!current() || job.status !== 'done' || job.revisionId !== value.revisionId) return false;
-      const { preview } = value.verification?.session ? await this.#replayReport(value, job, current, true)
+      const { preview } = (value.verification?.session || value.verification?.execution) ? await this.#replayReport(value, job, current, true)
         : await this.#verificationInputs(value, job, current);
       return preview.digest === value.publication?.snapshot.digest && current();
     } catch { return false; }
@@ -1472,7 +1537,10 @@ export class DesktopDirectDelivery {
   }
 
   #pendingDecision(approval: DesktopApproval): DelegationNotice | undefined {
-    const interrupted = approval.delegationAttempt && approval.delegationAttempt !== this.#delegating.get(approval.id);
+    const reservation = this.#reserved.get(approval.id);
+    const interrupted = Object.hasOwn(approval, 'delegationAttempt')
+      && (!approval.delegationAttempt || approval.delegationAttempt !== this.#delegating.get(approval.id)
+        && !(reservation?.attempt === approval.delegationAttempt && reservation.active()));
     return this.#unsavedNotices.get(approval.id) ?? delegationNotice(approval) ?? (interrupted ? { reason: 'write-failed' } : undefined);
   }
 
@@ -1483,18 +1551,53 @@ export class DesktopDirectDelivery {
     if (!current || current.id !== value.id || !find(current)) return;
     this.#service.modify(current, row => {
       const card = find(row);
-      if (card) delete card.delegationAttempt;
+      if (!card) return;
+      const audit = row.delegationAudit?.findLast(entry => entry.attempt === attempt);
+      const stopped = row.modelFailures?.find(entry => entry.target === card.id)?.fact;
+      if (audit && stopped?.stage === 'delegation' && (stopped.stopReason === 'cancelled' || stopped.stopReason === 'deadline')) {
+        audit.state = 'blocked';
+        card.delegation = { reason: 'model-error' };
+        stopped.next = 'manual';
+      } else if (audit && audit.origin !== 'automatic') {
+        audit.state = 'blocked';
+        card.delegation = { reason: 'write-failed' };
+      } else if (audit) {
+        row.delegationAudit = row.delegationAudit!.filter(entry => entry !== audit);
+        if (!row.delegationAudit.length) delete row.delegationAudit;
+      }
+      delete card.delegationAttempt;
     });
   }
 
-  #holdDecision(value: DirectDelivery, approval: DirectApproval, notice: DelegationNotice) {
+  #holdDecision(value: DirectDelivery, approval: DirectApproval, notice: DelegationNotice, unsafe = false, stopped?: RuntimeModelFailure) {
     const log = createDiagnosticLogger({ component: 'desktop.direct-delivery', projectRoot: value.projectRoot });
     try {
-      this.#service.modify(value, current => {
+      const held = this.#service.modify(value, current => {
         if (current.approval?.id !== approval.id || current.decisions.some(row => row.id === approval.id)) return;
+        const token = (current.approval as DesktopApproval).delegationAttempt;
+        if (token && token !== this.#delegating.get(approval.id)) return;
+        const audit = current.delegationAudit?.findLast(row => row.attempt === token);
         (current.approval as DesktopApproval).delegation = notice;
         delete (current.approval as DesktopApproval).delegationAttempt;
+        if (!audit) return;
+        audit.state = 'blocked';
+        if (!unsafe && (notice.reason === 'model-error' || notice.reason === 'invalid-format')) audit.state = 'ended';
+        audit.basis = DirectDeliveryService.delegationBasis(current);
+        const saved = current.modelFailures?.find(row => row.target === approval.id);
+        if (saved && checkedFailure(saved.fact)) {
+          if (['storage', 'cancelled', 'authorization', 'retrying'].includes(saved.fact.stopReason)) audit.state = 'blocked';
+          if (saved.fact.stopReason === 'unsafe') {
+            const { callId, stage, runtime, role, next, ...transport } = saved.fact;
+            if (audit.state === 'ended' && notice.reason === 'model-error' && stage === 'delegation'
+              && stopped && !transport.replaySafe && receiptDigest(stopped) === receiptDigest(transport)) audit.stoppedCallId = callId;
+            else audit.state = 'blocked';
+          }
+          saved.fact.next = 'manual';
+          if (audit.state === 'ended') saved.fact.next = 'decision';
+        }
       });
+      const fact = checkedFailure(held.modelFailures?.find(row => row.target === approval.id)?.fact);
+      if (fact) auditFailure(held, fact);
       log.record('delivery.delegation.held', { requestId: approval.id, reasonCode: notice.reason,
         errorCode: notice.reason === 'invalid-format' ? notice.field : undefined });
     } catch {
@@ -1694,10 +1797,11 @@ export class DesktopDirectDelivery {
       const queued = snapshot.jobs.filter(job => job.status === 'queued' && inLane(job) && directChangeAllowsJob(snapshot, job));
       // A legacy card has no stored retry. Project a recommendation only after
       // the same frozen replay used by manual and MCP decisions.
+      const beforeMode = ports.decisionMode?.();
       const offer = !review && attention && originalReviewCandidate(value, attention)
         && ports.decide && ports.decisionMode?.().enabled
         ? await this.#migrationAvailable(value, ports, () => !signal.aborted) : undefined;
-      const grant = typeof offer === 'object' && (offer.receipt ?? offer.ack ?? offer.binding);
+      const grant = typeof offer === 'object' && (offer.feedback ?? offer.receipt ?? offer.ack ?? offer.binding);
       const approval = reviewCard(value, offer);
       const revisionApproval = approval?.kind === 'change' && approval.recommendedOption === 'approve-change';
       const mode = approval && ports.decisionMode?.();
@@ -1709,7 +1813,7 @@ export class DesktopDirectDelivery {
         const recommendedOption = approval.recommendedOption;
         const promotion = attention && recommendedOption === 'retry' && promotionOf(attention);
         if ((promotion || value.verificationVersion === 3) && !mode?.enabled) return;
-        if (attention && attention.kind === 'verification' && attention.verificationVersion === 3
+        if (attention && !attention.executionRule && attention.kind === 'verification' && attention.verificationVersion === 3
           && recommendedOption === 'retry' && !offer && !await this.#migrationAvailable(value, ports, () => !signal.aborted)) return;
         if (approval.kind === 'issue' && recommendedOption === 'repair' && hasJoint(value)
           && value.verification?.rows.some(row => row.detail.startsWith(jointText().preview))) {
@@ -1722,19 +1826,37 @@ export class DesktopDirectDelivery {
         if (approval.kind === 'delivery' && !this.#ready(value)) return;
         const allowedOptions = delegatedOptions(value, approval);
         const delegationRevision = mode?.revision ?? -1;
-        if (!ports.decide || !recommendedOption || !allowedOptions.length || mode?.enabled === false || this.#pendingDecision(approval)
+        const reservation = this.#reserved.get(approval.id);
+        const pendingReason = this.#pendingDecision(approval);
+        const state = DirectDeliveryService.delegationState(value);
+        const legacy = state === 'legacy' && pendingReason?.reason === 'model-error' && mode?.enabled
+          && !this.#unsavedNotices.has(approval.id);
+        if (!ports.decide || !recommendedOption || allowedOptions.length !== 1 || mode?.enabled === false
+          || beforeMode?.revision !== mode?.revision || pendingReason && !legacy || this.#storageFailures.has(value.id)
+          || !reservation && !legacy && state !== 'fresh' || reservation && !reservation.active()
           || this.#delegating.has(approval.id) || this.#unavailable.get(approval.id) === delegationRevision) return;
+        if (legacy && !offer) {
+          const eligible = await this.#mcpEligible(value, recommendedOption, ports, () => !signal.aborted && ports.isCurrent?.() !== false);
+          if (!eligible || typeof eligible === 'function' && !eligible()) return;
+        }
         const investigation = !timeout && recommendedOption === 'repair-investigate' ? value.jobs.find(job => job.id === approval.jobId) : undefined;
         if (outputAudit && !mode?.enabled || investigation && (!mode?.enabled || !await this.#checkInvestigation(value, investigation, ports))) return;
-        const attempt = randomUUID();
-        this.#delegating.set(approval.id, attempt);
+        const attempt = reservation?.attempt ?? randomUUID();
         let writing = false;
-        const isApprovalCurrent = () => {
+        let started = false;
+        const participants = decisionParticipants(value, this.#contracts.snapshot(value)?.row.owner);
+        const authority = participants(this.#contractScope?.(value.identity));
+        this.#delegating.set(approval.id, attempt);
+        const isApprovalCurrent = (current = this.#service.current(root), interrupting = false) => {
           const currentMode = ports.decisionMode?.();
-          if (this.#closing || signal.aborted || ports.isCurrent?.() === false || this.#delegating.get(approval.id) !== attempt
-            || currentMode?.enabled === false || (currentMode?.revision ?? -1) !== delegationRevision) return false;
-          const current = this.#service.current(root);
+          if (!interrupting && (this.#closing || signal.aborted) || ports.isCurrent?.() === false || this.#delegating.get(approval.id) !== attempt
+            || currentMode?.enabled === false || (currentMode?.revision ?? -1) !== delegationRevision
+            || participants(this.#contractScope?.(value.identity)) !== authority) return false;
+          const audit = current?.delegationAudit?.findLast(row => row.approvalId === approval.id);
           return current?.id === snapshot.id && current.identity === selected.identity && current.runtime === snapshot.runtime
+            && audit?.attempt === attempt && audit.state === 'started'
+            && (current.approval as DesktopApproval | undefined)?.delegationAttempt === attempt
+            && (!offer || DirectDeliveryService.delegationBasis(current) === audit.basis)
             && current.revisionId === snapshot.revisionId && current.approval?.id === approval.id
             && current.contract?.digest === snapshot.contract?.digest && current.publication?.digest === snapshot.publication?.digest
             && (!grant || this.#bindingGrant(current) === grant.authorizationDigest)
@@ -1757,14 +1879,32 @@ export class DesktopDirectDelivery {
           } else if (pin) contract = this.#contracts.prompt(value);
           // Reserve before calling the provider. An interrupted save must not silently repeat on restart.
           writing = true;
-          this.#service.modify(value, current => {
+          const claimed = this.#service.modify(value, current => {
             const card: DesktopApproval | undefined = current.approval;
-            if (card?.id !== approval.id || this.#pendingDecision(card)) throw new Error(mainT('main.directDelivery.deliveryApprovalChanged'));
+            if (card?.id !== approval.id || DirectDeliveryService.delegationBasis(current) !== DirectDeliveryService.delegationBasis(value)
+              || receiptDigest(current.delegationAudit ?? []) !== receiptDigest(value.delegationAudit ?? [])
+              || DirectDeliveryService.delegationState(current) !== state
+              || offer && (!this.#recoveryAuthorized(current, ports) || !frozenMigrationMatches(this.#profile, current)))
+              throw new Error(mainT('main.directDelivery.deliveryApprovalChanged'));
+            if (reservation) {
+              if (card.delegationAttempt !== attempt || !reservation.active()) throw new Error(recoveryText().blocked);
+              return;
+            }
+            delete card.delegation;
             card.delegationAttempt = attempt;
+            (current.delegationAudit ??= []).push({ version: 1, approvalId: card.id, attempt,
+              origin: legacy ? 'legacy' : 'automatic', state: 'started', basis: DirectDeliveryService.delegationBasis(current) });
           });
+          this.#reserved.delete(approval.id);
+          started = true;
           writing = false;
+          if (!isApprovalCurrent(claimed)) return this.#withdrawAttempt(value, attempt);
+          const deadlineAt = Date.now() + roleTimeoutMs;
           const deadline = AbortSignal.timeout(roleTimeoutMs);
+          const decisionSignal = AbortSignal.any([signal, deadline]);
           let pending: DelegationNotice | undefined;
+          let unsafe = false;
+          let stopped: RuntimeModelFailure | undefined;
           const scope = directDecisionScope(snapshot);
           // The corrected decision has its own verified scope. Keep historic advice and old job instructions in the ledger.
           const delivery: DirectDeliveryView = outputAudit
@@ -1777,10 +1917,25 @@ export class DesktopDirectDelivery {
               details: [contract, approval.details].filter(Boolean).join('\n\n') }
             : contract ? { ...displayApproval, details: [displayApproval.details, contract].join('\n\n') } : displayApproval;
           const choice = await ports.decide({ delivery, contractText, approval: decisionCard, recommendedOption, allowedOptions,
-            signal: AbortSignal.any([signal, deadline]), scope: outputAudit ? { approvedCurrentScope: scope.approvedCurrentScope } : scope,
-            isApprovalCurrent, onPending: notice => { pending = safeNotice(notice, contractText); } });
+            signal: decisionSignal, scope: outputAudit ? { approvedCurrentScope: scope.approvedCurrentScope } : scope,
+            modelRecovery: () => modelRecovery(value, approval.id, 'delegation',
+              { signal: decisionSignal, deadlineAt, isCurrent: () => isApprovalCurrent() && !this.#storageFailures.has(value.id) },
+              (update, interrupting) => {
+                if (!isApprovalCurrent(undefined, interrupting)) return;
+                this.#service.modify(value, current => {
+                  if (!isApprovalCurrent(current, interrupting)) throw new Error(recoveryText().blocked);
+                  update(current);
+                });
+              }, fact => this.#storageFailures.set(value.id, fact)),
+            isApprovalCurrent, onPending: (notice, unresolved, proof) => {
+              pending = safeNotice(notice, contractText);
+              unsafe ||= unresolved === true;
+              stopped = proof;
+            } });
           if (!isApprovalCurrent() || identityFor(root, ports).identity !== selected.identity) return this.#withdrawAttempt(value, attempt);
-          if (pending || deadline.aborted) return this.#holdDecision(value, approval, pending ?? { reason: 'model-error' });
+          if (this.#storageFailures.has(value.id)) return this.#holdDecision(value, approval, { reason: 'write-failed' });
+          if (pending || deadline.aborted) return this.#holdDecision(value, approval, pending ?? { reason: 'model-error' },
+            unsafe || deadline.aborted, stopped);
           // Legacy ports can withdraw without returning a model response. No consent is inferred.
           if (!choice) { this.#unavailable.set(approval.id, delegationRevision); return this.#withdrawAttempt(value, attempt); }
           const option = allowedOptions.find(option => option.id === choice.id);
@@ -1798,11 +1953,19 @@ export class DesktopDirectDelivery {
           writing = true;
           const stamp = await this.#reviewDecision(value, choice.id, ports);
           if (!isApprovalCurrent()) return this.#withdrawAttempt(value, attempt);
-          this.#decision(value, approval.id, choice.id, detail, 'delegated', undefined, stamp);
+          this.#decision(value, approval.id, choice.id, detail, 'delegated', current =>
+            !decisionSignal.aborted && Date.now() < deadlineAt && isApprovalCurrent(current)
+            && (typeof stamp !== 'object' || frozenMigrationMatches(this.#profile, current)
+              && this.#recoveryAuthorized(current, ports)), stamp);
           this.#unavailable.delete(approval.id);
           continue;
         } catch {
-          if (isApprovalCurrent()) this.#holdDecision(value, approval, { reason: writing ? 'write-failed' : 'model-error' });
+          if (!started && writing) {
+            const current = this.#service.current(root);
+            if (current?.id === value.id && receiptDigest(current.approval ?? null) === receiptDigest(value.approval ?? null))
+              this.#holdDecision(value, approval, { reason: 'write-failed' });
+          }
+          else if (isApprovalCurrent()) this.#holdDecision(value, approval, { reason: writing ? 'write-failed' : 'model-error' }, true);
           else this.#withdrawAttempt(value, attempt);
           return;
         } finally {
@@ -1851,7 +2014,7 @@ export class DesktopDirectDelivery {
           job.lease = randomUUID();
           leases.add(job.lease);
           if (job.kind === 'verification' && job.verificationVersion === 3) {
-            if (!job.attempt || job.attempt === 1 && job.verifierReviewRetry) job.attempt++;
+            if (!job.attempt || job.attempt === 1 && job.verifierReviewRetry || job.executionRule && job.failures?.at(-1)?.attempt === job.attempt) job.attempt++;
             continue;
           }
           const progress = progressOf(job);
@@ -1885,9 +2048,9 @@ export class DesktopDirectDelivery {
     }
   }
 
-  #current(context: JobContext): boolean {
+  #current(context: JobContext, interrupting = false): boolean {
     const { signal, ports, value, job } = context;
-    if (signal.aborted || ports.isCurrent?.() === false || this.#closing) return false;
+    if (!interrupting && (signal.aborted || this.#closing) || ports.isCurrent?.() === false) return false;
     try {
       if (directDeliveryWorkspace(value.projectRoot).identity !== value.identity) return false;
       const current = this.#service.current(value.projectRoot);
@@ -1946,6 +2109,10 @@ export class DesktopDirectDelivery {
       if (!this.#current(context)) return;
       this.#modify(context, (value, job) => {
         if (job.kind === 'verification' && job.verificationVersion === 3) {
+          if (job.executionRule) {
+            this.#attention(job, message(error));
+            return;
+          }
           let state = reviewOf(job);
           const reason = !job.receiptRule && Date.now() >= job.reviewDeadline! ? 'timeout'
             : !this.#recoveryAuthorized(value, context.ports) ? 'revoked' : undefined;
@@ -2015,22 +2182,45 @@ export class DesktopDirectDelivery {
     }
   }
 
+  #jobRecovery(context: JobContext, signal: AbortSignal, deadlineAt?: number, valid?: () => boolean) {
+    const { value, job } = context;
+    const stage = job.kind;
+    if (stage !== 'planning' && stage !== 'assignment' && stage !== 'worker' && stage !== 'verification')
+      throw new Error(recoveryText().blocked);
+    const participants = decisionParticipants(value, this.#contracts.snapshot(value)?.row.owner);
+    const grant = participants(this.#contractScope?.(value.identity));
+    const isCurrent = () => !signal.aborted && !this.#storageFailures.has(value.id) && this.#current(context)
+      && valid?.() !== false && participants(this.#contractScope?.(value.identity)) === grant;
+    return modelRecovery(value, job.id, stage, { signal, deadlineAt, isCurrent },
+      (update, interrupting) => {
+        if (!this.#current(context, interrupting) || participants(this.#contractScope?.(value.identity)) !== grant) return;
+        this.#service.modify(value, current => {
+          if (current.revisionId === job.revisionId && current.jobs.some(row =>
+            row.id === job.id && row.lease === job.lease && row.status === 'active')) update(current);
+        });
+      },
+      fact => this.#storageFailures.set(value.id, fact));
+  }
+
   async #role(context: JobContext, roleId: string, prompt: string, options: Partial<DirectRoleInput> = {}, manifest?: string,
     onOperation?: () => void): Promise<string> {
     const { value, job, ports, signal } = context;
     if (job.response) return job.response;
     this.#modify(context, (_value, row) => { row.sent = true; });
-    const deadline = AbortSignal.timeout(job.kind === 'worker' ? workerTimeoutMinutes * 60 * 1000 : roleTimeoutMs);
+    const duration = job.kind === 'worker' ? workerTimeoutMinutes * 60 * 1000 : roleTimeoutMs;
+    const deadlineAt = Date.now() + duration;
+    const deadline = AbortSignal.timeout(duration);
     const roleSignal = AbortSignal.any([signal, deadline, ...options.signal ? [options.signal] : []]);
     const handoff = [job.instructions && '本工单说明：\n' + job.instructions, job.detail && '前次应用反馈，请原位修正：\n' + job.detail];
     const turnText = (job.kind === 'assignment' ? [...handoff, prompt] : [prompt, ...handoff]).filter(Boolean).join('\n\n');
     const shared = this.#contracts.prompt(value);
     const retest = job.evidenceOnly && value.selfTestProfile === 'worker-test/v1'
-      && value.verificationEvidence?.session && repairWorkerTarget(value, job)?.mode === 'self-test';
+      && (value.verificationEvidence?.session || value.verificationEvidence?.execution) && repairWorkerTarget(value, job)?.mode === 'self-test';
     const roleWorking = job.kind === 'planning';
     const activityKind = roleWorking && !job.changeId ? 'planning-started' : undefined;
     try {
       const response = await this.#runRole({ ...options, project: ports.project, runtime: value.runtime, roleId, runtimeOptions: ports.runtimeOptions,
+        modelRecovery: this.#jobRecovery(context, roleSignal, deadlineAt),
         signal: roleSignal, prompt: shared ? shared + '\n\n' + turnText : turnText,
         installProjectDependencies: options.installProjectDependencies && ((request, call) => {
           onOperation?.();
@@ -2109,10 +2299,11 @@ export class DesktopDirectDelivery {
     const round = new AbortController();
     try {
       return await watchJoint(current, cancellation => runPlanning({
-        job, inputDigest, prompt: background, timeout: roleTimeoutMs, capacity: maxWorkers, guard,
+        job, inputDigest, flowVersion: value.flowVersion, prompt: background, timeout: roleTimeoutMs, capacity: maxWorkers, guard,
         signal: AbortSignal.any([signal, cancellation, round.signal]),
         save: update => { this.#modify(context, update); },
-        run: (prompt, signal, start) => this.#runRole({
+        run: (prompt, signal, start, deadlineAt) => this.#runRole({
+          modelRecovery: this.#jobRecovery(context, signal, deadlineAt, current),
           project: ports.project, runtime: value.runtime, roleId: roleIds.planning, runtimeOptions: ports.runtimeOptions,
           prompt, images, signal, onStart: ({ turnId }) => {
             start(turnId);
@@ -2155,7 +2346,7 @@ export class DesktopDirectDelivery {
     const initial = !expanded && !value.contract && !value.draft && !value.revisionId && !value.superseded?.length
       && !value.jobs.some(row => row.kind === 'planning' && row.id !== job.id && row.status === 'done');
     const draft = readPlan(text, (file, use) => directContractPathAllowed(value.projectRoot, file, use), shell,
-      value.selfTestProfile, value.reviewRule === 3 ? initial ? 'initial' : 'revised' : undefined);
+      value.selfTestProfile, value.flowVersion ?? (value.reviewRule === 3 ? initial ? 'initial' : 'revised' : undefined));
     this.#checkCompatibility(value, draft.contract);
     jointPlan(value, draft);
     preservePlanRequirements(draft.contract, job.failedPlans ?? []);
@@ -2181,7 +2372,7 @@ export class DesktopDirectDelivery {
     const inputs = [...(value.reviewRule === 3 ? value.inputs : []), ...(change.context ?? []), change.input];
     const { text } = await this.#planning(context, changeReviewPrompt(value, change, shell), inputs.flatMap(input => input.images ?? []));
     const review = readChangeReview(text, (file, use) => directContractPathAllowed(value.projectRoot, file, use), shell,
-      value.selfTestProfile, value.reviewRule === 3 ? 'revised' : undefined);
+      value.selfTestProfile, value.flowVersion ?? (value.reviewRule === 3 ? 'revised' : undefined));
     if (review.kind !== 'change' && requestedJoint(value).length)
       throw new DirectPlanError([{ field: 'objectives', message: jointText().plan }]);
     if (review.kind === 'change') {
@@ -2239,7 +2430,7 @@ export class DesktopDirectDelivery {
       if (!recovered) current.integrated = { snapshot: base, itemIds: [] };
       const items = readyItems(current);
       if (items.length) assignment(current, items.map(item => item.id), job.instructions);
-      else enqueue(current, 'verification', '验收', mainT("main.directDelivery.verifyRevisedCandidate"), { baseId: current.integrated!.snapshot.id });
+      else enqueue(current, 'verification', '验收', verificationTitle(current, true), { baseId: current.integrated!.snapshot.id });
     });
   }
 
@@ -2490,7 +2681,7 @@ export class DesktopDirectDelivery {
       const reasons = new Map(outstandingInstalls.map(({ manager, message }) => [manager, message]));
       throw new Error("Dependency installation did not complete: " + [...reasons.values()].join("; "));
     }
-    if (workerTests && job.evidenceOnly && repair?.mode === 'self-test' && value.verificationEvidence?.session
+    if (workerTests && job.evidenceOnly && repair?.mode === 'self-test' && (value.verificationEvidence?.session || value.verificationEvidence?.execution)
       && paths.some(file => !(saved as DirectJob & { retests?: string[] }).retests?.includes(file)
         || !saved.tests?.some(test => test.inputPath === file && test.process?.started && test.writeAuditPassed
           && test.strictAudit?.status === 'passed' && test.outcome.exitCode === 0)))
@@ -2543,7 +2734,7 @@ export class DesktopDirectDelivery {
       }
       const items = readyItems(delivery);
       if (items.length) assignment(delivery, items.map(item => item.id));
-      else enqueue(delivery, 'verification', '验收', mainT("main.directDelivery.verifyCandidate"), { baseId: snapshot.id });
+      else enqueue(delivery, 'verification', '验收', verificationTitle(delivery), { baseId: snapshot.id });
     });
   }
 
@@ -2573,7 +2764,7 @@ export class DesktopDirectDelivery {
   async #verificationInputs(value: DirectDelivery, job: DirectJob, current: () => boolean, legacy = false) {
     const candidate = value.integrated?.snapshot;
     if (!value.base || !candidate || !value.contract || candidate.id !== job.baseId || job.contractDigest !== value.contract.digest)
-      throw new Error(mainT("main.directDelivery.verificationCandidateChanged"));
+      throw new Error(job.executionRule ? recoveryText().executionChanged : mainT("main.directDelivery.verificationCandidateChanged"));
     const project = { projectRoot: value.projectRoot, deliveryId: value.id };
     const writePaths = value.contract.value.roles.flatMap(role => [...role.writePaths]);
     const preview = unwrap(await this.#files.preview({ ...project, baseline: value.base, candidate, writePaths }));
@@ -2593,6 +2784,8 @@ export class DesktopDirectDelivery {
     const unresolved = new Set(value.verificationEvidence?.rows.filter(row => row.status !== 'pass').map(row => row.id));
     const relevant = new Set([...preview.changes.map(change => change.path), ...pathChecks.flatMap(check => [...(check.paths ?? []), ...check.retestPaths]),
       ...value.jobs.flatMap(row => row.workerReceipt?.changes.map(change => change.path) ?? []), ...dependencyReceiptPaths(dependencyInstalls)]);
+    if (job.executionRule) for (const worker of value.jobs) for (const test of worker.tests ?? [])
+      for (const input of test.inputs ?? []) relevant.add(input.path);
     const selected = new Set(candidate.files.filter(file => relevant.has(file.path)).map(file => file.path));
     const rules = approvedJoint(value);
     const priority = rules.flatMap(rule => [rule.entry, ...rule.modules.filter(mod => !mod.projectId).map(mod => mod.path)]);
@@ -2623,7 +2816,7 @@ export class DesktopDirectDelivery {
     const grant = participants(this.#contractScope?.(value.identity));
     return () => {
       const current = this.#service.current(value.projectRoot);
-      return (!job.verifierIdRetry || !!grant) && !!current && this.#current(context)
+      return (!(job.verifierIdRetry || value.flowVersion && 'externalRequests' in value) || !!grant) && !!current && this.#current(context)
         && binding(current) === expected && this.#recoveryAuthorized(current, ports)
         && participants(this.#contractScope?.(value.identity)) === grant;
     };
@@ -2693,7 +2886,10 @@ export class DesktopDirectDelivery {
   async #sessionSnapshot(value: DirectDelivery, job: DirectJob, active: () => boolean, repair = false, receiptRule = job.receiptRule) {
     const parts = await this.#evidenceInputs(value, receiptRule === job.receiptRule ? job : { ...job, receiptRule }, active, repair);
     const { inputs, bundle, joint, current } = parts;
-    const evidence = await sessionEvidence(value, inputs, this.#files, bundle, current, joint?.currentProofs ?? true, receiptRule);
+    const evidence = await sessionEvidence(value, inputs, this.#files, bundle, current, joint?.currentProofs ?? true, receiptRule, job.feedbackRule);
+    const feedback = job.verifierReviewRetry?.feedback;
+    if (feedback && (feedback.authorizationDigest !== this.#bindingGrant(value)
+      || feedback.basisDigest !== evidence.fingerprint)) throw new Error(exploreText().stale);
     if (job.receiptSourceId) {
       const link = value.decisions.find(row => row.verifierReceiptRetry?.replacementId === job.id)?.verifierReceiptRetry;
       if (!link || link.jobId !== job.receiptSourceId || link.authorizationDigest !== this.#bindingGrant(value)
@@ -2747,10 +2943,13 @@ export class DesktopDirectDelivery {
       await this.#checkLegacy(value, audit, active);
     }
     await this.#replaySource(value, audit, active);
-    const snapshot = await this.#sessionSnapshot(value, audit, active, repair);
+    const snapshot = await this.#sessionSnapshot(value, audit, active, repair, audit.executionRule ?? audit.receiptRule);
     if (audit.verifierIdRetry) replayRenewals(value, audit, snapshot.evidence, snapshot.fingerprint);
-    const report = (format === 'v3' ? verifyReview : verifyProgress)(value, audit, snapshot.evidence, snapshot.fingerprint);
-    if (!report || !(format === 'v3' ? reviewOf(audit) : progressOf(audit))?.summary || receiptDigest(report) !== receiptDigest(value.verification)
+    if (audit.executionRule) replayExecution(value, audit, snapshot.evidence);
+    const report = audit.executionRule ? DirectDeliveryService.executionReport(value, audit)
+      : (format === 'v3' ? verifyReview : verifyProgress)(value, audit, snapshot.evidence, snapshot.fingerprint);
+    if (!report || !audit.executionRule && !(format === 'v3' ? reviewOf(audit) : progressOf(audit))?.summary
+      || receiptDigest(report) !== receiptDigest(value.verification)
       || receiptDigest(criterionFingerprints(snapshot.proofs)) !== receiptDigest(value.verificationEvidence?.fingerprints)
       || receiptDigest(snapshot.preview) !== receiptDigest(value.publication!.snapshot)
       || value.publication!.digest !== directFileDeliveryDigest(value.id, value.contract!.digest,
@@ -2782,8 +2981,91 @@ export class DesktopDirectDelivery {
     if (!old.current()) throw new Error(exploreText().stale);
   }
 
+  async #verifyExecution(context: JobContext): Promise<void> {
+    const { value, job, ports, signal } = context;
+    const valid = this.#verificationGuard(context);
+    let seal = job.executionSeal;
+    const active = () => valid() && this.#service.current(value.projectRoot)?.jobs.find(row => row.id === job.id)?.executionSeal === seal;
+    const stale = () => new Error(exploreText().stale);
+    const refresh = async () => {
+      if (!active()) throw stale();
+      const current = this.#service.current(value.projectRoot)!;
+      const audit = current.jobs.find(row => row.id === job.id)!;
+      const snapshot = await this.#sessionSnapshot(current, audit, active, false, 1);
+      const prompt = executionPrompt(current, audit, snapshot.evidence);
+      return { current, audit, snapshot, prompt };
+    };
+    let batch = await refresh();
+    let corrections = 0;
+    while (batch.prompt) {
+      const prompt = (corrections ? 'Correct the rejected batch.\n' : '') + batch.prompt;
+      const deadlineAt = Date.now() + roleTimeoutMs;
+      const deadline = AbortSignal.timeout(roleTimeoutMs);
+      let turn: string | undefined;
+      let open = true;
+      let response: string;
+      try {
+        response = await watchJoint(active, cancellation => {
+          const running = AbortSignal.any([signal, cancellation, deadline]);
+          return this.#runRole({ project: ports.project, runtime: value.runtime, runtimeOptions: ports.runtimeOptions,
+            roleId: 'convener', executionReview: true, prompt, signal: running,
+            modelRecovery: this.#jobRecovery(context, running, deadlineAt, active),
+            onStart: ({ roleId, runtime, turnId }) => {
+              if (!open || running.aborted || !active() || turn || !turnId.trim() || roleId !== 'convener' || runtime !== value.runtime
+                || batch.audit.executionProgress?.batches.some(row => row.turnId === turnId)) throw stale();
+              this.#modify(context, (_current, row) => {
+                row.sent = true;
+                row.turnId = turnId;
+              });
+              turn = turnId;
+              this.#liveRoleLeases.add(job.lease!);
+            },
+          });
+        });
+      } catch (error) {
+        if (!(error instanceof DirectRoleRunError) || error.code !== 'invalid-role-report' || !error.started) throw error;
+        response = '';
+      } finally {
+        open = false;
+        this.#liveRoleLeases.delete(job.lease!);
+      }
+      if (!turn || deadline.aborted) throw stale();
+      const fresh = await refresh();
+      if (batch.prompt !== fresh.prompt || batch.snapshot.fingerprint !== fresh.snapshot.fingerprint || !active()) throw stale();
+      const turnId = turn;
+      // Only a rejected answer can be corrected. A failed transaction must
+      // stop here so an unknown commit is never retried as a new model turn.
+      let rejected = false;
+      const saved = this.#modify(context, (current, row) => {
+        if (row.turnId !== turnId || row.executionSeal !== seal) throw stale();
+        try { recordExecutionBatch(current, row, fresh.snapshot.evidence, turnId, prompt, response); }
+        catch {
+          if (row.executionSeal !== seal) throw stale();
+          rejected = true;
+        }
+      });
+      if (rejected) {
+        if (++corrections > maxRevisions) throw new Error(mainT('main.directDelivery.roleReportInvalid'));
+        batch = fresh;
+      } else {
+        corrections = 0;
+        seal = saved.jobs.find(row => row.id === job.id)!.executionSeal;
+        batch = await refresh();
+      }
+    }
+    const { current, audit, snapshot } = batch;
+    replayExecution(current, audit, snapshot.evidence);
+    const report = DirectDeliveryService.executionReport(current, audit);
+    if (!snapshot.current()) throw stale();
+    this.#done(context, report.summary, (delivery, row) => {
+      if (row.executionSeal !== seal) throw stale();
+      this.#settleReport(delivery, row, report, audit.executionProgress!.fingerprints, snapshot.preview, snapshot.artifactEvidence.artifacts);
+    });
+  }
+
   async #verify(context: JobContext): Promise<void> {
     const { value, job, ports, signal } = context;
+    if (job.executionRule) return this.#verifyExecution(context);
     const correction = job.verifierIdRetry;
     const renewal = correction ?? job.verifierReadRetry;
     const review = job.verificationVersion === 3;
@@ -2793,7 +3075,11 @@ export class DesktopDirectDelivery {
       throw deadlineError();
     const retry = savedTimeout(job);
     const decision = value.decisions.at(-1);
-    const authorized = () => job.receiptSourceId
+    const authorized = () => job.verifierReviewRetry?.feedback
+      ? job.attempt === 2 && decision?.id === job.verifierReviewRetry.approvalId && decision.option === 'retry'
+        && decision.verifierReviewRetry?.jobId === job.id && !!decision.verifierReviewRetry.feedbackDigest
+        && (decision.actor === 'customer' || ports.decisionMode?.().enabled === true)
+      : job.receiptSourceId
       ? decision?.option === 'retry' && (decision.actor === 'customer' || ports.decisionMode?.().enabled === true)
         && (job.verifierReviewRetry ? decision.verifierReviewRetry?.jobId === job.id
           : decision.verifierReceiptRetry?.replacementId === job.id)
@@ -2885,6 +3171,7 @@ export class DesktopDirectDelivery {
         await runReviewTeams({
           value, job, evidence: snapshot.evidence, fingerprint, sameArtifacts, guard, save: commit, refresh,
           run: (session, onStart, teamSignal) => watchJoint(active, cancellation => this.#runRole({
+            modelRecovery: this.#jobRecovery(context, AbortSignal.any([signal, cancellation, teamSignal]), expires || undefined, active),
             project: ports.project, runtime: value.runtime, roleId: roleIds.verification, runtimeOptions: ports.runtimeOptions,
             signal: AbortSignal.any([signal, cancellation, teamSignal, ...timeout ? [timeout] : []]),
             prompt: session.prompt, verifierReview: session.verifierReview,
@@ -2901,7 +3188,7 @@ export class DesktopDirectDelivery {
       }
     };
     const state = legacy ?? await runGroups();
-    if (outputCorrection(job) && value.verificationEvidence?.session && state.pending.some(id => !job.verificationRecovery!.report.rows.some(row => row.status === 'missing' && row.id === id)))
+    if (outputCorrection(job) && (value.verificationEvidence?.session || value.verificationEvidence?.execution) && state.pending.some(id => !job.verificationRecovery!.report.rows.some(row => row.status === 'missing' && row.id === id)))
       throw new Error(recoveryText().blocked);
     const save = (sent = false, turnId?: string) => commit((current, row) => {
       if (state.version === 3) storeReview(row, state, sent);
@@ -2927,6 +3214,7 @@ export class DesktopDirectDelivery {
         try {
           await watchJoint(active, cancellation => this.#runRole({
             project: ports.project, runtime: value.runtime, roleId: roleIds.verification, runtimeOptions: ports.runtimeOptions,
+            modelRecovery: this.#jobRecovery(context, AbortSignal.any([signal, cancellation, timeout!]), expires, active),
             signal: AbortSignal.any([signal, cancellation, timeout!]), prompt: session.prompt, verifierReview: session.verifierReview,
             onStart: ({ turnId }) => {
               assertOpen();
@@ -2962,6 +3250,7 @@ export class DesktopDirectDelivery {
       try {
         await watchJoint(active, cancellation => this.#runRole({
           project: ports.project, runtime: value.runtime, roleId: roleIds.verification, runtimeOptions: ports.runtimeOptions,
+          modelRecovery: this.#jobRecovery(context, AbortSignal.any([signal, cancellation, timeout!]), expires, active),
           signal: AbortSignal.any([signal, cancellation, timeout!]), prompt, verifier,
           onStart: ({ turnId }) => {
             assertOpen();
@@ -2988,21 +3277,28 @@ export class DesktopDirectDelivery {
       : snapshot.evidence.report(state.submissions, state.delivered, state.summary);
     if (!report) throw new VerifierHostError(sessionText().unfinished);
     guard();
-    const reportDigest = deliveryVerificationDigest(report, null, artifactEvidence.artifacts);
-    const passed = report.rows.every(row => row.status === 'pass');
     this.#done(context, report.summary, (current, row) => {
       if (state.version === 2) storeProgress(row, state);
       else if (!grouped) storeReview(row, state);
-      current.verification = report;
-      current.verificationEvidence = { contractDigest: current.contract!.digest, fingerprints: criterionFingerprints(reportProofs), rows: report.rows, session: report.session };
-      current.publication = { snapshot: preview, reportDigest, ...(artifactEvidence.artifacts.length ? { artifacts: artifactEvidence.artifacts } : {}),
-        digest: directFileDeliveryDigest(current.id, current.contract!.digest, reportDigest, preview) };
-      if (verificationFormat(current) !== (review ? 'v3' : 'v2')) throw new Error(exploreText().stale);
-      recordVerificationFailures(current, row);
-      recordDeliveryActivity(current, passed ? 'verification-passed' : 'verification-attention', job.id);
-      if (passed) publicationCard(current, job.id);
-      else current.approval = verificationQuestion(current, row, false);
+      this.#settleReport(current, row, report, criterionFingerprints(reportProofs), preview, artifactEvidence.artifacts);
     });
+  }
+
+  #settleReport(current: DirectDelivery, row: DirectJob, report: NonNullable<DirectDelivery['verification']>,
+    fingerprints: NonNullable<DirectDelivery['verificationEvidence']>['fingerprints'],
+    preview: NonNullable<DirectDelivery['publication']>['snapshot'], artifacts: NonNullable<NonNullable<DirectDelivery['publication']>['artifacts']>) {
+    const reportDigest = deliveryVerificationDigest(report, null, artifacts);
+    const passed = report.rows.every(row => row.status === 'pass');
+    current.verification = report;
+    current.verificationEvidence = { contractDigest: current.contract!.digest, fingerprints, rows: report.rows,
+      ...report.execution ? { execution: report.execution } : { session: report.session } };
+    current.publication = { snapshot: preview, reportDigest, ...(artifacts.length ? { artifacts } : {}),
+      digest: directFileDeliveryDigest(current.id, current.contract!.digest, reportDigest, preview) };
+    if (verificationFormat(current) !== (row.verificationVersion === 3 ? 'v3' : 'v2')) throw new Error(exploreText().stale);
+    recordVerificationFailures(current, row);
+    recordDeliveryActivity(current, passed ? 'verification-passed' : 'verification-attention', row.id);
+    if (passed) publicationCard(current, row.id);
+    else current.approval = verificationQuestion(current, row, false);
   }
 
   async #publish(context: JobContext): Promise<void> {

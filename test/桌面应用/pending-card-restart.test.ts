@@ -70,6 +70,103 @@ test('T1.0 L • one planning round, out-of-order progress survives restart, lat
   assert.throws(() => first.modify(combined, row => { row.jobs[0]!.planningRound!.branches.pop(); }));
 });
 
+test('feedback L • sealed refusal at 134999ms renews the original job once and preserves the first budget', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'feedback-renew-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const id = 'AC-1', progressAt = Date.now() - 900000;
+  const plan = readPlan(JSON.stringify({ schemaVersion: 1, objectives: ['Check'], outOfScope: [],
+    roles: [{ id: 'maker', duty: 'Implement', writePaths: ['main.js'] }],
+    workItems: [{ id: 'build', roleId: 'maker', paths: ['main.js'], dependsOn: [] }],
+    acceptance: [{ id, behavior: 'Check', scope: 'verification', capability: 'module-inspection',
+      source: 'candidate-file', evidence: ['file'], paths: ['main.js'] }] }), () => true, true, 'worker-test/v1', 'initial');
+  const snapshot = { id: receiptDigest('candidate'), operationId: 'fixture', files: [] };
+  const value: DirectDelivery = { id: 'standalone', identity: 'project', projectRoot: root, requestId: 'one',
+    verificationVersion: 3, reviewRule: 3, runtime: 'demo', selfTestProfile: 'worker-test/v1', inputs: [{ id: 'one', text: 'verify' }],
+    base: snapshot, integrated: { snapshot, itemIds: ['build'] }, contract: { value: plan.contract, digest: plan.digest, decisionId: 'signed' },
+    jobs: [], decisions: [{ id: 'signed', actor: 'customer', option: 'approve', at: new Date(progressAt - 2000).toISOString() }] };
+  const job = enqueue(value, 'verification', 'verifier', 'verify', { baseId: snapshot.id });
+  assert.match(job.id, /^feedback-/);
+  delete job.feedbackRule;
+  Object.assign(job, { id: 'receipt-' + randomUUID(), status: 'active', attempt: 1, lease: 'old', reviewDeadline: 0 });
+  const pack = { id, bytes: 32000, sessionId: 'read', turnId: 'first', delivered: true, attempt: 1, digest: receiptDigest('pack') };
+  const turn = { id, sessionId: pack.sessionId, turnId: pack.turnId, confirmed: true, digest: pack.digest };
+  const message = JSON.stringify({ id, reason: 'invalid reference', action: 'read again' });
+  const refusals: DirectReviewAckCall[] = Array.from({ length: 4 }, (_, i) => ({ id, turnId: turn.turnId,
+    callId: 'old-' + i, requestId: 'r-' + i, category: i === 3 ? 'submit' : 'lookup', digest: receiptDigest(i),
+    ok: false, message, bytes: Buffer.byteLength(message), result: fileDigest(message) }));
+  const bytes = pack.bytes + 4 * Buffer.byteLength(message);
+  const group = { version: 3 as const, rule: 3 as const, ackRule: 1 as const, receiptRule: 1 as const, attempt: 1,
+    fingerprint: receiptDigest('evidence'), startedAt: progressAt, progressAt, deadline: 0, seal: '',
+    binding: { version: 3 as const, projectId: value.identity, taskId: value.id, revisionId: null, jobId: job.id,
+      attempt: 1, candidateId: snapshot.id, contractDigest: plan.digest, rule: 3 as const, ackRule: 1 as const, receiptRule: 1 as const, teamId: 'review-all' },
+    budgets: { [id]: { bytes, calls: 4, lookups: 3, stalled: 4 } }, packages: [pack], turns: [turn],
+    calls: refusals, rows: [], submissions: [], pending: [id], stop: 'budget' as const };
+  group.seal = receiptDigest({ ...group, seal: undefined });
+  const state = DirectDeliveryService.mergeReviewTeam(value, job, group);
+  delete job.lease;
+  job.status = 'attention';
+  job.detail = 'stopped';
+  job.failures = [{ attempt: 1, at: new Date(progressAt + 134999).toISOString(), detail: job.detail }];
+  const card = receiptDigest([value.id, job.id, 'recovery', 1, 1]);
+  value.approval = { kind: 'issue', jobId: job.id, id: card, summary: job.detail,
+    options: [{ id: 'revise', label: 'revise', requiresDetail: true }, { id: 'cancel', label: 'end' }] };
+  const ledger = createDirectDeliveryLedger(root);
+  try { ledger.create(root, value.requestId, value); } finally { ledger.close(); }
+  const first = new DirectDeliveryService(root), second = new DirectDeliveryService(root);
+  try {
+    const offer: DirectReviewOffer = { label: 'continue', feedback: { feedbackRule: 1, seal: state.seal,
+      authorizationDigest: receiptDigest('authorized'), basisDigest: receiptDigest('current evidence') } };
+    assert.ok(DirectDeliveryService.verifierFeedbackCandidate(value, job));
+    assert.equal(DirectDeliveryService.reviewApproval(value, offer)?.recommendedOption, 'retry');
+    assert.equal(first.current(root)!.jobs.length, 1);
+    const stale = structuredClone(value);
+    stale.jobs[0]!.failures![0]!.at = new Date(progressAt + 600000).toISOString();
+    assert.equal(DirectDeliveryService.verifierFeedbackCandidate(stale, stale.jobs[0]!), false);
+    const decide = (service: DirectDeliveryService) => service.decide(value, card, 'retry', '', 'delegated',
+      () => assert.fail(), undefined, state.seal, offer);
+    const queued = decide(first);
+    assert.throws(() => decide(second));
+    assert.equal(queued.jobs.length, 1);
+    assert.equal(queued.jobs[0]!.id, job.id);
+    assert.deepEqual(queued.jobs[0]!.verifierReviewRetry!.previous, state);
+    assert.equal(queued.jobs[0]!.feedbackRule, 1);
+    assert.throws(() => second.modify(queued, row => { delete row.jobs[0]!.feedbackRule; }));
+    assert.throws(() => second.modify(queued, row => { delete row.decisions.at(-1)!.verifierReviewRetry!.feedbackDigest; }));
+    assert.throws(() => second.modify(queued, row => { row.jobs[0]!.verifierReviewRetry!.previous.budgets[id]!.stalled--; }));
+    const claimed = second.modify(second.current(root)!, row => Object.assign(row.jobs[0]!, { attempt: 2, lease: randomUUID(), status: 'active' }));
+    const stamp = Date.now();
+    const feedback = JSON.stringify({ kind: 'arguments', field: 'refs[1].end', reason: '结束行错误', action: '使用新调用号修正' });
+    const feedbackDigest = fileDigest(feedback), code = 'invalid-arguments';
+    const calls: DirectReviewAckCall[] = Array.from({ length: 5 }, (_, i) => {
+      const argumentDigest = receiptDigest(['new', i]);
+      return { id, turnId: 'second', callId: 'new-' + i, category: 'submit', code, feedback,
+        argumentDigest, feedbackDigest, bytes: Buffer.byteLength(feedback), digest: receiptDigest(['submit', code, argumentDigest, feedbackDigest]) };
+    });
+    const renewed = { ...group, stop: undefined, attempt: 2, feedbackRule: 1 as const, startedAt: stamp, progressAt: stamp,
+      binding: { ...group.binding, attempt: 2, feedbackRule: 1 as const },
+      budgets: { [id]: { bytes: bytes + pack.bytes + 5 * Buffer.byteLength(feedback), calls: 9, lookups: 3, stalled: 9 } },
+      packages: [pack, { ...pack, attempt: 2, sessionId: 'new', turnId: 'second' }],
+      turns: [{ ...turn, sessionId: 'new', turnId: 'second' }], calls };
+    const save = (team: typeof renewed) => second.modify(claimed, row => {
+      team.seal = receiptDigest({ ...team, seal: undefined });
+      DirectDeliveryService.mergeReviewTeam(row, row.jobs[0]!, team, group.seal);
+    });
+    for (const patch of [{ feedback: feedback + ' ' }, { feedbackDigest: receiptDigest('forged') },
+      { argumentDigest: receiptDigest('other') }, { bytes: feedback.length }, { callId: calls[1]!.callId }]) {
+      const bad = structuredClone(renewed);
+      Object.assign(bad.calls[0]!, patch);
+      assert.throws(() => save(bad));
+    }
+    const altered = structuredClone(renewed);
+    altered.budgets[id].stalled--;
+    assert.throws(() => save(altered));
+    const saved = save(renewed);
+    assert.ok(reviewProgressValid(saved, saved.jobs[0]!));
+    assert.equal(saved.jobs[0]!.attempt, 2);
+    assert.deepEqual(saved.jobs[0]!.verifierReviewRetry!.previous, state);
+  } finally { first.dispose(); second.dispose(); }
+});
+
 test('receipts L • a generic expired review can be archived once and its replacement survives restart', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'receipt-retry-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -87,6 +184,7 @@ test('receipts L • a generic expired review can be archived once and its repla
     jobs: [], decisions: [{ id: 'signed', actor: 'customer', option: 'approve', at: new Date(deadline - 700000).toISOString() }] };
   const job = enqueue(value, 'verification', 'verifier', 'verify', { baseId: snapshot.id });
   delete job.receiptRule;
+  delete job.feedbackRule;
   Object.assign(job, { id: '00000000-0000-7000-a000-000000000001', status: 'active', attempt: 1, lease: 'old', reviewDeadline: deadline });
   const pack = { id, bytes: 32000, sessionId: 'read', turnId: 'first', delivered: true, attempt: 1, digest: receiptDigest('pack') };
   const group = { version: 3 as const, rule: 3 as const, ackRule: 1 as const, attempt: 1, fingerprint: receiptDigest('evidence'),
@@ -238,6 +336,7 @@ test('T1.0 L • old empty-items conflict requires both journals and one origina
     target.id = old.reviewReplacementId = link.replacementId = '00000000-0000-8000-b000-000000000001';
     delete target.ackRule;
     delete target.receiptRule;
+    delete target.feedbackRule;
     target.reviewDeadline = Date.now() + 600_000;
     assert.ok(target.reviewDeadline > second.deadline);
     const { historyDigest: _, ...scope } = link;

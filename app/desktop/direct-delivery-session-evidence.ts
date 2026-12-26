@@ -10,6 +10,7 @@ import { checkJointReport, jointText } from './direct-delivery-joint-flow.ts';
 import { citationPaths, sessionReceipts, validateCitations, type Citation } from './direct-delivery-session-receipts.ts';
 import type { CompiledJointReview } from './direct-delivery-receipt-chain.ts';
 import { candidateProofs } from './direct-delivery-verification.ts';
+import { rejectSubmission } from './direct-delivery-feedback.ts';
 
 export { evidenceDiagnostic } from './direct-delivery-explore-evidence-pages.ts';
 
@@ -39,37 +40,54 @@ function requireEvidence(ok: unknown, message = 'Invalid reference or range. Rea
   if (!ok) throw new Error(message);
 }
 
-function locate(part: Fragment, ref: VerifierReference) {
+function locate(part: Fragment, ref: VerifierReference, field?: string) {
   const text = part.text!;
   const line = ref.line ?? part.line!;
   const offset = ref.offset ?? (line === part.line ? part.offset : 0);
-  requireEvidence(Number.isSafeInteger(line) && line >= part.line! && line <= part.end!
-    && Number.isSafeInteger(offset) && offset >= 0);
+  if (field && !(Number.isSafeInteger(line) && line >= part.line! && line <= part.end!))
+    rejectSubmission(field + '.line', 'line', part.line + '–' + part.end);
+  requireEvidence(Number.isSafeInteger(line) && line >= part.line! && line <= part.end!);
   const lines = text.split('\n');
   const row = line - part.line!;
-  const col = offset - (row ? 0 : part.offset);
-  requireEvidence(col >= 0 && col <= lines[row]!.length);
+  const first = row ? 0 : part.offset;
+  const col = offset - first;
+  if (field && (!Number.isSafeInteger(offset) || col < 0 || col > lines[row]!.length))
+    rejectSubmission(field + '.offset', 'offset', first + '–' + (first + lines[row]!.length));
+  requireEvidence(Number.isSafeInteger(offset) && col >= 0 && col <= lines[row]!.length);
   const start = lines.slice(0, row).reduce((n, l) => n + l.length + 1, col);
   const end = ref.end ?? part.end!;
+  if (field && !(Number.isSafeInteger(end) && end >= line && end <= part.end!))
+    rejectSubmission(field + '.end', 'end', line + '–' + part.end);
   requireEvidence(Number.isSafeInteger(end) && end >= line && end <= part.end!);
   const last = lines.slice(0, end - part.line! + 1).join('\n').length;
   const length = ref.length ?? last - start;
+  if (field) {
+    if (last <= start) rejectSubmission(ref.offset === undefined ? field : field + '.offset', 'empty');
+    if (!Number.isSafeInteger(length) || length <= 0 || length > last - start)
+      rejectSubmission(field + '.length', 'length', '1–' + (last - start));
+    const split = (index: number) => /[\uD800-\uDBFF]/.test(text.charAt(index - 1))
+      && /[\uDC00-\uDFFF]/.test(text.charAt(index));
+    if (split(start)) rejectSubmission(field + '.offset', 'pair');
+    if (split(start + length)) rejectSubmission(field + '.length', 'pair');
+  }
   requireEvidence(Number.isSafeInteger(length) && length > 0 && length <= last - start);
   const quote = text.slice(start, start + length);
+  if (field && !quote.trim()) rejectSubmission(field, 'empty');
   requireEvidence(quote.trim() && Buffer.from(quote).toString() === quote);
   return { line, offset, quote };
 }
 
 // The host persists the prepared page separately. Only delivered pages enter
 // this replay log. Directory grants and references are reconstructed in order.
-export async function sessionEvidence(...[value, inputs, files, bundle, active, currentProofs = true, receiptRule]:
-  [...Parameters<typeof frozenEvidence>, boolean?, 1?]) {
+export async function sessionEvidence(...[value, inputs, files, bundle, active, currentProofs = true, receiptRule, feedbackRule]:
+  [...Parameters<typeof frozenEvidence>, boolean?, 1?, 1?]) {
   const { candidate, dependencyInstalls, shared, baselineComparison } = inputs;
   const { checked, proofFiles, readable, current, rules, scripts } = await frozenEvidence(value, inputs, files, bundle, active);
   requireEvidence(receiptDigest(candidate) === receiptDigest(value.integrated!.snapshot)
     && new Set(checked.map(f => f.path)).size === checked.length
     && checked.every(f => f.text === undefined || readable.has(f.path)));
   const version = value.verificationVersion ?? 2;
+  requireEvidence(feedbackRule === undefined || feedbackRule === 1 && receiptRule === 1 && version === 3);
   const jointGap = !currentProofs ? jointText().stale
     : bundle?.sources.some(source => source.status !== 'delivered') ? jointText().preview : undefined;
   const proofs = inputs.withArtifacts(candidateProofs(value, candidate, proofFiles, 'verified-file-port-readback',
@@ -286,33 +304,64 @@ export async function sessionEvidence(...[value, inputs, files, bundle, active, 
   function resolve(args: Submission, pages: SessionPage[], saved = false, jointQuotes?: Map<string, string>,
     compiled?: Map<string, CompiledJointReview>): DirectSessionSubmission {
     const { parts } = replayLog(pages);
-    const citations = args.refs.map((ref): Citation => {
+    const live = feedbackRule && !saved;
+    const check = proofs.find(p => p.criterionId === args.id);
+    requireEvidence(check, 'Unknown criterion. Check progress.');
+    if (live) {
+      if (!['pass', 'defect', 'missing'].includes(args.status)) rejectSubmission('status', 'judgment');
+      if (typeof args.detail !== 'string' || !args.detail.trim() || args.detail.length > 4000) rejectSubmission('detail', 'detail');
+      if (!Array.isArray(args.refs)) rejectSubmission('refs', 'refs');
+      if (args.repairPaths !== undefined && (!Array.isArray(args.repairPaths) || args.repairPaths.length > (check.paths?.length ?? 0)
+        || args.repairPaths.some(path => args.status !== 'defect' || typeof path !== 'string' || path.endsWith('/')
+          || !check.paths?.includes(path)))) rejectSubmission('repairPaths', 'repair');
+    }
+    const citations = args.refs.map((ref, i): Citation => {
+      const field = live ? 'refs[' + i + ']' : undefined;
+      if (field && (!ref || typeof ref !== 'object' || Array.isArray(ref))) rejectSubmission(field, 'element');
       const result = parts.get(ref.id);
+      if (field && (!result || result.page.carried || result.fragment.items.length !== 1 || result.fragment.items[0] !== args.id))
+        rejectSubmission(field + '.id', 'unknown');
       requireEvidence(result && (saved || !result.page.carried));
       const { page, fragment } = result;
+      if (field && (page.excerpt && page.excerpt.use !== ref.use
+        || !['implementation', 'assertion', 'call', 'result', 'evidence'].includes(ref.use))) rejectSubmission(field + '.use', 'use');
       requireEvidence(version !== 3 || fragment.items.length === 1 && fragment.items[0] === args.id
         && (!page.excerpt || page.excerpt.use === ref.use));
       if (fragment.op === 'list') {
         const inventory = forItem([args.id]);
         const seen = new Set([...parts.values()].flatMap(p => p.page.carried && !saved
           || version === 3 && p.page.binding !== page.binding ? [] : p.fragment.entries ?? []));
+        if (field) {
+          if (ref.use !== 'evidence') rejectSubmission(field + '.use', 'directory');
+          for (const key of ['end', 'offset', 'length'] as const)
+            if (ref[key] !== undefined) rejectSubmission(field + '.' + key, 'directory');
+          if (!inventory.every(e => seen.has(e))) rejectSubmission(field + '.id', 'directory');
+        }
         requireEvidence(inventory.every(e => seen.has(e)) && ref.use === 'evidence'
           && ref.end === undefined && ref.offset === undefined && ref.length === undefined);
         const entry = fragment.entries?.find(e => e.kind === 'file'
           && proofs.find(p => p.criterionId === args.id)?.paths?.includes(e.path!)
           && (ref.line === undefined || inventory.indexOf(e) + 1 === ref.line));
+        if (field && !entry) rejectSubmission(field + (ref.line === undefined ? '.id' : '.line'), 'directory');
         requireEvidence(entry);
         return { use: ref.use, entry, line: inventory.indexOf(entry) + 1, offset: 0, quote: entry.path!, index: true };
       }
+      if (field && fragment.op === 'search') rejectSubmission(field + '.id', 'search');
       requireEvidence(fragment.op === 'read' || fragment.op === 'receipt');
       const doc = docs.get(fragment.id)!;
+      if (field && (doc.entry.source === 'criterion' || doc.entry.items && !doc.entry.items.includes(args.id)))
+        rejectSubmission(field + '.id', 'unknown');
+      if (field && (fragment.op === 'read' && ref.use === 'result'
+        || fragment.op === 'receipt' && !['result', 'evidence'].includes(ref.use))) rejectSubmission(field + '.use', 'use');
       requireEvidence(doc.entry.source !== 'criterion');
       requireEvidence(!doc.entry.items || doc.entry.items.includes(args.id), 'Wrong receipt. Read the receipt for this criterion.');
-      return { use: ref.use, entry: doc.entry, channel: page.channel, ...locate(fragment, ref) };
+      return { use: ref.use, entry: doc.entry, channel: page.channel, ...locate(fragment, ref, field) };
     });
-    const check = proofs.find(p => p.criterionId === args.id);
-    requireEvidence(check, 'Unknown criterion. Check progress.');
-    const verified = validateCitations(value, check, args, citations, rules, readable, scripts, compiled);
+    if (live && args.status === 'pass' && (check.missing.length || !check.proofs.length)) {
+      if (jointGap && check.joint) throw new Error(jointGap);
+      rejectSubmission('status', 'status');
+    }
+    const verified = validateCitations(value, check, args, citations, rules, readable, scripts, compiled, live ? 1 : undefined);
     // Keep the verifier's explanation in v3. Rebuild joint quotes from the
     // authenticated pages for the original joint check on every replay.
     const detail = version === 3 ? args.detail : verified;
@@ -329,7 +378,7 @@ export async function sessionEvidence(...[value, inputs, files, bundle, active, 
       requireEvidence(row.basisDigest === basisDigest && args.detail === row.detail);
       return row;
     });
-    const result = sessionVerificationReport(value, proofs, replayed, summary, partial);
+    const result = sessionVerificationReport(value, proofs, replayed, summary, partial, feedbackRule);
     const reviewed = jointQuotes.size ? structuredClone(result) : result;
     for (const row of reviewed.rows) row.detail = jointQuotes.get(row.id) ?? row.detail;
     checkJointReport(reviewed, rules, checked, proofs, bundle?.sources ?? [], currentProofs, compiled.size ? compiled : undefined);
@@ -337,17 +386,26 @@ export async function sessionEvidence(...[value, inputs, files, bundle, active, 
       if (row.status === 'missing' && rules.some(rule => row.id === rule.criterionId) && !row.detail.startsWith(jointGap))
         row.detail = jointGap + '\n' + row.detail;
     }
-    requireEvidence(reviewed.rows.every(row => rows.find(item => item.id === row.id)?.status === row.status),
+    const accepted = reviewed.rows.every(row => rows.find(item => item.id === row.id)?.status === row.status);
+    if (feedbackRule && !accepted && !jointGap) rejectSubmission('refs', 'joint');
+    requireEvidence(accepted,
       'Joint evidence invalid. Check the calls and delivered sources or report missing.');
     valid();
     return result;
   }
   function submit(args: Submission, pages: SessionPage[]) {
-    const submission = resolve(args, pages);
-    report([submission], pages, args.id, true);
-    return submission;
+    try {
+      const submission = resolve(args, pages);
+      report([submission], pages, args.id, true);
+      return submission;
+    } finally { valid(); }
   }
   function blocked(args: VerifierReviewToolArgs['verify_submit'], pages: SessionPage[]) {
+    if (feedbackRule) {
+      valid();
+      if (args.repairPaths?.length) rejectSubmission('repairPaths', 'repair');
+      if (typeof args.detail !== 'string' || !args.detail.trim()) rejectSubmission('detail', 'detail');
+    }
     requireEvidence(version === 3 && args.status === 'blocked' && args.detail.trim() && !args.repairPaths?.length);
     // Validate optional citations without creating a formal row.
     resolve({ ...args, status: 'missing' }, pages);
@@ -369,6 +427,12 @@ export async function sessionEvidence(...[value, inputs, files, bundle, active, 
     return { rows, delivered: [...carried.values()] };
   }
   valid();
-  return { items, entries, checked, proofs, fingerprint, receiptRule, packageFor, prepare, suggestions, submit, blocked, report, reuse,
+  return { items, entries, checked, proofs, fingerprint, receiptRule, feedbackRule, packageFor, prepare, suggestions, submit, blocked, report, reuse,
+    // Internal frozen inputs only. Execution neither opens a verifier session nor manufactures signed pages.
+    executionInputs() {
+      valid();
+      requireEvidence(receiptRule === 1 && value.contract?.value.reviewMode === 'execution' && !rules.length);
+      return { scripts, readable, docs, errors };
+    },
     replay(delivered: SessionPage[]) { replayLog(delivered); } };
 }

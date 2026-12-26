@@ -11,3 +11,13 @@
 
 .delivery-role-avatar[data-delivery-avatar="execution"] { color: var(--warning); }
 .delivery-role-avatar[data-delivery-avatar="verification"] { color: var(--working); }
+
+.workspace-rail-button[data-role-id][aria-current="page"] {
+  border-color: var(--border-strong);
+  background: var(--selected);
+}
+.workspace-rail-button[data-role-id] .delivery-role-avatar { background: transparent; }
+.workspace-rail-button[data-role-id] svg { width: 20px; height: 20px; }
+[data-review-judge], [data-review-mode] { font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+[data-review-mode] ul { margin: 4px 0; padding-inline-start: 18px; }
+[data-review-judge] [data-review-mode] { margin-top: 8px; }

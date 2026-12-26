@@ -1,5 +1,9 @@
 # Codex适配器实现报告
 
+2026-12-26 · [直交恢复](docs/change/2026-12-26-delegation-recovery.md)。运行时以 `projectSkills: false` 构建隔离直交会话，原生端在建连时关闭请求和流重试。仅 `recoveryEnabled` 启用时按原始 `recoveryAttempt` 关联事件，失败终态只带 `RuntimeModelFailureEvidence` 和应用生成的摘要。显式请求级时限使用 `requestFirstByteTimeoutMs`、`requestIdleTimeoutMs`，未注入时沿用传输与宿主时限。协议不变，直交外的思考等级兼容路径保留。
+
+2026-12-22 · [验收反馈](docs/change/2026-12-22-review-feedback.md)。仅 `verifierReview.feedbackRule === 1` 时对照 `rejectionMessage(turnId, callId)` 核验拒绝原文。动态端核对实际返回的文本块，Chat 在工具行入列前核对。脱敏改写、未知反馈和底层异常按失败处理，不返回原始异常。明确拒绝不登记成功回执。
+
 2026-12-22 · [按验收组进展计时](docs/change/2026-12-22-review-receipts.md)。仅 `verifierSession === true` 且 `verifierReview` 同时含 `rule: 3`、`ackRule: 1`、`receiptRule: 1` 时，Responses 和 Chat 不启动下述单轮兜底。组内连续无进展由宿主计时，原生中断、请求错误和取消路径保持有效。
 
 2026-12-22 · [查询签收](docs/change/2026-12-22-review-ack.md)。`verifierReview.ackRule === 1` 要求自动绑定以及 `conflict`、`rejectionMessage` 回调。两端本地拒绝向核心传工具原参，反馈按轮次和调用号取回。明确的回显或回执错配报告冲突。缺确认保留未签收状态，宿主核实隔离及补查资格。

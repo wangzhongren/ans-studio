@@ -1,5 +1,29 @@
 {
   "zh-CN": {
+    "legacyFailure": "旧版未记录具体原因。",
+    "lastFailure": "最近一次模型故障",
+    "cause": {
+      "offline": "网络离线", "connection": "连接中断", "first-byte": "等待首字节超时", "idle": "响应流停顿超时",
+      "rate-limit": "服务限流", "busy": "服务繁忙", "auth": "鉴权失败", "configuration": "配置无效",
+      "quota": "可用额度不足", "permanent": "服务拒绝请求", "unknown": "模型故障原因未确定"
+    },
+    "stop": {
+      "retrying": "本次请求未完成。", "recovered": "重试成功。", "unsafe": "无法确认重发安全，已停止自动重试。",
+      "permanent": "此故障无法通过自动重试解决。", "unknown": "无法确认能否继续，已停止自动重试。",
+      "deadline": "剩余时间不足以继续重试。", "cancelled": "调用已取消。", "authorization": "原授权已失效。",
+      "storage": "已暂停自动重试。"
+    },
+    "next": {
+      "waiting": "正在原时限内等待重试。", "recovered": "模型请求已恢复，请查看工单进展。",
+      "decision": "请在原卡查看可选操作。已授权的 MCP 可查询当前能否接管。",
+      "manual": "请由本人核对当前卡片。", "storage": "无法保存失败记录，请核对存储和工单。",
+      "inspect": "请查看工单当前进展和可用动作。"
+    },
+    "role": { "chief": "规划", "convener": "调度", "worker": "执行", "verifier": "验收" },
+    "stage": { "planning": "拟定契约", "assignment": "分派作业", "worker": "处理作业", "verification": "核验候选", "delegation": "代决策" },
+    "attempts": "请求次数",
+    "safe": "当时可安全重发",
+    "unsafe": "当时不可安全重发",
     "reasons": {
       "manual": "规划已将这项决定交给你。",
       "not-allowed": "规划选择的操作超出了代决策权限，请你决定。",
@@ -27,6 +51,30 @@
     "retryHint": "也可以在任务卡中选择「让规划重试」，仅重试这张卡。"
   },
   "en-US": {
+    "legacyFailure": "The previous version did not record a specific cause.",
+    "lastFailure": "Latest model failure",
+    "cause": {
+      "offline": "Network offline", "connection": "Connection interrupted", "first-byte": "First byte timeout", "idle": "Stream idle timeout",
+      "rate-limit": "Rate limit", "busy": "Service busy", "auth": "Authentication failed", "configuration": "Invalid configuration",
+      "quota": "Quota exhausted", "permanent": "Request rejected", "unknown": "Unknown model failure"
+    },
+    "stop": {
+      "retrying": "The request did not complete.", "recovered": "The retry succeeded.", "unsafe": "Automatic retries stopped because replay safety was uncertain.",
+      "permanent": "Automatic retries cannot resolve this failure.", "unknown": "Automatic retries stopped because recovery was uncertain.",
+      "deadline": "Too little time remained for another retry.", "cancelled": "The call was canceled.", "authorization": "The original authorization is no longer valid.",
+      "storage": "Automatic retries paused."
+    },
+    "next": {
+      "waiting": "Waiting to retry within the original deadline.", "recovered": "The request recovered. Check the task progress.",
+      "decision": "Check the options on the original card. An authorized MCP client can query whether it can take over.",
+      "manual": "Review the current card in person.", "storage": "Failure record not saved. Check storage and the task.",
+      "inspect": "Check current task progress and available actions."
+    },
+    "role": { "chief": "Planning", "convener": "Scheduler", "worker": "Worker", "verifier": "Verifier" },
+    "stage": { "planning": "Planning", "assignment": "Assignment", "worker": "Execution", "verification": "Verification", "delegation": "Delegated decision" },
+    "attempts": "Requests",
+    "safe": "Replay was safe",
+    "unsafe": "Replay was unsafe",
     "reasons": {
       "manual": "Planning has left this decision to you.",
       "not-allowed": "Planning chose an action outside its delegated permissions. Please decide.",

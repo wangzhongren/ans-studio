@@ -3,7 +3,7 @@ id: pi-direct-role-capabilities
 type: feature
 title: Pi 直交验收会话
 created: "2026-12-21"
-updated: "2026-12-22"
+updated: "2026-12-26"
 timezone: Asia/Shanghai
 status: implemented-unverified
 related: [pi-evidence-review-1221, pi-review-team-1222, pi-review-ack-1222]
@@ -17,6 +17,9 @@ events:
   - date: "2026-12-22"
     kind: updated
     summary: 新签收规则区分同批等待、查询失联与明确冲突
+  - date: "2026-12-26"
+    kind: updated
+    summary: 直交恢复可在原轮首次传输失败时核实重发条件
 ---
 
 # Pi 直交验收会话
@@ -33,6 +36,9 @@ flowchart TD
     P -->|是| N[按组进展计时]
     P -->|否| O[保留整轮截止]
     N --> F{首问原文匹配且收到正常响应}
+    F -->|传输失败| Y{已停且无交互 可恢复原上下文}
+    Y -->|核心确认仍有授权与时间| F
+    Y -->|否| G
     O --> F
     F -->|否| G[不签收 未决项交主机处理]
     F -->|是| R{本轮自动绑定}
@@ -42,6 +48,9 @@ flowchart TD
     S -->|是| H
     H -->|本地拒绝| I[反馈调用号 分类和错误码]
     I -->|已有查询等签收| W[保留首笔 后笔只返等待提示]
+    I -->|新版参数有误| Z[按原字段提示改正后用新号重交]
+    J -->|新版提交可纠正| Z
+    Z --> R
     W --> K
     H -->|有效请求| J[主机回应补查结果或提交答复]
     J --> K{调用号和结果原文匹配且收到正常响应}
@@ -65,5 +74,7 @@ flowchart TD
 6. 新签收规则下，首笔查询在等签收时，同批额外查询和预交判断只返等待提示，重放仍返原拒绝。确认回显时另核入参。仅当包已签收、唯一等待的是只读结果、没有提交或冲突且旧会话已隔离，[桌面](../../../../app/desktop/direct-delivery-session-review.ts)才可作废该笔并重发同项。提交回执不明或缺原生收轮都停办，不结算。
 
 7. 新回执规则由主机按每组连续 600 秒没有有效进展判断停办。Pi 主提示无固定截止，仍接受取消和请求断线。见[按组进展计时](../change/2026-12-22-review-receipts.md)。
+8. [新版纠错](../change/2026-12-22-review-feedback.md)按原下标返回字段、原因和下一步。原号同参重放只返回原提示，不重复计费或刷新进展。改正后用新号提交，继续核准签收和收轮。该版连续无进展次数只记账。
+9. [直交模型恢复](../change/2026-12-26-delegation-recovery.md)也适用于规划、调度、执行和代决策。启用时按次观测首字节、流空闲、状态码和原生请求结束。在无工具或输出的隔离内存会话内，恢复原分支和消息后交核心决定是否重发。迟到请求不能重用新轮身份，失败响应不能签收。
 
 见[传输测试](../../../../test/pi-adapter/verifier-session.test.ts)、[查询等待与失联](../change/2026-12-22-review-ack.md)、[自动绑定](../change/2026-12-22-review-team.md)、[原 V3](../change/2026-12-21-evidence-review.md)与[V2](../change/2026-12-16-verifier-session.md)。

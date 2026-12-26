@@ -1,5 +1,13 @@
 # 桌面UI API 规格（渲染侧契约）
 
+## 新普通单的规划与执行（2026-12-26）
+
+`DirectDeliveryView.flowVersion` 为 `two-roles` 且非联合时，工作区仅展示规划与执行两个入口。复核方式与依据使用 `review`、`planning.contract` 和 `change`，报告作者按 `verification.judge` 与各份 `chatVerification[].judge`。临时独立复核在执行详情显示。任务和工作区按窗口的故障和进度字段显示，不新增 IPC。见[界面流程](docs/feature/ui-contract-surface.md)。
+
+## 原卡模型恢复（2026-12-26）
+
+`DirectDeliveryView.modelFailure?` 是窗口筛选后的最近故障。规划状态和任务面板的 `[data-model-failure]` 只使用已知类别、引擎、角色、阶段、受限状态码和次数、时间、重发安全性、停因与下一步。调用编号不显示。没有对应代决策故障的旧版卡片单列说明。窗口返回 `approval.delegation.retryable === false` 时不显示重试按钮及其提示。原按钮仍经 `directDeliveryDecide` 发送 `retry-delegation`，不提供接管授权。见[当前流程](docs/feature/direct-role-capabilities.md)。
+
 ## 直交契约的验收分组（2026-12-22）
 
 `DirectDeliveryPlanningView.contract.reviewTeams?` 只读展示 `id`、`duty` 和 `criterionIds`。契约详情下的 `[data-planning-review-teams]` 包含各组 `[data-review-team]`，无组时省略整节。任务面板展示修订生效的分组契约，待批按原卡详情展示。未新增 IPC。见[变更记录](docs/change/2026-12-22-review-team.md)。

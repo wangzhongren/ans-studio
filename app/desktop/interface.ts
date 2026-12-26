@@ -100,7 +100,7 @@ import { getPiConfig as realGetPiConfig, savePiConfig as realSavePiConfig, resol
 import { isRuntimeKind, createRuntimeProfiles, type RuntimeProfiles, type RuntimeConfigView, type RuntimeConfigSaveResult } from "./runtime-config.ts";
 import { persistProjectRuntime, readPersistedProjectRuntime, type RuntimeResolution, type RuntimeResolutionRequest } from "./runtime-resolution.ts";
 import { getSessionHistory, type SessionHistoryView } from "./runtime-history.ts";
-import type { RuntimeKind } from "../../src/model/runtime.ts";
+import type { RuntimeKind, RuntimeModelFailure } from "../../src/model/runtime.ts";
 import type {
   RequestStableWriteFn,
   SubmitRefactorFn,
@@ -2599,7 +2599,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
     const { registered, project } = selection;
     const isCurrent = () => isFrameCurrent() && directSelection(registered.projectRoot)?.registered.selectionId === registered.selectionId;
     const decide: NonNullable<DirectDeliveryProjectPorts["decide"]> = async ({
-      delivery, approval, allowedOptions, recommendedOption, signal, scope, isApprovalCurrent, onPending, contractText,
+      delivery, approval, allowedOptions, recommendedOption, signal, scope, isApprovalCurrent, onPending, contractText, modelRecovery,
     }) => {
       const mode = decisionJudgeSwitch.get();
       if (!mode.enabled || !isCurrent() || signal.aborted || !allowedOptions.length) return;
@@ -2608,9 +2608,9 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
         return isCurrent() && !signal.aborted && now.enabled && now.revision === mode.revision && isApprovalCurrent?.() !== false;
       };
       const log = createDiagnosticLogger({ component: "desktop.direct-delivery", projectRoot: project.projectRoot });
-      const pending = (notice: DelegationNotice): undefined => {
+      const pending = (notice: DelegationNotice, unsafe = false, stopped?: RuntimeModelFailure): undefined => {
         if (!stillAuthorized()) return;
-        onPending?.(notice);
+        onPending?.(notice, unsafe, stopped);
         log.record("delivery.delegation.pending", { requestId: approval.id, reasonCode: notice.reason,
           errorCode: notice.reason === "invalid-format" ? notice.field : undefined });
       };
@@ -2632,7 +2632,7 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
           let raw: string;
           try {
             raw = await runDirectRole({ project, roleId: "chief", runtime: delivery.runtime, runtimeOptions: deps.runtimeOptions, signal,
-              prompt: prompt + correction });
+              modelRecovery: modelRecovery?.(), prompt: prompt + correction });
           } catch (error) {
             if (!(error instanceof DirectRoleRunError && error.code === "invalid-role-report")) throw error;
             raw = "";
@@ -2650,8 +2650,11 @@ export function createDesktopInterface(deps: DesktopDeps): DesktopInterface {
           correction = "\n上一轮回复的 JSON 形状无效。对同一张决定卡重新回复，只返回规定的一个 JSON 对象。"
             + "\n" + decisionCorrection(result.field);
         }
-      } catch {
-        pending({ reason: "model-error" });
+      } catch (error) {
+        const facts = error instanceof DirectRoleRunError && error.facts;
+        if (facts && !facts.delegationUnsafe && facts.outcome === "failed" && facts.modelFailure)
+          return pending({ reason: "model-error" }, false, facts.modelFailure);
+        pending({ reason: "model-error" }, true);
       }
     };
     return {

@@ -8,9 +8,9 @@
 | 单文件 | `src/interface/cli/govern.ts` | `ans govern` 命令的解析与输出 |
 | 单文件 | `src/interface/cli/init.ts` | `ans init` 命令的解析与输出 |
 | 单文件 | `src/pipeline/orchestration/run-role.ts` | 普通角色会话的编排 |
-| 单文件 | `src/model/durable-workflow.ts` | 仅限专项规划与分组验收方案 P1.1 的直交专用的 reviewTeams 验收分组类型，保留非直交格式 |
-| 单文件 | `src/service/durable-workflow/execution-contract.ts` | 仅限专项规划与分组验收方案 P1.1 的直交专用的 reviewTeams 受控解析、验收项唯一归组校验与契约摘要，保留非直交格式和历史摘要 |
-| 单文件 | `src/pipeline/orchestration/direct-delivery.ts` | 仅限连续会话方案 P1.1 的直交验收 Pipeline 公开操作和 Service 交接。证据包方案 P1.1 另限新普通及联合直交单 v3 的Worker 回交、逐项核证、进度与结算的 Pipeline 公开操作及 Service 交接。专项规划与分组验收方案 P1.1 另限通过 Service 公开入口交接规划、分组进度、核证、汇总和旧单新作业，保留审批链。跨工作项回执与按进展验收方案 P1.1 另限经 Service 公开入口交接回执、进展、恢复与原卡新作业，保持审批链 |
+| 单文件 | `src/model/durable-workflow.ts` | 仅限专项规划与分组验收方案 P1.1 的直交专用的 reviewTeams 验收分组类型，保留非直交格式。普通新工单双角色方案 P1.1 另限直交专用风险依据、复核方式和条件分组契约类型，保留非直交格式 |
+| 单文件 | `src/service/durable-workflow/execution-contract.ts` | 仅限专项规划与分组验收方案 P1.1 的直交专用的 reviewTeams 受控解析、验收项唯一归组校验与契约摘要，保留非直交格式和历史摘要。普通新工单双角色方案 P1.1 另限上述契约解析、分流及条件分组覆盖校验和摘要，保持旧摘要 |
+| 单文件 | `src/pipeline/orchestration/direct-delivery.ts` | 仅限连续会话方案 P1.1 的直交验收 Pipeline 公开操作和 Service 交接。证据包方案 P1.1 另限新普通及联合直交单 v3 的Worker 回交、逐项核证、进度与结算的 Pipeline 公开操作及 Service 交接。专项规划与分组验收方案 P1.1 另限通过 Service 公开入口交接规划、分组进度、核证、汇总和旧单新作业，保留审批链。跨工作项回执与按进展验收方案 P1.1 另限经 Service 公开入口交接回执、进展、恢复与原卡新作业，保持审批链。引用纠错与静默检测方案 P1.0 另限经服务公开入口交接字段反馈、进度重放及原卡同作业续验，保持审批链。普通新工单双角色方案 P1.1 另限通过服务公开入口交接两角色分流、执行核验与进度重放，保留审批链 |
 | 单文件 | `src/pipeline/orchestration/govern-session.ts` | 治理 bootstrap 会话的编排 |
 | 单文件 | `src/pipeline/orchestration/shell-arming.ts` | shell 闸装配（I-1 三层链 + su 只读档） |
 | 单文件 | `src/pipeline/orchestration/flow-state.ts` | 流程状态 YAML 契约的 Pipeline 公共出口（桌面自动验收门消费；实现同源于 src/common/编排/flow-state.ts） |

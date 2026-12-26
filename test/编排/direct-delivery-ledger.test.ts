@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
@@ -7,7 +8,7 @@ import test, { type TestContext } from 'node:test';
 import { createDirectDeliveryLedger, DirectDeliveryLedgerError } from '../../src/provider/direct-delivery/public.ts';
 import type { DirectDeliveryLedger } from '../../src/provider/direct-delivery/public.ts';
 import type { DirectDelivery } from '../../src/model/direct-delivery.ts';
-import { DirectDeliveryService, recordDeliveryActivity, settlePlanningContract } from '../../src/service/direct-delivery/public.ts';
+import { DirectDeliveryService, enqueue, recordDeliveryActivity, settlePlanningContract } from '../../src/service/direct-delivery/public.ts';
 import { readPlan } from '../../src/service/direct-delivery/reports.ts';
 
 type Delivery = {
@@ -260,9 +261,17 @@ test('pre-timeline ledgers remain readable without treating superseded jobs or s
 });
 
 test('adding, expanding, and transferring project roles require a new approval, while a canceled draft preserves existing roles', t => {
-  const { project, openService } = fixture(t);
+  const { project, openService, open } = fixture(t);
   const service = openService();
+  const ledger = open();
   const submit = (id: string, roles: { id: string; duty: string; writePaths: string[] }[], identity = 'project-one') => {
+    // Replay the original grouped planning protocol with the real persisted roster.
+    const uuid = randomUUID();
+    const old: DirectDelivery = { id: 'direct-' + uuid.slice(0, 14) + '8' + uuid.slice(15), requestId: id,
+      projectRoot: project, identity, runtime: 'claude', verificationVersion: 3, reviewRule: 3, selfTestProfile: 'worker-test/v1',
+      inputs: [{ id, text: id }], jobs: [], decisions: [], activity: [], approvedRoleRoster: service.approvedRoles(project, identity) };
+    enqueue(old, 'planning', '规划', '起草执行契约');
+    assert.equal(ledger.create(project, id, old).created, true);
     const value = service.start(project, identity, 'claude', { id, text: id });
     const draft = readPlan(JSON.stringify({
       schemaVersion: 1, objectives: ['One scoped request'], outOfScope: [], roles,

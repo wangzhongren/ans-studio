@@ -3,7 +3,7 @@ id: ui-contract-surface
 type: feature
 title: 渲染层测试契约面清单（最终，Phase 5B 收尾）
 created: "2026-10-21"
-updated: "2026-12-22"
+updated: "2026-12-26"
 timezone: Asia/Shanghai
 status: implemented（Phase 5B 收尾：生产入口唯一 `app/renderer/dist/index.html`，经 renderer-entry 解析；旧渲染器/vendor 已删除；四个 e2e 与四个冒烟默认已翻转；packaged smoke 已完成）
 related: [ui-platform-round, ui-platform-round-review, ui-platform-nova, ui-platform-phase3b-cards-composer, ui-platform-phase5a-scope]
@@ -32,6 +32,25 @@ events:
 ---
 
 # 渲染层测试契约面清单（最终，Phase 5B 收尾）
+
+## 查看执行进度与临时复核
+
+从规划工作区打开执行工单，或选择左栏的执行图标，能查看模块负责人、候选验收报告及送达进度。新普通工单的旧选择若指向已隐藏角色，界面切回规划。选择入口仅改变视图。审批、补充和重试仍走已有入口。
+
+```mermaid
+flowchart TD
+    A[读取当前工单] --> B{新版且非联合吗}
+    B -->|否| C[沿用原工作区入口]
+    B -->|是| D[规划与执行两个常驻入口]
+    D --> E[查看契约风险依据与执行团队]
+    E --> F{本版需要独立复核吗}
+    F -->|是| G[查看临时复核活动与结论]
+    F -->|否| H[查看执行验收报告]
+    G --> I[核对逐项判断、待处理事项和正式回执]
+    H --> I
+```
+
+[工作区](../../../../app/renderer/src/shell/WorkspaceRail.tsx)只按窗口的工单投影分流。待批变更单列拟采用的方式；联合修订生效后，历史执行报告仍由执行署名。[执行详情](../../../../app/renderer/src/chat/DirectRoleWorkspace.tsx)将本人接受缺证的项目保留为未验证项。详见 [2026-12-26 变更与双语自测](../change/2026-12-26-two-roles.md)。
 
 ## 直交契约中的开发与验收分工
 

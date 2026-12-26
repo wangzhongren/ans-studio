@@ -88,8 +88,9 @@ function bind(root, upstream, consumer) {
 async function worker(input, sample, trace) {
   const wave = trace.workers.length;
   const repair = trace.scenario === 'mixed' || trace.repair;
-  const broken = repair && wave === 0;
-  const retest = repair && wave === 2;
+  const broken = (repair || trace.scenario === 'supplement') && wave === 0;
+  const supplement = ['supplement', 'waive'].includes(trace.scenario);
+  const retest = repair && wave === 2 || supplement && wave === 1;
   trace.workers.push({ role: input.roleId, paths: input.worker.paths });
   if (retest) {
     const claim = await input.worker.claimFileWrite({ targetPath: join(input.worker.root, entry), operationId: randomUUID(),
@@ -99,18 +100,23 @@ async function worker(input, sample, trace) {
   const files = broken ? { ...sample.files, 'rate.cjs': 'module.exports = x => x * 2' } : sample.files;
   const calls = Object.entries(files).filter(([path]) => !retest && input.worker.paths.includes(path)).map(([path, content]) =>
     ({ name: 'write_file', args: { path, content }, toolCallId: randomUUID() }));
-  if (!trace.inspection && (!repair || broken || retest)) calls.push({ name: 'run_shell', args: { command }, toolCallId: randomUUID() });
-  const session = await openDirectDeliveryWorkerSession({ roleId: input.roleId, project: input.project, runtime: 'demo',
+  const launch = { name: 'run_shell', args: { command }, toolCallId: randomUUID() };
+  const ownsTest = trace.scenario !== 'cross' || input.worker.paths.includes(entry);
+  if (trace.scenario !== 'waive' && ownsTest && !trace.inspection && (!repair || broken || retest)) calls.push(launch);
+  // The script is unchanged but the dependency was corrected after the run. This receipt cannot pass.
+  if (trace.scenario === 'supplement' && broken) calls.push({ name: 'write_file',
+    args: { path: 'rate.cjs', content: sample.files['rate.cjs'] }, toolCallId: randomUUID() });
+  const session = await openDirectDeliveryWorkerSession({ roleId: input.roleId, project: input.project, runtime: trace.runtime ?? 'demo',
     scope: input.worker, shellOperatorChannel: input.shellOperatorChannel, onSelfTest: async facts => {
       assert.equal(facts.cwd, input.worker.root);
-      assert.equal(facts.toolCallId, calls.at(-1).toolCallId);
+      assert.equal(facts.toolCallId, launch.toolCallId);
       assert.equal(facts.process.started, true);
       assert.equal(facts.strictAudit.status, 'passed');
       assert.equal(facts.outcome.exitCode, broken ? 1 : 0);
       trace.executions.push({ toolCallId: facts.toolCallId, audit: facts.strictAudit.digest,
         stdoutSha: sha(facts.output.stdout), started: facts.process.started, exit: facts.outcome.exitCode });
       await input.onSelfTest(facts);
-    } }, { providerFactories: { demo: options => createDemoRuntimeAdapter(options, calls) } });
+    } }, { providerFactories: { [trace.runtime ?? 'demo']: options => createDemoRuntimeAdapter(options, calls) } });
   try { await session.prompt(input.prompt, { onTurnStarted: input.onStart }); }
   finally { await session.dispose(); }
   const evidence = sample.evidence.filter(row => !repair || !wave || (row.runs.length > 0) === retest);
@@ -344,12 +350,14 @@ export async function exercise(t, scenario, progress) {
     files: createDirectFilePort(root, { windowsLocalAppData: dir }), runRole: async input => {
       try {
         const { sample, trace, read } = active;
+        progress?.observe?.(input, trace);
         if (input.worker) return await (progress?.worker ?? worker)(input, sample, trace);
         if (input.verifierReview?.binding.rule === 3) return await progress.review({ input, sample, trace, read });
         if (input.roleId === 'verifier') return await review(input, sample, trace, read, progress);
         input.onStart({ runtime: input.runtime, roleId: input.roleId, turnId: randomUUID() });
         if (input.roleId === 'chief') return progress?.plan ? await progress.plan(input, sample, trace) : JSON.stringify(sample.plan);
         assert.equal(input.roleId, 'convener');
+        if (input.executionReview) return await progress.execution({ input, trace, read, sample });
         if (progress?.assign) return progress.assign(input);
         return JSON.stringify({ assignments: [{ itemId: workItemId, instructions: 'Run the approved test.' }] });
       } catch (error) {
@@ -370,7 +378,7 @@ export async function exercise(t, scenario, progress) {
       sample.evidence[2] = { id: 'AC-3', detail: 'Review multiplier', files: [file('rate.cjs', 'evidence', 1)], runs: [] };
     }
     progress?.prepare?.(sample);
-    const trace = { scenario, repair, source: projectRoot === upstream, workers: [], approvals: [], executions: [], starts: [], items: [] };
+    const trace = { scenario, repair, runtime: progress?.runtime, source: projectRoot === upstream, workers: [], approvals: [], executions: [], starts: [], items: [] };
     const read = () => ledger.latest(projectRoot);
     active = { sample, trace, read };
     const ports = { project: { projectRoot, skillRoot: projectRoot, roles: {} },
@@ -407,9 +415,12 @@ export async function exercise(t, scenario, progress) {
       assert.fail('Host did not settle');
     }
     const requestId = randomUUID();
-    if (!progress?.newOrder) {
+    if (!progress?.twoRoles) {
       // Seed only the old, unsigned planning record. The host still runs every role and writes all evidence.
-      const prior = { id: 'direct-' + randomUUID(), requestId, projectRoot, identity: directDeliveryWorkspace(projectRoot).identity,
+      const uuid = randomUUID();
+      const grouped = progress?.newOrder;
+      const prior = { id: 'direct-' + (grouped ? uuid.slice(0, 14) + '8' + uuid.slice(15) : uuid),
+        ...(grouped && { reviewRule: 3 }), requestId, projectRoot, identity: directDeliveryWorkspace(projectRoot).identity,
         runtime: 'demo', inputs: [{ id: requestId, text: sample.objective }], jobs: [], activity: [], decisions: [],
         verificationVersion: 3, selfTestProfile: 'worker-test/v1' };
       enqueue(prior, 'planning', '规划', '起草执行契约');
@@ -420,8 +431,12 @@ export async function exercise(t, scenario, progress) {
       }
       ledger.create(projectRoot, requestId, prior);
     }
-    const start = await host.start({ projectRoot, runtime: 'demo', requestId,
-      requirement: sample.objective }, ports);
+    const runtime = progress?.runtime ?? 'demo';
+    const request = { requestId, requirement: sample.objective };
+    const selection = { identity, projectRoot, canonicalRoot: projectRoot, selectionId: 'fixture', selectedAt: 'now',
+      contractScope: scope, decisionAccess: { id: 'client', active: () => true, currentScope: () => scope } };
+    const start = progress?.mcp ? host.externalAiTask({ name: 'ans_submit_task', arguments: request }, selection, runtime, ports)
+      : await host.start({ projectRoot, runtime, ...request }, ports);
     assert.ok(start.ok, start.message);
     if (await progress?.beforeContract?.({ t, read, scope, trace, ports, projectRoot, host })) return;
     const approve = view => host.decide(projectRoot, view.id, view.approval.id, 'approve', '', ports);
@@ -429,7 +444,7 @@ export async function exercise(t, scenario, progress) {
     progress?.configure?.(ports, trace, { ledger, projectRoot });
     assert.ok((await approve(contract)).ok);
     if (progress) {
-      const context = { t, read, scope, ledger, projectRoot, ports, waitFor, trace, sample, joint,
+      const context = { t, read, scope, ledger, projectRoot, ports, waitFor, trace, sample, joint, selection,
         current: () => host, reopen: () => { host = open(); } };
       if (await progress.check(context)) return;
     } else if (scenario === 'mixed') {

@@ -2,14 +2,21 @@ import { createHash } from 'node:crypto';
 import { basename, isAbsolute } from 'node:path';
 import { normalizeAcId } from '../../common/编排/evidence-check.ts';
 import type { DirectCandidateEvidence, DirectChangeReview, DirectDelivery, DirectFileSnapshot, DirectJob, DirectPlanDiagnostic, DirectPlanDraftFailure,
-  DirectExecutionEvidence, DirectJointDeclaration, DirectSelfTest, DirectSelfTestProfile, DirectSessionSubmission, DirectVerification, DirectWorkerEvidence } from '../../model/direct-delivery.ts';
-import type { ProjectDependencyReceipt } from '../../model/runtime.ts';
+  DirectExecutionBatch, DirectExecutionEvidence, DirectExecutionNote, DirectExecutionRange, DirectJointDeclaration,
+  DirectSelfTest, DirectSelfTestProfile, DirectSessionSubmission, DirectVerification, DirectWorkerEvidence } from '../../model/direct-delivery.ts';
+import type { ProjectDependencyReceipt, VerifierReviewFeedback } from '../../model/runtime.ts';
 import { DEFAULT_EVIDENCE_COLLECTOR, type DurableExecutionContract, type DurableExecutionContractAcceptance } from '../../model/durable-workflow.ts';
 import { executionContractPathIssue, isExecutionContractId, isReservedExecutionContractWorkerId, parseExecutionContract,
   type ExecutionContractPathUse, type ExecutionContractValidationContext } from '../durable-workflow/execution-contract.ts';
-import { receiptDigest, reviewProgressValid, reviewState, reviewSummary, sourceWorkerJob, teamReceipts } from './job-state.ts';
+import { groupedContract, receiptDigest, reviewProgressValid, reviewState, reviewSummary, sourceWorkerJob, teamReceipts } from './job-state.ts';
 
-export class DirectReportError extends Error {}
+export class DirectReportError extends Error {
+  readonly issue?: VerifierReviewFeedback;
+  constructor(message: string, issue?: VerifierReviewFeedback) {
+    super(message);
+    if (issue) this.issue = issue;
+  }
+}
 
 export class DirectVerificationReportError extends DirectReportError {
   readonly rows: DirectVerification['rows'];
@@ -92,7 +99,8 @@ function diagnosePlan(raw: Record<string, unknown>, context: ExecutionContractVa
   };
 
   fields(raw, '', ['schemaVersion', 'objectives', 'outOfScope', 'roles', 'workItems', 'acceptance',
-    ...(context.mode === 'direct-delivery' ? ['reviewTeams'] : [])]);
+    ...(context.mode === 'direct-two-roles' ? ['reviewRisk', 'reviewMode', 'reviewTeams']
+      : context.mode === 'direct-delivery' ? ['reviewTeams'] : [])]);
   if (raw.schemaVersion !== 1) add('schemaVersion', `只允许整数 1，收到 ${shown(raw.schemaVersion)}。`);
   for (const key of ['objectives', 'outOfScope']) {
     const seen = new Set<string>();
@@ -175,17 +183,18 @@ function diagnosePlan(raw: Record<string, unknown>, context: ExecutionContractVa
     if (selfTest && Object.hasOwn(row, 'paths')) add(`${field}.paths`, '自测沿用工作项路径，删除此字段。');
     else if (verification && row.capability === 'module-inspection' || Object.hasOwn(row, 'paths')) paths(row.paths, `${field}.paths`, 'candidate-file');
   });
-  if (criteria.size > 0 && !hasIndependentReview) add('acceptance', '至少需要一条 scope=verification 的独立验收项。');
+  if (criteria.size > 0 && !hasIndependentReview) add('acceptance', context.mode === 'direct-two-roles'
+    ? '至少需要一条 scope=verification 的最终候选核对项。' : '至少需要一条 scope=verification 的独立验收项。');
   return issues;
 }
 
 export function readPlan(text: string, pathAllowed: ExecutionContractValidationContext['pathAllowed'], shellAvailable: boolean,
-  selfTestProfile?: DirectSelfTestProfile, planning?: 'initial' | 'revised') {
+  selfTestProfile?: DirectSelfTestProfile, planning?: 'initial' | 'revised' | 'two-roles') {
   let raw: Record<string, unknown>;
   try { raw = reportObject(text); }
   catch (error) { if (error instanceof DirectReportError) throw new DirectPlanError([{ field: '$', message: error.message }]); throw error; }
   const context: ExecutionContractValidationContext = { pathAllowed, capabilities: supportedCapabilities(shellAvailable),
-    ...(planning && { mode: 'direct-delivery' }) };
+    ...(planning && { mode: planning === 'two-roles' ? 'direct-two-roles' : 'direct-delivery' }) };
   const issues = diagnosePlan(raw, context, shellAvailable, selfTestProfile);
   if (issues.length) throw new DirectPlanError(issues);
   const acceptance = (raw.acceptance as Record<string, unknown>[]).map(({ scope, ...fields }) => ({
@@ -197,12 +206,12 @@ export function readPlan(text: string, pathAllowed: ExecutionContractValidationC
   }
   const parsed = parseExecutionContract({ ...raw, acceptance }, context);
   if (!parsed.ok) throw new DirectPlanError(parsed.issues.map(issue => ({ field: issue.field.replace(/\.stage\b/g, '.scope'),
-    message: issue.message.replaceAll('A11', '模块自测').replaceAll('A12b', '独立验收') })));
+    message: issue.message.replaceAll('A11', '模块自测').replaceAll('A12b', planning === 'two-roles' ? '最终候选核对' : '独立验收') })));
   return { contract: parsed.contract, digest: parsed.sha256 };
 }
 
 export function readChangeReview(text: string, pathAllowed: ExecutionContractValidationContext['pathAllowed'], shellAvailable: boolean,
-  selfTestProfile?: DirectSelfTestProfile, planning?: 'revised'): DirectChangeReview {
+  selfTestProfile?: DirectSelfTestProfile, planning?: 'revised' | 'two-roles'): DirectChangeReview {
   const raw = reportObject(text);
   const shortText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0 && value.length <= 6000;
   if ((raw.kind === 'answer' || raw.kind === 'clarify') && shortText(raw.text)
@@ -221,6 +230,11 @@ export function preservePlanRequirements(contract: DurableExecutionContract, pri
   if (!first?.text) return;
   const raw = reportObject(first.text);
   const issues: DirectPlanDiagnostic[] = [];
+  if (contract.reviewRisk && isObject(raw.reviewRisk)) {
+    for (const key of ['payment', 'access', 'migration', 'requested'] as const)
+      if (raw.reviewRisk[key] === true && !contract.reviewRisk[key])
+        issues.push({ field: 'reviewRisk.' + key, message: '格式纠正不能取消已声明的复核要求。' });
+  }
   const clean = (value: unknown, max: number): value is string => typeof value === 'string' && value.length > 0 && value.length <= max
     && value.trim() === value && !/[\x00-\x1f\x7f]/.test(value);
   for (const key of ['objectives', 'outOfScope'] as const) {
@@ -1006,7 +1020,9 @@ export function criterionFingerprints(checks: readonly DirectCriterionProof[]): 
 
 export function reusableVerificationRows(value: DirectDelivery, checks: readonly DirectCriterionProof[]): VerificationRow[] {
   const saved = value.verificationEvidence;
-  if (!saved || saved.contractDigest !== value.contract?.digest) return [];
+  // Execution keeps its own sent ranges. Independent sessions cannot inherit them.
+  if (!saved || saved.execution || value.contract?.value.reviewMode === 'execution'
+    || saved.contractDigest !== value.contract?.digest) return [];
   const byId = new Map(saved.rows.map(row => [row.id, row]));
   return checks.flatMap(check => {
     const row = byId.get(check.criterionId);
@@ -1020,6 +1036,101 @@ export function reusableVerificationRows(value: DirectDelivery, checks: readonly
     if (!row || row.status !== 'pass' || !check.fingerprint || saved.fingerprints[check.criterionId] !== check.fingerprint
       || check.missing.length || !check.proofs.length) return [];
     return [{ id: row.id, status: row.status, detail: row.detail, evidence: check.proofs.map(proof => proof.id) }];
+  });
+}
+
+/** The host has reopened these exact ranges and checked their content and call chain.
+ * Bind only evidence used in the final note, never the whole set of available proofs. */
+export function executionRows(value: DirectDelivery, job: DirectJob, checks: readonly DirectCriterionProof[],
+  batches: readonly DirectExecutionBatch[], rows: DirectVerification['rows']): DirectVerification['rows'] {
+  const contract = value.contract;
+  const candidate = value.integrated?.snapshot;
+  if (value.flowVersion !== 'two-roles' || value.selfTestProfile !== 'worker-test/v1' || value.verificationVersion !== 3
+    || !contract || contract.value.reviewMode !== 'execution' || !groupedContract(contract.value, contract.digest, value.flowVersion)
+    || !candidate || job.baseId !== candidate.id || job.contractDigest !== contract.digest || job.revisionId !== value.revisionId
+    || job.kind !== 'verification' || job.role !== '执行' || job.executionRule !== 1 || job.receiptRule !== undefined || reviewState(job))
+    throw new DirectReportError('Stale or incompatible execution review');
+  const rules = new Map(contract.value.acceptance.map(rule => [rule.id, rule]));
+  const current = new Map(checks.map(check => [check.criterionId, check]));
+  const files = new Map(candidate.files.map(file => [file.path, file.sha256]));
+  const sent = new Map<string, DirectExecutionRange>();
+  const notes = new Map<string, DirectExecutionNote>();
+  const turns = new Set<string>();
+  const digest = (s?: string) => !!s && /^[a-f0-9]{64}$/.test(s);
+  if (!batches.length || current.size !== checks.length || new Set(rows.map(row => row.id)).size !== rows.length)
+    throw new DirectReportError('Missing batches or duplicate execution items');
+  for (const batch of batches) {
+    if (!batch.turnId?.trim() || turns.has(batch.turnId) || !digest(batch.promptDigest) || !digest(batch.responseDigest)
+      || !batch.items.length || new Set(batch.items).size !== batch.items.length
+      || batch.items.some(id => !rules.has(id) || !current.has(id)))
+      throw new DirectReportError('Invalid execution batch');
+    turns.add(batch.turnId);
+    for (const range of batch.ranges) {
+      const check = current.get(range.criterionId);
+      const proof = check?.proofs.find(p => p.id === range.proofId);
+      if (!check || !batch.items.includes(range.criterionId) || !range.id?.trim() || sent.has(range.id)
+        || !digest(range.sha256) || !Number.isSafeInteger(range.line) || !Number.isSafeInteger(range.end)
+        || range.line < 1 || range.end < range.line || range.proofId !== undefined && !proof
+        || !['implementation','assertion','call','evidence','result'].includes(range.use)
+        || (range.use === 'result' ? !proof?.execution || proof.execution.entry !== range.path
+          || !['stdout','stderr'].includes(range.channel ?? '') : range.channel !== undefined || !files.has(range.path)))
+        throw new DirectReportError(range.criterionId + ' · Invalid execution range');
+      sent.set(range.id, range);
+    }
+    for (const note of batch.notes) {
+      if (!batch.items.includes(note.id) || !note.detail?.trim() || !Array.isArray(note.refs)
+        || new Set(note.refs).size !== note.refs.length || note.refs.some(id => sent.get(id)?.criterionId !== note.id))
+        throw new DirectReportError(note.id + ' · Cite only ranges already sent for this item');
+      notes.set(note.id, note);
+    }
+  }
+  return rows.map(row => {
+    const { id } = row;
+    const note = notes.get(id);
+    const check = current.get(id);
+    const rule = rules.get(id);
+    if (!note || !rule || !check || check.joint || check.version !== 3 || check.receiptRule !== 1 || !digest(check.fingerprint)
+      || note.detail !== row.detail || row.status !== 'missing' && !note.refs.length)
+      throw new DirectReportError(id + ' · Missing or mismatched execution note');
+    const refs = note.refs.map(ref => sent.get(ref)!);
+    const cited = new Set<string>();
+    const results = refs.filter(ref => ref.use === 'result');
+    const behavior = rule.capability === 'module-shell' || results.length > 0;
+    for (const ref of refs) {
+      if (ref.use === 'result') cited.add(ref.proofId!);
+      else if (!behavior && ref.use === 'implementation') {
+        const proof = receiptDigest([candidate.id, id, ref.path, files.get(ref.path)]);
+        if (!check.paths?.includes(ref.path) || ref.proofId !== undefined && ref.proofId !== proof
+          || !check.proofs.some(item => item.id === proof))
+          throw new DirectReportError(id + ' · Invalid implementation location');
+        cited.add(proof);
+      }
+    }
+    if (row.status === 'pass') {
+      if (check.missing.length || !refs.some(ref => ref.use === 'implementation')
+        || behavior && (!refs.some(ref => ref.use === 'assertion') || !results.length
+          || check.observations?.some(run => run.status === 'failed')))
+        throw new DirectReportError(id + ' · Missing or conflicting execution evidence');
+      for (const proofId of cited) {
+        const run = check.proofs.find(proof => proof.id === proofId)?.execution;
+        if (!run) continue;
+        const source = value.jobs.find(other => other.id === run.jobId);
+        const test = source?.tests?.find(t => t.turnId === run.turnId && t.toolCallId === run.toolCallId);
+        if (run.status !== 'passed' || !source || !sourceWorkerJob(value, source) || !test || !boundExecution(value, source, test)
+          || source.itemId !== run.itemId || source.role !== run.roleId || receiptDigest(test) !== run.receiptDigest
+          || proofId !== receiptDigest([candidate.id, id, source.id, run.turnId, run.toolCallId, run.entry, run.receiptDigest])
+          || !workerTestInputsMatch(test, files, [...(check.paths ?? []), run.entry,
+            ...refs.filter(ref => ref.use !== 'result').map(ref => ref.path)], undefined, run.derived ? run.entry : undefined))
+          throw new DirectReportError(id + ' · Receipt does not cover the cited inputs');
+      }
+    }
+    const evidence = [...cited];
+    if (row.evidence !== undefined && (!Array.isArray(row.evidence) || row.evidence.length !== evidence.length
+      || !evidence.every(proof => row.evidence!.includes(proof))))
+      throw new DirectReportError(id + ' · Evidence does not match the cited ranges');
+    const verified = verificationRow({ ...row, evidence }, { ...check, proofs: check.proofs.filter(proof => cited.has(proof.id)) });
+    if (typeof verified === 'string') throw new DirectReportError(id + ' · ' + verified);
+    return { ...verified, detail: note.detail };
   });
 }
 
@@ -1118,7 +1229,8 @@ export function verificationReport(text: string, candidate: string, checks: read
 
 export function reviewTeamReport(value: DirectDelivery, job: DirectJob, report: DirectVerification): DirectVerification {
   const state = reviewState(job);
-  if (state?.rule !== 3 || !state.summary || state.stop || state.pending.length || !reviewProgressValid(value, job)
+  if (job.executionRule || report.execution || value.contract?.value.reviewMode === 'execution'
+    || state?.rule !== 3 || !state.summary || state.stop || state.pending.length || !reviewProgressValid(value, job)
     || report.candidate !== job.baseId || report.summary !== state.summary || report.session?.version !== 3
     || receiptDigest(report.rows) !== receiptDigest(state.rows)
     || receiptDigest(report.session.submissions) !== receiptDigest(state.submissions))
@@ -1126,11 +1238,50 @@ export function reviewTeamReport(value: DirectDelivery, job: DirectJob, report: 
   return { ...report, session: { ...report.session, teams: teamReceipts(state) } };
 }
 
+function checkSubmissionFields(item: DirectSessionSubmission, check: DirectCriterionProof, behavior: boolean) {
+  const reject = (kind: string, field: string, reason: string, action: string): never => {
+    const issue = { kind, field, reason, action: action + ' 改好后用新调用号提交。 Retry with a new call ID.' };
+    throw new DirectReportError(JSON.stringify(issue), issue);
+  };
+  if (!['pass','defect','missing'].includes(item.status))
+    reject('submission', 'status', '判断类型不正确。 Invalid judgment.', '使用 pass、defect 或 missing。 Use pass, defect or missing.');
+  if (typeof item.detail !== 'string' || !item.detail.trim() || item.detail.length > 4000)
+    reject('submission', 'detail', '说明为空或过长。 Empty or oversized detail.', '填写 1–4000 个字符。 Provide 1–4000 characters.');
+  if (item.repairPaths !== undefined && (!Array.isArray(item.repairPaths) || item.repairPaths.length > (check.paths?.length ?? 0)
+    || item.repairPaths.some(path => item.status !== 'defect' || typeof path !== 'string' || path.endsWith('/') || !check.paths?.includes(path))))
+    reject('submission', 'repairPaths', '修复范围无效。 Invalid repair scope.',
+      '仅为缺陷填写本项候选文件。 Only list current item files for a defect.');
+  if (!Array.isArray(item.refs)) reject('references', 'refs', '缺少引用数组。 Expected an array.',
+    '将本项引用写进数组。 Supply an array of references for this item.');
+  for (const [i, ref] of item.refs.entries()) {
+    const field = 'refs[' + i + ']';
+    if (!ref || typeof ref !== 'object' || Array.isArray(ref)) reject('references', field,
+      '引用格式不正确。 Invalid reference.', '使用含 id、use 的对象。 Supply an object with id and use.');
+    if (typeof ref.id !== 'string' || !ref.id.trim()) reject('references', field + '.id',
+      '没有本项可用的已签收引用。 No usable signed reference for this item.',
+      '使用本项包或新读页的 ref。 Use the ref from this item’s package or a new read.');
+    if (!['implementation','assertion','result','call','evidence'].includes(ref.use))
+      reject('references', field + '.use', '引用用途无效。 Invalid use.',
+        '按原件选择 implementation、assertion、result、call 或 evidence。 Choose the matching use for the cited material.');
+  }
+  if (item.status === 'missing') return;
+  const required = behavior && item.status === 'pass'
+    ? ['implementation','assertion','result', ...(check.joint ? ['call'] : [])] : [];
+  const absent = required.filter(use => !item.refs.some(ref => ref.use === use));
+  if (absent.length || !item.refs.length) reject('references', 'refs',
+    absent.length ? '缺少证据用途。 Missing evidence uses: ' + absent.join(', ') : '判断缺少引用。 No supporting references.',
+    '补上支持本项判断的已签收引用。 Cite signed evidence supporting this judgment.');
+}
+
 /** This accepts application-resolved references only. The file port reopens the cited
  * fragments and checks their semantics independently at submit and at each replay. */
 export function sessionVerificationReport(value: DirectDelivery, checks: readonly DirectCriterionProof[],
-  submissions: readonly DirectSessionSubmission[], summary: string, partial = false): DirectVerification {
+  submissions: readonly DirectSessionSubmission[], summary: string, partial = false, feedbackRule?: 1): DirectVerification {
+  if (value.flowVersion && value.contract?.value.reviewMode !== 'independent')
+    throw new DirectReportError('Execution review cannot submit an independent report');
   const version = value.verificationVersion ?? 2;
+  if (feedbackRule !== undefined && (feedbackRule !== 1 || version !== 3))
+    throw new DirectReportError('Feedback version mismatch');
   if (version === 3) summary = reviewSummary(submissions);
   const candidate = value.integrated?.snapshot.id;
   const rules = value.contract?.value.acceptance;
@@ -1144,6 +1295,11 @@ export function sessionVerificationReport(value: DirectDelivery, checks: readonl
     const item = selected.get(rule.id);
     if (!item && partial) continue;
     const check = proofs.get(rule.id);
+    if (feedbackRule && item && check?.version === version && /^[a-f0-9]{64}$/.test(check.fingerprint ?? '')
+      && /^[a-f0-9]{64}$/.test(item.basisDigest)) {
+      if (check.receiptRule !== 1) throw new DirectReportError('Receipt version mismatch');
+      checkSubmissionFields(item, check, rule.capability === 'module-shell' && value.selfTestProfile === 'worker-test/v1');
+    }
     if (!item || check?.version !== version || !/^[a-f0-9]{64}$/.test(check.fingerprint ?? '')
       || !/^[a-f0-9]{64}$/.test(item.basisDigest) || !Array.isArray(item.refs)
       || item.refs.some(ref => !ref?.id?.trim() || !['implementation', 'assertion', 'result', 'call', 'evidence'].includes(ref.use)))

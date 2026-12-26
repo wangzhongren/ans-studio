@@ -1,5 +1,15 @@
 # 运行时核心工作备忘录
 
+2026-12-26 · R F1 返工。清理前按请求接收失败事实，取消和到期保留原因。宿主可用 onObservation 同步暂存。[98 项通过](../../release-output/delegation-recovery-1226-check/R/17-tests.txt)，全仓类型通过。
+
+2026-12-26 · R 补核。同轮模型已停用 modelStopped 表达，重发前读 replayBefore。补后 [90 项通过](../../release-output/delegation-recovery-1226-check/R/13-tests.txt)，全仓类型通过。
+
+2026-12-26 · R · [直交请求恢复](docs/change/2026-12-26-delegation-recovery.md)。同轮不同请求号，收到对应终态且原请求结束后才判重发。宿主负责持久确认。80 项隔离回归和定向类型通过，三端联测与组合回归另核。
+
+2026-12-26 · R · [纠错后补查](docs/change/2026-12-22-review-feedback.md#退回后的查询丢签)。仅反馈规则 1 明确退回未采纳的提交后，同轮新查询未签才恢复发出 missing-delivery。[30 项自测通过](../../release-output/review-feedback-1222-check/R/07-tests.txt)。
+
+2026-12-22 · R · [纠错规则 1](docs/change/2026-12-22-review-feedback.md)。结构反馈只取已知字段和原始位置，宿主业务拒绝逐字保留。新号改正，同号同参复用原文。[29 项自测](../../release-output/review-feedback-1222-check/R/02-tests.txt)通过，实际跨端回交另验。
+
 2026-12-22 · R · [进展计时](docs/change/2026-12-22-review-receipts.md)。仅完整十二字段绑定启用 receiptRule 1，保留请求检测与宿主取消。[32 项自测](../../release-output/review-receipts-1222-check/R/04-tests.txt)通过，三端另验。
 
 2026-12-22 · R · [签收规则 1](docs/change/2026-12-22-review-ack.md)。同批拒绝须关联正等签收的成功查询。同号同参只回原反馈。明确冲突停轮，缺回显先核隔离再由宿主作废。[受控自测](../../release-output/review-ack-1222-check/R/02-tests.txt)通过，跨端联调另验。

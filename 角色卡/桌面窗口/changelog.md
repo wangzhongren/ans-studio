@@ -1,5 +1,9 @@
 # 桌面窗口 变更记录
 
+- 2026-12-26　依据[客户确认](../../docs/communication/2026-12-26-two-roles.md)、[普通新工单双角色方案 P1.1](../../docs/planning/2026-12-26-two-roles.md)和[指派 T1.0](../../docs/scheduling/2026-12-26-two-roles.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅为原七件补充直交版本、分流、执行证据与报告、修订、恢复、结算和送达复核及对应两项测试用途。原用途、路径、归属、工具、命令及决定权限不变。
+
+- 2026-12-22　依据[沟通记录](../../docs/communication/2026-12-22-review-feedback.md)、[引用纠错与静默检测方案 P1.0](../../docs/planning/2026-12-22-review-feedback.md)和[指派 T1.0](../../docs/scheduling/2026-12-22-review-feedback.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅追加直交 Model、`job-state.ts`、`reports.ts`、`public.ts` 的反馈与静默规则、组账重放、拒因区分及同作业续验用途，补充 `acceptance-evidence.test.ts`、`acceptance-dispatch.test.ts` 的对应夹具与反例。路径、归属及命令权限不变。
+
 - 2026-12-22　依据[客户确认](../../docs/communication/2026-12-22-review-receipts.md)、[跨工作项回执与按进展验收方案 P1.1](../../docs/planning/2026-12-22-review-receipts.md)和[指派 T1.0](../../docs/scheduling/2026-12-22-review-receipts.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅追加直交 Model、`job-state.ts`、`reports.ts`、`public.ts` 的回执与进展类型、重放、证明校验及原卡复核用途，补充 `acceptance-evidence.test.ts`、`acceptance-dispatch.test.ts` 的对应夹具与反例。原用途、路径和归属不变。
 
 - 2026-12-22　依据[客户确认](../../docs/communication/2026-12-22-review-ack.md)和[T1.1 增量 1](../../docs/scheduling/2026-12-22-review-ack-nodes.md)，人事同步角色卡、[第 1 节](boundary.md)及 YAML。仅为 `test/桌面应用/acceptance-evidence.test.ts` 追加分组签收证据自洽测试夹具与混版拒绝反例用途。原断言、路径与归属不变。
